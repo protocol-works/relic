@@ -67,11 +67,35 @@ fn sample_shadow_projected_pcf(
     let slope_bias = depth_bias * (1.0 + 1.5 * (1.0 - ndotl));
     let ref_depth = clamp(ndc_z - slope_bias, 0.0, 1.0);
 
+    // Negative `pcss_radius` encodes lower ShadowQuality tiers:
+    // `-2.0` (`<= -1.5`) = 1-tap hardware bilinear comparison (no IGN/trig, no PCSS),
+    // `-1.0` (`< -0.5`)  = 4-tap IGN-rotated Poisson PCF (no PCSS).
+    if pcss_radius <= -1.5 {
+        return textureSampleCompareLevel(
+            shadow_atlas,
+            shadow_sampler,
+            clamp(base_uv, uv_min, uv_max),
+            ref_depth,
+        );
+    }
+
     let px = floor(frag_xy);
     let ign = fract(52.9829189 * fract(0.06711056 * px.x + 0.00583715 * px.y));
     let angle = ign * TAU;
     let ca = cos(angle);
     let sa = sin(angle);
+    if pcss_radius < -0.5 {
+        let rx = 1.2 * inv_atlas;
+        let tap1 = clamp(base_uv + vec2<f32>((-0.7071 * ca -  0.2929 * sa) * rx, (-0.7071 * sa +  0.2929 * ca) * rx), uv_min, uv_max);
+        let tap2 = clamp(base_uv + vec2<f32>(( 0.2588 * ca -  0.9659 * sa) * rx, ( 0.2588 * sa +  0.9659 * ca) * rx), uv_min, uv_max);
+        let tap3 = clamp(base_uv + vec2<f32>(( 0.8660 * ca - -0.1500 * sa) * rx, ( 0.8660 * sa + -0.1500 * ca) * rx), uv_min, uv_max);
+        let tap4 = clamp(base_uv + vec2<f32>((-0.2929 * ca - -0.8485 * sa) * rx, (-0.2929 * sa + -0.8485 * ca) * rx), uv_min, uv_max);
+        let sum = textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap1, ref_depth)
+            + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap2, ref_depth)
+            + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap3, ref_depth)
+            + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap4, ref_depth);
+        return sum * 0.25;
+    }
     var pcf_radius = vec2<f32>(1.35 * inv_atlas);
 
     if pcss_radius > 0.0 {

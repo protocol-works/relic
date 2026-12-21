@@ -175,8 +175,11 @@ fn v_neubelt_h(ndotv: f16, ndotl: f16) -> f16 {
 }
 
 fn specular_aa_roughness(raw_roughness: f32, dn1: vec3<f32>, dn2: vec3<f32>) -> f32 {
-    let kernel_rough2 = min(0.5 * (dot(dn1, dn1) + dot(dn2, dn2)), 0.18);
-    return clamp(sqrt(raw_roughness * raw_roughness + kernel_rough2), 0.045, 1.0);
+    // Tokuyoshi & Kaplanyan: the shading normal's screen-space variance widens the GGX lobe
+    // in alpha^2 space (alpha = roughness^2), capped at kappa = 0.18 per pixel.
+    let kernel_alpha2 = min(0.5 * (dot(dn1, dn1) + dot(dn2, dn2)), 0.18);
+    let alpha = raw_roughness * raw_roughness;
+    return clamp(sqrt(sqrt(alpha * alpha + kernel_alpha2)), 0.045, 1.0);
 }
 
 struct BrdfSurface {
@@ -848,7 +851,8 @@ pub(super) fn build_full_physical_f16_fragment_wgsl(
 ) -> String {
     let cluster_init = light_cluster_uniform_init_wgsl(subgroups);
     format!(
-        "{LEAN_SHARED_LTC_ENV_WGSL}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{FULL_PHYSICAL_EXT_F16_WGSL}\n{}\n{}{FULL_PHYSICAL_MID_F16_WGSL}{}{tail}\n{LIGHT_CLUSTER_WGSL}\n{}\n{LIGHTING_EXT_WGSL}\n{GLINT_CORE_WGSL}\n{LIGHTMAP_WGSL}{helpers}{detail_helpers}",
+        "{}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{FULL_PHYSICAL_EXT_F16_WGSL}\n{}\n{}{FULL_PHYSICAL_MID_F16_WGSL}{}{tail}\n{LIGHT_CLUSTER_WGSL}\n{}\n{LIGHTING_EXT_WGSL}\n{GLINT_CORE_WGSL}\n{LIGHTMAP_WGSL}{helpers}{detail_helpers}",
+        crate::post::TONEMAP_AGX_WGSL,
         FULL_PHYSICAL_HEAD_F16_WGSL
             .replace("/*MATERIAL_SAMPLES*/", samples)
             .replace("/*CLUSTER_MASK*/", cluster_init)

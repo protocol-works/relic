@@ -172,6 +172,7 @@ struct CubeBakeUniforms {
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 struct SkyboxUniforms {
     inv_view_proj: [[f32; 4]; 4],
+    inv_view_proj_right: [[f32; 4]; 4],
     /// `x` = `background_blur` (`0.0..=1.0`), `y` = `background_intensity`,
     /// `z` = `hdr_output` (`1.0` or `0.0`), `w` = `0.0`.
     params: [f32; 4],
@@ -1009,6 +1010,7 @@ impl SkyboxParams {
 #[derive(Debug)]
 pub struct SkyboxPass {
     formats: TargetFormats,
+    multiview_mask: Option<std::num::NonZeroU32>,
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
@@ -1018,9 +1020,39 @@ pub struct SkyboxPass {
 impl SkyboxPass {
     /// Compiles the fullscreen skybox pipeline for `formats`.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
+        Self::new_with_multiview(device, formats, None)
+    }
+
+    pub(crate) fn new_with_multiview(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        multiview_mask: Option<std::num::NonZeroU32>,
+    ) -> Self {
+        let src = format!(
+            "{}\n{}",
+            crate::post::TONEMAP_AGX_WGSL,
+            if multiview_mask.is_some() {
+                SKYBOX_WGSL
+                    .replace(
+                        "@location(0) ndc: vec2<f32>,",
+                        "@location(0) ndc: vec2<f32>,\n    @location(1) @interpolate(flat) view_index: u32,",
+                    )
+                    .replace(
+                        "fn vs_skybox(@builtin(vertex_index) vi: u32) -> SkyOut",
+                        "fn vs_skybox(@builtin(vertex_index) vi: u32, @builtin(view_index) view_index: u32) -> SkyOut",
+                    )
+                    .replace("out.ndc = ndc;", "out.ndc = ndc;\n    out.view_index = view_index;")
+                    .replace(
+                        "let near_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);\n    let far_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);",
+                        "var near_h: vec4<f32>;\n    var far_h: vec4<f32>;\n    if (in.view_index == 0u) {\n        near_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);\n        far_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);\n    } else {\n        near_h = u.inv_view_proj_right * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);\n        far_h = u.inv_view_proj_right * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);\n    }",
+                    )
+            } else {
+                SKYBOX_WGSL.to_owned()
+            }
+        );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-skybox-shader"),
-            source: wgpu::ShaderSource::Wgsl(SKYBOX_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(src.into()),
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-skybox-bgl"),
@@ -1062,7 +1094,7 @@ impl SkyboxPass {
             },
             depth_stencil: formats.depth_state(false, wgpu::CompareFunction::LessEqual),
             multisample: formats.multisample(),
-            multiview_mask: None,
+            multiview_mask,
             cache: None,
         });
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1073,6 +1105,7 @@ impl SkyboxPass {
 
         Self {
             formats,
+            multiview_mask,
             bgl,
             pipeline,
             uniform_buf,
@@ -1086,10 +1119,28 @@ impl SkyboxPass {
         self.formats
     }
 
+    #[inline]
+    pub(crate) fn matches_target(
+        &self,
+        formats: TargetFormats,
+        multiview_mask: Option<std::num::NonZeroU32>,
+    ) -> bool {
+        self.formats == formats && self.multiview_mask == multiview_mask
+    }
+
     /// Rebuilds the skybox pipeline in place if `formats` differs from [`Self::formats`].
     pub fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
-        if self.formats != formats {
-            *self = Self::new(device, formats);
+        self.ensure_formats_with_multiview(device, formats, self.multiview_mask);
+    }
+
+    pub(crate) fn ensure_formats_with_multiview(
+        &mut self,
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        multiview_mask: Option<std::num::NonZeroU32>,
+    ) {
+        if self.formats != formats || self.multiview_mask != multiview_mask {
+            *self = Self::new_with_multiview(device, formats, multiview_mask);
         }
     }
 
@@ -1115,11 +1166,25 @@ impl SkyboxPass {
         environment: &IblEnvironment,
         params: SkyboxParams,
     ) {
+        self.prepare_with_right(device, uploader, camera, None, environment, params);
+    }
+
+    pub(crate) fn prepare_with_right(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+        right_camera: Option<&Camera>,
+        environment: &IblEnvironment,
+        params: SkyboxParams,
+    ) {
         // A clip plane skews depth, and the shader finds each pixel's ray between the near and
         // far planes: take them from the plain frustum.
         let inv_vp = camera.unclipped_view_proj().inverse();
+        let inv_vp_right = right_camera.map_or(inv_vp, |r| r.unclipped_view_proj().inverse());
         let u = SkyboxUniforms {
             inv_view_proj: inv_vp.to_cols_array_2d(),
+            inv_view_proj_right: inv_vp_right.to_cols_array_2d(),
             params: [
                 params.background_blur.clamp(0.0, 1.0),
                 params.background_intensity.max(0.0),
@@ -1188,7 +1253,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<CubeBakeUniforms>() % 16, 0);
         assert!(std::mem::size_of::<CubeBakeUniforms>() <= 16_384);
 
-        assert_eq!(std::mem::size_of::<SkyboxUniforms>(), 96);
+        assert_eq!(std::mem::size_of::<SkyboxUniforms>(), 160);
         assert_eq!(std::mem::size_of::<SkyboxUniforms>() % 16, 0);
         assert!(std::mem::size_of::<SkyboxUniforms>() <= 16_384);
 

@@ -283,7 +283,7 @@ fn tonemap_aces(c: vec3<f32>) -> vec3<f32> {
 }
 "#;
 
-const TONEMAP_AGX_WGSL: &str = r#"
+pub(crate) const TONEMAP_AGX_WGSL: &str = r#"
 // Troy Sobotka / Benjamin Wrensch AgX minimal display transform (Horner-form polynomial).
 fn agx_contrast(x: vec3<f32>) -> vec3<f32> {
     return (((((15.5 * x - vec3<f32>(40.14)) * x + vec3<f32>(31.96)) * x - vec3<f32>(6.868)) * x + vec3<f32>(0.4298)) * x + vec3<f32>(0.1191)) * x - vec3<f32>(0.00232);

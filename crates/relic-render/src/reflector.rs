@@ -120,7 +120,9 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let fog_range = u.size_fog.w;
     if fog_range > 0.0001 {
         let fog = clamp((dist - u.size_fog.z) / fog_range, 0.0, 1.0);
-        rgb = mix(rgb, u.fog_color.rgb * probe_tint(in.world_pos).fog, fog);
+        if (fog > 0.0) {
+            rgb = mix(rgb, u.fog_color.rgb * probe_tint(in.world_pos).fog, fog);
+        }
     }
     return vec4<f32>(rgb, 1.0);
 }

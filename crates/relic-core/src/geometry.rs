@@ -34,11 +34,33 @@ impl Vertex {
     }
 }
 
+type CachedLocalAabb = (usize, [f32; 3], [f32; 3], Option<Aabb>);
+
+#[inline]
+fn pos_bits_eq(a: [f32; 3], b: [f32; 3]) -> bool {
+    a[0].to_bits() == b[0].to_bits()
+        && a[1].to_bits() == b[1].to_bits()
+        && a[2].to_bits() == b[2].to_bits()
+}
+
+fn compute_vertices_aabb(vertices: &[Vertex]) -> Option<Aabb> {
+    let first = vertices.first()?;
+    let mut lo = Vec3::from(first.pos);
+    let mut hi = lo;
+    for v in &vertices[1..] {
+        let p = Vec3::from(v.pos);
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    Some(Aabb::new(lo, hi))
+}
+
 /// CPU-side indexed triangle mesh (`u16` indices, counter-clockwise front faces).
 ///
-/// Meshes with at least 24 triangles lazily construct and cache an internal [`Bvh`] on the first
+/// Meshes lazily cache their local-space [`Aabb`] on the first [`MeshData::local_aabb`] call and
+/// (for meshes with at least 24 triangles) construct and cache an internal [`Bvh`] on the first
 /// raycast (or [`MeshData::bvh`] call). If [`Self::vertices`] or [`Self::indices`] are mutated in
-/// place after caching, call [`MeshData::rebuild_bvh`] to refresh the hierarchy.
+/// place after caching, call [`MeshData::rebuild_bvh`] to refresh the cached bounds and hierarchy.
 #[derive(Debug, Default)]
 pub struct MeshData {
     /// Vertex buffer data.
@@ -49,6 +71,7 @@ pub struct MeshData {
     /// mesh has none (a lightmap then reads [`Vertex::uv`]).
     pub lightmap_uvs: Vec<[f32; 2]>,
     bvh_cache: OnceLock<Arc<Bvh>>,
+    aabb_cache: OnceLock<CachedLocalAabb>,
 }
 
 impl Clone for MeshData {
@@ -57,11 +80,17 @@ impl Clone for MeshData {
             .bvh_cache
             .get()
             .map_or_else(OnceLock::new, |cached| OnceLock::from(Arc::clone(cached)));
+        let aabb_cache = self
+            .aabb_cache
+            .get()
+            .copied()
+            .map_or_else(OnceLock::new, OnceLock::from);
         Self {
             vertices: self.vertices.clone(),
             indices: self.indices.clone(),
             lightmap_uvs: self.lightmap_uvs.clone(),
             bvh_cache,
+            aabb_cache,
         }
     }
 }
@@ -82,6 +111,7 @@ impl MeshData {
             indices,
             lightmap_uvs: Vec::new(),
             bvh_cache: OnceLock::new(),
+            aabb_cache: OnceLock::new(),
         }
     }
 
@@ -148,10 +178,11 @@ impl MeshData {
         let _ = self.bvh();
     }
 
-    /// Discards any stale cached hierarchy and immediately rebuilds the [`Bvh`] from the current
-    /// [`Self::vertices`] and [`Self::indices`].
+    /// Discards any stale cached bounds and hierarchy and immediately rebuilds the [`Bvh`] from the
+    /// current [`Self::vertices`] and [`Self::indices`].
     pub fn rebuild_bvh(&mut self) {
         self.bvh_cache = OnceLock::new();
+        self.aabb_cache = OnceLock::new();
         let _ = self.bvh();
     }
 
@@ -191,16 +222,30 @@ impl MeshData {
     }
 
     /// Local-space axis-aligned bounding box of all vertices (`None` if `vertices` is empty).
+    ///
+    /// Lazily cached in `O(1)` after the first call so repeated per-frame frustum and shadow
+    /// culling on shared `Arc<MeshData>` assets never re-scans vertex buffers.
     pub fn local_aabb(&self) -> Option<Aabb> {
         let first = self.vertices.first()?;
-        let mut lo = Vec3::from(first.pos);
-        let mut hi = lo;
-        for v in &self.vertices[1..] {
-            let p = Vec3::from(v.pos);
-            lo = lo.min(p);
-            hi = hi.max(p);
+        let last = self.vertices.last()?;
+        let len = self.vertices.len();
+        let &(cached_len, cached_first, cached_last, cached_aabb) =
+            self.aabb_cache.get_or_init(|| {
+                (
+                    len,
+                    first.pos,
+                    last.pos,
+                    compute_vertices_aabb(&self.vertices),
+                )
+            });
+        if cached_len == len
+            && pos_bits_eq(cached_first, first.pos)
+            && pos_bits_eq(cached_last, last.pos)
+        {
+            cached_aabb
+        } else {
+            compute_vertices_aabb(&self.vertices)
         }
-        Some(Aabb::new(lo, hi))
     }
 
     /// Deduplicated undirected 3D triangle edges suitable for wireframe [`crate::LineSegments`].
@@ -481,6 +526,16 @@ impl Geometry {
     #[inline]
     pub fn from_shared(mesh: Arc<MeshData>) -> Self {
         Self::Custom(mesh)
+    }
+
+    /// Whether this geometry produces zero triangles (true only for an empty [`Self::Custom`]
+    /// [`MeshData`]).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Custom(data) => data.is_empty(),
+            _ => false,
+        }
     }
 
     /// Analytic `O(1)` local-space bounding box for parametric shapes, or [`MeshData::local_aabb`]
@@ -1287,5 +1342,34 @@ mod tests {
         // Calling warm_bvh again is an idempotent no-op.
         mesh.warm_bvh();
         assert!(mesh.has_cached_bvh());
+    }
+
+    #[test]
+    fn local_aabb_caches_preserves_clone_eq_and_refreshes_on_mutation() {
+        let mut mesh = BoxGeometry::new(2.0, 4.0, 6.0).to_mesh_data();
+        let uncached = mesh.clone();
+        let initial = mesh.local_aabb().expect("box AABB");
+        assert_eq!(initial.min, Vec3::new(-1.0, -2.0, -3.0));
+        assert_eq!(initial.max, Vec3::new(1.0, 2.0, 3.0));
+        // Cached state does not affect PartialEq against an uncached twin, and Clone carries it.
+        assert_eq!(mesh, uncached);
+        let cloned = mesh.clone();
+        assert_eq!(cloned.local_aabb(), Some(initial));
+
+        // Mutating an endpoint or length invalidates the fast-path guard immediately.
+        mesh.vertices[0].pos[0] = -10.0;
+        assert_eq!(mesh.local_aabb().expect("mutated endpoint").min.x, -10.0);
+
+        // Mutating an interior vertex followed by rebuild_bvh refreshes the cached AABB.
+        mesh.vertices[0].pos[0] = -1.0;
+        mesh.vertices[10].pos[1] = 25.0;
+        mesh.rebuild_bvh();
+        assert_eq!(mesh.local_aabb().expect("rebuilt interior").max.y, 25.0);
+
+        // Empty custom geometry reports is_empty() and None AABB.
+        let empty = MeshData::default();
+        assert_eq!(empty.local_aabb(), None);
+        assert!(Geometry::custom(empty).is_empty());
+        assert!(!BoxGeometry::cube(1.0).is_empty());
     }
 }

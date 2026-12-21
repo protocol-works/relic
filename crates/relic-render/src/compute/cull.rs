@@ -340,9 +340,9 @@ impl GpuInstanceCuller {
         self.settled_static = settled;
     }
 
-    pub(crate) fn evict_stale(
+    pub(crate) fn evict_stale<S: std::hash::BuildHasher>(
         &mut self,
-        live_batches: &HashMap<GeoKey, super::super::renderer::GeoBatch>,
+        live_batches: &HashMap<GeoKey, super::super::renderer::GeoBatch, S>,
     ) {
         self.batches.retain(|key, _| live_batches.contains_key(key));
     }
@@ -601,12 +601,12 @@ impl GpuInstanceCuller {
 
     /// Dispatches all queued `cs_sync_retained` updates into each batch's `retained_instance_buf`
     /// and `world_spheres_buf` ahead of shadow and camera passes.
-    pub(crate) fn encode_pending_syncs(
+    pub(crate) fn encode_pending_syncs<S: std::hash::BuildHasher>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        batches: &HashMap<GeoKey, super::super::renderer::GeoBatch>,
+        batches: &HashMap<GeoKey, super::super::renderer::GeoBatch, S>,
     ) {
         let any_pending = self.active_keys.iter().any(|k| {
             self.batches
@@ -694,12 +694,12 @@ impl GpuInstanceCuller {
     /// Encodes compute frustum (+ optional [`HiZPyramid`]) culling and compaction for batches
     /// matching `filter_solid` (`Some(true)` = solid opaque only, `Some(false)` = non-solid only,
     /// `None` = all active batches).
-    pub(crate) fn encode_cull_and_compact(
+    pub(crate) fn encode_cull_and_compact<S: std::hash::BuildHasher>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        batches: &HashMap<GeoKey, super::super::renderer::GeoBatch>,
+        batches: &HashMap<GeoKey, super::super::renderer::GeoBatch, S>,
         camera: &Camera,
         hiz_camera: Option<(&Camera, bool)>,
         mode: GpuCullMode,

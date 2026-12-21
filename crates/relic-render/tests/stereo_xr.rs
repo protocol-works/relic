@@ -213,12 +213,14 @@ fn asymmetric_frustum_clustered_light_culling_matches_unculled_shading() {
     let (w, h) = (128_u32, 96_u32);
     let formats = TargetFormats::single_sample();
     let mut scene = build_stereo_test_scene();
-    scene.add_point_light(PointLight::new(
-        Vec3::new(-1.4, 0.9, -2.2),
-        0xff6b8b,
-        2.8,
-        4.5,
-    ));
+    for (pos, color) in [
+        (Vec3::new(-1.4, 0.9, -2.2), 0xff6b8b),
+        (Vec3::new(1.5, 1.1, -2.6), 0x56e4ff),
+        (Vec3::new(-0.8, 0.6, -3.4), 0x5ef2a8),
+        (Vec3::new(0.9, 1.7, -1.9), 0xf472b6),
+    ] {
+        scene.add_point_light(PointLight::new(pos, color, 2.2, 4.5));
+    }
 
     let fov = XrFov::stereo_eye(XrEye::Right, 0.95, w as f32 / h as f32, 0.28);
     let pose = XrPose::new(
@@ -233,7 +235,7 @@ fn asymmetric_frustum_clustered_light_culling_matches_unculled_shading() {
 
     renderer.set_light_culling(true);
     renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &culled_target);
-    assert!(renderer.stats().clustered_lights >= 2);
+    assert!(renderer.stats().clustered_lights >= 5);
 
     renderer.set_light_culling(false);
     renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &unculled_target);

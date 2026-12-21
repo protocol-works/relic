@@ -429,3 +429,149 @@ fn fine_z_bins_reject_disjoint_lights_sharing_the_same_coarse_slice() {
     assert!(has(&grid.z_bins()[zb_front], 2) && !has(&grid.z_bins()[zb_front], 3));
     assert!(has(&grid.z_bins()[zb_back], 3) && !has(&grid.z_bins()[zb_back], 2));
 }
+
+#[test]
+fn stereo_multiview_clusters_cover_both_asymmetric_and_canted_eyes() {
+    use relic_core::{XrPose, XrStereoViews};
+
+    let stereo = XrStereoViews::from_head_pose(
+        XrPose::from_position(Vec3::new(0.0, 2.0, 10.0)),
+        0.064,
+        1.05,
+        1.0,
+    );
+    let asym_pair = (stereo.left_camera(), stereo.right_camera());
+    let canted_pair = (
+        Camera::perspective(
+            Vec3::new(-0.04, 2.0, 10.0),
+            Vec3::new(-0.6, 1.5, 0.0),
+            Vec3::Y,
+            0.95,
+            1.0,
+            0.1,
+            80.0,
+        ),
+        Camera::perspective(
+            Vec3::new(0.04, 2.0, 10.0),
+            Vec3::new(0.6, 1.5, 0.0),
+            Vec3::Y,
+            0.95,
+            1.0,
+            0.1,
+            80.0,
+        ),
+    );
+
+    let eye_lookup = |proj_cam: &Camera, depth_cam: &Camera, slices: DepthSlices, p: Vec3| {
+        let clip = proj_cam.view_proj() * p.extend(1.0);
+        if clip.w <= 0.0 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if ndc.x.abs() > 1.0 || ndc.y.abs() > 1.0 || !(0.0..=1.0).contains(&ndc.z) {
+            return None;
+        }
+        let tx = ((ndc.x * 0.5 + 0.5) * TILES_X as f32).clamp(0.0, (TILES_X - 1) as f32) as usize;
+        let ty = ((0.5 - ndc.y * 0.5) * TILES_Y as f32).clamp(0.0, (TILES_Y - 1) as f32) as usize;
+        let depth = (p - depth_cam.eye).dot(depth_cam.forward());
+        let [scale, bias, last, log] = slices.uniform();
+        let key = if log > 0.5 {
+            depth.max(1.0e-6).log2()
+        } else {
+            depth
+        };
+        let slice_pos = key * scale + bias;
+        let slice = slice_pos.clamp(0.0, last) as usize;
+        let z_max = ((SLICES * Z_BINS_PER_SLICE) - 1) as f32;
+        let z_bin = (slice_pos * Z_BINS_PER_SLICE as f32).clamp(0.0, z_max) as usize;
+        Some(((slice * TILES_Y + ty) * TILES_X + tx, z_bin))
+    };
+
+    for (left_cam, right_cam) in [asym_pair, canted_pair] {
+        let mut seq = Sequence(0x9a37_4c1d);
+        let mut lights = Vec::with_capacity(24);
+        let mut centers = Vec::with_capacity(24);
+        for _ in 0..24 {
+            let pos = Vec3::new(
+                (seq.next() - 0.5) * 16.0,
+                seq.next() * 5.0 - 0.5,
+                8.5 - seq.next() * 35.0,
+            );
+            let range = 0.6 + seq.next() * 4.5;
+            lights.push(point(pos, range));
+            centers.push((pos, range));
+        }
+
+        let mut grid = LightClusterGrid::default();
+        let slices = grid.bin_stereo(&left_cam, &right_cam, &lights);
+        let mut checked = 0_usize;
+        for (idx, &(pos, range)) in centers.iter().enumerate() {
+            for _ in 0..250 {
+                let p = pos + seq.in_unit_ball() * range;
+                for eye_cam in [&left_cam, &right_cam] {
+                    if let Some((cluster, z_bin)) = eye_lookup(eye_cam, &left_cam, slices, p) {
+                        checked += 1;
+                        assert!(
+                            has(&grid.masks()[cluster], idx) && has(&grid.z_bins()[z_bin], idx),
+                            "stereo multiview cluster missed light {idx} at {p}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            checked > 1000,
+            "expected >1000 stereo samples, got {checked}"
+        );
+
+        // Verify sparse culling still rejects distant disjoint lights rather than setting all bits.
+        let non_full = grid
+            .masks()
+            .iter()
+            .filter(|m| m[0].count_ones() < 24)
+            .count();
+        assert!(
+            non_full > CLUSTER_COUNT / 2,
+            "stereo multiview cluster grid must remain sparse (non_full={non_full}/{CLUSTER_COUNT})"
+        );
+    }
+}
+
+#[test]
+fn light_clusters_skip_upload_below_min_clustered_lights_threshold() {
+    let Ok(gpu) = crate::GpuContext::headless() else {
+        return;
+    };
+    let cam = Camera::perspective(
+        Vec3::new(0.0, 1.6, 5.0),
+        Vec3::ZERO,
+        Vec3::Y,
+        0.9,
+        1.0,
+        0.1,
+        50.0,
+    );
+    let lights: Vec<GpuLight> = (0..5)
+        .map(|i| point(Vec3::new(i as f32 - 2.0, 1.5, 0.0), 4.0))
+        .collect();
+    let mut clusters = LightClusters::default();
+    assert!(
+        clusters
+            .update_with_right(
+                &gpu.device,
+                &gpu.queue,
+                &cam,
+                None,
+                &lights[..4],
+                [512, 512]
+            )
+            .is_none(),
+        "fewer than MIN_CLUSTERED_LIGHTS (5) cullable lights must skip cluster upload"
+    );
+    assert!(
+        clusters
+            .update_with_right(&gpu.device, &gpu.queue, &cam, None, &lights, [512, 512])
+            .is_some(),
+        "5 or more cullable lights must produce a LightClusterBinding"
+    );
+}

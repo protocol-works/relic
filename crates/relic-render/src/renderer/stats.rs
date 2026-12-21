@@ -1,7 +1,5 @@
 //! Per-frame [`RenderStats`] tallying for [`Renderer`].
 
-use std::collections::HashMap;
-
 use crate::mesh::{MAX_LIGHTS, SceneLighting};
 #[cfg(feature = "skinned")]
 use crate::skinned::SkinnedMeshPass;
@@ -10,7 +8,7 @@ use crate::vat::VatMeshPass;
 
 #[cfg(feature = "skinned")]
 use super::SkinnedItem;
-use super::{GeoBatch, GeoKey, Renderer, SortedDraw, TransmissiveDraw};
+use super::{FastHashMap, GeoBatch, GeoKey, Renderer, SortedDraw, TransmissiveDraw};
 
 /// Zero-allocation CPU frame-phase timings (in microseconds) and frame-level cache telemetry
 /// recorded on [`RenderStats::cpu`].
@@ -214,6 +212,12 @@ impl Renderer {
 
     /// Total compiled GPU pipelines currently held across this renderer's passes.
     pub fn compiled_pipeline_count(&self) -> u32 {
+        #[cfg(feature = "xr")]
+        let xr_pipelines = self.hidden_area_mask.compiled_pipeline_count()
+            + self.space_warp.compiled_pipeline_count();
+        #[cfg(not(feature = "xr"))]
+        let xr_pipelines = 0_usize;
+
         let total = self.mesh_shared.compiled_pipeline_count()
             + self.compiled_skinned_pipeline_count()
             + self.compiled_vat_pipeline_count()
@@ -223,10 +227,16 @@ impl Renderer {
                 .map_or(0, crate::shader_pass::ShaderPass::cached_pipeline_count)
             + usize::from(self.shadow_pass.is_some())
             + usize::from(self.skybox.is_some())
+            + self.atmosphere.compiled_pipeline_count()
+            + self.offscreen.water.compiled_pipeline_count()
             + usize::from(self.sprites.is_some())
             + usize::from(self.lines.is_some())
-            + usize::from(self.points.is_some())
-            + usize::from(self.ribbons.is_some());
+            + self
+                .points
+                .as_ref()
+                .map_or(0, crate::points::PointsPass::compiled_pipeline_count)
+            + usize::from(self.ribbons.is_some())
+            + xr_pipelines;
         total.min(u32::MAX as usize) as u32
     }
 
@@ -248,7 +258,7 @@ impl Renderer {
         let mut draw_calls = 0_u32;
         let mut triangles = 0_u64;
 
-        let batch_tris = |key: &GeoKey, batches: &HashMap<GeoKey, GeoBatch>| -> u64 {
+        let batch_tris = |key: &GeoKey, batches: &FastHashMap<GeoKey, GeoBatch>| -> u64 {
             batches
                 .get(key)
                 .map_or(0, |b| (b.mesh.indices.len() / 3) as u64)

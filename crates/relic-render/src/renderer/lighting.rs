@@ -34,6 +34,9 @@ pub(super) struct LitFrameState {
     /// Mip bias of material textures in the main view: negative while TAA upscales a frame
     /// rendered below the output size (`EffectComposer::texture_lod_bias`), `0` otherwise.
     pub(super) texture_lod_bias: f32,
+    /// Caller-configured base mip bias (see [`Renderer::set_texture_lod_bias`]), added to
+    /// [`Self::texture_lod_bias`] on the main view (default `0.0`).
+    pub(super) base_texture_lod_bias: f32,
     /// Size of the output while TAA upscales the main view, which constant-size points measure
     /// their pixels in rather than the smaller target the scene renders into.
     pub(super) upscaled_output: Option<[f32; 2]>,
@@ -85,6 +88,7 @@ impl Renderer {
         mut encoder: Option<&mut wgpu::CommandEncoder>,
         scene: &Scene,
         camera: &Camera,
+        right_camera: Option<&Camera>,
         shadow_camera: &Camera,
         fit: Option<(Vec3, f32)>,
         target_size: Option<[u32; 2]>,
@@ -114,6 +118,7 @@ impl Renderer {
             lights: lights_buf,
             shadow_atlas_size: self.shadow_atlas.size() as f32,
             hdr_output: self.hdr_output,
+            direct_exposure: self.direct_exposure,
             #[cfg(feature = "foliage-wind")]
             wind: scene.wind,
             #[cfg(feature = "foliage-wind")]
@@ -158,7 +163,12 @@ impl Renderer {
                 let requested_csm = (light.csm_cascades as usize).clamp(1, 4);
                 let k = requested_csm.min(avail);
                 let first_slot = assignment_count;
-                if light.csm_cascades > 1 && k > 1 {
+                let use_csm_frustum = (light.csm_cascades > 1 && k > 1)
+                    || (k == 1
+                        && light.shadow_extent <= 0.0
+                        && light.csm_max_distance > 0.0
+                        && radius > light.csm_max_distance);
+                if use_csm_frustum {
                     let (matrices, splits) = csm_directional_matrices(
                         light.direction,
                         shadow_camera,
@@ -201,7 +211,11 @@ impl Renderer {
                         };
                         assignment_count += 1;
                     }
-                    gpu_light = gpu_light.with_csm_shadow_slots(first_slot, k);
+                    gpu_light = if k > 1 {
+                        gpu_light.with_csm_shadow_slots(first_slot, k)
+                    } else {
+                        gpu_light.with_shadow_slot(first_slot)
+                    };
                 } else {
                     let radius = if light.shadow_extent > 0.0 {
                         light.shadow_extent
@@ -398,7 +412,8 @@ impl Renderer {
                 .shadow_pass
                 .get_or_insert_with(|| ShadowPass::new(device));
             for (slot, a) in assignments[..count].iter().enumerate() {
-                lighting.shadow_light_radii[slot] = a.pcss_uv_radius;
+                lighting.shadow_light_radii[slot] =
+                    self.shadow_quality.encode_pcss_radius(a.pcss_uv_radius);
                 if let Some((pos, far)) = a.octa_point {
                     self.shadow_is_octa[slot] = true;
                     lighting.shadows[slot] = self
@@ -445,11 +460,14 @@ impl Renderer {
 
         // Only a frame encoded into a known target has fragment coordinates the grid can address.
         let clusters = match target_size {
-            Some(size) if self.light_culling => {
-                self.lit_frame
-                    .clusters
-                    .update(device, queue, camera, &lighting.lights, size)
-            }
+            Some(size) if self.light_culling => self.lit_frame.clusters.update_with_right(
+                device,
+                queue,
+                camera,
+                right_camera,
+                &lighting.lights,
+                size,
+            ),
             _ => None,
         };
         if clusters.is_some() {
@@ -484,7 +502,7 @@ impl Renderer {
             gobo,
             fog_probe_light: scene.fog.is_some_and(|fog| fog.probe_light),
             texture_lod_bias: if main_view {
-                self.lit_frame.texture_lod_bias
+                self.lit_frame.base_texture_lod_bias + self.lit_frame.texture_lod_bias
             } else {
                 0.0
             },
@@ -524,11 +542,62 @@ impl Renderer {
             irradiance: shared_lit.irradiance.clone(),
             gobo: shared_lit.gobo.clone(),
             fog_probe_light: shared_lit.fog_probe_light,
-            texture_lod_bias: self.lit_frame.texture_lod_bias,
+            texture_lod_bias: self.lit_frame.base_texture_lod_bias
+                + self.lit_frame.texture_lod_bias,
         }
     }
 
     fn casts(light: &DirectionalLight) -> bool {
         light.cast_shadow && light.intensity > 0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::Vec3;
+    use relic_core::{
+        BoxGeometry, DirectionalLight, Mesh, PerspectiveCamera, PlaneGeometry, Scene,
+        StandardMaterial,
+    };
+
+    use crate::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
+
+    #[test]
+    fn single_cascade_csm_max_distance_clamps_wide_scene_shadow_frustum_around_camera() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let formats = TargetFormats::single_sample();
+        let target = OffscreenTarget::new(&gpu.device, 64, 64, formats);
+        let mut renderer = Renderer::new(&gpu.device, formats);
+        let cam = PerspectiveCamera::new(0.8, 1.0, 0.1, 500.0)
+            .look_at(Vec3::new(0.0, 2.5, 5.0), Vec3::new(0.0, 0.5, 0.0));
+
+        let sun = DirectionalLight::new(Vec3::new(0.2, 1.0, 0.3), 1.8)
+            .with_cast_shadow(true)
+            .with_csm(1, 26.0);
+        let mut scene = Scene::new().with_directional_light(sun);
+        scene.add_mesh(
+            Mesh::new(PlaneGeometry::new(20.0, 20.0), StandardMaterial::obsidian())
+                .with_cast_shadow(false),
+        );
+        // Near caster right in front of the camera (must cast shadow).
+        scene.add_mesh(
+            Mesh::new(BoxGeometry::cube(1.2), StandardMaterial::gold()).with_xyz(0.0, 1.0, 0.0),
+        );
+        // Distant valley caster 300 m away (`caster_bounds` radius > 150 m >> 26 m):
+        // must be excluded from the 26 m camera-fitted single shadow map.
+        scene.add_mesh(
+            Mesh::new(BoxGeometry::new(2.0, 3.0, 2.0), StandardMaterial::ceramic())
+                .with_xyz(180.0, 1.5, -260.0),
+        );
+
+        renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
+        assert_eq!(renderer.stats().shadow_tiles, 1);
+        assert_eq!(
+            renderer.shadow_draws[0].len(),
+            1,
+            "26 m single-cascade frustum fit must cull the 300 m valley caster from the shadow pass"
+        );
     }
 }

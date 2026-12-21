@@ -2,9 +2,11 @@
 //! that reads it, and the per-frame bindings shared by the lit forward passes.
 //!
 //! The probes live in a 2D `Rgba16Float` atlas (see [`IrradianceVolume::atlas_rgba`]), so the
-//! volume needs no 3D texture. The shader reads three faces in each of the two `Z` slices
-//! around a fragment: the sampler blends along `X` and `Y`, the shader along `Z`. The upload
-//! stores half floats and clamps negative values to zero.
+//! volume needs no 3D texture. Directional lookups read three faces in each of the two `Z` slices
+//! around a fragment: the sampler blends along `X` and `Y`, the shader along `Z`. Whenever the
+//! taller atlas fits within the device's 2D texture limit, the upload appends a seventh
+//! precomputed mean face (`AmbientCube::mean`) per slice so omnidirectional lookups read one face
+//! per slice instead of six. The upload stores half floats and clamps negative values to zero.
 //!
 //! The lit mesh passes bind the atlas in their scene bind group. The sprite and point passes,
 //! which have no such group, bind it through a [`ProbeLightGroup`].
@@ -27,38 +29,39 @@ const ATLAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The probe lookup, with `{U}` for the uniform that holds `irr_origin`, `irr_inv_size` and
 /// `irr_counts`, and `{S}` for a filtering sampler. It reads `irradiance_volume_atlas`.
 const IRRADIANCE_VOLUME_CORE_WGSL: &str = r#"
-// `origin` is the texel where face 0 of a slice starts, `cell` the position inside the slice.
-fn irradiance_volume_face(origin: vec2<f32>, cell: vec2<f32>, face: f32) -> vec3<f32> {
-    let counts = {U}.irr_counts.xyz;
-    let size = vec2<f32>(counts.x * {U}.irr_counts.w, counts.y * 6.0 * {U}.irr_inv_size.w);
-    let uv = (origin + vec2<f32>(cell.x, face * counts.y + cell.y)) / size;
+// `origin` is the texel where face 0 of a slice starts, `cell` the position inside the slice,
+// and `inv_atlas_size` is the reciprocal of the uploaded atlas dimensions in texels.
+fn irradiance_volume_face(
+    origin: vec2<f32>,
+    cell: vec2<f32>,
+    face: f32,
+    counts_y: f32,
+    inv_atlas_size: vec2<f32>,
+) -> vec3<f32> {
+    let uv = (origin + vec2<f32>(cell.x, face * counts_y + cell.y)) * inv_atlas_size;
     return textureSampleLevel(irradiance_volume_atlas, {S}, uv, 0.0).rgb;
 }
 
 // The texel where `slice` starts. Slices fill the atlas row by row, `irr_counts.w` to a row.
-fn irradiance_volume_slice_origin(slice: f32) -> vec2<f32> {
+fn irradiance_volume_slice_origin(slice: f32, faces: f32) -> vec2<f32> {
     let slice_row = floor((slice + 0.5) / {U}.irr_counts.w);
     let slice_column = slice - slice_row * {U}.irr_counts.w;
-    return vec2<f32>(slice_column * {U}.irr_counts.x, slice_row * 6.0 * {U}.irr_counts.y);
+    return vec2<f32>(slice_column * {U}.irr_counts.x, slice_row * faces * {U}.irr_counts.y);
 }
 
-fn irradiance_volume_slice(cell: vec2<f32>, slice: f32, n: vec3<f32>) -> vec3<f32> {
-    let origin = irradiance_volume_slice_origin(slice);
-    let weight = n * n;
-    let face = vec3<f32>(0.0, 2.0, 4.0) + select(vec3<f32>(0.0), vec3<f32>(1.0), n < vec3<f32>(0.0));
-    return weight.x * irradiance_volume_face(origin, cell, face.x)
-        + weight.y * irradiance_volume_face(origin, cell, face.y)
-        + weight.z * irradiance_volume_face(origin, cell, face.z);
-}
-
-// The mean of the six faces of a slice: light from all directions at once.
-fn irradiance_volume_slice_mean(cell: vec2<f32>, slice: f32) -> vec3<f32> {
-    let origin = irradiance_volume_slice_origin(slice);
-    var sum = vec3<f32>(0.0);
-    for (var face = 0.0; face < 5.5; face += 1.0) {
-        sum += irradiance_volume_face(origin, cell, face);
-    }
-    return sum / 6.0;
+fn irradiance_volume_slice(
+    cell: vec2<f32>,
+    slice: f32,
+    weight: vec3<f32>,
+    face: vec3<f32>,
+    faces: f32,
+    counts_y: f32,
+    inv_atlas_size: vec2<f32>,
+) -> vec3<f32> {
+    let origin = irradiance_volume_slice_origin(slice, faces);
+    return weight.x * irradiance_volume_face(origin, cell, face.x, counts_y, inv_atlas_size)
+        + weight.y * irradiance_volume_face(origin, cell, face.y, counts_y, inv_atlas_size)
+        + weight.z * irradiance_volume_face(origin, cell, face.z, counts_y, inv_atlas_size);
 }
 
 // Position of `world_pos` in the probe grid, clamped to the box.
@@ -70,32 +73,60 @@ fn irradiance_volume_grid(world_pos: vec3<f32>) -> vec3<f32> {
 // Baked light received at `world_pos` by a surface with unit normal `n`; zero with no volume.
 fn irradiance_volume_light(world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let intensity = {U}.irr_origin.w;
-    if intensity <= 0.0 {
+    if (intensity <= 0.0) {
         return vec3<f32>(0.0);
     }
+    let counts = {U}.irr_counts;
+    let faces = select(6.0, 7.0, {U}.irr_inv_size.w > 0.0);
+    let inv_atlas_size = 1.0 / vec2<f32>(
+        counts.x * counts.w,
+        counts.y * faces * abs({U}.irr_inv_size.w),
+    );
     let grid = irradiance_volume_grid(world_pos);
     // Texel centres: half a texel inside the slice, so the filter never reads a neighbour slice.
     let cell = grid.xy + vec2<f32>(0.5);
     let z0 = floor(grid.z);
-    let z1 = min(z0 + 1.0, {U}.irr_counts.z - 1.0);
-    let near = irradiance_volume_slice(cell, z0, n);
-    let far = irradiance_volume_slice(cell, z1, n);
-    return mix(near, far, grid.z - z0) * intensity;
+    let z1 = min(z0 + 1.0, counts.z - 1.0);
+    let fz = grid.z - z0;
+    let weight = n * n;
+    let face = vec3<f32>(0.0, 2.0, 4.0) + select(vec3<f32>(0.0), vec3<f32>(1.0), n < vec3<f32>(0.0));
+    let near = irradiance_volume_slice(cell, z0, weight, face, faces, counts.y, inv_atlas_size);
+    let far = irradiance_volume_slice(cell, z1, weight, face, faces, counts.y, inv_atlas_size);
+    return mix(near, far, fz) * intensity;
 }
 
 // Baked light received at `world_pos` from all directions at once; zero with no volume.
 fn irradiance_volume_ambient(world_pos: vec3<f32>) -> vec3<f32> {
     let intensity = {U}.irr_origin.w;
-    if intensity <= 0.0 {
+    if (intensity <= 0.0) {
         return vec3<f32>(0.0);
     }
+    let counts = {U}.irr_counts;
+    let has_mean = {U}.irr_inv_size.w > 0.0;
+    let faces = select(6.0, 7.0, has_mean);
+    let inv_atlas_size = 1.0 / vec2<f32>(
+        counts.x * counts.w,
+        counts.y * faces * abs({U}.irr_inv_size.w),
+    );
     let grid = irradiance_volume_grid(world_pos);
     let cell = grid.xy + vec2<f32>(0.5);
     let z0 = floor(grid.z);
-    let z1 = min(z0 + 1.0, {U}.irr_counts.z - 1.0);
-    let near = irradiance_volume_slice_mean(cell, z0);
-    let far = irradiance_volume_slice_mean(cell, z1);
-    return mix(near, far, grid.z - z0) * intensity;
+    let z1 = min(z0 + 1.0, counts.z - 1.0);
+    let fz = grid.z - z0;
+    let origin0 = irradiance_volume_slice_origin(z0, faces);
+    let origin1 = irradiance_volume_slice_origin(z1, faces);
+    if (has_mean) {
+        let near = irradiance_volume_face(origin0, cell, 6.0, counts.y, inv_atlas_size);
+        let far = irradiance_volume_face(origin1, cell, 6.0, counts.y, inv_atlas_size);
+        return mix(near, far, fz) * intensity;
+    }
+    var near = vec3<f32>(0.0);
+    var far = vec3<f32>(0.0);
+    for (var face = 0.0; face < 5.5; face += 1.0) {
+        near += irradiance_volume_face(origin0, cell, face, counts.y, inv_atlas_size);
+        far += irradiance_volume_face(origin1, cell, face, counts.y, inv_atlas_size);
+    }
+    return mix(near, far, fz) * (intensity / 6.0);
 }
 "#;
 
@@ -134,8 +165,9 @@ pub(crate) struct IrradianceVolumeBinding {
     pub(crate) view: wgpu::TextureView,
     /// `xyz` minimum corner of the box, `w` intensity (`> 0.0`).
     pub(crate) origin: [f32; 4],
-    /// `xyz` reciprocal of the box size (`0.0` on an axis with no extent), `w` rows of `Z`
-    /// slices in the atlas.
+    /// `xyz` reciprocal of the box size (`0.0` on an axis with no extent), `|w|` rows of `Z`
+    /// slices in the atlas (`w > 0.0` when a 7th precomputed mean face is stored per slice,
+    /// `w < 0.0` when only the 6 directional faces fit).
     pub(crate) inv_size: [f32; 4],
     /// `xyz` probes along each axis, `w` `Z` slices in one row of the atlas.
     pub(crate) counts: [f32; 4],
@@ -249,17 +281,29 @@ impl IrradianceVolumeCache {
             return None;
         };
         let intensity = volume.effective_intensity();
-        let size = volume.atlas_size();
+        let base_size = volume.atlas_size();
         let limit = device.limits().max_texture_dimension_2d;
-        if intensity <= 0.0 || size[0] > limit || size[1] > limit {
+        if intensity <= 0.0 || base_size[0] > limit || base_size[1] > limit {
             return None;
         }
+        let [nx, ny, nz] = volume.counts();
+        let slice_rows = volume.atlas_slice_rows();
+        let height_with_mean = ny.saturating_mul(7).saturating_mul(slice_rows);
+        let has_mean_face = height_with_mean <= limit;
+        let gpu_size = [
+            base_size[0],
+            if has_mean_face {
+                height_with_mean
+            } else {
+                base_size[1]
+            },
+        ];
         let current = self
             .atlas
             .as_ref()
-            .is_some_and(|atlas| atlas.content_id == volume.content_id() && atlas.size == size);
+            .is_some_and(|atlas| atlas.content_id == volume.content_id() && atlas.size == gpu_size);
         if !current {
-            self.upload(device, queue, volume, size);
+            self.upload(device, queue, volume, gpu_size, has_mean_face);
         }
         let view = self.atlas.as_ref()?.view.clone();
         let extent = volume.max() - volume.min();
@@ -271,11 +315,15 @@ impl IrradianceVolumeCache {
             }
         };
         let min = volume.min();
-        let [nx, ny, nz] = volume.counts();
+        let signed_slice_rows = if has_mean_face {
+            slice_rows as f32
+        } else {
+            -(slice_rows as f32)
+        };
         Some(IrradianceVolumeBinding {
             view,
             origin: [min.x, min.y, min.z, intensity],
-            inv_size: [inv(0), inv(1), inv(2), volume.atlas_slice_rows() as f32],
+            inv_size: [inv(0), inv(1), inv(2), signed_slice_rows],
             counts: [
                 nx as f32,
                 ny as f32,
@@ -291,6 +339,7 @@ impl IrradianceVolumeCache {
         queue: &wgpu::Queue,
         volume: &IrradianceVolume,
         size: [u32; 2],
+        has_mean_face: bool,
     ) {
         let extent = wgpu::Extent3d {
             width: size[0],
@@ -320,12 +369,41 @@ impl IrradianceVolumeCache {
         let Some(atlas) = &mut self.atlas else {
             return;
         };
-        let texels: Vec<u16> = volume
-            .atlas_rgba()
-            .iter()
-            .flatten()
-            .map(|value| f32_to_f16_clamped(value.max(0.0)))
-            .collect();
+        let rgba = volume.atlas_rgba();
+        let texels: Vec<u16> = if has_mean_face {
+            let [_, ny, _] = volume.counts();
+            let slice_rows = volume.atlas_slice_rows() as usize;
+            let face_block = (ny * size[0]) as usize;
+            let alpha_one = f32_to_f16_clamped(1.0);
+            let mut out = Vec::with_capacity((size[0] * size[1] * 4) as usize);
+            for slice_row in 0..slice_rows {
+                let base = slice_row * 6 * face_block;
+                for pixel in &rgba[base..base + 6 * face_block] {
+                    for value in pixel {
+                        out.push(f32_to_f16_clamped(value.max(0.0)));
+                    }
+                }
+                for k in 0..face_block {
+                    let mut sum = [0.0_f32; 3];
+                    for face in 0..6 {
+                        let px = rgba[base + face * face_block + k];
+                        sum[0] += px[0].max(0.0);
+                        sum[1] += px[1].max(0.0);
+                        sum[2] += px[2].max(0.0);
+                    }
+                    out.push(f32_to_f16_clamped(sum[0] * (1.0 / 6.0)));
+                    out.push(f32_to_f16_clamped(sum[1] * (1.0 / 6.0)));
+                    out.push(f32_to_f16_clamped(sum[2] * (1.0 / 6.0)));
+                    out.push(alpha_one);
+                }
+            }
+            out
+        } else {
+            rgba.iter()
+                .flatten()
+                .map(|value| f32_to_f16_clamped(value.max(0.0)))
+                .collect()
+        };
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &atlas.texture,

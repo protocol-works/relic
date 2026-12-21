@@ -60,6 +60,10 @@ const Z_BIN_PAD: f32 = (Z_BINS_PER_SLICE as f32) * SLICE_PAD + 0.02;
 const KEY_ERROR_STEPS: f32 = 8.0;
 /// `@group(0)` binding of the cluster-mask texture in the lit forward shaders.
 pub(crate) const LIGHT_CLUSTER_BINDING: u32 = 8;
+/// Minimum number of bounded point/spot lights required before CPU cluster binning, `70 KB`
+/// `Rgba32Uint` mask upload, and per-fragment `2× textureLoad + log2` lookup pay off over
+/// evaluating the lights directly in ALU.
+pub(crate) const MIN_CLUSTERED_LIGHTS: usize = 5;
 
 /// Maps view depth to a slice: `floor(key(depth) * scale + bias)`, where `key` is `log2` for
 /// perspective cameras and the identity for orthographic ones.
@@ -292,6 +296,7 @@ pub(crate) struct LightClusterGrid {
     texels: Vec<LightMask>,
     spheres: Vec<ViewSphere>,
     tile_ky: [[f32; 2]; TILES_Y],
+    tile_ky_right: [[f32; 2]; TILES_Y],
 }
 
 impl Default for LightClusterGrid {
@@ -300,6 +305,7 @@ impl Default for LightClusterGrid {
             texels: vec![[0; MASK_WORDS]; TOTAL_TEXELS],
             spheres: Vec::with_capacity(MAX_LIGHTS),
             tile_ky: [[0.0; 2]; TILES_Y],
+            tile_ky_right: [[0.0; 2]; TILES_Y],
         }
     }
 }
@@ -395,6 +401,274 @@ impl LightClusterGrid {
             self.bin_sphere(&lens, slices, &slab_near, &slab_far, sphere);
         }
         slices
+    }
+
+    /// Rebuilds every cluster and Z-bin mask conservatively across BOTH `left` and `right` stereo
+    /// eye cameras for single-pass `VK_KHR_multiview` forward shading, where both eye layers share
+    /// one cluster texture and address depth along `left`'s view axis
+    /// (`dot(world_pos - left.eye, left.forward)`).
+    pub(crate) fn bin_stereo(
+        &mut self,
+        left: &Camera,
+        right: &Camera,
+        lights: &[GpuLight],
+    ) -> DepthSlices {
+        let lights = &lights[..lights.len().min(MAX_LIGHTS)];
+        let (Some(left_lens), Some(right_lens)) =
+            (Lens::from_camera(left), Lens::from_camera(right))
+        else {
+            self.texels.fill(mask_of_first(lights.len()));
+            return DepthSlices::default();
+        };
+
+        let cant_sin = (right_lens.forward - left_lens.forward).length();
+        let mut everywhere = [0; MASK_WORDS];
+        let (mut nearest, mut farthest) = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut stereo_spheres: Vec<(ViewSphere, ViewSphere, f32, f32, f32, f32)> =
+            Vec::with_capacity(lights.len());
+
+        for (light, gpu_light) in lights.iter().enumerate() {
+            let Some((pos, radius)) = range_sphere(gpu_light) else {
+                everywhere[light / 32] |= 1 << (light % 32);
+                continue;
+            };
+            let vl = left_lens.view.transform_point3(pos);
+            let dl = (pos - left_lens.eye).dot(left_lens.forward);
+            let vr = right_lens.view.transform_point3(pos);
+            let dr = (pos - right_lens.eye).dot(right_lens.forward);
+            if !(vl.is_finite() && dl.is_finite() && vr.is_finite() && dr.is_finite()) {
+                everywhere[light / 32] |= 1 << (light % 32);
+                continue;
+            }
+            let in_left = dl + radius >= left_lens.near && dl - radius <= left_lens.far;
+            let in_right = dr + radius >= right_lens.near && dr - radius <= right_lens.far;
+            if !in_left && !in_right {
+                continue;
+            }
+            let base_shift = dr - dl;
+            let cant_pad = radius * cant_sin;
+            let lo_l = if in_left && in_right {
+                (dl - radius).max(left_lens.near.min(right_lens.near - base_shift - cant_pad))
+            } else if in_left {
+                (dl - radius).max(left_lens.near)
+            } else {
+                (dl - radius).max(right_lens.near - base_shift - cant_pad)
+            };
+            let hi_l = if in_left && in_right {
+                (dl + radius).min(left_lens.far.max(right_lens.far - base_shift + cant_pad))
+            } else if in_left {
+                (dl + radius).min(left_lens.far)
+            } else {
+                (dl + radius).min(right_lens.far - base_shift + cant_pad)
+            };
+            if lo_l > hi_l {
+                continue;
+            }
+            nearest = nearest.min(lo_l);
+            farthest = farthest.max(hi_l);
+            stereo_spheres.push((
+                ViewSphere {
+                    light,
+                    x: vl.x,
+                    y: vl.y,
+                    depth: dl,
+                    radius,
+                },
+                ViewSphere {
+                    light,
+                    x: vr.x,
+                    y: vr.y,
+                    depth: dr,
+                    radius,
+                },
+                base_shift,
+                cant_pad,
+                lo_l,
+                hi_l,
+            ));
+        }
+
+        self.texels.fill(everywhere);
+        if stereo_spheres.is_empty() {
+            return DepthSlices::default();
+        }
+        let inv_ty = 1.0 / TILES_Y as f32;
+        let fill_tile_ky = |lens: &Lens, out: &mut [[f32; 2]; TILES_Y]| {
+            let inv_sy = 1.0 / lens.scale_y;
+            for (ty, slot) in out.iter_mut().enumerate() {
+                let v0 = (ty as f32 - TILE_PAD) * inv_ty;
+                let v1 = (ty as f32 + 1.0 + TILE_PAD) * inv_ty;
+                *slot = [
+                    (1.0 - 2.0 * v1 - lens.offset_y) * inv_sy,
+                    (1.0 - 2.0 * v0 - lens.offset_y) * inv_sy,
+                ];
+            }
+        };
+        fill_tile_ky(&left_lens, &mut self.tile_ky);
+        fill_tile_ky(&right_lens, &mut self.tile_ky_right);
+
+        let min_fit_near = left_lens.near.min(1.0e-3);
+        let slices = DepthSlices::fit(
+            nearest.max(min_fit_near),
+            farthest.max(nearest.max(min_fit_near)),
+            left_lens.perspective,
+        );
+        let mut slab_near = [f32::NEG_INFINITY; SLICES];
+        let mut slab_far = [f32::INFINITY; SLICES];
+        if slices.scale > 0.0 {
+            for slice in 0..SLICES {
+                if slice > 0 {
+                    slab_near[slice] = slices.depth_at(slice as f32 - SLICE_PAD);
+                }
+                if slice + 1 < SLICES {
+                    slab_far[slice] = slices.depth_at((slice + 1) as f32 + SLICE_PAD);
+                }
+            }
+        }
+        let tile_ky_left = self.tile_ky;
+        let tile_ky_right = self.tile_ky_right;
+        for (sl, sr, base_shift, cant_pad, lo_l, hi_l) in stereo_spheres {
+            self.bin_stereo_sphere(
+                (&left_lens, &tile_ky_left, sl),
+                (&right_lens, &tile_ky_right, sr),
+                slices,
+                &slab_near,
+                &slab_far,
+                (base_shift, cant_pad, lo_l, hi_l),
+            );
+        }
+        slices
+    }
+
+    fn bin_stereo_sphere(
+        &mut self,
+        (left_lens, tile_ky_left, sl): (&Lens, &[[f32; 2]; TILES_Y], ViewSphere),
+        (right_lens, tile_ky_right, sr): (&Lens, &[[f32; 2]; TILES_Y], ViewSphere),
+        slices: DepthSlices,
+        slab_near_tbl: &[f32; SLICES],
+        slab_far_tbl: &[f32; SLICES],
+        (base_shift, cant_pad, lo_l, hi_l): (f32, f32, f32, f32),
+    ) {
+        let (word, bit) = (sl.light / 32, 1_u32 << (sl.light % 32));
+        let (first_z, last_z, first_slice, last_slice) = if slices.scale > 0.0 {
+            let pos_lo = if lo_l <= 1.0e-6 && slices.log {
+                0.0
+            } else {
+                slices.position(lo_l)
+            };
+            let pos_hi = if hi_l <= 1.0e-6 && slices.log {
+                0.0
+            } else {
+                slices.position(hi_l)
+            };
+            let z_last = (Z_BINS - 1) as f32;
+            let z_scale = Z_BINS_PER_SLICE as f32;
+            let last = (SLICES - 1) as f32;
+            (
+                (pos_lo * z_scale - Z_BIN_PAD).floor().clamp(0.0, z_last) as usize,
+                (pos_hi * z_scale + Z_BIN_PAD).floor().clamp(0.0, z_last) as usize,
+                (pos_lo - SLICE_PAD).floor().clamp(0.0, last) as usize,
+                (pos_hi + SLICE_PAD).floor().clamp(0.0, last) as usize,
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
+        for z_bin in first_z..=last_z {
+            self.texels[CLUSTER_COUNT + z_bin][word] |= bit;
+        }
+
+        let r2 = sl.radius * sl.radius;
+        for slice in first_slice..=last_slice {
+            let za_raw = slab_near_tbl[slice].max(lo_l);
+            let zb_raw = slab_far_tbl[slice].min(hi_l);
+            if za_raw.is_nan() || zb_raw.is_nan() || za_raw > zb_raw {
+                continue;
+            }
+            let slice_row_base = slice * TILES_Y;
+            // Layer 0 (Left Eye): d_left in [left_lens.near, left_lens.far].
+            let za_l = za_raw.max(left_lens.near);
+            let zb_l = zb_raw.min(left_lens.far);
+            if za_l <= zb_l {
+                let off_l = (za_l - sl.depth).max(sl.depth - zb_l).max(0.0);
+                let cross2_l = r2 - off_l * off_l;
+                if cross2_l > 0.0 {
+                    Self::raster_eye_slab(
+                        &mut self.texels,
+                        left_lens,
+                        tile_ky_left,
+                        sl,
+                        (za_l, zb_l, cross2_l),
+                        (slice_row_base, word, bit),
+                    );
+                }
+            }
+            // Layer 1 (Right Eye): exact mapped right-eye depth interval [za_r, zb_r].
+            let za_r = (za_raw + base_shift - cant_pad)
+                .max(sr.depth - sr.radius)
+                .max(right_lens.near);
+            let zb_r = (zb_raw + base_shift + cant_pad)
+                .min(sr.depth + sr.radius)
+                .min(right_lens.far);
+            if za_r <= zb_r {
+                let off_r = (za_r - sr.depth).max(sr.depth - zb_r).max(0.0);
+                let cross2_r = r2 - off_r * off_r;
+                if cross2_r > 0.0 {
+                    Self::raster_eye_slab(
+                        &mut self.texels,
+                        right_lens,
+                        tile_ky_right,
+                        sr,
+                        (za_r, zb_r, cross2_r),
+                        (slice_row_base, word, bit),
+                    );
+                }
+            }
+        }
+    }
+
+    fn raster_eye_slab(
+        texels: &mut [LightMask],
+        lens: &Lens,
+        tile_ky: &[[f32; 2]; TILES_Y],
+        s: ViewSphere,
+        (za, zb, cross2): (f32, f32, f32),
+        (slice_row_base, word, bit): (usize, usize, u32),
+    ) {
+        let cross = cross2.sqrt();
+        let (x0, x1) = lens.ndc_span(s.x, cross, lens.scale_x, lens.offset_x, za, zb);
+        let (y0, y1) = lens.ndc_span(s.y, cross, lens.scale_y, lens.offset_y, za, zb);
+        let Some((tx0, tx1)) = tile_span(x0 * 0.5 + 0.5, x1 * 0.5 + 0.5, TILES_X) else {
+            return;
+        };
+        let Some((ty0, ty1)) = tile_span(0.5 - y1 * 0.5, 0.5 - y0 * 0.5, TILES_Y) else {
+            return;
+        };
+        for (ty, &[ky0, ky1]) in tile_ky.iter().enumerate().take(ty1 + 1).skip(ty0) {
+            let (vy_min, vy_max) = if lens.perspective {
+                ((ky0 * za).min(ky0 * zb), (ky1 * za).max(ky1 * zb))
+            } else {
+                (ky0, ky1)
+            };
+            let dy = (vy_min - s.y).max(s.y - vy_max).max(0.0);
+            let dy2 = dy * dy;
+            if dy2 > cross2 {
+                continue;
+            }
+            let rem_x = (cross2 - dy2).sqrt();
+            let (rx0, rx1) = lens.ndc_span(s.x, rem_x, lens.scale_x, lens.offset_x, za, zb);
+            let Some((rtx0, rtx1)) = tile_span(rx0 * 0.5 + 0.5, rx1 * 0.5 + 0.5, TILES_X) else {
+                continue;
+            };
+            let rtx0 = rtx0.max(tx0);
+            let rtx1 = rtx1.min(tx1);
+            if rtx0 > rtx1 {
+                continue;
+            }
+            let row = (slice_row_base + ty) * TILES_X;
+            for cell in &mut texels[row + rtx0..=row + rtx1] {
+                cell[word] |= bit;
+            }
+        }
     }
 
     fn bin_sphere(
@@ -542,12 +816,14 @@ pub(crate) struct LightClusters {
     gpu: Option<(wgpu::Texture, wgpu::TextureView)>,
     slices: DepthSlices,
     binned_camera: Option<Camera>,
+    binned_right_camera: Option<Camera>,
     binned_lights: Vec<GpuLight>,
 }
 
 impl LightClusters {
     /// Bins `lights` for `camera` and uploads the masks, returning the binding for a target of
     /// `target_size` pixels, or `None` when no light can be culled.
+    #[cfg(feature = "xr")]
     pub(crate) fn update(
         &mut self,
         device: &wgpu::Device,
@@ -556,8 +832,22 @@ impl LightClusters {
         lights: &[GpuLight],
         target_size: [u32; 2],
     ) -> Option<LightClusterBinding> {
+        self.update_with_right(device, queue, camera, None, lights, target_size)
+    }
+
+    /// Bins `lights` for `camera` (or conservatively across `(camera, right_camera)` when
+    /// `right_camera` is `Some` for single-pass stereo multiview) and uploads the masks.
+    pub(crate) fn update_with_right(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &Camera,
+        right_camera: Option<&Camera>,
+        lights: &[GpuLight],
+        target_size: [u32; 2],
+    ) -> Option<LightClusterBinding> {
         let lights = &lights[..lights.len().min(MAX_LIGHTS)];
-        if cullable_count(lights) == 0 {
+        if cullable_count(lights) < MIN_CLUSTERED_LIGHTS {
             return None;
         }
         let (width, height) = (TILES_X as u32, (TILES_Y * SLICES + Z_BIN_ROWS) as u32);
@@ -565,8 +855,15 @@ impl LightClusters {
             .gpu
             .get_or_insert_with(|| create_cluster_texture(device, width, height));
         let unjittered = camera.with_jitter(glam::Vec2::ZERO);
-        if self.binned_camera != Some(unjittered) || self.binned_lights != lights {
-            self.slices = self.grid.bin(&unjittered, lights);
+        let unjittered_right = right_camera.map(|rc| rc.with_jitter(glam::Vec2::ZERO));
+        if self.binned_camera != Some(unjittered)
+            || self.binned_right_camera != unjittered_right
+            || self.binned_lights != lights
+        {
+            self.slices = match &unjittered_right {
+                Some(right) => self.grid.bin_stereo(&unjittered, right, lights),
+                None => self.grid.bin(&unjittered, lights),
+            };
             queue.write_texture(
                 texture.as_image_copy(),
                 bytemuck::cast_slice(self.grid.texels()),
@@ -578,6 +875,7 @@ impl LightClusters {
                 texture.size(),
             );
             self.binned_camera = Some(unjittered);
+            self.binned_right_camera = unjittered_right;
             self.binned_lights.clear();
             self.binned_lights.extend_from_slice(lights);
         }

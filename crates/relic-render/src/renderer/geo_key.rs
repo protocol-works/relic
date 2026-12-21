@@ -43,19 +43,20 @@ pub(crate) enum GeoKey {
     },
     /// Keyed by `Arc` pointer; the cache keeps the `Arc` alive so the address cannot be reused.
     Custom(usize),
-    /// Per-node morphed unskinned mesh updated in place only when `morph_generation` changes.
-    Morphed(NodeId),
-    /// Per-node mesh lit by a reflection probe: a batch binds one environment.
-    Probed(NodeId),
-    /// Per-node [`relic_core::InstancedMesh`]: its instances stay in the batch's buffer across
-    /// frames (see [`super::instanced`]).
-    Instanced(NodeId),
+    /// Per-(scene, node) morphed unskinned mesh updated in place only when `morph_generation`
+    /// changes.
+    Morphed(u64, NodeId),
+    /// Per-(scene, node) mesh lit by a reflection probe: a batch binds one environment.
+    Probed(u64, NodeId),
+    /// Per-(scene, node) [`relic_core::InstancedMesh`]: its instances stay in the batch's buffer
+    /// across frames (see [`super::instanced`]).
+    Instanced(u64, NodeId),
     /// One per-instance LOD tier of a [`relic_core::InstancedMesh`] (tier `0` = base geometry,
-    /// `1..` = extra [`relic_core::LodLevel`] tiers).
-    InstancedLod(NodeId, u32),
-    /// One geometry of a per-node [`relic_core::BatchedMesh`], by its id in the batch: retained
-    /// like [`Self::Instanced`].
-    Batched(NodeId, u32),
+    /// `1..` = extra [`relic_core::LodLevel`] tiers), scoped by `(scene_id, node, tier)`.
+    InstancedLod(u64, NodeId, u32),
+    /// One geometry of a per-(scene, node) [`relic_core::BatchedMesh`], by its id in the batch:
+    /// retained like [`Self::Instanced`].
+    Batched(u64, NodeId, u32),
 }
 
 impl GeoKey {

@@ -366,6 +366,7 @@ impl Renderer {
         camera_frustum: &Frustum,
         eye: glam::Vec3,
         forward: glam::Vec3,
+        collect_shadow_casters: bool,
         is_node_outlined: impl Fn(NodeId) -> bool,
         frame: u64,
         opaque_vat: &mut Vec<VatItem>,
@@ -404,7 +405,8 @@ impl Renderer {
 
             if !in_camera {
                 self.stats.culled_meshes += 1;
-                if !entry.material.wireframe
+                if collect_shadow_casters
+                    && !entry.material.wireframe
                     && !entry.material.is_transparent()
                     && !entry.material.is_transmissive()
                     && entry.cast_shadow

@@ -129,7 +129,11 @@ impl Renderer {
         let Some(culler) = self.gpu_cull.culler.as_ref() else {
             return Ok(None);
         };
-        culler.read_batch_counts_and_indices(device, queue, GeoKey::Instanced(node))
+        culler.read_batch_counts_and_indices(
+            device,
+            queue,
+            GeoKey::Instanced(self.last_scene_id, node),
+        )
     }
 
     /// Active [`crate::HiZPyramid`] owned by the GPU instance culler, when `--features compute`

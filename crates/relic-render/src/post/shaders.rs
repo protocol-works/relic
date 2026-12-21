@@ -13,6 +13,7 @@ mod vbgi;
 mod vbgi_f16;
 
 pub(super) use bloom_f16::{BLOOM_F16_WGSL, BLOOM_WIDE_PREFILTER_F16_WGSL};
+pub(crate) use composite::TONEMAP_AGX_WGSL;
 pub(super) use composite::{CompositeKey, build_composite_wgsl};
 
 #[cfg(feature = "compute")]

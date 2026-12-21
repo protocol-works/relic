@@ -51,6 +51,10 @@ pub(crate) struct MeshUniforms {
     lights: [GpuLight; MAX_LIGHTS],
     shadows: [GpuShadowSlot; MAX_SHADOW_MAPS],
     gobos: [GpuSpotGobo; MAX_SPOT_GOBOS],
+    /// Secondary (right-eye) view-projection matrix for single-pass stereoscopic (`VK_KHR_multiview`).
+    view_proj_right: [[f32; 4]; 4],
+    /// Secondary (right-eye) camera eye position for single-pass stereoscopic (`VK_KHR_multiview`).
+    camera_pos_right: [f32; 4],
     /// Per-slot PCSS UV radius (`0.0` = disabled), packed 4 per `vec4<f32>`.
     shadow_pcss_radii: [[f32; 4]; MAX_SHADOW_MAPS / 4],
     /// `xyz` normalized wind direction, `w` wind strength (`0.0` = calm).
@@ -86,7 +90,13 @@ impl MeshUniforms {
             }
         }
         let shadow_count = scene.shadow_count.min(MAX_SHADOW_MAPS as u32);
-        let hdr_flag = if scene.hdr_output { 1.0 } else { 0.0 };
+        let hdr_flag = if scene.hdr_output {
+            1.0
+        } else if scene.direct_exposure.is_finite() && scene.direct_exposure > 0.0 {
+            -scene.direct_exposure
+        } else {
+            -1.0
+        };
         let active_ibl = if has_ibl {
             if scene.ibl_intensity > 0.0 {
                 scene.ibl_intensity
@@ -107,14 +117,16 @@ impl MeshUniforms {
             1.0
         };
         let fwd = camera.forward();
+        let vp = camera.view_proj().to_cols_array_2d();
+        let cam_pos = [
+            camera.eye.x,
+            camera.eye.y,
+            camera.eye.z,
+            unshadowed_point_start as f32,
+        ];
         Self {
-            view_proj: camera.view_proj().to_cols_array_2d(),
-            camera_pos: [
-                camera.eye.x,
-                camera.eye.y,
-                camera.eye.z,
-                unshadowed_point_start as f32,
-            ],
+            view_proj: vp,
+            camera_pos: cam_pos,
             fog_color: [
                 scene.fog_color[0],
                 scene.fog_color[1],
@@ -162,6 +174,8 @@ impl MeshUniforms {
             lights,
             shadows: scene.shadows,
             gobos: scene.gobos,
+            view_proj_right: vp,
+            camera_pos_right: cam_pos,
             shadow_pcss_radii,
             #[cfg(feature = "foliage-wind")]
             wind_dir_strength: {
@@ -212,6 +226,20 @@ impl MeshUniforms {
             self.irr_fog[0] = f32::from(u8::from(frame.fog_probe_light));
         }
         self.irr_fog[1] = frame.texture_lod_bias;
+        self
+    }
+
+    /// Sets the secondary (right-eye) camera matrices for single-pass stereoscopic
+    /// (`VK_KHR_multiview`) shading.
+    #[cfg(feature = "xr")]
+    pub(crate) fn with_right_eye(mut self, right_camera: &Camera) -> Self {
+        self.view_proj_right = right_camera.view_proj().to_cols_array_2d();
+        self.camera_pos_right = [
+            right_camera.eye.x,
+            right_camera.eye.y,
+            right_camera.eye.z,
+            self.camera_pos[3],
+        ];
         self
     }
 }

@@ -5,10 +5,11 @@ use glam::Mat4;
 use relic_core::{Camera, Frustum, Geometry, LodEntry, LodSelection, Scene, transform_aabb};
 
 use super::draw::is_node_outlined;
+use super::scratch::OffscreenCasterKind;
 use super::{
     Bounds, GeoKey, MeshItem, OffscreenCaster, PrepareScratch, Renderer, SortedItem, SortedKind,
     TransmissiveItem, TransmissiveKind, base_scale, is_solid_opaque, mesh_pipeline_key,
-    mesh_shading_profile, quantized_front_to_back_depth,
+    mesh_shading_profile, pipeline_bucket, quantized_front_to_back_depth,
 };
 use crate::mesh::InstanceData;
 
@@ -20,6 +21,7 @@ impl Renderer {
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         (scene, camera, camera_frustum): (&Scene, &Camera, &Frustum),
+        collect_shadow_casters: bool,
         (caster_bounds, plane_bounds): (&mut Bounds, &mut Bounds),
         scratch: &mut PrepareScratch,
     ) {
@@ -30,7 +32,7 @@ impl Renderer {
         let forward = camera.forward();
         let worlds = scene.graph().world_matrices_slice();
 
-        for lod in scene.lods() {
+        for (lod_index, lod) in scene.lods().iter().enumerate() {
             if (mirror_pass && !lod.reflect_in_mirrors) || !scene.graph().world_visible(lod.node) {
                 continue;
             }
@@ -42,7 +44,7 @@ impl Renderer {
             let Some(selection) = lod.evaluate(camera, world) else {
                 continue;
             };
-            let (_, primary_geo) = selection.primary();
+            let (primary_level, primary_geo) = selection.primary();
             let local_aabb = lod.local_aabb().or_else(|| primary_geo.local_aabb());
             let world_aabb = local_aabb.map(|b| transform_aabb(b, world));
             if !super::offscreen::within_draw_distance(
@@ -59,7 +61,8 @@ impl Renderer {
 
             if !in_camera {
                 self.stats.culled_meshes += 1;
-                if !lod.material.wireframe
+                if collect_shadow_casters
+                    && !lod.material.wireframe
                     && !lod.material.is_transparent()
                     && !lod.material.is_transmissive()
                     && lod.cast_shadow
@@ -71,32 +74,11 @@ impl Renderer {
                             caster_bounds.add_aabb(wb);
                         }
                     }
-                    let key = GeoKey::of(primary_geo);
-                    let geom_scale = base_scale(primary_geo);
-                    let (world_scale, world_rot, w_pos) = world.to_scale_rotation_translation();
-                    let instance = InstanceData::for_material(
-                        &lod.material,
-                        lod.receive_shadow,
-                        w_pos,
-                        (world_scale, geom_scale),
-                        world_rot,
-                    );
-                    let cutout = lod.material.is_alpha_masked().then(|| {
-                        let tex = self.resolve_material_textures(
-                            device,
-                            queue,
-                            scene,
-                            &lod.material,
-                            frame,
-                        );
-                        (tex, lod.material.double_sided)
-                    });
-                    let batch_order = self.ensure_batch(device, key, primary_geo, frame);
                     scratch.offscreen_casters.push(OffscreenCaster {
-                        key,
-                        batch_order,
-                        instance,
-                        cutout,
+                        kind: OffscreenCasterKind::Lod {
+                            lod_index: lod_index as u32,
+                            primary_level: primary_level as u32,
+                        },
                         frustum_culled: lod.frustum_culled,
                         world_aabb,
                     });
@@ -214,6 +196,7 @@ impl Renderer {
         self.stats.instances += 1;
         let pipeline = mesh_pipeline_key(material);
         let profile = mesh_shading_profile(material, pipeline, tex);
+        let pipe_bucket = pipeline_bucket(pipeline, profile, self.formats.samples);
         let item = MeshItem {
             node: lod.node,
             key,
@@ -221,6 +204,7 @@ impl Renderer {
             instance,
             pipeline,
             profile,
+            pipeline_bucket: pipe_bucket,
             tex,
             depth_bucket: quantized_front_to_back_depth(depth),
             solid: is_solid_opaque(material, pipeline, lod_fade),

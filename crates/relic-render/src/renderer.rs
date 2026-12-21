@@ -24,6 +24,7 @@
 //!    lines, point clouds, and ribbons.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -47,7 +48,7 @@ use crate::points::{PointInstance, PointsPass};
 use crate::post::LightShaftLights;
 use crate::ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 use crate::shader_pass::{RelicScene, ShaderDrawCall, ShaderPass};
-use crate::shadow::{MAX_SHADOW_MAPS, ShadowAtlas, ShadowPass};
+use crate::shadow::{MAX_SHADOW_MAPS, ShadowAtlas, ShadowPass, ShadowQuality};
 #[cfg(feature = "skinned")]
 use crate::skinned::{SkinnedDrawCall, SkinnedMeshPass};
 use crate::sprite::{SpriteInstance, SpritePass};
@@ -83,8 +84,16 @@ pub type SceneRenderer = Renderer;
 /// Frames a cached GPU resource (texture, bind group, geometry batch) may stay unused before
 /// it is evicted.
 const EVICT_AFTER_FRAMES: u64 = 240;
+/// Frames a compiled custom [`ShaderPass`] WGSL module and render pipeline may stay unused before
+/// eviction (~45–60 s at 60–80 Hz, avoiding synchronous Naga/driver recompiles when turning away
+/// from custom-shader surfaces in a room).
+const SHADER_PIPELINE_EVICT_FRAMES: u64 = 3_600;
 /// Points-pass viewport used until a target size is known (see [`Renderer::set_viewport_size`]).
 const FALLBACK_VIEWPORT: [f32; 2] = [1280.0, 720.0];
+
+/// Fast deterministic `HashMap` avoiding per-lookup `SipHash-1-3` overhead on internal GPU cache
+/// keys (`GeoKey`, `MatTexKey`, `(u64, NodeId)`).
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<shadow_cache::DeterministicHasher>>;
 
 /// Resolved GPU texture `content_id`s for custom `ShaderMaterial` slots (`tex0..tex3`).
 type ShaderTexKey = [Option<u64>; 4];
@@ -140,6 +149,7 @@ struct MeshDraw {
     range: Range<u32>,
     pipeline: MeshPipelineKey,
     profile: MeshShadingProfile,
+    pipeline_bucket: u16,
     tex: MatTexKey,
     depth_bucket: u16,
     solid: bool,
@@ -206,13 +216,19 @@ enum SortedDraw {
 pub struct Renderer {
     device: wgpu::Device,
     formats: TargetFormats,
+    multiview_mask: Option<std::num::NonZeroU32>,
     formats_generation: u64,
     hdr_output: bool,
     frame: u64,
+    last_scene_id: u64,
     viewport: [f32; 2],
     lit_frame: lighting::LitFrameState,
     light_culling: bool,
     depth_prepass: bool,
+    shadow_quality: ShadowQuality,
+    direct_exposure: f32,
+    direct_exposure_configured: bool,
+    water_scene_capture: bool,
     box_capacity: usize,
     sphere_capacity: usize,
     ribbon_vertex_capacity: usize,
@@ -220,24 +236,24 @@ pub struct Renderer {
     depth_camera_bg: wgpu::BindGroup,
     mesh_shared: Arc<SharedMeshPipelines>,
     shared_lit_scene: SharedLitScene,
-    batches: HashMap<GeoKey, GeoBatch>,
+    batches: FastHashMap<GeoKey, GeoBatch>,
     batch_order: Vec<GeoKey>,
     scratch: PrepareScratch,
     instanced: instanced::InstancedCache,
-    morphed_meshes: HashMap<NodeId, Cached<CachedMorphedMesh>>,
+    morphed_meshes: FastHashMap<(u64, NodeId), Cached<CachedMorphedMesh>>,
     #[cfg(feature = "skinned")]
     skinned_meshes: SkinCache,
     #[cfg(feature = "skinned")]
     morph_scratch: Vec<Vertex>,
     textures: TextureCache,
-    material_bgs: HashMap<MatTexKey, Cached<wgpu::BindGroup>>,
+    material_bgs: FastHashMap<MatTexKey, Cached<wgpu::BindGroup>>,
     material_bg_generation: u64,
     lightmaps: material_cache::LightmapCache,
     surface_details: material_cache::SurfaceDetailCache,
-    sprite_bgs: HashMap<u64, Cached<wgpu::BindGroup>>,
-    points_bgs: HashMap<u64, Cached<wgpu::BindGroup>>,
+    sprite_bgs: FastHashMap<u64, Cached<wgpu::BindGroup>>,
+    points_bgs: FastHashMap<u64, Cached<wgpu::BindGroup>>,
     edge_cache: EdgeCache,
-    shader_meshes: HashMap<GeoKey, Cached<(u64, u64, Arc<MeshData>)>>,
+    shader_meshes: FastHashMap<GeoKey, Cached<(u64, u64, Arc<MeshData>)>>,
     next_shader_mesh_id: u64,
     shadow_atlas: ShadowAtlas,
     shadow_cache: shadow_cache::ShadowAtlasCache,
@@ -306,6 +322,10 @@ pub struct Renderer {
     last_stereo_lighting_builds: u32,
     #[cfg(feature = "xr")]
     last_stereo_shadow_passes: u32,
+    #[cfg(feature = "xr")]
+    hidden_area_mask: crate::xr::HiddenAreaMaskState,
+    #[cfg(feature = "xr")]
+    space_warp: crate::xr::SpaceWarpMotionState,
     stats: RenderStats,
 }
 
@@ -335,13 +355,19 @@ impl Renderer {
         Self {
             device: device.clone(),
             formats,
+            multiview_mask: None,
             formats_generation: 0,
             hdr_output: false,
             frame: 0,
+            last_scene_id: 0,
             viewport: FALLBACK_VIEWPORT,
             lit_frame: lighting::LitFrameState::default(),
             light_culling: true,
             depth_prepass: true,
+            shadow_quality: ShadowQuality::High,
+            direct_exposure: 1.0,
+            direct_exposure_configured: false,
+            water_scene_capture: true,
             box_capacity,
             sphere_capacity,
             ribbon_vertex_capacity,
@@ -349,24 +375,24 @@ impl Renderer {
             depth_camera_bg,
             mesh_shared,
             shared_lit_scene: SharedLitScene::default(),
-            batches: HashMap::new(),
+            batches: FastHashMap::default(),
             batch_order: Vec::new(),
             scratch: PrepareScratch::default(),
             instanced: instanced::InstancedCache::default(),
-            morphed_meshes: HashMap::new(),
+            morphed_meshes: FastHashMap::default(),
             #[cfg(feature = "skinned")]
             skinned_meshes: SkinCache::default(),
             #[cfg(feature = "skinned")]
             morph_scratch: Vec::new(),
             textures: TextureCache::default(),
-            material_bgs: HashMap::new(),
+            material_bgs: FastHashMap::default(),
             material_bg_generation: 0,
             lightmaps: material_cache::LightmapCache::default(),
             surface_details: material_cache::SurfaceDetailCache::default(),
-            sprite_bgs: HashMap::new(),
-            points_bgs: HashMap::new(),
+            sprite_bgs: FastHashMap::default(),
+            points_bgs: FastHashMap::default(),
             edge_cache: EdgeCache::default(),
-            shader_meshes: HashMap::new(),
+            shader_meshes: FastHashMap::default(),
             next_shader_mesh_id: 1,
             shadow_atlas: ShadowAtlas::new_lazy(device),
             shadow_cache: shadow_cache::ShadowAtlasCache::default(),
@@ -438,6 +464,10 @@ impl Renderer {
             last_stereo_lighting_builds: 0,
             #[cfg(feature = "xr")]
             last_stereo_shadow_passes: 0,
+            #[cfg(feature = "xr")]
+            hidden_area_mask: crate::xr::HiddenAreaMaskState::default(),
+            #[cfg(feature = "xr")]
+            space_warp: crate::xr::SpaceWarpMotionState::default(),
             stats: RenderStats::default(),
         }
     }
@@ -537,34 +567,48 @@ impl Renderer {
     /// preserving format-independent caches (`ibl_cache`, `shadow_atlas`, `shadow_pass`,
     /// `transmission_grab`, `video_vat_cache`, `textures`, and mesh geometry buffers).
     fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
-        if self.formats == formats {
+        self.ensure_formats_with_multiview(device, formats, None);
+    }
+
+    /// Rebuilds internal render pipelines in place when `formats` or `multiview_mask` differs from
+    /// the currently active configuration.
+    pub(super) fn ensure_formats_with_multiview(
+        &mut self,
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        multiview_mask: Option<std::num::NonZeroU32>,
+    ) {
+        if self.formats == formats && self.multiview_mask == multiview_mask {
             return;
         }
         self.formats = formats;
+        self.multiview_mask = multiview_mask;
         self.formats_generation = self.formats_generation.wrapping_add(1);
         self.opaque_bundle.invalidate();
         self.offscreen.release(&mut self.textures);
-        self.mesh_shared = Arc::new(SharedMeshPipelines::with_resources(
+        self.mesh_shared = Arc::new(SharedMeshPipelines::with_resources_multiview(
             Arc::clone(self.mesh_shared.resources()),
             formats,
+            multiview_mask,
         ));
         for batch in self.batches.values_mut() {
             batch.pass.set_shared(Arc::clone(&self.mesh_shared));
         }
         if let Some(skybox) = &mut self.skybox {
-            skybox.ensure_formats(device, formats);
+            skybox.ensure_formats_with_multiview(device, formats, multiview_mask);
         }
-        self.atmosphere.ensure_formats(device, formats);
+        self.atmosphere
+            .ensure_formats(device, formats, multiview_mask);
         #[cfg(feature = "skinned")]
-        if self.skinned_pass.take().is_some() {
-            self.skinned_meshes.clear();
+        if let Some(skinned_pass) = &mut self.skinned_pass {
+            skinned_pass.ensure_formats_with_multiview(formats, multiview_mask);
         }
         #[cfg(feature = "vat")]
         {
             self.vat_pass = None;
         }
-        if self.shader_pass.take().is_some() {
-            self.shader_meshes.clear();
+        if let Some(shader_pass) = &mut self.shader_pass {
+            shader_pass.ensure_formats_with_multiview(formats, multiview_mask);
         }
         if self.sprites.take().is_some() {
             self.sprite_bgs.clear();
@@ -647,6 +691,8 @@ impl Renderer {
     ) {
         let t_prepare = stats::FrameClock::start();
         let (is_stereo, is_secondary_eye) = eye_mode.flags();
+        let right_camera = eye_mode.right_camera();
+        self.last_scene_id = scene.id();
         // Offscreen views are drawn within the frame of the main view that follows them; a stereo
         // pair shares one frame number across both eyes.
         if !is_secondary_eye {
@@ -688,7 +734,15 @@ impl Renderer {
         let eye = camera.eye;
         let forward = camera.forward();
         let view_depth = |p: Vec3| (p - eye).dot(forward);
-        let camera_frustum = Frustum::from_camera(camera);
+        let camera_frustum = match &eye_mode {
+            #[cfg(feature = "xr")]
+            PrepareEyeMode::StereoPrimary { center_camera, .. }
+            | PrepareEyeMode::StereoMultiview { center_camera, .. } => {
+                let cull_cam = stereo::stereo_union_cull_camera(camera, center_camera);
+                Frustum::from_camera(&cull_cam)
+            }
+            _ => Frustum::from_camera(camera),
+        };
 
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.clear();
@@ -699,6 +753,7 @@ impl Renderer {
         let is_node_outlined = |node: NodeId| draw::is_node_outlined(scene, node);
         let mirror_pass = self.offscreen.is_mirror_pass();
         let max_draw_distance = self.offscreen.max_draw_distance();
+        let collect_shadow_casters = !is_secondary_eye && warm::scene_has_shadow_casters(scene);
 
         // 1a. Meshes: PBR batches (with optional morph deformation), custom shaders, and wireframes.
         self.collect_meshes(
@@ -709,6 +764,7 @@ impl Renderer {
             camera,
             &camera_frustum,
             mirror_pass,
+            collect_shadow_casters,
             max_draw_distance,
             frame,
             &mut scratch,
@@ -720,6 +776,7 @@ impl Renderer {
         self.collect_lods(
             (device, queue),
             (scene, camera, &camera_frustum),
+            collect_shadow_casters,
             (&mut caster_bounds, &mut plane_bounds),
             &mut scratch,
         );
@@ -735,6 +792,7 @@ impl Renderer {
             eye,
             forward,
             mirror_pass,
+            collect_shadow_casters,
             max_draw_distance,
             is_node_outlined,
             frame,
@@ -752,6 +810,7 @@ impl Renderer {
             &camera_frustum,
             eye,
             forward,
+            collect_shadow_casters,
             is_node_outlined,
             frame,
             &mut scratch.opaque_vat,
@@ -895,10 +954,9 @@ impl Renderer {
         //    batch_order, solid, alpha_to_coverage) first so identical static meshes automatically
         //    collapse into one contiguous hardware-instanced draw call, ordering instances within
         //    each batch by shadow-caster flag and quantized front-to-back depth for early-Z.
-        let samples = self.formats.samples;
         scratch.opaque.sort_unstable_by_key(|item| {
             (
-                pipeline_bucket(item.pipeline, item.profile, samples),
+                item.pipeline_bucket,
                 item.tex,
                 item.batch_order,
                 item.solid,
@@ -944,6 +1002,7 @@ impl Renderer {
                     range: start..start + 1,
                     pipeline: item.pipeline,
                     profile: item.profile,
+                    pipeline_bucket: item.pipeline_bucket,
                     tex: item.tex,
                     depth_bucket: item.depth_bucket,
                     solid: item.solid,
@@ -954,7 +1013,7 @@ impl Renderer {
         }
         self.opaque_draws.sort_unstable_by_key(|draw| {
             (
-                pipeline_bucket(draw.pipeline, draw.profile, samples),
+                draw.pipeline_bucket,
                 draw.tex,
                 draw.depth_bucket,
                 draw.range.start,
@@ -997,6 +1056,7 @@ impl Renderer {
                         range: start..start + 1,
                         pipeline: mesh.pipeline,
                         profile: mesh.profile,
+                        pipeline_bucket: mesh.pipeline_bucket,
                         tex: mesh.tex,
                         depth_bucket: mesh.depth_bucket,
                         solid: false,
@@ -1094,6 +1154,7 @@ impl Renderer {
                         range: start..start + 1,
                         pipeline: mesh.pipeline,
                         profile: mesh.profile,
+                        pipeline_bucket: mesh.pipeline_bucket,
                         tex: mesh.tex,
                         depth_bucket: mesh.depth_bucket,
                         solid: false,
@@ -1223,6 +1284,7 @@ impl Renderer {
                     encoder.as_deref_mut(),
                     scene,
                     camera,
+                    right_camera,
                     shadow_cam,
                     fit,
                     target_size,
@@ -1230,6 +1292,7 @@ impl Renderer {
                 );
                 self.populate_shadow_draws_and_cache(
                     device,
+                    queue,
                     scene,
                     frame,
                     &shadow_frustums,
@@ -1271,6 +1334,8 @@ impl Renderer {
             &mut self.staging_belt,
             BackdropView {
                 formats,
+                multiview_mask: self.multiview_mask,
+                right_camera,
                 hdr_output,
                 frame,
             },
@@ -1298,7 +1363,9 @@ impl Renderer {
             environment: ibl_env,
             grab: self.transmission_grab.as_ref(),
             textures: &self.textures,
+            right_camera,
             hdr_output,
+            direct_exposure: self.direct_exposure,
             frame,
         };
         let main_view = self.offscreen.pass.is_none();
@@ -1347,11 +1414,12 @@ impl Renderer {
                 let needs_bevel = batch.bevel && scene.box_bevel.abs() > 1e-6;
                 if !needs_bevel && probe_env.is_none() {
                     if !shared_scene_prepared {
-                        self.shared_lit_scene.prepare(
+                        self.shared_lit_scene.prepare_with_right(
                             device,
                             &mut uploader,
                             self.mesh_shared.resources(),
                             camera,
+                            right_camera,
                             &lighting,
                             shadow_view,
                             shadow_sampler,
@@ -1375,10 +1443,11 @@ impl Renderer {
                             batch_lighting.with_ibl(scene.environment_intensity.max(0.0), 0.0);
                     }
                     batch.pass.set_frame_bindings(&lit);
-                    batch.pass.upload_lit_ibl_with(
+                    batch.pass.upload_lit_ibl_with_right(
                         device,
                         &mut uploader,
                         camera,
+                        right_camera,
                         &batch_lighting,
                         shadow_view,
                         shadow_sampler,
@@ -1427,14 +1496,22 @@ impl Renderer {
                     })
                     .collect();
                 let shared = Arc::clone(self.mesh_shared.resources());
+                let multiview_mask = self.multiview_mask;
                 let skinned_pass = self.skinned_pass.get_or_insert_with(|| {
-                    SkinnedMeshPass::with_shared_resources(device, formats, shared)
+                    SkinnedMeshPass::with_shared_resources_multiview(
+                        device,
+                        formats,
+                        multiview_mask,
+                        shared,
+                    )
                 });
+                skinned_pass.ensure_formats_with_multiview(formats, multiview_mask);
                 skinned_pass.set_frame_bindings(&lit);
-                skinned_pass.prepare_lit_ibl_with(
+                skinned_pass.prepare_lit_ibl_with_right(
                     device,
                     &mut uploader,
                     camera,
+                    right_camera,
                     &lighting,
                     shadow_view,
                     shadow_sampler,
@@ -1443,10 +1520,11 @@ impl Renderer {
                     &skin_calls,
                 );
             } else if let Some(skinned_pass) = &mut self.skinned_pass {
-                skinned_pass.prepare_lit_ibl_with(
+                skinned_pass.prepare_lit_ibl_with_right(
                     device,
                     &mut uploader,
                     camera,
+                    right_camera,
                     &lighting,
                     shadow_view,
                     shadow_sampler,
@@ -1463,19 +1541,24 @@ impl Renderer {
             queue,
             encoder.as_deref_mut(),
             camera,
+            right_camera,
             formats,
             fog,
             &lit,
         );
 
         // Custom shader draws (opaque first, then transparent in sorted order).
-        if !scratch.shader_items.is_empty() || self.shader_pass.is_some() {
+        if !scratch.shader_items.is_empty() {
             let (fog_color, fog_near, fog_far) = match fog {
                 Some(f) => (f.color, f.near, f.far),
                 None => (bg, 0.0, 0.0),
             };
             let relic_scene =
                 RelicScene::from_camera(camera, fog_color, fog_near, fog_far, scene.time);
+            let right_relic_scene = right_camera
+                .map(|rc| RelicScene::from_camera(rc, fog_color, fog_near, fog_far, scene.time));
+            let shader_direct_exposure = (!self.hdr_output && self.direct_exposure_configured)
+                .then_some(self.direct_exposure);
             let meshes = scene.meshes();
             let calls: Vec<ShaderDrawCall<'_>> = scratch
                 .shader_items
@@ -1513,12 +1596,25 @@ impl Renderer {
                 encoder.as_deref_mut(),
                 queue,
             );
-            let shader_pass = self
-                .shader_pass
-                .get_or_insert_with(|| ShaderPass::new(device, formats));
+            let multiview_mask = self.multiview_mask;
+            let shader_pass = self.shader_pass.get_or_insert_with(|| {
+                ShaderPass::new_with_multiview(device, formats, multiview_mask)
+            });
+            shader_pass.ensure_formats_with_multiview(formats, multiview_mask);
             #[cfg(feature = "audio-reactive")]
             shader_pass.update_audio_spectrum_with(&mut uploader, scene.audio_spectrum());
-            shader_pass.prepare_lit_with(device, &mut uploader, &relic_scene, &calls, frame, &lit);
+            shader_pass.prepare_stereo_lit_with(
+                device,
+                &mut uploader,
+                &relic_scene,
+                right_relic_scene.as_ref(),
+                shader_direct_exposure,
+                &calls,
+                frame,
+                &lit,
+            );
+        } else if let Some(shader_pass) = &mut self.shader_pass {
+            shader_pass.clear_prepared();
         }
 
         // Ribbons.
@@ -1658,13 +1754,15 @@ impl Renderer {
     /// recomputation on frames where `entry.morph_generation` has not changed.
     fn resolve_morphed_mesh(
         &mut self,
+        scene_id: u64,
         entry: &MeshEntry,
         frame: u64,
     ) -> Option<(u64, Arc<MeshData>)> {
         if !entry.has_active_morphs() {
             return None;
         }
-        if let Some(cached) = self.morphed_meshes.get_mut(&entry.node)
+        let key = (scene_id, entry.node);
+        if let Some(cached) = self.morphed_meshes.get_mut(&key)
             && cached.value.generation == entry.morph_generation
         {
             cached.last_used = frame;
@@ -1672,7 +1770,7 @@ impl Renderer {
         }
         let morphed = Arc::new(entry.morphed_mesh_data()?);
         self.morphed_meshes.insert(
-            entry.node,
+            key,
             Cached::new(
                 CachedMorphedMesh {
                     generation: entry.morph_generation,
@@ -1846,9 +1944,10 @@ impl Renderer {
             });
             entry.last_used = frame;
         } else {
+            let mv = self.multiview_mask;
             let points = self
                 .points
-                .get_or_insert_with(|| PointsPass::new(device, formats, 1024));
+                .get_or_insert_with(|| PointsPass::new_with_multiview(device, formats, 1024, mv));
             let entry = self.points_bgs.entry(key).or_insert_with(|| {
                 Cached::new(
                     points.bind_texture(device, texture.view(), texture.sampler()),
@@ -1862,8 +1961,12 @@ impl Renderer {
     fn evict_stale(&mut self) {
         let frame = self.frame;
         let fresh = |last_used: u64| last_used + EVICT_AFTER_FRAMES >= frame;
+        let before_batches = self.batches.len();
         self.batches
             .retain(|key, b| key.is_persistent() || fresh(b.last_used));
+        if self.batches.len() != before_batches {
+            self.instanced.evict_stale(&self.batches);
+        }
         self.morphed_meshes.retain(|_, m| fresh(m.last_used));
         #[cfg(feature = "skinned")]
         {
@@ -1914,7 +2017,7 @@ impl Renderer {
         }
         self.atmosphere.evict_stale(frame, EVICT_AFTER_FRAMES);
         if let Some(shader_pass) = &mut self.shader_pass {
-            shader_pass.evict_stale(frame, EVICT_AFTER_FRAMES);
+            shader_pass.evict_stale(frame, SHADER_PIPELINE_EVICT_FRAMES);
         }
         #[cfg(feature = "vat")]
         if let Some(vat_pass) = &mut self.vat_pass {
@@ -2104,6 +2207,8 @@ mod skin_cache;
 mod stats;
 #[cfg(feature = "xr")]
 mod stereo;
+#[cfg(feature = "xr")]
+mod stereo_multiview;
 mod taa_signature;
 mod texture_cache;
 #[cfg(feature = "vat")]
@@ -2146,10 +2251,13 @@ mod tests {
         let mut scene_test = Scene::new();
         let n1 = scene_test.add_group("m1", relic_core::Transform::IDENTITY);
         let n2 = scene_test.add_group("m2", relic_core::Transform::IDENTITY);
-        assert_ne!(GeoKey::Morphed(n1), GeoKey::Morphed(n2));
+        assert_ne!(
+            GeoKey::Morphed(scene_test.id(), n1),
+            GeoKey::Morphed(scene_test.id(), n2)
+        );
         assert!(GeoKey::of(&Geometry::Box(Vec3::ONE)).is_persistent());
         assert!(!GeoKey::of(&a).is_persistent());
-        assert!(!GeoKey::Morphed(n1).is_persistent());
+        assert!(!GeoKey::Morphed(scene_test.id(), n1).is_persistent());
     }
 
     #[test]

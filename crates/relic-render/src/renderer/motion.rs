@@ -10,7 +10,6 @@
 //! accumulation starts over once the scene holds still. Nothing is recorded, compared or
 //! allocated while TAA is off.
 
-use std::collections::HashMap;
 use std::ops::Range;
 
 use relic_core::{Camera, NodeId};
@@ -57,7 +56,9 @@ pub(super) struct MotionHistory {
     prev: Vec<Option<RecordedPlacement>>,
     /// Placements drawn this frame, densely indexed by `NodeId::index()`.
     cur: Vec<Option<RecordedPlacement>>,
-    batches: HashMap<GeoKey, BatchMotion>,
+    batches: super::FastHashMap<GeoKey, BatchMotion>,
+    /// Batch keys that recorded at least one moved instance in the current view.
+    dirty_batches: Vec<GeoKey>,
     /// Whether any mesh drawn this view moved since the last frame.
     moved: bool,
     /// Whether an `InstancedMesh` or `BatchedMesh` was rewritten this frame.
@@ -67,7 +68,10 @@ pub(super) struct MotionHistory {
 }
 
 /// Runs of consecutive indices in `sorted` that fall inside `range`.
-fn runs_within(sorted: &[u32], range: Range<u32>) -> impl Iterator<Item = Range<u32>> + '_ {
+pub(super) fn runs_within(
+    sorted: &[u32],
+    range: Range<u32>,
+) -> impl Iterator<Item = Range<u32>> + '_ {
     let first = sorted.partition_point(|&i| i < range.start);
     let last = sorted.partition_point(|&i| i < range.end);
     let inside = &sorted[first..last];
@@ -119,10 +123,12 @@ impl MotionHistory {
         }
         self.bump_cur_stamp();
         self.moved = false;
-        for batch in self.batches.values_mut() {
-            batch.prev.clear();
-            batch.moved.clear();
-            batch.used = false;
+        for key in self.dirty_batches.drain(..) {
+            if let Some(batch) = self.batches.get_mut(&key) {
+                batch.prev.clear();
+                batch.moved.clear();
+                batch.used = false;
+            }
         }
     }
 
@@ -188,23 +194,59 @@ impl MotionHistory {
             rot_bits,
             prev_inst: cur_inst,
         });
-        let batch = self.batches.entry(key).or_default();
-        let index = index as usize;
-        if batch.prev.len() <= index {
-            batch.prev.resize(index + 1, cur_inst);
-        }
-        batch.prev[index] = prev;
         if moved {
+            let batch = self.batches.entry(key).or_default();
+            if !batch.used {
+                batch.used = true;
+                self.dirty_batches.push(key);
+            }
+            let index = index as usize;
+            if batch.prev.len() <= index {
+                batch.prev.resize(index + 1, cur_inst);
+            }
+            batch.prev[index] = prev;
             batch.moved.push(index as u32);
         }
-        batch.used = true;
     }
 
-    /// Uploads the recorded placements of batches with motion, dropping batches that drew
-    /// nothing this frame.
+    /// Whether any opaque instanced mesh moved since the previous frame.
+    #[cfg(feature = "xr")]
+    #[inline]
+    pub(super) const fn has_moved(&self) -> bool {
+        self.enabled && self.moved
+    }
+
+    /// Uploads recorded previous-frame transforms for moved batches directly via `queue`.
+    #[cfg(feature = "xr")]
+    pub(super) fn upload_with_queue(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let mut uploader = crate::upload::BufferUploader::from_queue(queue);
+        self.upload(device, &mut uploader);
+    }
+
+    /// Returns the uploaded previous-instance buffer and ascending moved instance indices for
+    /// batch `key` when at least one instance in that batch moved this frame.
+    #[cfg(feature = "xr")]
+    pub(super) fn moved_batch(&self, key: &GeoKey) -> Option<(&wgpu::Buffer, &[u32])> {
+        let batch = self.batches.get(key)?;
+        if batch.moved.is_empty() {
+            return None;
+        }
+        let buf = batch.buffer.as_ref()?;
+        Some((buf, batch.moved.as_slice()))
+    }
+
+    /// Uploads the recorded placements of batches with motion, bounding idle buffer retention.
     fn upload(&mut self, device: &wgpu::Device, uploader: &mut crate::upload::BufferUploader<'_>) {
-        self.batches.retain(|_, b| b.used);
-        for batch in self.batches.values_mut().filter(|b| !b.moved.is_empty()) {
+        if self.batches.len() > 64 {
+            self.batches.retain(|_, b| b.used);
+        }
+        for key in &self.dirty_batches {
+            let Some(batch) = self.batches.get_mut(key) else {
+                continue;
+            };
+            if batch.moved.is_empty() {
+                continue;
+            }
             let bytes: &[u8] = bytemuck::cast_slice(&batch.prev);
             let fits = batch
                 .buffer
@@ -306,9 +348,10 @@ mod tests {
         motion.begin_view();
         motion.record(key, 2, node, &instance_at(1.0));
         assert!(!motion.moved, "a new node has no motion");
-        let batch = &motion.batches[&key];
-        assert_eq!(batch.prev.len(), 3);
-        assert_eq!(batch.prev[2], TaaPrevInstance::of(&instance_at(1.0)));
+        assert!(
+            !motion.batches.contains_key(&key),
+            "static batches skip per-instance BatchMotion allocation"
+        );
 
         motion.begin_frame(true);
         motion.begin_view();

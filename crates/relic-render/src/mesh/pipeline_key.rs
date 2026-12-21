@@ -117,9 +117,9 @@ impl MeshPipelineKey {
     /// alpha around the instance's cutoff and the pipeline enables alpha-to-coverage, so the
     /// target's resolve anti-aliases the edge.
     ///
-    /// [`super::InstancedMeshPass`] honours it on opaque pipelines whose target is
-    /// multisampled and falls back to the hard discard elsewhere; the skinned, vertex-animated
-    /// and custom-shader passes ignore it.
+    /// [`super::InstancedMeshPass`], [`crate::SkinnedMeshPass`], and [`crate::VatMeshPass`] honour
+    /// it on opaque pipelines whose target is multisampled and fall back to the hard discard
+    /// elsewhere; the custom-shader pass ignores it.
     #[inline]
     #[must_use]
     pub const fn with_alpha_to_coverage(mut self, alpha_to_coverage: bool) -> Self {

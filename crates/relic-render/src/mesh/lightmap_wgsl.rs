@@ -61,19 +61,23 @@ fn lightmap_bicubic(tex: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
 // `tex`, laid out like the lightmap, at `uv` through the lightmap's filter. The branch reads a
 // uniform, so control flow stays uniform.
 fn lightmap_read(tex: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
-    if lightmap_params.z > 0.5 {
+    if (u32(lightmap_params.z + 0.5) & 1u) != 0u {
         return lightmap_bicubic(tex, uv);
     }
     return textureSample(tex, lightmap_sampler, uv);
 }
 
 // The lightmap at `uv`, and its direction when one is bound.
+// `lightmap_params` is a `@group(1)` uniform so both guards stay in uniform control flow.
 fn sample_lightmap(uv: vec2<f32>) -> LightmapSample {
     var baked: LightmapSample;
-    baked.light = lightmap_read(lightmap_tex, uv).rgb;
+    baked.light = vec3<f32>(0.0);
     baked.direction = vec4<f32>(0.0);
-    if lightmap_params.w > 0.5 {
-        baked.direction = lightmap_read(lightmap_direction_tex, uv);
+    if lightmap_params.y > 0.5 {
+        baked.light = lightmap_read(lightmap_tex, uv).rgb;
+        if lightmap_params.w > 0.5 {
+            baked.direction = lightmap_read(lightmap_direction_tex, uv);
+        }
     }
     return baked;
 }

@@ -6,6 +6,7 @@
 //! materials run identically across Metal, Vulkan, DX12, and WebGPU.
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
@@ -17,6 +18,11 @@ use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::irradiance_volume::{LitFrameBindings, ProbeLightGroup, probe_light_wgsl};
 use crate::mesh::{GpuVertex, MeshPipelineKey, VERTEX_ATTRS};
 use crate::texture::{GpuTexture2D, GpuTextureDesc, sampled_texture_entry};
+
+mod multiview;
+use multiview::{DirectShaderMode, RelicSceneStereoUniform, transform_custom_wgsl};
+
+const MODULE_CACHE_SLOTS: usize = 2 * 2 * DirectShaderMode::COUNT;
 
 /// Standard WGSL prelude prepended to fragment-only custom shaders
 /// (`ShaderDrawCall { is_fragment_only: true, .. }`).
@@ -354,6 +360,8 @@ struct CachedShaderPipeline {
 struct PipelineCacheKey {
     module_id: u64,
     pipeline_key: MeshPipelineKey,
+    formats: TargetFormats,
+    multiview_mask: Option<NonZeroU32>,
 }
 
 #[derive(Debug)]
@@ -396,6 +404,7 @@ struct PreparedDraw {
 #[derive(Debug)]
 pub struct ShaderPass {
     formats: TargetFormats,
+    multiview_mask: Option<NonZeroU32>,
     scene_buffer: wgpu::Buffer,
     #[cfg(feature = "audio-reactive")]
     audio_spectrum: crate::audio_spectrum::GpuAudioSpectrum,
@@ -407,8 +416,7 @@ pub struct ShaderPass {
     fallback_uploaded: bool,
     next_module_id: u64,
     frame: u64,
-    fragment_modules: HashMap<String, CachedShaderModule>,
-    full_modules: HashMap<String, CachedShaderModule>,
+    modules: [HashMap<String, CachedShaderModule>; MODULE_CACHE_SLOTS],
     pipelines: HashMap<PipelineCacheKey, CachedShaderPipeline>,
     meshes: HashMap<u64, CachedMeshBuffers>,
     model_pool: Vec<PooledModelSlot>,
@@ -418,9 +426,19 @@ pub struct ShaderPass {
 impl ShaderPass {
     /// Creates a custom-WGSL shader pass targeting `formats`.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
+        Self::new_with_multiview(device, formats, None)
+    }
+
+    /// Creates a custom-WGSL shader pass targeting `formats` with an optional `VK_KHR_multiview`
+    /// view mask (for example `NonZeroU32::new(0b11)` for single-pass stereoscopic rendering).
+    pub fn new_with_multiview(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        multiview_mask: Option<NonZeroU32>,
+    ) -> Self {
         let scene_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-shader-pass-scene-ub"),
-            contents: bytemuck::bytes_of(&RelicScene::zeroed()),
+            contents: bytemuck::bytes_of(&RelicSceneStereoUniform::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         #[cfg(feature = "audio-reactive")]
@@ -520,6 +538,7 @@ impl ShaderPass {
 
         Self {
             formats,
+            multiview_mask,
             scene_buffer,
             #[cfg(feature = "audio-reactive")]
             audio_spectrum,
@@ -531,8 +550,7 @@ impl ShaderPass {
             fallback_uploaded: false,
             next_module_id: 1,
             frame: 0,
-            fragment_modules: HashMap::new(),
-            full_modules: HashMap::new(),
+            modules: std::array::from_fn(|_| HashMap::new()),
             pipelines: HashMap::new(),
             meshes: HashMap::new(),
             model_pool: Vec::new(),
@@ -546,10 +564,91 @@ impl ShaderPass {
         self.formats
     }
 
+    /// Active `VK_KHR_multiview` view mask this pass compiles pipelines for (`None` for standard
+    /// single-view rendering).
+    #[inline]
+    pub fn multiview_mask(&self) -> Option<NonZeroU32> {
+        self.multiview_mask
+    }
+
+    /// Switches active target attachment `formats` and `multiview_mask` in place while retaining
+    /// cached GPU mesh buffers, pooled bind groups, and previously compiled pipelines.
+    #[inline]
+    pub fn ensure_formats_with_multiview(
+        &mut self,
+        formats: TargetFormats,
+        multiview_mask: Option<NonZeroU32>,
+    ) {
+        self.formats = formats;
+        self.multiview_mask = multiview_mask;
+    }
+
     /// Number of compiled [`wgpu::RenderPipeline`]s currently cached.
     #[inline]
     pub fn cached_pipeline_count(&self) -> usize {
         self.pipelines.len()
+    }
+
+    /// Returns `true` if a compiled pipeline is already cached for
+    /// `(wgsl, is_fragment_only, key, direct_enabled)` under the active [`Self::formats`] and
+    /// [`Self::multiview_mask`], stamping `last_used_frame = frame` on both the cached shader
+    /// module and render pipeline so [`Self::evict_stale`] retains pre-warmed pipelines across
+    /// multi-scene streaming keepalives.
+    pub(crate) fn touch_warm_pipeline(
+        &mut self,
+        wgsl: &str,
+        is_fragment_only: bool,
+        key: MeshPipelineKey,
+        direct_enabled: bool,
+        frame: u64,
+    ) -> bool {
+        let is_multiview = self.multiview_mask.is_some();
+        let direct_mode = DirectShaderMode::for_draw(direct_enabled, key.blend);
+        let slot = direct_mode.module_cache_slot(is_fragment_only, is_multiview);
+        let Some(module) = self.modules[slot].get_mut(wgsl) else {
+            return false;
+        };
+        let cache_key = PipelineCacheKey {
+            module_id: module.id,
+            pipeline_key: key,
+            formats: self.formats,
+            multiview_mask: self.multiview_mask,
+        };
+        let Some(pipeline) = self.pipelines.get_mut(&cache_key) else {
+            return false;
+        };
+        module.last_used_frame = frame;
+        pipeline.last_used_frame = frame;
+        true
+    }
+
+    /// Returns `true` if GPU vertex and index buffers are already uploaded for `mesh_id`.
+    #[inline]
+    pub(crate) fn has_mesh(&self, mesh_id: u64) -> bool {
+        self.meshes.contains_key(&mesh_id)
+    }
+
+    /// Clears the per-view prepared draw list without uploading scene uniforms when a view draws
+    /// zero custom-shader meshes.
+    #[inline]
+    pub(crate) fn clear_prepared(&mut self) {
+        self.prepared.clear();
+    }
+
+    /// Pre-compiles and caches the shader module and pipeline for
+    /// `(wgsl, is_fragment_only, key, direct_enabled)` under the active [`Self::formats`] and
+    /// [`Self::multiview_mask`].
+    pub(crate) fn warm_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        wgsl: &str,
+        is_fragment_only: bool,
+        key: MeshPipelineKey,
+        direct_enabled: bool,
+        frame: u64,
+    ) {
+        let direct_mode = DirectShaderMode::for_draw(direct_enabled, key.blend);
+        let _ = self.ensure_pipeline(device, wgsl, is_fragment_only, key, direct_mode, frame);
     }
 
     /// Number of uploaded GPU mesh buffer pairs currently cached.
@@ -613,7 +712,7 @@ impl ShaderPass {
     /// Number of compiled [`wgpu::ShaderModule`]s currently cached.
     #[inline]
     pub fn cached_module_count(&self) -> usize {
-        self.fragment_modules.len() + self.full_modules.len()
+        self.modules.iter().map(HashMap::len).sum()
     }
 
     /// Evicts cached shader modules, pipelines, and stale pooled custom texture bind groups not
@@ -621,10 +720,9 @@ impl ShaderPass {
     pub fn evict_stale(&mut self, frame: u64, max_idle_frames: u64) {
         self.pipelines
             .retain(|_, p| p.last_used_frame.saturating_add(max_idle_frames) >= frame);
-        self.fragment_modules
-            .retain(|_, m| m.last_used_frame.saturating_add(max_idle_frames) >= frame);
-        self.full_modules
-            .retain(|_, m| m.last_used_frame.saturating_add(max_idle_frames) >= frame);
+        for bucket in &mut self.modules {
+            bucket.retain(|_, m| m.last_used_frame.saturating_add(max_idle_frames) >= frame);
+        }
         // Clear cached custom bind groups on slots beyond the active draw count so evicted
         // TextureViews are not retained indefinitely.
         for slot in self.model_pool.iter_mut().skip(self.prepared.len()) {
@@ -634,8 +732,9 @@ impl ShaderPass {
 
     /// Clears all cached shader modules, render pipelines, and mesh buffers.
     pub fn clear_caches(&mut self) {
-        self.fragment_modules.clear();
-        self.full_modules.clear();
+        for bucket in &mut self.modules {
+            bucket.clear();
+        }
         self.pipelines.clear();
         self.meshes.clear();
         self.prepared.clear();
@@ -699,20 +798,18 @@ impl ShaderPass {
         wgsl: &str,
         is_fragment_only: bool,
         key: MeshPipelineKey,
+        direct_mode: DirectShaderMode,
         frame: u64,
     ) -> PipelineCacheKey {
-        let modules = if is_fragment_only {
-            &mut self.fragment_modules
-        } else {
-            &mut self.full_modules
-        };
-        let module_id = if let Some(existing) = modules.get_mut(wgsl) {
+        let is_multiview = self.multiview_mask.is_some();
+        let slot = direct_mode.module_cache_slot(is_fragment_only, is_multiview);
+        let module_id = if let Some(existing) = self.modules[slot].get_mut(wgsl) {
             existing.last_used_frame = frame;
             existing.id
         } else {
             let id = self.next_module_id;
             self.next_module_id = self.next_module_id.wrapping_add(1).max(1);
-            let full_wgsl = if is_fragment_only {
+            let base_wgsl = if is_fragment_only {
                 #[cfg(feature = "audio-reactive")]
                 let prelude = format!(
                     "{SHADER_PRELUDE_WGSL}\n{}\n{}\n{SHADER_PROBE_LIGHT_WGSL}\n{wgsl}",
@@ -728,11 +825,12 @@ impl ShaderPass {
             } else {
                 wgsl.to_owned()
             };
+            let full_wgsl = transform_custom_wgsl(&base_wgsl, is_multiview, direct_mode);
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("relic-custom-wgsl-shader"),
                 source: wgpu::ShaderSource::Wgsl(full_wgsl.into()),
             });
-            modules.insert(
+            self.modules[slot].insert(
                 wgsl.to_owned(),
                 CachedShaderModule {
                     id,
@@ -746,18 +844,15 @@ impl ShaderPass {
         let cache_key = PipelineCacheKey {
             module_id,
             pipeline_key: key,
+            formats: self.formats,
+            multiview_mask: self.multiview_mask,
         };
         if let Some(existing) = self.pipelines.get_mut(&cache_key) {
             existing.last_used_frame = frame;
             return cache_key;
         }
 
-        let modules_ref = if is_fragment_only {
-            &self.fragment_modules
-        } else {
-            &self.full_modules
-        };
-        let Some(shader) = modules_ref.get(wgsl).map(|m| &m.module) else {
+        let Some(shader) = self.modules[slot].get(wgsl).map(|m| &m.module) else {
             return cache_key;
         };
         let compare = wgpu::CompareFunction::LessEqual;
@@ -794,7 +889,7 @@ impl ShaderPass {
             },
             depth_stencil: self.formats.depth_state(key.depth_write, compare),
             multisample: self.formats.multisample(),
-            multiview_mask: None,
+            multiview_mask: self.multiview_mask,
             cache: None,
         });
         self.pipelines.insert(
@@ -829,18 +924,29 @@ impl ShaderPass {
     }
 
     /// [`Self::prepare_stamped`], then points the pass at the probe volume of `lit` for this
-    /// frame: without one the probe helpers of [`SHADER_PROBE_LIGHT_WGSL`] return no light and
-    /// `relic_fog_color` is the plain fog colour.
-    pub(crate) fn prepare_lit_with(
+    /// frame (uploading both `left_scene` and optional `right_scene` for `VK_KHR_multiview` eye 1,
+    /// plus optional direct LDR `direct_exposure` applied with AgX on opaque/alpha draws and soft
+    /// highlight rolloff on additive draws).
+    pub(crate) fn prepare_stereo_lit_with(
         &mut self,
         device: &wgpu::Device,
         uploader: &mut crate::upload::BufferUploader<'_>,
-        scene: &RelicScene,
+        left_scene: &RelicScene,
+        right_scene: Option<&RelicScene>,
+        direct_exposure: Option<f32>,
         calls: &[ShaderDrawCall<'_>],
         frame: u64,
         lit: &LitFrameBindings,
     ) {
-        self.prepare_stamped_with(device, uploader, scene, calls, frame);
+        self.prepare_stereo_stamped_with(
+            device,
+            uploader,
+            left_scene,
+            right_scene,
+            direct_exposure,
+            calls,
+            frame,
+        );
         self.probe_light
             .set_with(device, uploader, lit.irradiance.as_ref(), lit.tints_fog());
     }
@@ -881,21 +987,43 @@ impl ShaderPass {
         calls: &[ShaderDrawCall<'_>],
         frame: u64,
     ) {
+        self.prepare_stereo_stamped_with(device, uploader, scene, None, None, calls, frame);
+    }
+
+    fn prepare_stereo_stamped_with(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        left_scene: &RelicScene,
+        right_scene: Option<&RelicScene>,
+        direct_exposure: Option<f32>,
+        calls: &[ShaderDrawCall<'_>],
+        frame: u64,
+    ) {
         self.frame = frame;
         if !self.fallback_uploaded {
             self.fallback_white
                 .update_rgba8(uploader.queue(), &[255, 255, 255, 255]);
             self.fallback_uploaded = true;
         }
-        uploader.write_buffer(&self.scene_buffer, 0, bytemuck::bytes_of(scene));
+        let stereo_uniform = RelicSceneStereoUniform::new(left_scene, right_scene, direct_exposure);
+        uploader.write_buffer(&self.scene_buffer, 0, bytemuck::bytes_of(&stereo_uniform));
         self.prepared.clear();
+        let direct_enabled = direct_exposure.is_some();
 
         for (slot_idx, call) in calls.iter().enumerate() {
             if !self.meshes.contains_key(&call.mesh_id) {
                 self.upload_mesh(device, call.mesh_id, call.mesh);
             }
-            let cache_key =
-                self.ensure_pipeline(device, call.wgsl, call.is_fragment_only, call.key, frame);
+            let direct_mode = DirectShaderMode::for_draw(direct_enabled, call.key.blend);
+            let cache_key = self.ensure_pipeline(
+                device,
+                call.wgsl,
+                call.is_fragment_only,
+                call.key,
+                direct_mode,
+                frame,
+            );
             self.ensure_pool_slot(device, slot_idx);
 
             let model = RelicModel::new(call.world, call.custom);

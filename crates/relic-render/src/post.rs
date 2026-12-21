@@ -92,6 +92,7 @@ pub use relic_core::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
 pub use relic_core::{
     MAX_VOLUMETRIC_CLOUD_STEPS, MIN_VOLUMETRIC_CLOUD_STEPS, VolumetricCloudConfig,
 };
+pub(crate) use shaders::TONEMAP_AGX_WGSL;
 pub use shafts::{
     LightShaftConfig, LightShaftLights, LightShaftSources, MAX_LIGHT_SHAFT_LIGHTS,
     MAX_LIGHT_SHAFT_STEPS,

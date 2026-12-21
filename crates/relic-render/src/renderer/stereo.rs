@@ -6,11 +6,14 @@
 //! **once per stereo frame** and are shared across both the left and right eye passes inside a
 //! single [`wgpu::CommandEncoder`].
 
-use relic_core::{Camera, Scene, XrEye, XrStereoViews};
+use relic_core::{Camera, Projection, Scene, XrEye, XrStereoViews};
 
+use super::atmosphere::{BackdropView, prepare_backdrop_and_ibl};
 use super::postfx::contact_shadow_light;
 use super::shadow_cache::PrepareEyeMode;
-use super::{EmbeddedViewport, RenderStats, Renderer};
+use super::{EmbeddedViewport, RenderStats, Renderer, SortedDraw, TransmissiveDraw, stats, water};
+use crate::context::SceneUniforms;
+use crate::ibl::TransmissionGrabChain;
 use crate::irradiance_volume::LitFrameBindings;
 use crate::mesh::SceneLighting;
 use crate::post::{EffectComposer, PostProcessConfig};
@@ -18,6 +21,50 @@ use crate::xr::{
     EyeTarget, StereoComposer, StereoCompositePass, StereoDisplayMode, StereoOffscreenTargets,
     StereoTarget,
 };
+
+/// Builds a conservative cyclopean culling [`Camera`] whose frustum strictly encloses both the
+/// left and right eye frustums by pulling `center`'s eye slightly back along `-center.forward()`
+/// while keeping the world-space near and far clip planes unchanged.
+pub(super) fn stereo_union_cull_camera(eye_camera: &Camera, center: &Camera) -> Camera {
+    let half_ipd = eye_camera.eye.distance(center.eye);
+    let pull = (half_ipd * 4.0).clamp(0.0, 2.0);
+    if pull <= 1.0e-5 {
+        return *center;
+    }
+    let fwd = center.forward();
+    let mut cull = *center;
+    cull.eye = center.eye - fwd * pull;
+    cull.projection = match center.projection {
+        Projection::Perspective {
+            fov_y_rad,
+            aspect,
+            near,
+            far,
+        } => Projection::Perspective {
+            fov_y_rad,
+            aspect,
+            near: near + pull,
+            far: far + pull,
+        },
+        Projection::AsymmetricPerspective { fov, near, far } => Projection::AsymmetricPerspective {
+            fov,
+            near: near + pull,
+            far: far + pull,
+        },
+        Projection::Orthographic {
+            half_height,
+            aspect,
+            near,
+            far,
+        } => Projection::Orthographic {
+            half_height: half_height + half_ipd,
+            aspect,
+            near: near + pull,
+            far: far + pull,
+        },
+    };
+    cull
+}
 
 #[derive(Debug)]
 pub(super) struct StereoViewportState {
@@ -149,13 +196,15 @@ impl Renderer {
         let center_cam = stereo_views.center_camera();
 
         self.begin_timed_frame(encoder, None);
+        self.motion.begin_frame(true);
         self.ensure_formats(device, targets.left.formats());
-        self.set_viewport_size(targets.left.width(), targets.left.height());
+        let left_vp = targets.clamped_viewport_for(targets.left);
+        let left_size = left_vp.unwrap_or([targets.left.width(), targets.left.height()]);
+        self.set_viewport_size(left_size[0], left_size[1]);
         self.render_offscreen_views(device, queue, Some(encoder), scene, &center_cam);
 
         // 1. Primary (Left) Eye: builds SceneLighting + ShadowAtlas draws ONCE for the stereo pair.
         let mut shared: Option<(SceneLighting, LitFrameBindings)> = None;
-        let left_size = [targets.left.width(), targets.left.height()];
         self.prepare_for_mode(
             device,
             queue,
@@ -176,6 +225,19 @@ impl Renderer {
         self.encode_shadows(encoder);
         self.last_stereo_shadow_passes = u32::from(shadow_will_render);
 
+        if self.hidden_area_mask.is_active() {
+            let mut uploader =
+                crate::upload::BufferUploader::new(&mut self.staging_belt, Some(encoder), queue);
+            self.hidden_area_mask.prepare(
+                device,
+                &mut uploader,
+                targets.left.formats(),
+                None,
+                left_cam.proj_matrix(),
+                right_cam.proj_matrix(),
+            );
+        }
+
         self.record_stereo_eye_pass(
             device,
             queue,
@@ -184,7 +246,8 @@ impl Renderer {
             XrEye::Left,
             &left_cam,
             targets.left,
-            true,
+            left_vp,
+            false,
             &mut custom_draws,
         );
         let left_stats = self.stats;
@@ -198,20 +261,46 @@ impl Renderer {
         // Zero offscreen counters so `finalize_stats` on the right eye counts only right-eye draws.
         self.reset_offscreen_frame_counters();
         self.ensure_formats(device, targets.right.formats());
-        self.set_viewport_size(targets.right.width(), targets.right.height());
-        let right_size = [targets.right.width(), targets.right.height()];
-        self.prepare_for_mode(
-            device,
-            queue,
-            Some(encoder),
-            scene,
-            &right_cam,
-            Some(right_size),
-            PrepareEyeMode::StereoSecondary {
+        let right_vp = targets.clamped_viewport_for(targets.right);
+        let right_size = right_vp.unwrap_or([targets.right.width(), targets.right.height()]);
+        self.set_viewport_size(right_size[0], right_size[1]);
+        let reused_right = targets.left.formats() == targets.right.formats()
+            && self.prepare_stereo_secondary_fast(
+                device,
+                queue,
+                encoder,
+                scene,
+                &right_cam,
+                Some(right_size),
                 shared_lighting,
                 shared_lit,
-            },
-        );
+            );
+        if !reused_right {
+            self.prepare_for_mode(
+                device,
+                queue,
+                Some(encoder),
+                scene,
+                &right_cam,
+                Some(right_size),
+                PrepareEyeMode::StereoSecondary {
+                    shared_lighting,
+                    shared_lit,
+                },
+            );
+        }
+        if self.hidden_area_mask.is_active() && targets.right.formats() != targets.left.formats() {
+            let mut uploader =
+                crate::upload::BufferUploader::new(&mut self.staging_belt, Some(encoder), queue);
+            self.hidden_area_mask.prepare(
+                device,
+                &mut uploader,
+                targets.right.formats(),
+                None,
+                left_cam.proj_matrix(),
+                right_cam.proj_matrix(),
+            );
+        }
         self.record_stereo_eye_pass(
             device,
             queue,
@@ -220,7 +309,8 @@ impl Renderer {
             XrEye::Right,
             &right_cam,
             targets.right,
-            true,
+            right_vp,
+            false,
             &mut custom_draws,
         );
         self.stats = combine_stereo_stats(left_stats, self.stats);
@@ -335,18 +425,31 @@ impl Renderer {
                 composer.hdr_target().height(),
             ];
             self.set_viewport_size(right_hdr_size[0], right_hdr_size[1]);
-            self.prepare_for_mode(
-                device,
-                queue,
-                Some(encoder),
-                scene,
-                &right_cam,
-                Some(right_hdr_size),
-                PrepareEyeMode::StereoSecondary {
+            let reused_right = left_hdr_size == right_hdr_size
+                && self.prepare_stereo_secondary_fast(
+                    device,
+                    queue,
+                    encoder,
+                    scene,
+                    &right_cam,
+                    Some(right_hdr_size),
                     shared_lighting,
                     shared_lit,
-                },
-            );
+                );
+            if !reused_right {
+                self.prepare_for_mode(
+                    device,
+                    queue,
+                    Some(encoder),
+                    scene,
+                    &right_cam,
+                    Some(right_hdr_size),
+                    PrepareEyeMode::StereoSecondary {
+                        shared_lighting,
+                        shared_lit,
+                    },
+                );
+            }
             self.encode_composer_eye_after_prepare(
                 composer,
                 device,
@@ -495,18 +598,32 @@ impl Renderer {
                 let (w, h) = composers.right.output_size();
                 [w as f32, h as f32]
             });
-            self.prepare_for_mode(
-                device,
-                queue,
-                Some(encoder),
-                scene,
-                &right_jittered,
-                Some(right_hdr_size),
-                PrepareEyeMode::StereoSecondary {
+            let reused_right = left_hdr_size == right_hdr_size
+                && composers.left.hdr_target().formats() == composers.right.hdr_target().formats()
+                && self.prepare_stereo_secondary_fast(
+                    device,
+                    queue,
+                    encoder,
+                    scene,
+                    &right_jittered,
+                    Some(right_hdr_size),
                     shared_lighting,
                     shared_lit,
-                },
-            );
+                );
+            if !reused_right {
+                self.prepare_for_mode(
+                    device,
+                    queue,
+                    Some(encoder),
+                    scene,
+                    &right_jittered,
+                    Some(right_hdr_size),
+                    PrepareEyeMode::StereoSecondary {
+                        shared_lighting,
+                        shared_lit,
+                    },
+                );
+            }
             self.encode_composer_eye_after_prepare(
                 &mut composers.right,
                 device,
@@ -532,6 +649,232 @@ impl Renderer {
         self.offscreen.reset_frame_counters();
     }
 
+    /// Fast secondary-eye preparation for stereoscopic frames: reuses the union-frustum-culled,
+    /// sorted, and already-uploaded mesh/primitive batches from `StereoPrimary`, updating only
+    /// per-eye camera uniforms, light clusters, backdrop, water, and decals.
+    ///
+    /// Returns `false` when the frame contains passes requiring per-eye CPU geometry regeneration
+    /// (ribbons, skinned/VAT meshes, custom shaders, terrain, or grass), falling back cleanly to
+    /// [`Self::prepare_for_mode`].
+    fn prepare_stereo_secondary_fast(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        target_size: Option<[u32; 2]>,
+        shared_lighting: &SceneLighting,
+        shared_lit: &LitFrameBindings,
+    ) -> bool {
+        if !self.ribbon_verts.is_empty()
+            || self.opaque_shader_count > 0
+            || self
+                .sorted_draws
+                .iter()
+                .any(|d| matches!(d, SortedDraw::Shader(_)))
+        {
+            return false;
+        }
+        #[cfg(feature = "skinned")]
+        if self.opaque_skinned_count > 0
+            || !self.outline_skinned_draws.is_empty()
+            || self
+                .transmissive_draws
+                .iter()
+                .any(|d| matches!(d, TransmissiveDraw::Skinned(_)))
+            || self
+                .sorted_draws
+                .iter()
+                .any(|d| matches!(d, SortedDraw::Skinned(_)))
+        {
+            return false;
+        }
+        #[cfg(feature = "vat")]
+        if !self.vat_state.instances.is_empty() {
+            return false;
+        }
+        #[cfg(feature = "terrain-clipmaps")]
+        if scene.terrain.as_ref().is_some_and(|t| t.active()) {
+            return false;
+        }
+        #[cfg(feature = "grass-blades")]
+        if scene.grass.as_ref().is_some_and(|g| g.active()) {
+            return false;
+        }
+        // Only reuse when water/decals did not require per-eye frustum re-collection.
+        if !scene.waters().is_empty() || !scene.decals().is_empty() {
+            let water_captures =
+                self.collect_water(device, queue, scene, camera, target_size.is_some());
+            self.collect_decals(device, queue, scene, camera, target_size);
+            self.scene_capture =
+                super::SceneCapture::of(!self.transmissive_draws.is_empty(), water_captures);
+        }
+
+        let t_prepare = stats::FrameClock::start();
+        let t_upload = stats::FrameClock::start();
+        let frame = self.frame;
+        let formats = self.formats;
+        let hdr_output = self.hdr_output;
+        let bg = scene.background;
+        {
+            let mut uploader =
+                crate::upload::BufferUploader::new(&mut self.staging_belt, Some(encoder), queue);
+            self.camera_binding
+                .write_with(&mut uploader, &SceneUniforms::new(camera, bg, scene.time));
+        }
+
+        let lit = self.rebind_shared_lighting_for_right_eye(
+            device,
+            queue,
+            camera,
+            target_size,
+            shared_lighting,
+            shared_lit,
+        );
+        let (ibl_env, backdrop) = prepare_backdrop_and_ibl(
+            device,
+            queue,
+            Some(encoder),
+            &mut self.staging_belt,
+            BackdropView {
+                formats,
+                multiview_mask: self.multiview_mask,
+                right_camera: None,
+                hdr_output,
+                frame,
+            },
+            scene,
+            camera,
+            &mut self.ibl_cache,
+            &mut self.skybox,
+            &mut self.atmosphere,
+        );
+        self.backdrop = backdrop;
+
+        let grab_view = (self.scene_capture.any())
+            .then(|| {
+                self.transmission_grab
+                    .as_ref()
+                    .map(TransmissionGrabChain::view)
+            })
+            .flatten();
+        let water_frame = water::WaterFrame {
+            environment: ibl_env,
+            grab: self.transmission_grab.as_ref(),
+            textures: &self.textures,
+            right_camera: None,
+            hdr_output,
+            direct_exposure: self.direct_exposure,
+            frame,
+        };
+        let main_view = self.offscreen.pass.is_none();
+        {
+            let mut uploader =
+                crate::upload::BufferUploader::new(&mut self.staging_belt, Some(encoder), queue);
+            self.offscreen.water.upload(
+                device,
+                &mut uploader,
+                scene,
+                camera,
+                main_view,
+                water_frame,
+            );
+            self.decals.upload(
+                device,
+                &mut uploader,
+                scene,
+                camera,
+                &self.textures,
+                &self.mesh_shared.resources().defaults,
+                hdr_output,
+                frame,
+            );
+
+            let shadow_view = self.shadow_atlas.view_for_count(self.shadow_count);
+            let shadow_sampler = self.shadow_atlas.sampler();
+            let mut shared_scene_prepared = false;
+            for key in &self.batch_order {
+                let Some(batch) = self.batches.get_mut(key) else {
+                    continue;
+                };
+                if batch.instances.is_empty() && !batch.pass.is_retained() {
+                    continue;
+                }
+                if batch.uses_shared_scene_bg {
+                    if !shared_scene_prepared {
+                        self.shared_lit_scene.prepare(
+                            device,
+                            &mut uploader,
+                            self.mesh_shared.resources(),
+                            camera,
+                            shared_lighting,
+                            shadow_view,
+                            shadow_sampler,
+                            ibl_env,
+                            grab_view,
+                            &lit,
+                        );
+                        shared_scene_prepared = true;
+                    }
+                } else {
+                    let probe_env = self.offscreen.probe_env(key);
+                    let needs_bevel = batch.bevel && scene.box_bevel.abs() > 1e-6;
+                    let mut batch_lighting = shared_lighting.clone();
+                    if needs_bevel {
+                        batch_lighting.bevel = scene.box_bevel;
+                    } else if probe_env.is_some() {
+                        batch_lighting =
+                            batch_lighting.with_ibl(scene.environment_intensity.max(0.0), 0.0);
+                    }
+                    batch.pass.set_frame_bindings(&lit);
+                    batch.pass.upload_lit_ibl_with(
+                        device,
+                        &mut uploader,
+                        camera,
+                        &batch_lighting,
+                        shadow_view,
+                        shadow_sampler,
+                        probe_env.or(ibl_env),
+                        grab_view,
+                        &batch.instances,
+                    );
+                }
+            }
+        }
+
+        self.upload_prims(
+            device,
+            queue,
+            Some(encoder),
+            camera,
+            None,
+            formats,
+            scene.fog,
+            &lit,
+        );
+        self.opaque_bundle.pause_for_view();
+
+        let upload_us = t_upload.elapsed_us();
+        let prepare_us = t_prepare.elapsed_us();
+        // Temporarily zero `shadow_count` while finalizing right-eye-only stats so `combine_stereo_stats`
+        // does not double-count shared shadow-pass or offscreen-mirror draws and triangles.
+        let saved_shadow_count = self.shadow_count;
+        self.shadow_count = 0;
+        self.finalize_stats(
+            shared_lighting,
+            #[cfg(feature = "skinned")]
+            &[],
+            &[],
+            (prepare_us, 0, upload_us),
+        );
+        self.shadow_count = saved_shadow_count;
+        self.stats.uploaded_instances = 0;
+        self.stats.culled_meshes = 0;
+        self.stats.cpu.opaque_bundle_hit = false;
+        true
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal helper recording one prepared stereo eye's opaque + transparent passes"
@@ -545,6 +888,7 @@ impl Renderer {
         eye: XrEye,
         camera: &Camera,
         target: EyeTarget<'_>,
+        viewport: Option<[u32; 2]>,
         keep_depth: bool,
         custom_draws: &mut impl FnMut(&mut Self, XrEye, &Camera, &mut wgpu::RenderPass<'_>),
     ) {
@@ -554,7 +898,7 @@ impl Renderer {
             b: f64::from(scene.background[2]),
             a: 1.0,
         };
-        let prepass_ran = self.encode_depth_prepass_eye(encoder, target);
+        let prepass_ran = self.encode_depth_prepass_eye(encoder, target, viewport);
         if (self.scene_capture.any() || self.decals.has_draws())
             && let Some(offscreen) = target.offscreen()
         {
@@ -565,6 +909,11 @@ impl Renderer {
                 } else {
                     offscreen.begin_clear_pass(encoder, clear, true, true, ts)
                 };
+                if let Some([vw, vh]) = viewport {
+                    pass.set_viewport(0.0, 0.0, vw as f32, vh as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(0, 0, vw, vh);
+                }
+                self.hidden_area_mask.draw_eye(&mut pass, eye);
                 self.draw_opaque_phase_with_prepass(&mut pass, prepass_ran);
             }
             if self.scene_capture.any()
@@ -580,6 +929,10 @@ impl Renderer {
             {
                 let ts = self.pass_timestamps("scene transparent");
                 let mut pass = offscreen.begin_load_pass(encoder, keep_depth, ts);
+                if let Some([vw, vh]) = viewport {
+                    pass.set_viewport(0.0, 0.0, vw as f32, vh as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(0, 0, vw, vh);
+                }
                 self.decals.draw(&mut pass);
                 self.draw_transmissive_and_transparent_phase(&mut pass);
                 custom_draws(self, eye, camera, &mut pass);
@@ -591,6 +944,11 @@ impl Renderer {
             } else {
                 target.begin_clear_pass(encoder, clear, false, keep_depth, ts)
             };
+            if let Some([vw, vh]) = viewport {
+                pass.set_viewport(0.0, 0.0, vw as f32, vh as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, vw, vh);
+            }
+            self.hidden_area_mask.draw_eye(&mut pass, eye);
             self.draw_opaque_phase_with_prepass(&mut pass, prepass_ran);
             self.draw_transmissive_and_transparent_phase(&mut pass);
             custom_draws(self, eye, camera, &mut pass);
@@ -626,6 +984,7 @@ impl Renderer {
             eye,
             jittered_camera,
             hdr_eye,
+            None,
             keep_depth,
             &mut |_, _, _, _| {},
         );

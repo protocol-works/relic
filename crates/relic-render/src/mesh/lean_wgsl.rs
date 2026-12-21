@@ -13,6 +13,10 @@
 pub(crate) mod brdf;
 #[path = "coated_wgsl.rs"]
 pub(crate) mod coated;
+#[path = "lean_translucent_wgsl.rs"]
+pub(crate) mod translucent;
+#[path = "unlit_wgsl.rs"]
+pub(crate) mod unlit;
 
 use crate::irradiance_volume::lit_irradiance_volume_wgsl;
 use crate::light_clusters::{
@@ -46,6 +50,10 @@ pub(crate) enum MeshShadingProfile {
     /// `Parallax` / `hex_tiling`, dropping `transmission_grab`, Beer–Lambert volume absorption,
     /// thin-surface translucency, anisotropy tangent frames, and iridescence varyings/registers.
     CoatedSurface,
+    /// Lean textured `StandardMaterial` PBR shader plus lightweight thin-surface backlit
+    /// translucency (`leaves`, `paper`, `cloth`) using the `17`-float `LeanBrdfSurface` instead
+    /// of promoting foliage to the `34`-float `FullPhysical` uber-shader.
+    LeanTranslucent,
     /// Lean `StandardMaterial` metallic-roughness PBR shader reading `@group(1)` material
     /// textures and lightmaps (`8` varyings instead of `12`, `17`-float isotropic
     /// `LeanBrdfSurface`, zero extended physical lobes).
@@ -54,6 +62,10 @@ pub(crate) enum MeshShadingProfile {
     /// `2` vertex buffers, `6` varyings, zero material or lightmap texture fetches, zero
     /// tangent-frame construction, zero extended physical lobes).
     LeanUntextured,
+    /// Minimal unlit shader (`emissive < 0.0`, no surface detail / shadow catcher / transmission):
+    /// samples only `albedo_tex`, skipping normal/roughness/emissive/AO/lightmap fetches, light
+    /// clusters, dynamic lights, shadows, and IBL.
+    Unlit,
 }
 
 /// Contiguous `7 × vec4<f32>` (`112` B of `192` B stride) instance attributes read by
@@ -156,6 +168,8 @@ struct Uniforms {
     lights: array<GpuLight, 128>,
     shadows: array<ShadowSlot, 16>,
     gobos: array<SpotGoboSlot, 8>,
+    view_proj_right: mat4x4<f32>,
+    camera_pos_right: vec4<f32>,
     shadow_pcss_radii: array<vec4<f32>, 4>,
 };
 
@@ -577,7 +591,8 @@ const LEAN_FRAGMENT_TAIL_WGSL: &str = r#"
         if u.fog_color.w >= 0.5 {
             shaded = hdr;
         } else {
-            shaded = hdr / (vec3<f32>(1.0) + hdr * 0.22);
+            let exposed = hdr * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
+            shaded = tonemap_agx(max(exposed, vec3<f32>(0.0)));
         }
     }
 
@@ -587,7 +602,9 @@ const LEAN_FRAGMENT_TAIL_WGSL: &str = r#"
     if fog_range > 0.0001 && in.emissive_fog_shadow_ao.y > 0.5 {
         let dist = length(in.world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
-        rgb = mix(shaded, fog_color_at(in.world_pos), fog);
+        if (fog > 0.0) {
+            rgb = mix(shaded, fog_color_at(in.world_pos), fog);
+        }
     }
     return vec4<f32>(rgb, alpha);
 }
@@ -851,7 +868,8 @@ pub(crate) fn build_lean_untextured_mesh_wgsl_with(solid: bool, caps: MeshShader
         )
     };
     format!(
-        "{enables}{header}\n{helpers}\n{vertex}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{brdf_core}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{}{}{frag_mid}{}{LEAN_FRAGMENT_TAIL_WGSL}",
+        "{enables}{header}\n{helpers}\n{vertex}\n{}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{brdf_core}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{}{}{frag_mid}{}{LEAN_FRAGMENT_TAIL_WGSL}",
+        crate::post::TONEMAP_AGX_WGSL,
         lit_irradiance_volume_wgsl(),
         frag_head
             .replace("/*CLUSTER_MASK*/", cluster_init)
@@ -937,7 +955,8 @@ pub(crate) fn build_lean_textured_mesh_wgsl_with(
         )
     };
     format!(
-        "{enables}{header}\n{LEAN_MATERIAL_GROUP_WGSL}\n{LIGHTMAP_WGSL}\n{wind_helpers}\n{vertex}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{brdf_core}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{helpers}\n{}{}{frag_mid}{}{LEAN_FRAGMENT_TAIL_WGSL}",
+        "{enables}{header}\n{LEAN_MATERIAL_GROUP_WGSL}\n{LIGHTMAP_WGSL}\n{wind_helpers}\n{vertex}\n{}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{brdf_core}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{helpers}\n{}{}{frag_mid}{}{LEAN_FRAGMENT_TAIL_WGSL}",
+        crate::post::TONEMAP_AGX_WGSL,
         lit_irradiance_volume_wgsl(),
         frag_head
             .replace("/*MATERIAL_SAMPLES*/", BASE_SAMPLES_WGSL)

@@ -98,7 +98,7 @@ impl SurfaceDetailCache {
     }
 
     /// Drops the bind groups that no bind group in `live` uses any more.
-    pub(super) fn evict<T>(&mut self, live: &HashMap<MatTexKey, T>) {
+    pub(super) fn evict<T, S>(&mut self, live: &HashMap<MatTexKey, T, S>) {
         let before = self.groups.len();
         let used: std::collections::HashSet<DetailKey> =
             live.keys().filter_map(|key| key.detail).collect();
@@ -150,7 +150,7 @@ impl LightmapCache {
     }
 
     /// Drops the uniforms of bind groups that are no longer in `live`.
-    pub(super) fn evict<T>(&mut self, live: &HashMap<MatTexKey, T>) {
+    pub(super) fn evict<T, S: std::hash::BuildHasher>(&mut self, live: &HashMap<MatTexKey, T, S>) {
         self.params.retain(|key, _| live.contains_key(key));
     }
 
@@ -299,9 +299,16 @@ impl Renderer {
                 .and_then(|id| self.textures.resolve(device, queue, scene, Some(id), frame));
             // Whether a direction is bound is part of the key, so it never changes for a uniform.
             let directional = tex.lightmap_direction.is_some();
+            let same_emissive_albedo = tex.maps[0].is_some() && tex.maps[3] == tex.maps[0];
+            let skip_mask = (u32::from(tex.maps[0].is_none()))
+                | (u32::from(tex.maps[1].is_none()) << 1)
+                | (u32::from(tex.maps[2].is_none()) << 2)
+                | (u32::from(tex.maps[3].is_none()) << 3)
+                | (u32::from(tex.maps[4].is_none()) << 4)
+                | (u32::from(same_emissive_albedo) << 5);
             let (params, held) = self.lightmaps.params.entry(tex).or_insert_with(|| {
                 let params = LightmapParams::new(device, lightmap.intensity);
-                params.set_filter(queue, uniform.filter);
+                params.set_filter_and_skip_mask(queue, uniform.filter, skip_mask);
                 params.set_directional(queue, directional);
                 (params, uniform)
             });
@@ -309,7 +316,7 @@ impl Renderer {
                 params.set_intensity(queue, lightmap.intensity);
             }
             if held.filter != uniform.filter {
-                params.set_filter(queue, uniform.filter);
+                params.set_filter_and_skip_mask(queue, uniform.filter, skip_mask);
             }
             *held = uniform;
         }

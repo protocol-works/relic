@@ -19,6 +19,8 @@ const WATER_WGSL: &str = wgsl_caustics::WATER_WGSL;
 
 pub(crate) const DEPTH_COPY_WGSL: &str = wgsl::DEPTH_COPY_WGSL;
 
+use std::num::NonZeroU32;
+
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use relic_core::{Camera, Scene, WaterEntry};
@@ -64,6 +66,10 @@ pub(crate) struct WaterUniforms {
     sun_flags: [f32; 4],
     env: [f32; 4],
     background: [f32; 4],
+    /// Right-eye view-projection matrix used when multiview is active.
+    view_proj_right: [[f32; 4]; 4],
+    /// Right-eye world position (`xyz`) used when multiview is active.
+    camera_right: [f32; 4],
 }
 
 /// What a water surface can read this frame besides its own parameters.
@@ -77,6 +83,8 @@ pub(crate) struct WaterInputs {
     pub(crate) environment: bool,
     /// Whether the target takes unbounded radiance (no highlight roll-off).
     pub(crate) hdr_output: bool,
+    /// Linear exposure multiplier applied before AgX tone mapping when `hdr_output` is `false`.
+    pub(crate) direct_exposure: f32,
     /// Whether the interactive 2D shallow-water ripple heightfield is bound and active.
     #[cfg(feature = "water-ripples")]
     pub(crate) ripples_sim: bool,
@@ -187,7 +195,16 @@ impl WaterUniforms {
                 surface.distortion.max(0.0),
             ],
             size_fog: [entry.size.x, entry.size.y, fog_near, fog_range],
-            fog_hdr: rgb(fog_color, f32::from(u8::from(inputs.hdr_output))),
+            fog_hdr: rgb(
+                fog_color,
+                if inputs.hdr_output {
+                    1.0
+                } else if inputs.direct_exposure.is_finite() && inputs.direct_exposure > 0.0 {
+                    -inputs.direct_exposure
+                } else {
+                    -1.0
+                },
+            ),
             axis_x,
             axis_y,
             axis_z,
@@ -204,7 +221,21 @@ impl WaterUniforms {
             sun_flags: rgb(sun_radiance.to_array(), flags as f32),
             env: [env_intensity, yaw.cos(), yaw.sin(), caustics_intensity],
             background: rgb(scene.background, foam_intensity),
+            view_proj_right: view_proj.to_cols_array_2d(),
+            camera_right: [camera.eye.x, camera.eye.y, camera.eye.z, 0.0],
         }
+    }
+
+    /// Populates the right-eye view-projection and eye position for single-pass stereo multiview.
+    pub(crate) fn with_right_eye(mut self, right_camera: &Camera) -> Self {
+        self.view_proj_right = right_camera.view_proj().to_cols_array_2d();
+        self.camera_right = [
+            right_camera.eye.x,
+            right_camera.eye.y,
+            right_camera.eye.z,
+            0.0,
+        ];
+        self
     }
 }
 
@@ -230,6 +261,7 @@ pub(crate) struct WaterViews {
 #[derive(Debug)]
 pub(crate) struct WaterPass {
     formats: TargetFormats,
+    multiview_mask: Option<NonZeroU32>,
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
@@ -287,17 +319,56 @@ fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn patch_water_wgsl_for_multiview(base_source: &str) -> String {
+    base_source
+        .replacen(
+            "@location(1) plane_pos: vec2<f32>,",
+            "@location(1) plane_pos: vec2<f32>,\n    @location(3) @interpolate(flat) view_index: u32,",
+            1,
+        )
+        .replacen(
+            "fn vs_main(@builtin(vertex_index) vi: u32) -> VertOut {",
+            "fn vs_main(@builtin(vertex_index) vi: u32, @builtin(view_index) view_index: u32) -> VertOut {",
+            1,
+        )
+        .replacen(
+            "    out.clip_pos = u.view_proj * world;\n    return out;",
+            "    var vp = u.view_proj;\n    if (view_index != 0u) {\n        vp = u.view_proj_right;\n    }\n    out.clip_pos = vp * world;\n    out.view_index = view_index;\n    return out;",
+            1,
+        )
+        .replace(
+            "u.camera_distortion.xyz",
+            "select(u.camera_right.xyz, u.camera_distortion.xyz, in.view_index == 0u)",
+        )
+}
+
 impl WaterPass {
     /// Compiles the water pipeline for `formats`.
+    #[cfg(test)]
     pub(crate) fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
+        Self::new_with_multiview(device, formats, None)
+    }
+
+    /// Compiles the water pipeline for `formats` and an optional multiview mask.
+    pub(crate) fn new_with_multiview(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        multiview_mask: Option<NonZeroU32>,
+    ) -> Self {
         #[cfg(not(feature = "water-ripples"))]
-        let shader_source: std::borrow::Cow<'_, str> = WATER_WGSL.into();
+        let base_source: std::borrow::Cow<'_, str> = WATER_WGSL.into();
         #[cfg(feature = "water-ripples")]
-        let shader_source: std::borrow::Cow<'_, str> =
+        let base_source: std::borrow::Cow<'_, str> =
             ripples::inject_ripples_wgsl(WATER_WGSL).into();
+        let body_source: std::borrow::Cow<'_, str> = if multiview_mask.is_some() {
+            patch_water_wgsl_for_multiview(&base_source).into()
+        } else {
+            base_source
+        };
+        let shader_source = format!("{}\n{}", crate::post::TONEMAP_AGX_WGSL, body_source);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-water-shader"),
-            source: wgpu::ShaderSource::Wgsl(shader_source),
+            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-water-bgl"),
@@ -349,7 +420,7 @@ impl WaterPass {
             },
             depth_stencil: formats.depth_state(true, wgpu::CompareFunction::LessEqual),
             multisample: formats.multisample(),
-            multiview_mask: None,
+            multiview_mask,
             cache: None,
         });
         let blank = blank_texture(
@@ -373,6 +444,7 @@ impl WaterPass {
         });
         Self {
             formats,
+            multiview_mask,
             bgl,
             pipeline,
             sampler: create_trilinear_clamp_sampler(device, "relic-water-sampler"),
@@ -382,9 +454,13 @@ impl WaterPass {
         }
     }
 
-    /// Whether the pipeline draws into targets of `formats`.
-    pub(crate) fn draws_into(&self, formats: TargetFormats) -> bool {
-        self.formats == formats
+    /// Whether the pipeline draws into targets of `formats` with `multiview_mask`.
+    pub(crate) fn draws_into(
+        &self,
+        formats: TargetFormats,
+        multiview_mask: Option<NonZeroU32>,
+    ) -> bool {
+        self.formats == formats && self.multiview_mask == multiview_mask
     }
 
     /// The views of a surface that has only `ripples`: every other image is a blank stand-in.
@@ -588,7 +664,7 @@ mod tests {
     #[test]
     fn uniforms_are_16_byte_aligned_and_match_the_shader_block() {
         assert_eq!(std::mem::size_of::<WaterUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<WaterUniforms>(), 4 * 64 + 15 * 16);
+        assert_eq!(std::mem::size_of::<WaterUniforms>(), 5 * 64 + 16 * 16);
     }
 
     #[test]
@@ -640,6 +716,7 @@ mod tests {
                 scene_behind: true,
                 environment: true,
                 hdr_output: true,
+                direct_exposure: 1.0,
                 #[cfg(feature = "water-ripples")]
                 ripples_sim: false,
             },
@@ -648,5 +725,46 @@ mod tests {
         assert_eq!(full.fog_hdr[3], 1.0);
         // No environment map in the scene: the flag alone lends it no light.
         assert_eq!(full.env[0], 0.0);
+    }
+
+    #[test]
+    fn water_multiview_patch_adds_view_index_with_and_without_ripples() {
+        #[cfg(feature = "water-ripples")]
+        let base = ripples::inject_ripples_wgsl(WATER_WGSL);
+        #[cfg(not(feature = "water-ripples"))]
+        let base = WATER_WGSL.to_owned();
+        let patched = patch_water_wgsl_for_multiview(&base);
+        assert!(
+            patched.contains("@location(3) @interpolate(flat) view_index: u32,"),
+            "VertOut must declare view_index at non-colliding location(3)"
+        );
+        assert!(patched.contains("@builtin(view_index) view_index: u32"));
+        assert!(patched.contains("out.view_index = view_index;"));
+        assert!(patched.contains("u.view_proj_right"));
+        assert!(patched.contains("u.camera_right.xyz"));
+        assert!(
+            patched.contains(
+                "select(u.camera_right.xyz, u.camera_distortion.xyz, in.view_index == 0u)"
+            )
+        );
+        let full_wgsl = format!("{}\n{patched}", crate::post::TONEMAP_AGX_WGSL);
+        let module = wgpu::naga::front::wgsl::parse_str(&full_wgsl).expect("parse water multiview");
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::MULTIVIEW,
+        )
+        .validate(&module)
+        .expect("validate water multiview WGSL");
+        #[cfg(feature = "xr")]
+        if let Ok(gpu) =
+            crate::GpuContext::headless_with(crate::GpuContextOptions::new().with_multiview(true))
+            && crate::supports_multiview(&gpu.device)
+        {
+            let _pass = WaterPass::new_with_multiview(
+                &gpu.device,
+                TargetFormats::single_sample(),
+                crate::xr::STEREO_MULTIVIEW_MASK,
+            );
+        }
     }
 }

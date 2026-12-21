@@ -11,7 +11,6 @@
 //! changed, and (for a batched node) after an instance joined or left the geometry. Any other
 //! frame visits chunks, not instances.
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -23,10 +22,10 @@ use relic_core::{
 
 use super::shadow_cache::DeterministicHasher;
 use super::{
-    Bounds, GeoBatch, GeoKey, MatTexKey, MeshDraw, Renderer, ShadowBatchDraw, SortedItem,
-    SortedKind, TransmissiveItem, TransmissiveKind, base_mesh, base_scale, draw::is_node_outlined,
-    is_solid_opaque, mesh_pipeline_key, mesh_shading_profile,
-    pipeline_key::quantized_front_to_back_depth,
+    Bounds, FastHashMap, GeoBatch, GeoKey, MatTexKey, MeshDraw, Renderer, ShadowBatchDraw,
+    SortedItem, SortedKind, TransmissiveItem, TransmissiveKind, base_mesh, base_scale,
+    draw::is_node_outlined, is_solid_opaque, mesh_pipeline_key, mesh_shading_profile,
+    pipeline_bucket, pipeline_key::quantized_front_to_back_depth,
 };
 use crate::mesh::instance_ext::volume_scale;
 use crate::mesh::{InstanceData, InstancedMeshPass};
@@ -49,7 +48,7 @@ pub(super) struct InstancedState {
 /// Upload state of every retained batch, with scratch buffers reused across batches and frames.
 #[derive(Debug, Default)]
 pub(super) struct InstancedCache {
-    pub(super) states: HashMap<GeoKey, InstancedState>,
+    pub(super) states: FastHashMap<GeoKey, InstancedState>,
     scratch: Vec<InstanceData>,
     ranges: Vec<Range<u32>>,
     culled_ranges: Vec<Range<u32>>,
@@ -60,10 +59,16 @@ pub(super) struct InstancedCache {
     /// Persistent per-tier `base_scale` cache reused across multi-LOD `InstancedMesh` nodes.
     pub(super) lod_tier_scales: Vec<Vec3>,
     /// Last authored geometry key uploaded for each [`GeoKey::InstancedLod`] batch.
-    pub(super) lod_geo_keys: HashMap<GeoKey, GeoKey>,
+    pub(super) lod_geo_keys: FastHashMap<GeoKey, GeoKey>,
 }
 
 impl InstancedCache {
+    /// Drops cached upload state for retained batches evicted by [`Renderer::evict_stale`].
+    pub(super) fn evict_stale(&mut self, live_batches: &FastHashMap<GeoKey, GeoBatch>) {
+        self.states.retain(|key, _| live_batches.contains_key(key));
+        self.lod_geo_keys
+            .retain(|key, _| live_batches.contains_key(key));
+    }
     /// Hashes the retained GPU instance state of `key` for deterministic shadow-tile caching
     /// in `O(1)` without scanning per-instance matrices.
     pub(super) fn hash_retained_shadow(&self, key: GeoKey, h: &mut DeterministicHasher) {
@@ -182,8 +187,9 @@ pub(super) struct Part<'a> {
 
 /// The parts of every instanced and batched node of `scene`.
 fn parts(scene: &Scene) -> impl Iterator<Item = Part<'_>> {
-    let instanced = scene.instanced_meshes().iter().map(|entry| Part {
-        key: GeoKey::Instanced(entry.node),
+    let scene_id = scene.id();
+    let instanced = scene.instanced_meshes().iter().map(move |entry| Part {
+        key: GeoKey::Instanced(scene_id, entry.node),
         node: entry.node,
         instances: Instances::from(&entry.mesh),
         instanced_lod: (!entry.mesh.lod_levels().is_empty()).then_some(&entry.mesh),
@@ -193,11 +199,11 @@ fn parts(scene: &Scene) -> impl Iterator<Item = Part<'_>> {
         frustum_culled: entry.mesh.frustum_culled,
         reflect_in_mirrors: entry.mesh.reflect_in_mirrors,
     });
-    let batched = scene.batched_meshes().iter().flat_map(|entry| {
+    let batched = scene.batched_meshes().iter().flat_map(move |entry| {
         let batch = &entry.mesh;
         (0..batch.geometry_count() as u32).filter_map(move |geometry| {
             Some(Part {
-                key: GeoKey::Batched(entry.node, geometry),
+                key: GeoKey::Batched(scene_id, entry.node, geometry),
                 node: entry.node,
                 instances: batch.part(geometry)?.into(),
                 instanced_lod: None,
@@ -215,11 +221,11 @@ fn parts(scene: &Scene) -> impl Iterator<Item = Part<'_>> {
 /// The instances behind a retained batch key, and whether they are culled.
 fn instances_of(scene: &Scene, key: GeoKey) -> Option<(Instances<'_>, bool)> {
     match key {
-        GeoKey::Instanced(node) => {
+        GeoKey::Instanced(_, node) => {
             let mesh = scene.instanced_mesh(node)?;
             Some((mesh.into(), mesh.frustum_culled))
         }
-        GeoKey::Batched(node, geometry) => {
+        GeoKey::Batched(_, node, geometry) => {
             let batch = scene.batched_mesh(node)?;
             Some((batch.part(geometry)?.into(), batch.frustum_culled))
         }
@@ -480,7 +486,11 @@ impl Renderer {
             let mesh = part.instances;
             let count = mesh.count();
             let (key, material) = (part.key, part.material);
-            if count == 0 || material.wireframe || !scene.graph().world_visible(part.node) {
+            if count == 0
+                || material.wireframe
+                || !scene.graph().world_visible(part.node)
+                || (part.instanced_lod.is_none() && mesh.geometry.is_empty())
+            {
                 continue;
             }
             let world = worlds
@@ -505,6 +515,7 @@ impl Renderer {
             let tex = self.resolve_material_textures(device, queue, scene, material, frame);
             let pipeline = mesh_pipeline_key(material);
             let profile = mesh_shading_profile(material, pipeline, tex);
+            let pipe_bucket = pipeline_bucket(pipeline, profile, self.formats.samples);
             let opaque = !material.is_transparent() && !material.is_transmissive();
             let solid = is_solid_opaque(material, pipeline, 0.0);
             let part_gpu_cull = use_gpu_cull && opaque;
@@ -601,6 +612,7 @@ impl Renderer {
                         range: 0..visible,
                         pipeline,
                         profile,
+                        pipeline_bucket: pipe_bucket,
                         tex,
                         depth_bucket,
                         solid,
@@ -633,6 +645,7 @@ impl Renderer {
                     range: range.clone(),
                     pipeline,
                     profile,
+                    pipeline_bucket: pipe_bucket,
                     tex,
                     depth_bucket,
                     solid,

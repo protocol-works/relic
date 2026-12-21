@@ -7,46 +7,58 @@
 
 /// The material reads of the base shader: every map at the interpolated UV, in uniform control
 /// flow before any `discard` or per-instance branch.
-pub(crate) const BASE_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: sample all 6 material textures and compute screen-space derivatives
+pub(crate) const BASE_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: sample bound material textures and compute screen-space derivatives
     // unconditionally in uniform control flow BEFORE any discard or per-instance branch.
-    // `u.irr_fog.y` is the mip bias of material textures: negative while TAA upscales a frame
-    // rendered below the output size, so they keep the sharpness of the output resolution. The
-    // branch is on a uniform, so both arms stay in uniform control flow; without a bias the
-    // plain `textureSample` runs, which is measurably cheaper than a zero bias on some GPUs.
-    var albedo_sample: vec4<f32>;
-    var normal_sample: vec4<f32>;
-    var roughness_sample: vec4<f32>;
-    var emissive_sample: vec4<f32>;
-    var ao_sample: vec4<f32>;
+    // `lightmap_params.z` bits `1..=5` encode which of `[albedo, normal, roughness, emissive, ao]`
+    // are unbound 1×1 fallbacks and bit `6` (`64u`) marks `emissive_tex == albedo_tex` (uniform
+    // across the draw call), skipping wasted or duplicate texture fetches.
+    let mat_skip = u32(lightmap_params.z + 0.5);
+    var albedo_sample = vec4<f32>(1.0);
+    var normal_sample = vec4<f32>(128.0 / 255.0, 128.0 / 255.0, 1.0, 1.0);
+    var roughness_sample = vec4<f32>(1.0);
+    var emissive_sample = vec4<f32>(1.0);
+    var ao_sample = vec4<f32>(1.0);
     let lod_bias = u.irr_fog.y;
     if (lod_bias == 0.0) {
-        albedo_sample = textureSample(albedo_tex, mat_sampler, in.uv);
-        normal_sample = textureSample(normal_tex, mat_sampler, in.uv);
-        roughness_sample = textureSample(roughness_tex, mat_sampler, in.uv);
-        emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv);
-        ao_sample = textureSample(ao_tex, mat_sampler, in.uv);
+        if ((mat_skip & 2u) == 0u) { albedo_sample = textureSample(albedo_tex, mat_sampler, in.uv); }
+        if ((mat_skip & 4u) == 0u) { normal_sample = textureSample(normal_tex, mat_sampler, in.uv); }
+        if ((mat_skip & 8u) == 0u) { roughness_sample = textureSample(roughness_tex, mat_sampler, in.uv); }
+        if ((mat_skip & 80u) == 0u) { emissive_sample = textureSample(emissive_tex, mat_sampler, in.uv); }
+        if ((mat_skip & 32u) == 0u) { ao_sample = textureSample(ao_tex, mat_sampler, in.uv); }
     } else {
-        albedo_sample = textureSampleBias(albedo_tex, mat_sampler, in.uv, lod_bias);
-        normal_sample = textureSampleBias(normal_tex, mat_sampler, in.uv, lod_bias);
-        roughness_sample = textureSampleBias(roughness_tex, mat_sampler, in.uv, lod_bias);
-        emissive_sample = textureSampleBias(emissive_tex, mat_sampler, in.uv, lod_bias);
-        ao_sample = textureSampleBias(ao_tex, mat_sampler, in.uv, lod_bias);
+        if ((mat_skip & 2u) == 0u) { albedo_sample = textureSampleBias(albedo_tex, mat_sampler, in.uv, lod_bias); }
+        if ((mat_skip & 4u) == 0u) { normal_sample = textureSampleBias(normal_tex, mat_sampler, in.uv, lod_bias); }
+        if ((mat_skip & 8u) == 0u) { roughness_sample = textureSampleBias(roughness_tex, mat_sampler, in.uv, lod_bias); }
+        if ((mat_skip & 80u) == 0u) { emissive_sample = textureSampleBias(emissive_tex, mat_sampler, in.uv, lod_bias); }
+        if ((mat_skip & 32u) == 0u) { ao_sample = textureSampleBias(ao_tex, mat_sampler, in.uv, lod_bias); }
     }
+    if ((mat_skip & 64u) != 0u) { emissive_sample = albedo_sample; }
     let lightmap_sample = sample_lightmap(in.lightmap_uv);
     let dp1 = dpdx(in.world_pos);
     let dp2 = dpdy(in.world_pos);
     let duv1 = dpdx(in.uv);
     let duv2 = dpdy(in.uv);
     let unit_world_n = normalize(in.world_normal);
-    let dn1 = dpdx(unit_world_n);
-    let dn2 = dpdy(unit_world_n);"#;
+    // Specular AA: the shading normal varies across a pixel with the surface's curvature and
+    // with the normal map's relief. The perturbed normal is only built inside per-instance
+    // branches, so its relief enters through the tangent-space slope derivatives (decoded
+    // `* 2 - 1`, times `normal_scale`), taken here in uniform control flow. Only the squared
+    // lengths are read, so each part keeps its own components.
+    let curve1 = dpdx(unit_world_n);
+    let curve2 = dpdy(unit_world_n);
+    let relief_k = 2.0 * in.mat_params.w;
+    let dn1 = vec3<f32>(length(curve1), dpdx(normal_sample.xy) * relief_k);
+    let dn2 = vec3<f32>(length(curve2), dpdy(normal_sample.xy) * relief_k);"#;
 
 /// The base albedo.
 pub(crate) const BASE_ALBEDO_WGSL: &str =
     "    var albedo = in.color_metallic.rgb * albedo_sample.rgb;";
 
-/// The base shading normal.
-pub(crate) const BASE_NORMAL_WGSL: &str = "        let mapped_n = perturb_normal(geom_n, dp1, dp2, duv1, duv2, normal_sample.rgb, normal_scale);";
+/// The base shading normal (skips cotangent-frame construction when no normal map is bound).
+pub(crate) const BASE_NORMAL_WGSL: &str = r#"        var mapped_n = geom_n;
+        if ((mat_skip & 4u) == 0u) {
+            mapped_n = perturb_normal(geom_n, dp1, dp2, duv1, duv2, normal_sample.rgb, normal_scale);
+        }"#;
 
 /// The surface-detail reads: derivatives and the lightmap first, in uniform control flow; then
 /// the parallax march, which only uses explicit-gradient reads; then every map at the shifted
@@ -67,25 +79,27 @@ pub(crate) const DETAIL_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: der
     let lod_scale = exp2(u.irr_fog.y);
     let gx = duv1 * lod_scale;
     let gy = duv2 * lod_scale;
-    var albedo_sample: vec4<f32>;
-    var normal_sample: vec4<f32>;
-    var roughness_sample: vec4<f32>;
-    var emissive_sample: vec4<f32>;
-    var ao_sample: vec4<f32>;
+    let mat_skip = u32(lightmap_params.z + 0.5);
+    var albedo_sample = vec4<f32>(1.0);
+    var normal_sample = vec4<f32>(128.0 / 255.0, 128.0 / 255.0, 1.0, 1.0);
+    var roughness_sample = vec4<f32>(1.0);
+    var emissive_sample = vec4<f32>(1.0);
+    var ao_sample = vec4<f32>(1.0);
     if surface_detail.parallax.w > 0.5 {
         let ht = hex_tile_setup(surface_uv, gx, gy);
-        albedo_sample = hex_sample_rgba(albedo_tex, mat_sampler, ht);
-        normal_sample = hex_sample_normal(normal_tex, mat_sampler, ht);
-        roughness_sample = hex_sample_rgba(roughness_tex, mat_sampler, ht);
-        emissive_sample = hex_sample_rgba(emissive_tex, mat_sampler, ht);
-        ao_sample = hex_sample_rgba(ao_tex, mat_sampler, ht);
+        if ((mat_skip & 2u) == 0u) { albedo_sample = hex_sample_rgba(albedo_tex, mat_sampler, ht); }
+        if ((mat_skip & 4u) == 0u) { normal_sample = hex_sample_normal(normal_tex, mat_sampler, ht); }
+        if ((mat_skip & 8u) == 0u) { roughness_sample = hex_sample_rgba(roughness_tex, mat_sampler, ht); }
+        if ((mat_skip & 80u) == 0u) { emissive_sample = hex_sample_rgba(emissive_tex, mat_sampler, ht); }
+        if ((mat_skip & 32u) == 0u) { ao_sample = hex_sample_rgba(ao_tex, mat_sampler, ht); }
     } else {
-        albedo_sample = textureSampleGrad(albedo_tex, mat_sampler, surface_uv, gx, gy);
-        normal_sample = textureSampleGrad(normal_tex, mat_sampler, surface_uv, gx, gy);
-        roughness_sample = textureSampleGrad(roughness_tex, mat_sampler, surface_uv, gx, gy);
-        emissive_sample = textureSampleGrad(emissive_tex, mat_sampler, surface_uv, gx, gy);
-        ao_sample = textureSampleGrad(ao_tex, mat_sampler, surface_uv, gx, gy);
+        if ((mat_skip & 2u) == 0u) { albedo_sample = textureSampleGrad(albedo_tex, mat_sampler, surface_uv, gx, gy); }
+        if ((mat_skip & 4u) == 0u) { normal_sample = textureSampleGrad(normal_tex, mat_sampler, surface_uv, gx, gy); }
+        if ((mat_skip & 8u) == 0u) { roughness_sample = textureSampleGrad(roughness_tex, mat_sampler, surface_uv, gx, gy); }
+        if ((mat_skip & 80u) == 0u) { emissive_sample = textureSampleGrad(emissive_tex, mat_sampler, surface_uv, gx, gy); }
+        if ((mat_skip & 32u) == 0u) { ao_sample = textureSampleGrad(ao_tex, mat_sampler, surface_uv, gx, gy); }
     }
+    if ((mat_skip & 64u) != 0u) { emissive_sample = albedo_sample; }
     let detail_sample = sample_detail(surface_uv, gx, gy);
     let detail_mask = select(1.0, roughness_sample.a, surface_detail.detail.z > 0.5);"#;
 
@@ -468,6 +482,24 @@ mod tests {
                     !body.contains(implicit),
                     "`{function}` uses `{implicit}`:\n{body}"
                 );
+            }
+        }
+    }
+
+    /// Specular AA sees the normal map's relief as well as the surface curvature, and takes both
+    /// derivatives with the other reads: before the first per-instance branch or `discard`.
+    #[test]
+    fn specular_aa_variance_includes_normal_map_relief_in_uniform_control_flow() {
+        for coverage in [false, true] {
+            let base = build_mesh_wgsl_variant(coverage, false);
+            let fs = &base[base.find("fn fs_main(").unwrap_or(0)..];
+            let relief = fs
+                .find("dpdx(normal_sample.xy)")
+                .unwrap_or_else(|| panic!("the base shader ignores normal-map relief:\n{fs}"));
+            for branch in ["if glow", "discard;"] {
+                if let Some(at) = fs.find(branch) {
+                    assert!(relief < at, "relief derivative taken after `{branch}`");
+                }
             }
         }
     }

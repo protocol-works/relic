@@ -26,8 +26,11 @@ fn v_neubelt_h(ndotv: f16, ndotl: f16) -> f16 {
 }
 
 fn specular_aa_roughness(raw_roughness: f32, dn1: vec3<f32>, dn2: vec3<f32>) -> f32 {
-    let kernel_rough2 = min(0.5 * (dot(dn1, dn1) + dot(dn2, dn2)), 0.18);
-    return clamp(sqrt(raw_roughness * raw_roughness + kernel_rough2), 0.045, 1.0);
+    // Tokuyoshi & Kaplanyan: the shading normal's screen-space variance widens the GGX lobe
+    // in alpha^2 space (alpha = roughness^2), capped at kappa = 0.18 per pixel.
+    let kernel_alpha2 = min(0.5 * (dot(dn1, dn1) + dot(dn2, dn2)), 0.18);
+    let alpha = raw_roughness * raw_roughness;
+    return clamp(sqrt(sqrt(alpha * alpha + kernel_alpha2)), 0.045, 1.0);
 }
 
 struct CoatedBrdfSurface {

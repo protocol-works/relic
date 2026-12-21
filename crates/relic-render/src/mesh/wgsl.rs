@@ -10,8 +10,9 @@ pub(crate) use super::lighting_ext_wgsl::LIGHTING_EXT_WGSL;
 pub(crate) use super::lightmap_wgsl::LIGHTMAP_WGSL;
 pub(crate) use super::physical_wgsl::PHYSICAL_EXT_WGSL;
 pub(crate) use super::shadow_wgsl::SHADOW_SAMPLING_WGSL;
+pub(crate) use super::surface_detail_wgsl::BASE_SAMPLES_WGSL;
 use super::surface_detail_wgsl::{
-    BASE_ALBEDO_WGSL, BASE_NORMAL_WGSL, BASE_SAMPLES_WGSL, DETAIL_ALBEDO_WGSL, DETAIL_NORMAL_WGSL,
+    BASE_ALBEDO_WGSL, BASE_NORMAL_WGSL, DETAIL_ALBEDO_WGSL, DETAIL_NORMAL_WGSL,
     DETAIL_SAMPLES_WGSL, SURFACE_DETAIL_WGSL,
 };
 pub(crate) use super::translucency_wgsl::TRANSLUCENCY_WGSL;
@@ -66,6 +67,8 @@ struct Uniforms {
     lights: array<GpuLight, 128>,
     shadows: array<ShadowSlot, 16>,
     gobos: array<SpotGoboSlot, 8>,
+    view_proj_right: mat4x4<f32>,
+    camera_pos_right: vec4<f32>,
     shadow_pcss_radii: array<vec4<f32>, 4>,
 };
 
@@ -508,8 +511,11 @@ fn perturb_normal(
 }
 
 fn specular_aa_roughness(raw_roughness: f32, dn1: vec3<f32>, dn2: vec3<f32>) -> f32 {
-    let kernel_rough2 = min(0.5 * (dot(dn1, dn1) + dot(dn2, dn2)), 0.18);
-    return clamp(sqrt(raw_roughness * raw_roughness + kernel_rough2), 0.04, 1.0);
+    // Tokuyoshi & Kaplanyan: the shading normal's screen-space variance widens the GGX lobe
+    // in alpha^2 space (alpha = roughness^2), capped at kappa = 0.18 per pixel.
+    let kernel_alpha2 = min(0.5 * (dot(dn1, dn1) + dot(dn2, dn2)), 0.18);
+    let alpha = raw_roughness * raw_roughness;
+    return clamp(sqrt(sqrt(alpha * alpha + kernel_alpha2)), 0.04, 1.0);
 }
 
 @fragment
@@ -990,7 +996,8 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
         if u.fog_color.w >= 0.5 {
             shaded = hdr;
         } else {
-            shaded = hdr / (vec3<f32>(1.0) + hdr * 0.22);
+            let exposed = hdr * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
+            shaded = tonemap_agx(max(exposed, vec3<f32>(0.0)));
         }
     }
 
@@ -1001,7 +1008,9 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
     if fog_range > 0.0001 && in.emissive_fog_shadow_ao.y > 0.5 {
         let dist = length(in.world_pos - u.camera_pos.xyz);
         fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
-        rgb = mix(shaded, fog_color_at(in.world_pos), fog);
+        if (fog > 0.0) {
+            rgb = mix(shaded, fog_color_at(in.world_pos), fog);
+        }
     }
     if shadow_mode >= 1.5 {
         // Shadow catcher: its colour where light is blocked, fading out with the fog.
@@ -1078,7 +1087,7 @@ pub(crate) fn mesh_fragment_wgsl_mode_with(
     }
     let cluster_init = light_cluster_uniform_init_wgsl(caps.subgroups);
     format!(
-        "{}{}{}{}{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{GLINT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}{helpers}{detail_helpers}",
+        "{}{}{}{}{}\n{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{GLINT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}{helpers}{detail_helpers}",
         MESH_FRAGMENT_HEAD_WGSL
             .replace("/*MATERIAL_SAMPLES*/", samples)
             .replace("/*CLUSTER_MASK*/", cluster_init)
@@ -1096,6 +1105,7 @@ pub(crate) fn mesh_fragment_wgsl_mode_with(
             false,
         ),
         MESH_FRAGMENT_TAIL_WGSL,
+        crate::post::TONEMAP_AGX_WGSL,
         lit_irradiance_volume_wgsl()
     )
 }

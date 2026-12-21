@@ -9,7 +9,7 @@ use relic_core::glam::Vec3;
 use relic_core::{
     AmbientLight, BoxGeometry, Camera, CubeCamera, DirectionalLight, EnvironmentConfig,
     EnvironmentMap, Mesh, PerspectiveCamera, PlaneGeometry, Reflector, RefreshPolicy, RenderTarget,
-    Scene, ShadowMaterial, SphereGeometry, StandardMaterial,
+    Scene, ShadowMaterial, SphereGeometry, SpotLight, StandardMaterial,
 };
 use relic_render::{
     EffectComposer, GpuContext, OffscreenTarget, PostProcessConfig, Renderer, TargetFormats,
@@ -335,6 +335,123 @@ fn an_interval_target_redraws_on_its_period() {
         })
         .collect();
     assert_eq!(drawn, [1, 0, 0, 1, 0, 0, 1]);
+}
+
+#[test]
+fn an_interval_target_with_animated_camera_still_honors_its_period() {
+    let Some(gpu) = gpu() else { return };
+    let mut rig = Rig::new(&gpu);
+    let cam = camera();
+
+    let red_at = Vec3::new(-12.0, 0.0, 0.0);
+    let blue_at = Vec3::new(12.0, 0.0, 0.0);
+    let mut scene = dark_scene();
+    scene.add_mesh(Mesh::new(SphereGeometry::new(1.0, 24), glow(RED)).with_position(red_at));
+    scene.add_mesh(Mesh::new(SphereGeometry::new(1.0, 24), glow(BLUE)).with_position(blue_at));
+    let target = scene.add_render_target(
+        RenderTarget::new(64, 64, close_up(red_at)).with_refresh(RefreshPolicy::Interval(3)),
+    );
+    scene.add_mesh(screen(target.texture()));
+
+    let mut drawn = Vec::with_capacity(7);
+    for step in 0..7 {
+        let focus = if step == 0 {
+            red_at
+        } else {
+            blue_at + Vec3::Y * (step as f32 * 0.01)
+        };
+        if let Some(t) = scene.render_target_mut(target) {
+            t.camera = close_up(focus);
+        }
+        let frame = rig.render(&scene, &cam);
+        drawn.push(rig.renderer.stats().offscreen_views);
+        let expected_channel = if step < 3 { 0 } else { 2 };
+        assert_mostly(
+            frame.at(&cam, Vec3::ZERO, 3),
+            expected_channel,
+            if step < 3 {
+                "cached red frame before interval elapses"
+            } else {
+                "updated blue frame once interval elapses"
+            },
+        );
+    }
+    assert_eq!(drawn, [1, 0, 0, 1, 0, 0, 1]);
+}
+
+#[test]
+fn a_render_target_projects_cleanly_as_a_spotlight_gobo() {
+    let Some(gpu) = gpu() else { return };
+    let mut rig = Rig::new(&gpu);
+    let cam = PerspectiveCamera::new(0.7, W as f32 / H as f32, 0.1, 40.0)
+        .look_at(Vec3::new(0.0, 4.0, 0.01), Vec3::ZERO)
+        .into_camera();
+
+    let mut sub = dark_scene().with_background(0x00ff00);
+    sub.add_mesh(Mesh::new(SphereGeometry::new(0.35, 24), glow(RED)));
+    let sub_cam = PerspectiveCamera::new(0.8, 1.0, 0.1, 10.0)
+        .look_at(Vec3::new(0.0, 0.0, 2.0), Vec3::ZERO)
+        .into_camera();
+
+    let mut scene = dark_scene();
+    scene.environment_intensity = 0.0;
+    scene.studio_fill_intensity = 0.0;
+    let gobo = scene.add_render_target(
+        RenderTarget::new(64, 64, sub_cam)
+            .with_scene(Arc::new(sub))
+            .with_refresh(RefreshPolicy::Interval(4)),
+    );
+    // Left half uses LeanPbr, right half uses CoatedSurface (clearcoat) so both 1-mip gobo WGSL
+    // helpers (`SPOT_GOBO_WGSL` and `LIGHTING_EXT_WGSL`) execute on the GPU.
+    scene.add_mesh(
+        Mesh::new(
+            PlaneGeometry::new(3.0, 6.0),
+            StandardMaterial::new([1.0, 1.0, 1.0], 0.0, 0.9).with_rim(0.0),
+        )
+        .with_position(Vec3::new(-1.5, 0.0, 0.0)),
+    );
+    scene.add_mesh(
+        Mesh::new(
+            PlaneGeometry::new(3.0, 6.0),
+            StandardMaterial::new([1.0, 1.0, 1.0], 0.0, 0.9)
+                .with_clearcoat(0.35, 0.2)
+                .with_rim(0.0),
+        )
+        .with_position(Vec3::new(1.5, 0.0, 0.0)),
+    );
+    scene.add_spot_light(
+        SpotLight::new(
+            Vec3::new(0.0, 4.0, 0.0),
+            Vec3::NEG_Y,
+            0xffffff,
+            40.0,
+            20.0,
+            0.55,
+        )
+        .with_gobo(gobo.texture()),
+    );
+
+    let frame = rig.render(&scene, &cam);
+    assert_mostly(
+        frame.at(&cam, Vec3::new(-0.08, 0.0, 0.0), 1),
+        0,
+        "center red ball via LeanPbr 1-mip gobo",
+    );
+    assert_mostly(
+        frame.at(&cam, Vec3::new(0.08, 0.0, 0.0), 1),
+        0,
+        "center red ball via CoatedSurface 1-mip gobo",
+    );
+    assert_mostly(
+        frame.at(&cam, Vec3::new(-0.85, 0.0, 0.0), 2),
+        1,
+        "outer green backdrop via LeanPbr 1-mip gobo",
+    );
+    assert_mostly(
+        frame.at(&cam, Vec3::new(0.85, 0.0, 0.0), 2),
+        1,
+        "outer green backdrop via CoatedSurface 1-mip gobo",
+    );
 }
 
 /// A wide mirror on the ground with a glowing red ball above it and a green one hidden below.

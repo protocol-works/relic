@@ -78,6 +78,9 @@ pub struct SceneLighting {
     /// When `true`, outputs raw linear HDR radiance without the built-in LDR highlight rolloff
     /// (intended for rendering into [`crate::EffectComposer`]'s `Rgba16Float` HDR target).
     pub hdr_output: bool,
+    /// Linear exposure multiplier applied before the built-in LDR highlight rolloff when
+    /// [`Self::hdr_output`] is `false` (default `1.0`).
+    pub(crate) direct_exposure: f32,
     /// Split-sum Image-Based Lighting multiplier when an [`IblEnvironment`] is bound via
     /// [`InstancedMeshPass::upload_lit_ibl`] (`0.0` falls back to [`Self::environment_intensity`]
     /// when an [`IblEnvironment`] is supplied, or analytic `studio_env` when none is bound).
@@ -130,6 +133,7 @@ impl SceneLighting {
             shadow_count: 0,
             shadow_atlas_size: SHADOW_ATLAS_SIZE as f32,
             hdr_output: false,
+            direct_exposure: 1.0,
             ibl_intensity: 0.0,
             ibl_rotation_yaw: 0.0,
             csm_splits: [0.0; 4],
@@ -587,6 +591,8 @@ pub(crate) mod lean_wgsl;
 pub(crate) mod lighting_ext_wgsl;
 pub(crate) mod lightmap_uv;
 pub(crate) mod lightmap_wgsl;
+#[cfg(any(feature = "xr", test))]
+pub(crate) mod multiview_wgsl;
 pub(crate) mod physical_wgsl;
 mod pipeline_key;
 mod retained;
@@ -1084,6 +1090,40 @@ impl InstancedMeshPass {
         grab_view: Option<&wgpu::TextureView>,
         instances: &[InstanceData],
     ) -> u32 {
+        self.upload_lit_ibl_with_right(
+            device,
+            uploader,
+            camera,
+            None,
+            scene_lighting,
+            shadow_view,
+            shadow_sampler,
+            ibl,
+            grab_view,
+            instances,
+        )
+    }
+
+    /// Like [`Self::upload_lit_ibl_with`], also uploading an optional stereo `right_camera` for
+    /// `VK_KHR_multiview` batches that own a dedicated `@group(0)` uniform buffer (such as beveled
+    /// boxes or local reflection-probe batches).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "low-level upload binds left/right cameras, lighting, shadow atlas, IBL environment, and transmission grab explicitly"
+    )]
+    pub(crate) fn upload_lit_ibl_with_right(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+        right_camera: Option<&Camera>,
+        scene_lighting: &SceneLighting,
+        shadow_view: &wgpu::TextureView,
+        shadow_sampler: &wgpu::Sampler,
+        ibl: Option<&IblEnvironment>,
+        grab_view: Option<&wgpu::TextureView>,
+        instances: &[InstanceData],
+    ) -> u32 {
         if !self.retained {
             self.ensure_capacity(device, instances.len());
         }
@@ -1094,12 +1134,13 @@ impl InstancedMeshPass {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             })
         });
-        let (_, rebuilt) = self.shared.resources().update_lit_scene_bg(
+        let (_, rebuilt) = self.shared.resources().update_lit_scene_bg_with_right(
             device,
             uploader,
             uniform_buf,
             &mut self.cached_lit_scene_bg,
             camera,
+            right_camera,
             scene_lighting,
             shadow_view,
             shadow_sampler,
@@ -1379,9 +1420,9 @@ mod tests {
         assert_eq!(MAX_LIGHTS, 128);
         assert_eq!(MAX_SHADOW_MAPS, 16);
         #[cfg(not(feature = "foliage-wind"))]
-        assert_eq!(std::mem::size_of::<MeshUniforms>(), 10_976);
+        assert_eq!(std::mem::size_of::<MeshUniforms>(), 11_056);
         #[cfg(feature = "foliage-wind")]
-        assert_eq!(std::mem::size_of::<MeshUniforms>(), 11_008);
+        assert_eq!(std::mem::size_of::<MeshUniforms>(), 11_088);
         assert_eq!(std::mem::size_of::<MeshUniforms>() % 16, 0);
         assert!(std::mem::size_of::<MeshUniforms>() <= 16_384);
 

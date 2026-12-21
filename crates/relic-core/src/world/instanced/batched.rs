@@ -75,6 +75,7 @@ impl Scene {
     }
 
     fn attach_batched_mesh_on_node(&mut self, node: NodeId, mesh: BatchedMesh) {
+        self.note_added_material(&mesh.material);
         let idx = self.batched_meshes.len();
         self.batched_meshes.push(BatchedMeshEntry { node, mesh });
         self.set_node_attachment(node, Some(NodeAttachment::BatchedMesh(idx)));
@@ -95,6 +96,7 @@ impl Scene {
 
     /// Mutable access to the [`BatchedMesh`] attached to `id` in `O(1)`.
     pub fn batched_mesh_mut(&mut self, id: NodeId) -> Option<&mut BatchedMesh> {
+        self.invalidate_transmissive_materials();
         match self.node_attachment(id) {
             Some(NodeAttachment::BatchedMesh(i)) => {
                 self.batched_meshes.get_mut(i).map(|e| &mut e.mesh)
@@ -116,9 +118,14 @@ impl Scene {
             && let Some(NodeAttachment::BatchedMesh(idx)) = self.node_attachment(id)
             && let Some(entry) = self.batched_meshes.get_mut(idx)
         {
+            let trans_changed =
+                (entry.mesh.material.transmission > 0.0) != (material.transmission > 0.0);
             entry.mesh.set_geometries(geometries);
             entry.mesh.material = material;
             entry.mesh.set_instance_count(count);
+            if trans_changed {
+                self.invalidate_transmissive_materials();
+            }
             return NodeMut { scene: self, id };
         }
         if !is_new {

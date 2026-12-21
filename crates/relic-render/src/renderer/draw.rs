@@ -44,6 +44,97 @@ impl Renderer {
         self.depth_prepass
     }
 
+    /// Sets the shadow-map receiver filtering tier (default [`crate::ShadowQuality::High`]).
+    ///
+    /// [`crate::ShadowQuality::Medium`] switches to 4-tap IGN-rotated PCF without PCSS blocker
+    /// search, and [`crate::ShadowQuality::Low`] uses a single hardware bilinear comparison tap.
+    pub fn set_shadow_quality(&mut self, quality: crate::ShadowQuality) {
+        self.shadow_quality = quality;
+    }
+
+    /// Active shadow-map receiver filtering tier (see [`Self::set_shadow_quality`]).
+    #[inline]
+    pub fn shadow_quality(&self) -> crate::ShadowQuality {
+        self.shadow_quality
+    }
+
+    /// Sets the linear exposure multiplier applied before the built-in LDR highlight rolloff when
+    /// rendering directly without [`crate::EffectComposer`] (default `1.0`).
+    ///
+    /// Ignored when rendering through [`crate::EffectComposer`] (which applies its own HDR
+    /// exposure and tone-mapping operator).
+    pub fn set_direct_exposure(&mut self, exposure: f32) {
+        self.direct_exposure_configured = true;
+        self.direct_exposure = if exposure.is_finite() && exposure > 0.0 {
+            exposure
+        } else {
+            1.0
+        };
+    }
+
+    /// Active direct-mode linear exposure multiplier (see [`Self::set_direct_exposure`]).
+    #[inline]
+    pub fn direct_exposure(&self) -> f32 {
+        self.direct_exposure
+    }
+
+    /// Sets a base texture mip-level bias (`-2.0..=2.0`, default `0.0`) applied to material
+    /// texture lookups in the main view.
+    ///
+    /// A slight negative bias (for example `-0.5` paired with `4×–8×` anisotropic filtering)
+    /// sharpens textures in VR / sub-native render-scale modes at zero extra GPU pass cost.
+    pub fn set_texture_lod_bias(&mut self, bias: f32) {
+        self.lit_frame.base_texture_lod_bias = if bias.is_finite() {
+            bias.clamp(-2.0, 2.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Active base texture mip-level bias (see [`Self::set_texture_lod_bias`]).
+    #[expect(
+        clippy::misnamed_getters,
+        reason = "returns the caller-configured base_texture_lod_bias rather than the transient per-frame TAA upscaling bias"
+    )]
+    #[inline]
+    pub fn texture_lod_bias(&self) -> f32 {
+        self.lit_frame.base_texture_lod_bias
+    }
+
+    /// Sets the square pixel dimension of the internal [`crate::ShadowAtlas`] (default
+    /// [`crate::SHADOW_ATLAS_SIZE`] = `4096`, clamped to `2..=max_texture_dimension_2d`).
+    ///
+    /// Lowering this to `1024` or `2048` on mobile / VR GPUs cuts shadow rasterization fill-rate
+    /// and shadow texture cache footprint by `4×–16×`.
+    pub fn set_shadow_atlas_size(&mut self, size: u32) {
+        self.shadow_atlas.set_size(&self.device, size);
+        self.shadow_cache.invalidate();
+    }
+
+    /// Current square pixel dimension of the internal [`crate::ShadowAtlas`].
+    #[inline]
+    pub fn shadow_atlas_size(&self) -> u32 {
+        self.shadow_atlas.size()
+    }
+
+    /// Enables or disables opaque-scene color and depth capture behind [`relic_core::Water`]
+    /// surfaces (default `true`).
+    ///
+    /// Disabling this on mobile / VR TBDR GPUs keeps water rendering inside a single render pass
+    /// (`StoreOp::Discard` on MSAA color and depth) without splitting the pass or copying the
+    /// scene color/depth buffers per eye, shading water with its deep color and environment
+    /// reflections instead of underwater refraction.
+    pub fn set_water_scene_capture(&mut self, enabled: bool) {
+        self.water_scene_capture = enabled;
+    }
+
+    /// Whether opaque-scene capture behind water surfaces is enabled (see
+    /// [`Self::set_water_scene_capture`]).
+    #[inline]
+    pub fn water_scene_capture(&self) -> bool {
+        self.water_scene_capture
+    }
+
     /// Whether a GPU Geometry Clipmaps [`crate::TerrainPass`] has been lazily allocated on this
     /// renderer (remains `false` with zero VRAM / zero pipelines while no terrain is active).
     #[cfg(feature = "terrain-clipmaps")]
@@ -145,6 +236,7 @@ impl Renderer {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         target: crate::xr::EyeTarget<'_>,
+        viewport: Option<[u32; 2]>,
     ) -> bool {
         if !self.depth_prepass || !target.has_depth() || !self.opaque_draws.iter().any(|d| d.solid)
         {
@@ -154,6 +246,10 @@ impl Renderer {
         let Some(mut pass) = target.begin_depth_prepass(encoder, timestamps) else {
             return false;
         };
+        if let Some([vw, vh]) = viewport {
+            pass.set_viewport(0.0, 0.0, vw as f32, vh as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, vw, vh);
+        }
         self.record_depth_prepass_draws(&mut pass);
         true
     }

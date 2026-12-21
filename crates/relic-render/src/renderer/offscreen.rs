@@ -76,7 +76,8 @@ pub(super) fn within_draw_distance(
 /// view's index in it, so two scenes drawn by one renderer never share a capture.
 type ViewKey = (u64, u32);
 
-/// What a render target was last drawn from; a change redraws it whatever its refresh policy.
+/// What a render target was last drawn from; structural changes (and camera changes outside
+/// multi-frame [`RefreshPolicy::Interval`] throttling) redraw it immediately.
 #[derive(Debug)]
 struct TargetState {
     camera: Camera,
@@ -100,7 +101,9 @@ impl TargetState {
             (Some(drawn), Some(now)) => std::ptr::eq(drawn.as_ptr(), Arc::as_ptr(now)),
             _ => false,
         };
-        self.camera == *camera && self.revision == desc.revision() && same_scene
+        let camera_ok =
+            matches!(desc.refresh, RefreshPolicy::Interval(n) if n > 1) || self.camera == *camera;
+        camera_ok && self.revision == desc.revision() && same_scene
     }
 }
 
@@ -161,8 +164,9 @@ pub(super) struct OffscreenViews {
     pub(super) water: WaterState,
     probe_baker: Option<ProbeBaker>,
     probe_used: Vec<bool>,
-    /// Per probed node: the key of the geometry its batch was built from, and its probe.
-    probed_geometry: HashMap<NodeId, (GeoKey, ViewKey)>,
+    /// Per probed `(scene_id, node)`: the key of the geometry its batch was built from, and its
+    /// probe.
+    probed_geometry: HashMap<(u64, NodeId), (GeoKey, ViewKey)>,
     next_key: u64,
     views: u32,
     #[cfg(any(feature = "reflector", feature = "water"))]
@@ -238,10 +242,10 @@ impl OffscreenViews {
     /// The probe environment that lights the batch `key`, if it is a probed mesh.
     #[inline]
     pub(super) fn probe_env(&self, key: &GeoKey) -> Option<&IblEnvironment> {
-        let GeoKey::Probed(node) = key else {
+        let GeoKey::Probed(scene_id, node) = *key else {
             return None;
         };
-        let (_, probe) = self.probed_geometry.get(node)?;
+        let (_, probe) = self.probed_geometry.get(&(scene_id, node))?;
         self.probes.get(probe).map(|slot| slot.probe.env())
     }
 
@@ -399,6 +403,7 @@ impl Renderer {
     /// unmorphed [`relic_core::StandardMaterial`] surface.
     pub(super) fn probed_key(
         &mut self,
+        scene_id: u64,
         node: NodeId,
         probe: Option<CubeCameraId>,
         key: GeoKey,
@@ -411,8 +416,11 @@ impl Renderer {
         if !plain || !self.offscreen.probes.contains_key(&probe) {
             return key;
         }
-        let probed = GeoKey::Probed(node);
-        let previous = self.offscreen.probed_geometry.insert(node, (key, probe));
+        let probed = GeoKey::Probed(scene_id, node);
+        let previous = self
+            .offscreen
+            .probed_geometry
+            .insert((scene_id, node), (key, probe));
         if previous.is_some_and(|(geometry, _)| geometry != key) {
             self.batches.remove(&probed);
         }
@@ -454,10 +462,10 @@ impl Renderer {
         }
         let frame = self.frame + 1;
         // Nested-scene render targets can share the frame's command encoder only when no later
-        // mid-frame submit (probes, mirrors, or water reflections) could sample them first.
+        // mid-frame submit (probes, mirrors, or planar water reflections) could sample them first.
         let targets_can_share = scene.cube_cameras().next().is_none()
             && scene.reflectors().is_empty()
-            && scene.waters().is_empty();
+            && !scene.waters().iter().any(|w| w.surface.planar_reflection);
         let target_encoder = if targets_can_share {
             frame_encoder
         } else {
@@ -493,12 +501,16 @@ impl Renderer {
             self.viewport,
             self.hdr_output,
             self.light_culling,
+            self.depth_prepass,
             self.transmission_last_used_frame,
         );
         std::mem::swap(&mut self.transmission_grab, grab);
         self.hdr_output |= linear;
         // Clusters are binned for one camera; the views shade every light instead.
         self.light_culling = false;
+        // Skip the separate depth pre-pass in offscreen reflection/probe views to avoid
+        // storing and reloading multisampled depth on TBDR GPUs.
+        self.depth_prepass = false;
         self.offscreen.pass = Some(pass);
         self.textures.hide_target(hide_target);
 
@@ -526,6 +538,7 @@ impl Renderer {
             self.viewport,
             self.hdr_output,
             self.light_culling,
+            self.depth_prepass,
             self.transmission_last_used_frame,
         ) = saved;
     }
@@ -538,7 +551,14 @@ impl Renderer {
         scene: &Scene,
         frame: u64,
     ) {
-        let formats = self.formats;
+        let formats = if self.multiview_mask.is_some() {
+            TargetFormats {
+                samples: 1,
+                ..self.formats
+            }
+        } else {
+            self.formats
+        };
         let max_size = device.limits().max_texture_dimension_2d;
         let registry = scene.offscreen_views_id();
         // A target removed from the scene gives its texture back at once.
@@ -609,7 +629,7 @@ impl Renderer {
                 .is_some_and(|s| s.matches(&camera, desc));
             if desc.refresh.is_due(since) || changed {
                 match &desc.scene {
-                    None => {
+                    None if self.multiview_mask.is_none() => {
                         slot.nested = None;
                         self.draw_view(
                             device,
@@ -624,7 +644,8 @@ impl Renderer {
                             |_, _| {},
                         );
                     }
-                    Some(other) => {
+                    other_opt => {
+                        let other = other_opt.as_deref().unwrap_or(scene);
                         let depth = self.offscreen.depth + 1;
                         let nested = slot.nested.get_or_insert_with(|| {
                             let mut renderer = Box::new(Self::new(device, formats));
@@ -632,6 +653,8 @@ impl Renderer {
                             renderer
                         });
                         nested.set_hdr_output(self.hdr_output);
+                        nested.set_depth_prepass(self.depth_prepass);
+                        nested.set_shadow_quality(self.shadow_quality);
                         if let Some(encoder) = frame_encoder.as_deref_mut() {
                             nested.encode_into(
                                 device,
@@ -693,7 +716,14 @@ impl Renderer {
             used[probe.index()] = true;
         }
 
-        let formats = self.formats;
+        let formats = if self.multiview_mask.is_some() {
+            TargetFormats {
+                samples: 1,
+                ..self.formats
+            }
+        } else {
+            self.formats
+        };
         for (id, cube) in scene.cube_cameras() {
             if !used.get(id.index()).is_some_and(|used| *used) {
                 continue;
@@ -791,7 +821,14 @@ impl Renderer {
         if scene.reflectors().is_empty() {
             return;
         }
-        let formats = self.formats;
+        let formats = if self.multiview_mask.is_some() {
+            TargetFormats {
+                samples: 1,
+                ..self.formats
+            }
+        } else {
+            self.formats
+        };
         let [view_w, view_h] = self.viewport;
         let frustum = Frustum::from_camera(camera);
         // The pass is taken out while the reflections render, so no view draws a mirror.

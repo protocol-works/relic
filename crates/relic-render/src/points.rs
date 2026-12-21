@@ -5,7 +5,9 @@
 //! constant screen-pixel (`size < 0.0`) diameters, 4× MSAA, soft circular disc anti-aliasing,
 //! custom particle textures, linear distance fog, and alpha or additive blending.
 
+use std::num::NonZeroU32;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
@@ -146,6 +148,37 @@ impl PointsUniforms {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+struct PointsGpuUniforms {
+    base: PointsUniforms,
+    view_proj_right: [[f32; 4]; 4],
+    camera_pos_right: [f32; 4],
+}
+
+impl PointsGpuUniforms {
+    fn new(
+        camera: &Camera,
+        right_camera: Option<&Camera>,
+        viewport: [f32; 2],
+        fog: Option<Fog>,
+    ) -> Self {
+        let base = PointsUniforms::new(camera, viewport, fog);
+        let (view_proj_right, camera_pos_right) = match right_camera {
+            Some(right) => (
+                right.view_proj().to_cols_array_2d(),
+                [right.eye.x, right.eye.y, right.eye.z, 1.0],
+            ),
+            None => (base.view_proj, base.camera_pos),
+        };
+        Self {
+            base,
+            view_proj_right,
+            camera_pos_right,
+        }
+    }
+}
+
 /// Where the probe variant of the shader reads the scene's probes.
 const PROBE_SHADER: ProbeShader = ProbeShader::billboard(3);
 
@@ -162,6 +195,8 @@ struct PointsUniforms {
     camera_up: vec4<f32>,
     fog_color: vec4<f32>,
     viewport_fog: vec4<f32>,
+    view_proj_right: mat4x4<f32>,
+    camera_pos_right: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: PointsUniforms;
@@ -245,6 +280,15 @@ fn fs_textured(in: VertOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Pipeline permutation key for [`PointsPass`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PointsPipelineKey {
+    pub(crate) probe: bool,
+    pub(crate) textured: bool,
+    pub(crate) additive: bool,
+    pub(crate) depth_write: bool,
+}
+
 /// Portable hardware-instanced GPU `Points` / particle pass.
 ///
 /// Untextured draws (`texture_bg = None`) shape each point into a soft anti-aliased circular disc;
@@ -252,9 +296,15 @@ fn fs_textured(in: VertOut) -> @location(0) vec4<f32> {
 /// texture by each point's linear RGBA color.
 #[derive(Debug)]
 pub struct PointsPass {
+    device: wgpu::Device,
+    formats: TargetFormats,
+    multiview_mask: Option<NonZeroU32>,
+    shaders: [OnceLock<wgpu::ShaderModule>; 2],
+    pipeline_layouts: [wgpu::PipelineLayout; 2],
     /// Indexed by `[probe as usize][textured as usize][additive as usize][depth_write as usize]`,
-    /// where `probe` is the shader variant that reads the scene's probe volume.
-    pipelines: [[[[wgpu::RenderPipeline; 2]; 2]; 2]; 2],
+    /// where `probe` is the shader variant that reads the scene's probe volume; compiled lazily on
+    /// first draw or [`Renderer::warm_scene`].
+    pipelines: [[[[OnceLock<wgpu::RenderPipeline>; 2]; 2]; 2]; 2],
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     instance_buf: wgpu::Buffer,
@@ -270,17 +320,52 @@ pub struct PointsPass {
     count: u32,
 }
 
+fn patch_points_wgsl_for_multiview(src: &str) -> String {
+    src.replacen(
+        "    @location(2) color: vec4<f32>,",
+        "    @location(2) color: vec4<f32>,\n    @location(7) @interpolate(flat) view_index: u32,",
+        1,
+    )
+    .replacen(
+        "fn vs_main(v: VertIn) -> VertOut {",
+        "fn vs_main(v: VertIn, @builtin(view_index) view_index: u32) -> VertOut {\n    var vp_mat = u.view_proj;\n    if (view_index != 0u) {\n        vp_mat = u.view_proj_right;\n    }",
+        1,
+    )
+    .replacen(
+        "out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);",
+        "out.clip_pos = vp_mat * vec4<f32>(world_pos, 1.0);",
+        1,
+    )
+    .replacen(
+        "var clip = u.view_proj * vec4<f32>(world_center, 1.0);",
+        "var clip = vp_mat * vec4<f32>(world_center, 1.0);",
+        1,
+    )
+    .replacen(
+        "    out.color = v.inst_color;",
+        "    out.color = v.inst_color;\n    out.view_index = view_index;",
+        1,
+    )
+    .replacen(
+        "let dist = length(in.world_pos - u.camera_pos.xyz);",
+        "let cam_pos = select(u.camera_pos.xyz, u.camera_pos_right.xyz, in.view_index != 0u);\n        let dist = length(in.world_pos - cam_pos);",
+        1,
+    )
+}
+
 impl PointsPass {
     /// Builds a particle/point-cloud pass for `formats` with initial room for `capacity` points.
     pub fn new(device: &wgpu::Device, formats: TargetFormats, capacity: usize) -> Self {
-        let shaders = [false, true].map(|probe| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("relic-points-shader"),
-                source: wgpu::ShaderSource::Wgsl(
-                    probe_variant_wgsl(POINTS_WGSL, probe, PROBE_SHADER).into(),
-                ),
-            })
-        });
+        Self::new_with_multiview(device, formats, capacity, None)
+    }
+
+    /// Builds a particle/point-cloud pass for `formats` and an optional multiview mask.
+    pub(crate) fn new_with_multiview(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        capacity: usize,
+        multiview_mask: Option<NonZeroU32>,
+    ) -> Self {
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-points-uniform-bgl"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
@@ -316,60 +401,9 @@ impl PointsPass {
             })
         });
 
-        let buffers = [
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<QuadVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &QUAD_ATTRS,
-            }),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<PointInstance>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &POINT_INSTANCE_ATTRS,
-            }),
-        ];
-
-        let make_pipeline = |probe: bool, textured: bool, additive: bool, depth_write: bool| {
-            let shader = &shaders[usize::from(probe)];
-            let blend = if additive {
-                ADDITIVE_BLENDING
-            } else {
-                wgpu::BlendState::ALPHA_BLENDING
-            };
-            let fs_entry = if textured { "fs_textured" } else { "fs_disc" };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("relic-points-pipeline"),
-                layout: Some(&pipeline_layouts[usize::from(probe)]),
-                vertex: wgpu::VertexState {
-                    module: shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &buffers,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: shader,
-                    entry_point: Some(fs_entry),
-                    compilation_options: Default::default(),
-                    targets: &color_target(formats.color, Some(blend)),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: formats.depth_state(depth_write, wgpu::CompareFunction::LessEqual),
-                multisample: formats.multisample(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-
-        let pipelines = [false, true].map(|probe| {
-            [false, true].map(|textured| {
-                [false, true].map(|additive| {
-                    [false, true]
-                        .map(|depth_write| make_pipeline(probe, textured, additive, depth_write))
-                })
+        let pipelines = std::array::from_fn(|_| {
+            std::array::from_fn(|_| {
+                std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new()))
             })
         });
 
@@ -392,7 +426,7 @@ impl PointsPass {
         });
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-points-uniforms"),
-            contents: bytemuck::bytes_of(&PointsUniforms::zeroed()),
+            contents: bytemuck::bytes_of(&PointsGpuUniforms::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -430,6 +464,11 @@ impl PointsPass {
         let white_bg = create_texture_bg(device, &texture_bgl, &white_view, &default_sampler);
 
         Self {
+            device: device.clone(),
+            formats,
+            multiview_mask,
+            shaders: std::array::from_fn(|_| OnceLock::new()),
+            pipeline_layouts,
             pipelines,
             vertex_buf,
             index_buf,
@@ -445,6 +484,113 @@ impl PointsPass {
             capacity,
             count: 0,
         }
+    }
+
+    fn shader(&self, probe: bool) -> &wgpu::ShaderModule {
+        self.shaders[usize::from(probe)].get_or_init(|| {
+            let base = probe_variant_wgsl(POINTS_WGSL, probe, PROBE_SHADER);
+            let source = if self.multiview_mask.is_some() {
+                patch_points_wgsl_for_multiview(&base)
+            } else {
+                base
+            };
+            self.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("relic-points-shader"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                })
+        })
+    }
+
+    fn pipeline(&self, key: PointsPipelineKey) -> &wgpu::RenderPipeline {
+        let PointsPipelineKey {
+            probe,
+            textured,
+            additive,
+            depth_write,
+        } = key;
+        self.pipelines[usize::from(probe)][usize::from(textured)][usize::from(additive)]
+            [usize::from(depth_write)]
+        .get_or_init(|| {
+            let shader = self.shader(probe);
+            let buffers = [
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<QuadVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &QUAD_ATTRS,
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<PointInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &POINT_INSTANCE_ATTRS,
+                }),
+            ];
+            let blend = if additive {
+                ADDITIVE_BLENDING
+            } else {
+                wgpu::BlendState::ALPHA_BLENDING
+            };
+            let fs_entry = if textured { "fs_textured" } else { "fs_disc" };
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("relic-points-pipeline"),
+                    layout: Some(&self.pipeline_layouts[usize::from(probe)]),
+                    vertex: wgpu::VertexState {
+                        module: shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &buffers,
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: shader,
+                        entry_point: Some(fs_entry),
+                        compilation_options: Default::default(),
+                        targets: &color_target(self.formats.color, Some(blend)),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: self
+                        .formats
+                        .depth_state(depth_write, wgpu::CompareFunction::LessEqual),
+                    multisample: self.formats.multisample(),
+                    multiview_mask: self.multiview_mask,
+                    cache: None,
+                })
+        })
+    }
+
+    #[inline]
+    pub(crate) fn matches_target(
+        &self,
+        formats: TargetFormats,
+        multiview_mask: Option<NonZeroU32>,
+    ) -> bool {
+        self.formats == formats && self.multiview_mask == multiview_mask
+    }
+
+    #[inline]
+    pub(crate) fn has_pipeline(&self, key: PointsPipelineKey) -> bool {
+        self.pipelines[usize::from(key.probe)][usize::from(key.textured)][usize::from(key.additive)]
+            [usize::from(key.depth_write)]
+        .get()
+        .is_some()
+    }
+
+    pub(crate) fn warm_pipeline(&self, key: PointsPipelineKey) {
+        let _ = self.pipeline(key);
+    }
+
+    pub(crate) fn compiled_pipeline_count(&self) -> usize {
+        self.pipelines
+            .iter()
+            .flat_map(|a| a.iter())
+            .flat_map(|b| b.iter())
+            .flat_map(|c| c.iter())
+            .filter(|slot| slot.get().is_some())
+            .count()
     }
 
     /// Current point capacity before [`Self::ensure_capacity`] reallocates.
@@ -522,11 +668,24 @@ impl PointsPass {
         fog: Option<Fog>,
         instances: &[PointInstance],
     ) -> u32 {
+        self.upload_with_right(uploader, camera, None, viewport, fog, instances)
+    }
+
+    /// Like [`Self::upload_with`], populating right-eye uniforms for single-pass stereo multiview.
+    pub(crate) fn upload_with_right(
+        &mut self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+        right_camera: Option<&Camera>,
+        viewport: [f32; 2],
+        fog: Option<Fog>,
+        instances: &[PointInstance],
+    ) -> u32 {
         if !self.white_initialized {
             write_white_pixel(uploader.queue(), &self.white_texture);
             self.white_initialized = true;
         }
-        let uniforms = PointsUniforms::new(camera, viewport, fog);
+        let uniforms = PointsGpuUniforms::new(camera, right_camera, viewport, fog);
         uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         let n = instances.len().min(self.capacity);
         if n > 0 {
@@ -587,8 +746,12 @@ impl PointsPass {
         }
         let textured = texture_bg.is_some();
         let probe = self.probe_light.applies(probe_lit);
-        let pipeline = &self.pipelines[usize::from(probe)][usize::from(textured)]
-            [usize::from(additive)][usize::from(depth_write)];
+        let pipeline = self.pipeline(PointsPipelineKey {
+            probe,
+            textured,
+            additive,
+            depth_write,
+        });
         let tex_bg = texture_bg.unwrap_or(&self.white_bg);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.uniform_bg, &[]);
@@ -843,5 +1006,60 @@ mod tests {
             green_tex_lit > 1100,
             "full-bleed 36x36 textured point should cover ~1296 px, got {green_tex_lit}"
         );
+    }
+
+    #[test]
+    fn points_multiview_wgsl_variants_have_unique_locations_and_compile() {
+        use wgpu::naga::front::wgsl;
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        for probe in [false, true] {
+            let base = probe_variant_wgsl(POINTS_WGSL, probe, PROBE_SHADER);
+            let mv = patch_points_wgsl_for_multiview(&base);
+            assert!(
+                mv.contains("@location(7) @interpolate(flat) view_index: u32,"),
+                "probe={probe}: missing @location(7) view_index"
+            );
+            assert!(
+                mv.contains("@builtin(view_index) view_index: u32"),
+                "probe={probe}: missing @builtin(view_index)"
+            );
+            let mv_mod = wgsl::parse_str(&mv).expect("parse multiview points WGSL");
+            Validator::new(ValidationFlags::all(), Capabilities::MULTIVIEW)
+                .validate(&mv_mod)
+                .expect("validate multiview points WGSL");
+            let vert_out = mv
+                .split("struct VertOut {")
+                .nth(1)
+                .and_then(|s| s.split("};").next())
+                .expect("VertOut block");
+            let mut seen = std::collections::HashSet::new();
+            for part in vert_out.split("@location(").skip(1) {
+                let loc: u32 = part
+                    .split(')')
+                    .next()
+                    .expect("closed @location")
+                    .parse()
+                    .expect("integer @location");
+                assert!(
+                    seen.insert(loc),
+                    "duplicate @location({loc}) in PointsPass VertOut (probe={probe}):\n{vert_out}"
+                );
+            }
+        }
+
+        let Ok(gpu) =
+            crate::GpuContext::headless_with(crate::GpuContextOptions::new().with_multiview(true))
+        else {
+            return;
+        };
+        if crate::supports_multiview(&gpu.device) {
+            let _pass = PointsPass::new_with_multiview(
+                &gpu.device,
+                TargetFormats::single_sample(),
+                16,
+                NonZeroU32::new(0b11),
+            );
+        }
     }
 }

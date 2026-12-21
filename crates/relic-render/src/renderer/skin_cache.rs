@@ -1,18 +1,17 @@
 //! Which GPU skinning buffers belong to which [`SkinnedMeshEntry`], and when they are out of date.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
 use relic_core::{Frustum, MeshData, NodeId, Scene, SkinnedMeshEntry, Vertex};
 
-use super::Renderer;
 use super::material_cache::NO_TEXTURES;
 use super::offscreen;
 use super::pipeline_key::mesh_pipeline_key;
 use super::scratch::{
     Bounds, PrepareScratch, SkinnedItem, SortedItem, SortedKind, TransmissiveItem, TransmissiveKind,
 };
+use super::{FastHashMap, Renderer};
 use crate::skinned::{GpuSkinVertex, SkinnedDrawUniforms, SkinnedMeshPass};
 
 /// GPU work a [`SkinnedMeshEntry`] needs before it can be drawn this frame.
@@ -64,10 +63,11 @@ impl Uploaded {
     }
 }
 
-/// Cache of skinned-pass mesh ids keyed by the node a [`SkinnedMeshEntry`] is attached to.
+/// Cache of skinned-pass mesh ids keyed by `(scene_id, node)` so multiple resident scenes never
+/// collide on recycled [`NodeId`]s.
 #[derive(Debug)]
 pub(super) struct SkinCache {
-    entries: HashMap<NodeId, Uploaded>,
+    entries: FastHashMap<(u64, NodeId), Uploaded>,
     next_mesh_id: u64,
     next_revision: u64,
 }
@@ -75,7 +75,7 @@ pub(super) struct SkinCache {
 impl Default for SkinCache {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: FastHashMap::default(),
             next_mesh_id: 1,
             next_revision: 1,
         }
@@ -84,8 +84,13 @@ impl Default for SkinCache {
 
 impl SkinCache {
     /// Returns `true` if `entry` is already uploaded and up to date (stamping `last_used = frame`).
-    pub(super) fn touch_current(&mut self, entry: &SkinnedMeshEntry, frame: u64) -> bool {
-        if let Some(uploaded) = self.entries.get_mut(&entry.node)
+    pub(super) fn touch_current(
+        &mut self,
+        scene_id: u64,
+        entry: &SkinnedMeshEntry,
+        frame: u64,
+    ) -> bool {
+        if let Some(uploaded) = self.entries.get_mut(&(scene_id, entry.node))
             && uploaded.is_mesh_of(entry)
             && uploaded.morph_generation == entry.morph_generation
         {
@@ -95,18 +100,18 @@ impl SkinCache {
         false
     }
 
-    /// Whether `node` has buffers that were used in `frame`, whatever mesh they hold.
-    pub(super) fn used_in(&self, node: NodeId, frame: u64) -> bool {
+    /// Whether `(scene_id, node)` has buffers that were used in `frame`, whatever mesh they hold.
+    pub(super) fn used_in(&self, scene_id: u64, node: NodeId, frame: u64) -> bool {
         self.entries
-            .get(&node)
+            .get(&(scene_id, node))
             .is_some_and(|uploaded| uploaded.last_used == frame)
     }
 
     /// The slot of `entry`, marked as drawn in `frame`, recording `entry`'s current mesh and
     /// morph weights as uploaded: the caller must perform [`SkinSlot::upload`].
-    pub(super) fn sync(&mut self, entry: &SkinnedMeshEntry, frame: u64) -> SkinSlot {
+    pub(super) fn sync(&mut self, scene_id: u64, entry: &SkinnedMeshEntry, frame: u64) -> SkinSlot {
         let tri_count = (entry.base_mesh.indices.len() / 3) as u64;
-        if let Some(uploaded) = self.entries.get_mut(&entry.node) {
+        if let Some(uploaded) = self.entries.get_mut(&(scene_id, entry.node)) {
             uploaded.last_used = frame;
             let upload = if !uploaded.is_mesh_of(entry) {
                 uploaded.base_mesh = Arc::clone(&entry.base_mesh);
@@ -136,7 +141,7 @@ impl SkinCache {
         let revision = self.next_revision;
         self.next_revision += 1;
         self.entries.insert(
-            entry.node,
+            (scene_id, entry.node),
             Uploaded {
                 mesh_id,
                 revision,
@@ -173,7 +178,7 @@ impl SkinCache {
         });
     }
 
-    /// Forgets every entry without reporting it (the skinned pass itself was dropped).
+    #[cfg(test)]
     pub(super) fn clear(&mut self) {
         self.entries.clear();
     }
@@ -194,12 +199,14 @@ impl Renderer {
         eye: Vec3,
         forward: Vec3,
         mirror_pass: bool,
+        collect_shadow_casters: bool,
         max_draw_distance: Option<f32>,
         is_node_outlined: impl Fn(NodeId) -> bool,
         frame: u64,
         scratch: &mut PrepareScratch,
         caster_bounds: &mut Bounds,
     ) {
+        let scene_id = scene.id();
         let world_of = |node: NodeId| worlds.get(node.index()).copied().unwrap_or(Mat4::IDENTITY);
         let view_depth = |pos: Vec3| (pos - eye).dot(forward);
         for entry in scene.skinned_meshes() {
@@ -224,7 +231,8 @@ impl Renderer {
 
             if !in_camera {
                 self.stats.culled_meshes += 1;
-                if !entry.material.wireframe
+                if collect_shadow_casters
+                    && !entry.material.wireframe
                     && !entry.material.is_transparent()
                     && !entry.material.is_transmissive()
                     && entry.cast_shadow
@@ -232,7 +240,7 @@ impl Renderer {
                     if let Some(wb) = world_aabb {
                         caster_bounds.add_aabb(wb);
                     }
-                    let slot = self.ensure_skinned_mesh(device, queue, entry, frame);
+                    let slot = self.ensure_skinned_mesh(device, queue, scene_id, entry, frame);
                     let joint_matrices = entry.skeleton.compute_joint_matrices(worlds);
                     let uniforms = SkinnedDrawUniforms::from_standard_material(
                         &joint_matrices,
@@ -267,7 +275,7 @@ impl Renderer {
             }
 
             self.stats.instances += 1;
-            let slot = self.ensure_skinned_mesh(device, queue, entry, frame);
+            let slot = self.ensure_skinned_mesh(device, queue, scene_id, entry, frame);
             let mesh_id = slot.mesh_id;
             let joint_matrices = entry.skeleton.compute_joint_matrices(worlds);
             let (uniforms, tex) =
@@ -338,15 +346,22 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        scene_id: u64,
         entry: &SkinnedMeshEntry,
         frame: u64,
     ) -> SkinSlot {
-        let slot = self.skinned_meshes.sync(entry, frame);
+        let slot = self.skinned_meshes.sync(scene_id, entry, frame);
         if slot.upload != SkinUpload::None {
             let formats = self.formats;
+            let multiview_mask = self.multiview_mask;
             let shared = Arc::clone(self.mesh_shared.resources());
             let pass = self.skinned_pass.get_or_insert_with(|| {
-                SkinnedMeshPass::with_shared_resources(device, formats, shared)
+                SkinnedMeshPass::with_shared_resources_multiview(
+                    device,
+                    formats,
+                    multiview_mask,
+                    shared,
+                )
             });
             let mesh = &entry.base_mesh;
             if slot.upload == SkinUpload::Mesh && !entry.has_active_morphs() {
@@ -421,7 +436,7 @@ mod tests {
                 tri_count: 0,
                 upload: SkinUpload::None,
             },
-            |entry| cache.sync(entry, frame),
+            |entry| cache.sync(scene.id(), entry, frame),
         )
     }
 
@@ -486,10 +501,11 @@ mod tests {
             |entry, count| entry.joints = vec![[1, 0, 0, 0]; count].into(),
             |entry, count| entry.weights = vec![[0.5, 0.5, 0.0, 0.0]; count].into(),
         ];
+        let scene_id = scene.id();
         for change in changes {
             if let Some(entry) = scene.skinned_mesh_mut(node) {
                 change(entry, vertex_count);
-                assert!(!cache.touch_current(entry, 1));
+                assert!(!cache.touch_current(scene_id, entry, 1));
             }
             assert_eq!(sync(&mut cache, &scene, node, 1).upload, SkinUpload::Mesh);
             assert_eq!(sync(&mut cache, &scene, node, 2).upload, SkinUpload::None);
@@ -766,11 +782,12 @@ mod tests {
                 lit_halves(&gpu, &mut renderer, &scene, &target),
                 (true, true)
             );
+            let scene_id = scene.id();
             let id_of = |renderer: &Renderer, node: NodeId| {
                 renderer
                     .skinned_meshes
                     .entries
-                    .get(&node)
+                    .get(&(scene_id, node))
                     .map(|e| e.mesh_id)
             };
             let has = |renderer: &Renderer, id: Option<u64>| {

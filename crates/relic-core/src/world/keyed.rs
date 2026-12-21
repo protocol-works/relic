@@ -69,7 +69,10 @@ impl Scene {
         match att {
             NodeAttachment::Mesh(i) => {
                 if i < self.meshes.len() {
-                    let _ = self.meshes.swap_remove(i);
+                    let removed = self.meshes.swap_remove(i);
+                    if removed.material.transmission > 0.0 {
+                        self.invalidate_transmissive_materials();
+                    }
                     if let Some(swapped) = self.meshes.get(i) {
                         self.set_node_attachment(swapped.node, Some(NodeAttachment::Mesh(i)));
                     }
@@ -77,7 +80,10 @@ impl Scene {
             }
             NodeAttachment::InstancedMesh(i) => {
                 if i < self.instanced_meshes.len() {
-                    let _ = self.instanced_meshes.swap_remove(i);
+                    let removed = self.instanced_meshes.swap_remove(i);
+                    if removed.mesh.material.transmission > 0.0 {
+                        self.invalidate_transmissive_materials();
+                    }
                     if let Some(swapped) = self.instanced_meshes.get(i) {
                         self.set_node_attachment(
                             swapped.node,
@@ -88,7 +94,10 @@ impl Scene {
             }
             NodeAttachment::BatchedMesh(i) => {
                 if i < self.batched_meshes.len() {
-                    let _ = self.batched_meshes.swap_remove(i);
+                    let removed = self.batched_meshes.swap_remove(i);
+                    if removed.mesh.material.transmission > 0.0 {
+                        self.invalidate_transmissive_materials();
+                    }
                     if let Some(swapped) = self.batched_meshes.get(i) {
                         self.set_node_attachment(
                             swapped.node,
@@ -99,7 +108,10 @@ impl Scene {
             }
             NodeAttachment::SkinnedMesh(i) => {
                 if i < self.skinned_meshes.len() {
-                    let _ = self.skinned_meshes.swap_remove(i);
+                    let removed = self.skinned_meshes.swap_remove(i);
+                    if removed.material.transmission > 0.0 {
+                        self.invalidate_transmissive_materials();
+                    }
                     if let Some(swapped) = self.skinned_meshes.get(i) {
                         self.set_node_attachment(
                             swapped.node,
@@ -118,7 +130,10 @@ impl Scene {
             }
             NodeAttachment::Lod(i) => {
                 if i < self.lods.len() {
-                    let _ = self.lods.swap_remove(i);
+                    let removed = self.lods.swap_remove(i);
+                    if removed.material.transmission > 0.0 {
+                        self.invalidate_transmissive_materials();
+                    }
                     if let Some(swapped) = self.lods.get(i) {
                         self.set_node_attachment(swapped.node, Some(NodeAttachment::Lod(i)));
                     }
@@ -212,6 +227,7 @@ impl Scene {
         self.key_to_node.clear();
         self.node_to_key.clear();
         self.node_attachments.clear();
+        self.has_transmissive_materials = std::sync::OnceLock::from(false);
     }
 
     /// Configures one of Relic's memoized procedural HDR [`EnvPreset`]s (`StudioSoftbox`, `Sunset`,
@@ -497,12 +513,17 @@ impl Scene {
             && let Some(NodeAttachment::Mesh(idx)) = self.node_attachment(id)
             && let Some(entry) = self.meshes.get_mut(idx)
         {
+            let trans_changed =
+                (entry.material.transmission > 0.0) != (material.transmission > 0.0);
             let geom_same = entry.geometry == geometry;
             entry.geometry = geometry;
             entry.material = material;
             entry.shader = shader;
             if !geom_same && !entry.morph_targets.is_empty() {
                 entry.morph_generation = next_morph_generation();
+            }
+            if trans_changed {
+                self.invalidate_transmissive_materials();
             }
             return NodeMut { scene: self, id };
         }

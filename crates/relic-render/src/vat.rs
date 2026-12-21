@@ -20,7 +20,7 @@ use glam::{Mat4, Vec3};
 use relic_core::{Aabb, Camera};
 use wgpu::util::DeviceExt;
 
-use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
+use crate::context::{COVERAGE_BLEND, DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
 use crate::ibl::IblEnvironment;
 use crate::irradiance_volume::LitFrameBindings;
 use crate::mesh::lightmap_uv::LIGHTMAP_UV_STRIDE;
@@ -138,10 +138,10 @@ pub struct VatMeshPass {
     pbr_layout: wgpu::PipelineLayout,
     aux_layout: wgpu::PipelineLayout,
     octa_layout: wgpu::PipelineLayout,
-    pbr_shader: OnceLock<wgpu::ShaderModule>,
+    pbr_shaders: [OnceLock<wgpu::ShaderModule>; 2],
     aux_shader: OnceLock<wgpu::ShaderModule>,
     octa_shader: OnceLock<wgpu::ShaderModule>,
-    pipelines: [OnceLock<wgpu::RenderPipeline>; 12],
+    pipelines: [OnceLock<wgpu::RenderPipeline>; 24],
     shadow_cull_pipeline: OnceLock<wgpu::RenderPipeline>,
     shadow_double_sided_pipeline: OnceLock<wgpu::RenderPipeline>,
     octa_shadow_pipelines: [OnceLock<wgpu::RenderPipeline>; 2],
@@ -307,7 +307,7 @@ impl VatMeshPass {
             pbr_layout,
             aux_layout,
             octa_layout,
-            pbr_shader: OnceLock::new(),
+            pbr_shaders: [OnceLock::new(), OnceLock::new()],
             aux_shader: OnceLock::new(),
             octa_shader: OnceLock::new(),
             pipelines: std::array::from_fn(|_| OnceLock::new()),
@@ -344,7 +344,7 @@ impl VatMeshPass {
         })
     }
 
-    /// Number of lazily-compiled render pipelines (out of 12 PBR + 2 shadow + 1 outline).
+    /// Number of lazily-compiled render pipelines (out of 24 PBR/coverage + 2 shadow + 1 outline).
     #[inline]
     pub fn compiled_pipeline_count(&self) -> usize {
         self.pipelines.iter().filter(|p| p.get().is_some()).count()
@@ -388,12 +388,17 @@ impl VatMeshPass {
         ]
     }
 
-    fn pbr_shader(&self) -> &wgpu::ShaderModule {
-        self.pbr_shader.get_or_init(|| {
-            let pbr_wgsl = wgsl::build_vat_pbr_wgsl();
+    fn pbr_shader(&self, coverage: bool) -> &wgpu::ShaderModule {
+        let label = if coverage {
+            "relic-vat-pbr-coverage-shader"
+        } else {
+            "relic-vat-pbr-shader"
+        };
+        self.pbr_shaders[usize::from(coverage)].get_or_init(|| {
+            let pbr_wgsl = wgsl::build_vat_pbr_wgsl(coverage);
             self.device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("relic-vat-pbr-shader"),
+                    label: Some(label),
                     source: wgpu::ShaderSource::Wgsl(pbr_wgsl.into()),
                 })
         })
@@ -411,14 +416,21 @@ impl VatMeshPass {
     }
 
     fn pipeline(&self, key: MeshPipelineKey) -> &wgpu::RenderPipeline {
-        self.pipelines[key.index()].get_or_init(|| {
-            let pbr_shader = self.pbr_shader();
+        let coverage = key.covers(self.formats.samples);
+        let slot = key.index() + usize::from(coverage) * MeshPipelineKey::KEY_COUNT;
+        self.pipelines[slot].get_or_init(|| {
+            let pbr_shader = self.pbr_shader(coverage);
             let pbr_buffers = Self::pbr_buffers();
             let compare = wgpu::CompareFunction::LessEqual;
             let cull_mode = if key.double_sided {
                 None
             } else {
                 Some(wgpu::Face::Back)
+            };
+            let (blend, multisample) = if coverage {
+                (Some(COVERAGE_BLEND), self.formats.coverage_multisample())
+            } else {
+                (key.blend.to_blend_state(), self.formats.multisample())
             };
             self.device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -434,7 +446,7 @@ impl VatMeshPass {
                         module: pbr_shader,
                         entry_point: Some("fs_main"),
                         compilation_options: Default::default(),
-                        targets: &color_target(self.formats.color, key.blend.to_blend_state()),
+                        targets: &color_target(self.formats.color, blend),
                     }),
                     primitive: wgpu::PrimitiveState {
                         topology: wgpu::PrimitiveTopology::TriangleList,
@@ -443,7 +455,7 @@ impl VatMeshPass {
                         ..Default::default()
                     },
                     depth_stencil: self.formats.depth_state(key.depth_write, compare),
-                    multisample: self.formats.multisample(),
+                    multisample,
                     multiview_mask: None,
                     cache: None,
                 })
