@@ -962,7 +962,7 @@ impl Renderer {
         let use_gpu_cull = !is_stereo && self.use_gpu_cull_for_view(target_size);
         self.collect_instanced(
             (device, queue),
-            (scene, camera),
+            (scene, camera, &camera_frustum),
             use_gpu_cull,
             (&mut caster_bounds, &mut plane_bounds),
             (&mut scratch.sorted, &mut scratch.transmissive),

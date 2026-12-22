@@ -67,6 +67,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- In stereo, instanced and batched meshes are culled by what both eyes see. They were culled by the
+  left eye alone, so that instances at the right edge of the right eye's picture were missing.
 - Specular antialiasing follows the paper it is named for (Tokuyoshi & Kaplanyan): the shading
   normal's screen-space variance now widens the GGX lobe in `alpha²` space rather than in
   roughness, and it includes the normal map's relief, not only the surface curvature. Glossy
