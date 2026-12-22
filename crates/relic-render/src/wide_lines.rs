@@ -197,8 +197,10 @@ struct VertOut {
     @location(0) local_px: vec2<f32>,
     @location(1) radius_a_b: vec2<f32>,
     @location(2) seg_len_emissive: vec2<f32>,
+    // Both divided by the depth at the vertex, which comes along as its inverse.
     @location(3) color: vec4<f32>,
     @location(4) world_pos: vec3<f32>,
+    @location(5) inv_w: f32,
 };
 
 @vertex
@@ -212,7 +214,8 @@ fn vs_main(@builtin(vertex_index) vid: u32, seg: SegIn) -> VertOut {
     var clip_b = u.view_proj * vec4<f32>(b_world, 1.0);
 
     // Clip segments against the near camera plane so lines extending behind the eye do not invert.
-    let eps = 0.001;
+    // Not nearer than that: what is a hand's breadth from the eye has millions of pixels.
+    let eps = 0.01;
     if (clip_a.w < eps) && (clip_b.w < eps) {
         out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         out.local_px = vec2<f32>(0.0, 0.0);
@@ -220,6 +223,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, seg: SegIn) -> VertOut {
         out.seg_len_emissive = vec2<f32>(0.0, 0.0);
         out.color = vec4<f32>(0.0);
         out.world_pos = vec3<f32>(0.0);
+        out.inv_w = 1.0;
         return out;
     }
     if clip_a.w < eps {
@@ -293,14 +297,18 @@ fn vs_main(@builtin(vertex_index) vid: u32, seg: SegIn) -> VertOut {
 
     let t = clamp(select(0.0, along / seg_len, seg_len > 1e-4), 0.0, 1.0);
     let ndc_z = mix(ndc_a.z, ndc_b.z, t) * 0.99998;
-    let clip_w = mix(clip_a.w, clip_b.w, t);
+    // The distances in pixels below run evenly over the screen, so the quad is laid flat on it (w = 1)
+    // and nothing is bent by perspective; color and world position, which are, carry their own depth.
+    let inv_a = 1.0 / clip_a.w;
+    let inv_b = 1.0 / clip_b.w;
 
-    out.clip_pos = vec4<f32>(out_ndc_x * clip_w, out_ndc_y * clip_w, ndc_z * clip_w, clip_w);
+    out.clip_pos = vec4<f32>(out_ndc_x, out_ndc_y, ndc_z, 1.0);
     out.local_px = vec2<f32>(along, side);
     out.radius_a_b = vec2<f32>(r_a, r_b);
     out.seg_len_emissive = vec2<f32>(seg_len, max(seg.end_emissive.w, 0.0));
-    out.color = mix(col_a, col_b, t);
-    out.world_pos = mix(a_world, b_world, t);
+    out.color = mix(col_a * inv_a, col_b * inv_b, t);
+    out.world_pos = mix(a_world * inv_a, b_world * inv_b, t);
+    out.inv_w = mix(inv_a, inv_b, t);
     return out;
 }
 
@@ -316,14 +324,16 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    var rgb = in.color.rgb * in.seg_len_emissive.y;
+    let color = in.color / in.inv_w;
+    let world_pos = in.world_pos / in.inv_w;
+    var rgb = color.rgb * in.seg_len_emissive.y;
     if u.fog_params.y > 0.0001 {
-        let dist = length(in.world_pos - u.camera_pos.xyz);
+        let dist = length(world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - u.fog_params.x) / u.fog_params.y, 0.0, 1.0);
         rgb = mix(rgb, u.fog_color.rgb, fog);
     }
-    //@hook:    return vec4<f32>(_relic_hook(rgb, in.world_pos), in.color.a * coverage);
-    return vec4<f32>(rgb, in.color.a * coverage); //@nohook
+    //@hook:    return vec4<f32>(_relic_hook(rgb, world_pos), color.a * coverage);
+    return vec4<f32>(rgb, color.a * coverage); //@nohook
 }
 "#;
 
@@ -806,6 +816,52 @@ mod tests {
         };
         let hdr_pass = WideLinePass::new(&gpu.device, hdr_formats, 4);
         assert_eq!(hdr_pass.segment_count(), 0);
+    }
+
+    #[test]
+    fn a_tube_that_runs_past_the_eye_keeps_its_thickness() {
+        use relic_core::PerspectiveCamera;
+
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let formats = TargetFormats {
+            samples: 1,
+            ..TargetFormats::default()
+        };
+        let (w, h) = (64_u32, 64_u32);
+        let target = OffscreenTarget::new(&gpu.device, w, h, formats);
+        let mut wide = WideLinePass::new(&gpu.device, formats, 8);
+        // A right angle from the top of the picture to the bottom, so a meter at a meter is 32 pixels.
+        let camera = PerspectiveCamera::new(std::f32::consts::FRAC_PI_2, 1.0, 0.05, 50.0)
+            .look_at(Vec3::ZERO, Vec3::NEG_Z);
+        let uniforms = WideLineUniforms::new(&camera, w, h, None);
+        // One meter to the right of the eye, from far ahead to far behind.
+        let tube = WideLineSegment::world(
+            Vec3::new(1.0, 0.0, -20.0),
+            Vec3::new(1.0, 0.0, 20.0),
+            0.4,
+            [0.0, 1.0, 1.0, 1.0],
+        );
+        wide.prepare(&gpu.device, &gpu.queue, &uniforms, &[tube]);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = target.begin(&mut encoder, wgpu::Color::BLACK);
+            wide.draw(&mut pass, LineBlend::Alpha, true);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        let rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+        // Half covered, which is 188 in sRGB.
+        let lit = |x: u32, y: u32| rgba[((y * w + x) * 4 + 1) as usize] > 188;
+        // Two meters ahead it stands half way to the right edge and is 6.4 pixels thick; nearer, thicker.
+        for (x, half) in [(40, 1.6), (48, 3.2), (56, 4.8), (62, 6.0)] {
+            let thick = (0..h).filter(|y| lit(x, *y)).count() as f32;
+            assert!((thick - 2.0 * half).abs() <= 1.5, "{thick} pixels at {x}");
+        }
+        assert!(
+            (0..h).all(|y| (0..31).all(|x| !lit(x, y))),
+            "nothing to the left"
+        );
     }
 
     #[test]
