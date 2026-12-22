@@ -704,9 +704,23 @@ impl ShaderPass {
         );
     }
 
-    /// Evicts a cached GPU mesh by `mesh_id`, returning `true` if it was present.
+    /// Evicts a cached GPU mesh by `mesh_id`, returning `true` if it was present. Its GPU memory is
+    /// freed at once, so no encoder that draws it may still be waiting to be submitted.
     pub fn remove_mesh(&mut self, mesh_id: u64) -> bool {
-        self.meshes.remove(&mesh_id).is_some()
+        let Some(mesh) = self.meshes.remove(&mesh_id) else {
+            return false;
+        };
+        mesh.vertex_buf.destroy();
+        mesh.index_buf.destroy();
+        true
+    }
+
+    /// The vertex and index buffers of every cached mesh.
+    #[cfg(test)]
+    pub(crate) fn mesh_buffers(&self) -> impl Iterator<Item = &wgpu::Buffer> {
+        self.meshes
+            .values()
+            .flat_map(|mesh| [&mesh.vertex_buf, &mesh.index_buf])
     }
 
     /// Number of compiled [`wgpu::ShaderModule`]s currently cached.
