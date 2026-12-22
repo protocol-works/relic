@@ -66,6 +66,68 @@ impl TextureBudget {
     }
 }
 
+/// What is left to do for an upload once its first texels are on their way.
+#[derive(Debug)]
+enum PendingUpload {
+    /// Base level `0` is already uploaded; generate mip levels `1..`.
+    MipsOnly,
+    /// Full-resolution level `0` was uploaded to `staging`; downsample `skip_levels` halvings into
+    /// the capped persistent texture's level `0`, then generate its remaining mips.
+    Downsample {
+        staging: wgpu::Texture,
+        skip_levels: u32,
+        normal_map: bool,
+    },
+    /// Copy the first `levels` levels from `source`, which holds the same texels with the other
+    /// sRGB flag, then generate the rest.
+    Reread { source: wgpu::Texture, levels: u32 },
+}
+
+impl PendingUpload {
+    /// Encodes the work that is left on `gpu`.
+    fn encode(
+        self,
+        mips: &MipGenerator,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        gpu: &GpuTexture2D,
+    ) {
+        let (levels, srgb) = (gpu.mip_level_count(), gpu.format().is_srgb());
+        match self {
+            Self::MipsOnly => mips.encode_mips(device, encoder, gpu.texture(), levels, srgb),
+            Self::Downsample {
+                staging,
+                skip_levels,
+                normal_map,
+            } => {
+                mips.encode_downsample_into(
+                    device,
+                    encoder,
+                    &staging,
+                    skip_levels,
+                    gpu,
+                    normal_map,
+                );
+            }
+            Self::Reread {
+                source,
+                levels: copied,
+            } => {
+                gpu.encode_reread(encoder, &source, copied);
+                if copied < levels {
+                    mips.encode_mips(device, encoder, gpu.texture(), levels, srgb);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PendingMipWork {
+    key: u64,
+    work: PendingUpload,
+}
+
 /// GPU texture cache keyed by [`relic_core::Texture2D::content_id`].
 ///
 /// Each texture is uploaded once, on first use, together with its mip chain: stored levels are
@@ -82,26 +144,9 @@ impl TextureBudget {
 /// `linear_copies`.
 ///
 /// An upload that is the only copy of its texture ([`Renderer::keep_textures`]) stays as long as
-/// the texture does, and a texture whose only copy was elsewhere resolves to a stand-in.
-#[derive(Debug)]
-enum PendingUpload {
-    /// Base level `0` is already uploaded; generate mip levels `1..`.
-    MipsOnly,
-    /// Full-resolution level `0` was uploaded to `staging`; downsample `skip_levels` halvings into
-    /// the capped persistent texture's level `0`, then generate its remaining mips.
-    Downsample {
-        staging: wgpu::Texture,
-        skip_levels: u32,
-        normal_map: bool,
-    },
-}
-
-#[derive(Debug)]
-struct PendingMipWork {
-    key: u64,
-    work: PendingUpload,
-}
-
+/// the texture does. If a texture without pixels is read the other way, as data instead of colour
+/// or the reverse, that copy is made from the upload there is; if there is none, the texture
+/// resolves to a stand-in.
 #[derive(Debug, Default)]
 pub(super) struct TextureCache {
     pub(super) map: HashMap<u64, Cached<GpuTexture2D>>,
@@ -147,28 +192,25 @@ impl TextureCache {
         self.map.contains_key(&content_id)
     }
 
-    /// Stamps `last_used = frame` on a resident texture and returns `true` if found.
-    #[inline]
-    pub(super) fn touch(&mut self, content_id: u64, frame: u64) -> bool {
-        if let Some(entry) = self.map.get_mut(&content_id) {
-            entry.last_used = frame;
-            true
-        } else {
-            self.kept.touch_missing(content_id, frame)
-        }
+    /// Stamps `last_used = frame` on a resident texture. Returns `true` if [`Self::resolve`] has
+    /// nothing to upload for `tex`: it is resident, or known to be missing.
+    pub(super) fn touch(&mut self, tex: &Texture2D, frame: u64) -> bool {
+        self.stamp(tex.content_id(), frame) || self.is_known_missing(tex, frame)
     }
 
-    /// Stamps `last_used = frame` on a resident linear-data texture (or its linear copy) and
-    /// returns `true` if already uploaded.
+    /// Stamps `last_used = frame` on the upload under `key`, if there is one.
+    fn stamp(&mut self, key: u64, frame: u64) -> bool {
+        let entry = self.map.get_mut(&key);
+        entry.map(|entry| entry.last_used = frame).is_some()
+    }
+
+    /// [`Self::touch`] for [`Self::resolve_linear`], which may read a linear copy of `tex`.
     pub(super) fn touch_linear(&mut self, tex: &Texture2D, frame: u64) -> bool {
-        let key = tex.content_id();
         if !tex.srgb() {
-            return self.touch(key, frame);
+            return self.touch(tex, frame);
         }
-        if let Some(&copy) = self.linear_copies.get(&key) {
-            return self.touch(copy, frame);
-        }
-        self.kept.touch_missing(key, frame)
+        let copy = self.linear_copies.get(&tex.content_id()).copied();
+        copy.is_some_and(|copy| self.stamp(copy, frame)) || self.is_known_missing(tex, frame)
     }
 
     /// Uploads (on first use) and returns the `content_id` of the texture registered at `id`.
@@ -216,12 +258,11 @@ impl TextureCache {
         }
         let tex = scene.texture(id)?;
         let key = tex.content_id();
-        if let Some(entry) = self.map.get_mut(&key) {
-            entry.last_used = frame;
+        if self.stamp(key, frame) {
             return Some(key);
         }
         if !tex.has_pixels() {
-            return Some(self.resolve_missing(device, queue, key, frame));
+            return Some(self.resolve_released(device, queue, tex, false, frame));
         }
         let (gpu, pending) = upload_with_budget_deferred(
             &self.mips,
@@ -232,11 +273,17 @@ impl TextureCache {
             self.budget.max_texture_dim,
             normal_map,
         );
+        self.insert(key, gpu, pending, frame);
+        self.kept.found(key);
+        Some(key)
+    }
+
+    /// Takes a new upload in, with the work it still needs.
+    fn insert(&mut self, key: u64, gpu: GpuTexture2D, pending: Option<PendingUpload>, frame: u64) {
         self.map.insert(key, Cached::new(gpu, frame));
         if let Some(work) = pending {
             self.pending_mips.push(PendingMipWork { key, work });
         }
-        Some(key)
     }
 
     /// [`Self::resolve`] for a texture whose bytes are data, not colour: an sRGB-flagged texture
@@ -256,13 +303,12 @@ impl TextureCache {
         }
         let key = tex.content_id();
         if let Some(&copy) = self.linear_copies.get(&key)
-            && let Some(entry) = self.map.get_mut(&copy)
+            && self.stamp(copy, frame)
         {
-            entry.last_used = frame;
             return Some(copy);
         }
         if !tex.has_pixels() {
-            return Some(self.resolve_missing(device, queue, key, frame));
+            return Some(self.resolve_released(device, queue, tex, true, frame));
         }
         let linear = tex.clone().with_srgb(false);
         let copy = linear.content_id();
@@ -275,10 +321,8 @@ impl TextureCache {
             self.budget.max_texture_dim,
             false,
         );
-        self.map.insert(copy, Cached::new(gpu, frame));
-        if let Some(work) = pending {
-            self.pending_mips.push(PendingMipWork { key: copy, work });
-        }
+        self.insert(copy, gpu, pending, frame);
+        self.kept.found(key);
         self.linear_copies.insert(key, copy);
         Some(copy)
     }
@@ -296,32 +340,7 @@ impl TextureCache {
         }
         for item in self.pending_mips.drain(..) {
             if let Some(cached) = self.map.get(&item.key) {
-                let gpu = &cached.value;
-                match item.work {
-                    PendingUpload::MipsOnly => {
-                        self.mips.encode_mips(
-                            device,
-                            encoder,
-                            gpu.texture(),
-                            gpu.mip_level_count(),
-                            gpu.format().is_srgb(),
-                        );
-                    }
-                    PendingUpload::Downsample {
-                        staging,
-                        skip_levels,
-                        normal_map,
-                    } => {
-                        self.mips.encode_downsample_into(
-                            device,
-                            encoder,
-                            &staging,
-                            skip_levels,
-                            gpu,
-                            normal_map,
-                        );
-                    }
-                }
+                item.work.encode(&self.mips, device, encoder, &cached.value);
             }
         }
     }
@@ -426,31 +445,7 @@ fn upload_with_budget(
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("relic-texture-upload-encoder"),
         });
-        match work {
-            PendingUpload::MipsOnly => {
-                mips.encode_mips(
-                    device,
-                    &mut encoder,
-                    gpu.texture(),
-                    gpu.mip_level_count(),
-                    gpu.format().is_srgb(),
-                );
-            }
-            PendingUpload::Downsample {
-                staging,
-                skip_levels,
-                normal_map,
-            } => {
-                mips.encode_downsample_into(
-                    device,
-                    &mut encoder,
-                    &staging,
-                    skip_levels,
-                    &gpu,
-                    normal_map,
-                );
-            }
-        }
+        work.encode(mips, device, &mut encoder, &gpu);
         queue.submit([encoder.finish()]);
     }
     gpu
@@ -551,7 +546,8 @@ fn upload_with_budget_deferred(
             .with_filter(texture.filter().into())
             .with_mip_level_count(mip_level_count)
             .with_anisotropy(texture.anisotropy());
-        let gpu = GpuTexture2D::new(device, queue, desc, base);
+        let gpu = GpuTexture2D::new(device, queue, desc, base)
+            .with_supplied_levels(!texture.has_cpu_mipmaps());
         for level in 1..gpu.mip_level_count() {
             if let Some(bytes) = texture.mip_level(skip_levels + level) {
                 gpu.write_mip_level(queue, level, bytes);

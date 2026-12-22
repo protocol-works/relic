@@ -15,6 +15,7 @@ use relic_core::{
 
 mod compressed;
 mod mipgen;
+mod reread;
 #[cfg(feature = "compute")]
 mod spd;
 mod surface_detail;
@@ -205,6 +206,12 @@ impl<'a> GpuTextureDesc<'a> {
     }
 }
 
+/// What every uploaded texture is for: being sampled, being written, and being copied from when the
+/// same texels are wanted with the other sRGB flag ([`GpuTexture2D::allocate_reread`]).
+const UPLOAD_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::TEXTURE_BINDING
+    .union(wgpu::TextureUsages::COPY_DST)
+    .union(wgpu::TextureUsages::COPY_SRC);
+
 /// An RGBA8 2D GPU texture, default 2D view, and matching sampler.
 #[derive(Debug)]
 pub struct GpuTexture2D {
@@ -218,6 +225,8 @@ pub struct GpuTexture2D {
     format: wgpu::TextureFormat,
     /// The block format when the texture holds compressed levels instead of RGBA8 texels.
     compressed: Option<CompressedFormat>,
+    /// Whether the levels after the base came with the texture instead of being made from it.
+    supplied_levels: bool,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     sampler: wgpu::Sampler,
@@ -248,8 +257,7 @@ impl GpuTexture2D {
             .mip_level_count
             .clamp(1, full_mip_level_count(width, height));
         // Mip levels are filled by rendering into them, so only mipmapped textures are attachments.
-        let mut usage =
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | extra_usage;
+        let mut usage = UPLOAD_USAGE | extra_usage;
         if mip_level_count > 1 {
             usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
             #[cfg(feature = "compute")]
@@ -286,6 +294,7 @@ impl GpuTexture2D {
             anisotropy,
             format,
             compressed: None,
+            supplied_levels: false,
             texture,
             view,
             sampler,
@@ -319,6 +328,7 @@ impl GpuTexture2D {
             anisotropy: 1,
             format,
             compressed: None,
+            supplied_levels: false,
             texture: texture.clone(),
             view: view.clone(),
             sampler,

@@ -289,9 +289,14 @@ impl ViewportPool {
     }
 
     /// Advances the pool's frame counter and resets per-frame active markers before encoding slots
-    /// for a new compositor frame.
+    /// for a new compositor frame. Textures held for a slot that is not back yet
+    /// ([`Self::set_samples`]) go here once nothing refers to them any more.
     pub fn begin_frame(&mut self) {
         self.frame = self.frame.wrapping_add(1);
+        self.kept_textures.retain(|_, kept| {
+            kept.drop_unused();
+            !kept.is_empty()
+        });
         for entry in self.slots.values_mut() {
             entry.rendered_in_current_frame = false;
         }
@@ -651,5 +656,44 @@ impl ViewportPool {
     pub fn release_gpu(&mut self) {
         self.slots.clear();
         self.kept_textures.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use relic_core::{BoxGeometry, StandardMaterial, Texture2D};
+
+    use super::*;
+    use crate::GpuContext;
+
+    #[test]
+    fn textures_held_for_a_slot_go_with_the_last_that_refers_to_them() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let scene = || {
+            let mut scene = Scene::new();
+            let map = scene.add_texture(Texture2D::checkerboard(16, 4, 0xffffff, 0x203040));
+            let material = StandardMaterial::default().with_albedo_map(map);
+            scene.upsert_mesh("box", BoxGeometry::cube(1.0), material);
+            scene
+        };
+        let (mut stays, mut goes) = (scene(), scene());
+        let mut pool = ViewportPool::new();
+        for (slot, scene) in [(1, &mut stays), (2, &mut goes)] {
+            let budget = WarmBudget::unlimited();
+            pool.warm_slot(slot, &gpu.device, &gpu.queue, scene, budget);
+            let renderer = pool.viewport_mut(&gpu.device, slot).renderer_mut();
+            assert!(renderer.keep_textures(scene) > 0);
+        }
+        let other = if pool.formats().samples == 4 { 1 } else { 4 };
+        assert!(pool.set_samples(other));
+        pool.begin_frame();
+        assert_eq!(pool.kept_textures.len(), 2);
+        drop(goes);
+        pool.begin_frame();
+        assert_eq!(pool.kept_textures.keys().collect::<Vec<_>>(), [&1]);
+        let _ = pool.viewport_mut(&gpu.device, 1);
+        assert!(pool.kept_textures.is_empty(), "handed on");
     }
 }

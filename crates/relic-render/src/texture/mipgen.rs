@@ -517,7 +517,8 @@ impl MipGenerator {
         {
             return (gpu, false);
         }
-        let gpu = GpuTexture2D::new(device, queue, desc, texture.rgba());
+        let gpu = GpuTexture2D::new(device, queue, desc, texture.rgba())
+            .with_supplied_levels(stored > 1 && !texture.has_cpu_mipmaps());
         if stored > 1 {
             for level in 1..gpu.mip_level_count() {
                 if let Some(bytes) = texture.mip_level(level) {

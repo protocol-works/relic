@@ -107,12 +107,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its 4 GiB for a 32-bit program, can load one scene after another. Kept textures are never evicted
   and cannot be uploaded again: a renderer without them, such as the one after a lost device, draws
   a magenta checkerboard and counts it in `RenderStats::missing_textures` and
-  `Renderer::missing_textures`. `ViewportPool` hands them on when it replaces a renderer on the same
+  `Renderer::missing_textures`. A texture kept as colour that is later read as data, or the
+  reverse, is copied on the GPU, and several renderers can each keep the copies they have.
+  `ViewportPool` hands them on when it replaces a renderer on the same
   device; `Renderer::{take_kept_textures, adopt_kept_textures}` do the same by hand.
-- Added `Texture2D::{release_pixels, has_pixels, life}`, `TextureLife` and
+- Added `Texture2D::{release_pixels, has_pixels, has_cpu_mipmaps, life}`, `TextureLife` and
   `Scene::release_texture_pixels`, which the renderer builds on.
 - Added `SceneFootprint` and `FootprintLedger`: the bytes scenes hold in main memory by kind,
-  counting once what they share.
+  counting once what they share. The ledger borrows the scenes it has counted.
 
 ### Changed
 

@@ -5,6 +5,7 @@
 //! the sum over all scenes of an application is what they really occupy.
 
 use std::collections::HashSet;
+use std::marker::PhantomData;
 use std::ops::AddAssign;
 use std::sync::Arc;
 
@@ -75,6 +76,18 @@ impl AddAssign for SceneFootprint {
 
 /// Counts scenes one after the other, each shared allocation once.
 ///
+/// It tells allocations apart by their address, so it borrows everything it has counted: while it
+/// is in use none of that can be freed and its address given to something else.
+///
+/// ```compile_fail
+/// # use relic_core::{FootprintLedger, Scene};
+/// let mut ledger = FootprintLedger::default();
+/// let scene = Scene::new();
+/// ledger.add(&scene);
+/// drop(scene);
+/// ledger.add(&Scene::new());
+/// ```
+///
 /// ```
 /// use relic_core::{FootprintLedger, Scene, Texture2D};
 ///
@@ -88,18 +101,19 @@ impl AddAssign for SceneFootprint {
 /// assert_eq!(ledger.add(&b).textures, 0, "already counted for `a`");
 /// ```
 #[derive(Clone, Debug, Default)]
-pub struct FootprintLedger {
+pub struct FootprintLedger<'a> {
     /// Addresses of the shared allocations counted so far.
     seen: HashSet<usize>,
+    counted: PhantomData<&'a Scene>,
 }
 
 const fn vec_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity() * size_of::<T>()
 }
 
-impl FootprintLedger {
+impl<'a> FootprintLedger<'a> {
     /// What `scene` occupies beyond the scenes added before it.
-    pub fn add(&mut self, scene: &Scene) -> SceneFootprint {
+    pub fn add(&mut self, scene: &'a Scene) -> SceneFootprint {
         let mut sum = SceneFootprint::default();
         for entry in scene.meshes() {
             self.geometry(&entry.geometry, &mut sum);
@@ -144,7 +158,7 @@ impl FootprintLedger {
     }
 
     /// What `texture` occupies, or `0` when its pixels are counted already.
-    pub fn texture(&mut self, texture: &Texture2D) -> usize {
+    pub fn texture(&mut self, texture: &'a Texture2D) -> usize {
         texture
             .allocations()
             .filter(|(at, _)| self.first(*at))

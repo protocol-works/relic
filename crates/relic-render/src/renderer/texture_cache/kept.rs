@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use relic_core::{Scene, Texture2D, TextureFilter, TextureLife};
 
-use super::{Cached, TextureCache};
+use super::{Cached, PendingUpload, TextureCache};
 use crate::renderer::Renderer;
 use crate::texture::GpuTexture2D;
 
@@ -25,6 +25,11 @@ impl KeptTextures {
     /// Whether there are none.
     pub fn is_empty(&self) -> bool {
         self.textures.is_empty()
+    }
+
+    /// Lets go of textures that nothing refers to any more.
+    pub(in crate::renderer) fn drop_unused(&mut self) {
+        self.textures.retain(|(.., life)| life.is_alive());
     }
 }
 
@@ -57,6 +62,11 @@ impl Kept {
         }
     }
 
+    /// Notes that the texture under `key` is on this device again.
+    pub(super) fn found(&mut self, key: u64) {
+        self.missing.remove(&key);
+    }
+
     /// Forgets what is no longer in use.
     pub(super) fn evict(&mut self, fresh: impl Fn(u64) -> bool) {
         self.lives.retain(|_, life| life.is_alive());
@@ -69,32 +79,81 @@ impl Kept {
 }
 
 impl TextureCache {
-    /// Marks the upload of `texture` as the only copy there will be, so nothing but the end of the
-    /// texture drops it. `false`, and nothing is marked, unless the upload is complete: at full
-    /// size, with its mip chain made.
+    /// Marks the uploads of `texture`, read as colour and read as data, as the only copies there
+    /// will be, so nothing but the end of the texture drops them. `false`, and nothing is marked,
+    /// unless one of them is complete: at full size, with its mip chain made. One is enough,
+    /// because the other can be made from it ([`Self::resolve_released`]).
     fn keep(&mut self, texture: &Texture2D) -> bool {
         let key = texture.content_id();
         let copy = self.linear_copies.get(&key).copied();
-        let whole = |key: u64| {
-            let pending = self.pending_mips.iter().any(|item| item.key == key);
-            !pending
-                && self.map.get(&key).is_some_and(|cached| {
-                    let size = (cached.value.width(), cached.value.height());
-                    size == (texture.width(), texture.height())
-                })
-        };
-        if !whole(key) || copy.is_some_and(|copy| !whole(copy)) {
-            return false;
-        }
+        let mut kept = false;
         for key in std::iter::once(key).chain(copy) {
-            self.kept.lives.insert(key, texture.life());
+            if self.is_whole(key, (texture.width(), texture.height())) {
+                self.kept.lives.insert(key, texture.life());
+                kept = true;
+            }
         }
-        true
+        kept
+    }
+
+    /// Whether the upload under `key` has `size` texels and all its levels.
+    fn is_whole(&self, key: u64, size: (u32, u32)) -> bool {
+        let cached = self.map.get(&key);
+        cached.is_some_and(|cached| (cached.value.width(), cached.value.height()) == size)
+            && !self.pending_mips.iter().any(|item| item.key == key)
+    }
+
+    /// Whether `tex` has no pixels to upload, no upload to copy, and was noted as missing before.
+    pub(super) fn is_known_missing(&mut self, tex: &Texture2D, frame: u64) -> bool {
+        let key = tex.content_id();
+        let is_here = |key: &u64| self.map.contains_key(key);
+        let copy = self.linear_copies.get(&key);
+        !tex.has_pixels()
+            && !is_here(&key)
+            && !copy.is_some_and(is_here)
+            && self.kept.touch_missing(key, frame)
+    }
+
+    /// The key to draw `tex` with, whose pixels are released and which is not resident as it is
+    /// asked for: as data if `linear`, as it is flagged if not. When it is resident the other way,
+    /// the texels are copied from there on the GPU; otherwise the checkerboard stands in.
+    pub(super) fn resolve_released(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &Texture2D,
+        linear: bool,
+        frame: u64,
+    ) -> u64 {
+        let key = tex.content_id();
+        let source = if linear {
+            Some(key)
+        } else {
+            self.linear_copies.get(&key).copied()
+        };
+        let Some(source) = source.and_then(|source| self.map.get(&source)) else {
+            return self.resolve_missing(device, queue, key, frame);
+        };
+        let source = &source.value;
+        let copy = source.allocate_reread(device, "relic-scene-texture-reread");
+        let work = PendingUpload::Reread {
+            source: source.texture().clone(),
+            levels: source.reread_levels(),
+        };
+        let copy_key = if linear {
+            let copy = tex.clone().with_srgb(false).content_id();
+            self.linear_copies.insert(key, copy);
+            copy
+        } else {
+            key
+        };
+        self.insert(copy_key, copy, Some(work), frame);
+        copy_key
     }
 
     /// The key of the checkerboard that stands in for the released texture under `key`, which this
     /// device does not have.
-    pub(super) fn resolve_missing(
+    fn resolve_missing(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -127,7 +186,7 @@ impl TextureCache {
         }
         let has = |key: u64| taken.textures.iter().any(|(k, ..)| *k == key);
         taken.linear_copies = (self.linear_copies.iter())
-            .filter(|&(key, copy)| has(*key) && has(*copy))
+            .filter(|&(_, copy)| has(*copy))
             .map(|(key, copy)| (*key, *copy))
             .collect();
         taken
@@ -139,7 +198,10 @@ impl TextureCache {
             self.kept.lives.insert(key, life);
             self.map.insert(key, Cached::new(texture, frame));
         }
-        self.linear_copies.extend(kept.linear_copies);
+        for (key, copy) in kept.linear_copies {
+            self.kept.missing.remove(&key);
+            self.linear_copies.insert(key, copy);
+        }
     }
 }
 
@@ -156,20 +218,34 @@ impl Renderer {
     /// tightest limit, such as a browser with its 4 GiB for a 32-bit program, loads scene by scene
     /// this way and never holds more than one scene's pixels.
     ///
+    /// Several renderers can keep the same textures. Warm the scene in each of them first: once
+    /// one has kept a texture its pixels are gone, and the others keep the copies they have.
+    ///
+    /// A texture is kept in whatever way it was read when this is called, as colour or as data
+    /// (an sRGB texture used as a detail map, for example, is uploaded as linear). When it is read
+    /// the other way later, that copy is made from the kept one on the GPU, with the same texels.
+    /// Its smaller mip levels are made anew for the other flag, except supplied and
+    /// block-compressed ones, which are copied.
+    ///
     /// The price is GPU memory: a kept texture is never evicted, however long it is not drawn, and
     /// a [`crate::TextureBudget`] set later does not shrink it. It belongs to this renderer:
-    /// another one, or this one's successor after a lost device, draws a magenta checkerboard for
-    /// it and counts it in [`crate::RenderStats::missing_textures`], and the host has to load the
-    /// texture again. [`crate::ViewportPool`] hands kept textures on when it replaces a renderer
-    /// on the same device.
+    /// one that has no copy, or this one's successor after a lost device, draws a magenta
+    /// checkerboard for it and counts it in [`crate::RenderStats::missing_textures`], until the
+    /// host gives it the texture with its pixels again. [`crate::ViewportPool`] hands kept
+    /// textures on when it replaces a renderer on the same device.
     pub fn keep_textures(&mut self, scene: &mut Scene) -> u64 {
         scene.release_texture_pixels(|texture| self.textures.keep(texture))
     }
 
-    /// [`Self::keep_textures`] for one handle of a texture outside a scene. Returns whether its
-    /// pixels were released: `false` leaves `texture` as it was.
+    /// [`Self::keep_textures`] for one handle of a texture outside a scene. Returns whether this
+    /// renderer keeps the texture, and so whether the handle is without pixels now: `false` leaves
+    /// `texture` as it was.
     pub fn keep_texture(&mut self, texture: &mut Texture2D) -> bool {
-        texture.has_pixels() && self.textures.keep(texture) && texture.release_pixels()
+        let kept = self.textures.keep(texture);
+        if kept {
+            texture.release_pixels();
+        }
+        kept
     }
 
     /// How many released textures were asked for within the last few seconds, by drawing or by
@@ -299,5 +375,186 @@ mod tests {
         second.adopt_kept_textures(kept);
         assert_eq!(resolve(&gpu, &mut second, &scene), before);
         assert_eq!(second.textures.missing(), 0);
+    }
+
+    #[test]
+    fn each_of_several_renderers_keeps_the_copies_it_has() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let mut scene = scene(64);
+        let mut handle = scene.textures()[0].clone();
+        let (mut first, mut second) = (warmed(&gpu, &scene), warmed(&gpu, &scene));
+        let before = resolve(&gpu, &mut second, &scene);
+        assert_eq!(first.keep_textures(&mut scene), 64 * 64 * 4);
+        assert!(first.keep_texture(&mut handle));
+        assert_eq!(second.keep_textures(&mut scene), 0, "nothing left to free");
+        assert!(second.keep_texture(&mut handle), "kept all the same");
+
+        second.textures.evict(|_| false);
+        assert_eq!(resolve(&gpu, &mut second, &scene), before);
+        assert_eq!(second.textures.missing(), 0);
+    }
+
+    #[test]
+    fn a_missing_texture_that_comes_back_with_its_pixels_is_uploaded() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let whole = scene(64);
+        let mut released = scene(4);
+        released.replace_texture(relic_core::TextureId::from_raw(0), {
+            let mut texture = whole.textures()[0].clone();
+            texture.release_pixels();
+            texture
+        });
+        let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+        assert_eq!(resolve(&gpu, &mut renderer, &released), [Some(STAND_IN); 2]);
+        assert_eq!(renderer.missing_textures(), 1);
+
+        let none = WarmBudget::unlimited().with_max_textures(0);
+        let progress = renderer.warm_scene(&gpu.device, &gpu.queue, &whole, none);
+        assert!(!progress.complete, "there is something to upload");
+        let budget = WarmBudget::unlimited();
+        let progress = renderer.warm_scene(&gpu.device, &gpu.queue, &whole, budget);
+        assert_eq!(progress.uploaded_textures, 2, "as colour and as data");
+        assert!(progress.complete);
+        assert_eq!(renderer.missing_textures(), 0);
+        let here = resolve(&gpu, &mut renderer, &released);
+        assert!(!here.contains(&Some(STAND_IN)));
+    }
+
+    /// The bytes of level `level` of the texture under `key`, which has 4-byte texels or 16-byte
+    /// blocks of 4 x 4.
+    fn read(gpu: &GpuContext, renderer: &Renderer, key: Option<u64>, level: u32) -> Vec<u8> {
+        let texture = renderer.textures.get(key).expect("resident");
+        let (width, height) = texture.mip_size(level);
+        let (block, _) = texture.format().block_dimensions();
+        let row = width.div_ceil(block) * if block == 1 { 4 } else { 16 };
+        let rows = height.div_ceil(block);
+        let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(stride * rows),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: texture.texture(),
+                mip_level: level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: Some(rows),
+                },
+            },
+            wgpu::Extent3d {
+                width: width.next_multiple_of(block),
+                height: height.next_multiple_of(block),
+                depth_or_array_layers: 1,
+            },
+        );
+        gpu.queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |mapped| mapped.expect("mapped"));
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("polled");
+        let bytes = slice.get_mapped_range().expect("mapped");
+        bytes
+            .chunks(stride as usize)
+            .flat_map(|line| line[..row as usize].to_vec())
+            .collect()
+    }
+
+    /// Warms `texture` read in one way only and keeps it, then compares what the renderer makes
+    /// of it for the other way with an upload from the pixels, level by level.
+    fn assert_read_the_other_way(gpu: &GpuContext, texture: &Texture2D, colour_first: bool) {
+        let id = Some(relic_core::TextureId::from_raw(0));
+        let resolve = |renderer: &mut Renderer, scene: &Scene, colour: bool| {
+            let (device, queue) = (&gpu.device, &gpu.queue);
+            let key = if colour {
+                (renderer.textures).resolve(device, queue, scene, id, 0)
+            } else {
+                (renderer.textures).resolve_linear(device, queue, scene, id, 0)
+            };
+            renderer.textures.submit_pending_mips(device, queue);
+            key
+        };
+        let mut scene = Scene::new();
+        scene.add_texture(texture.clone());
+        let mut fresh = Renderer::new(&gpu.device, TargetFormats::default());
+        let expected = resolve(&mut fresh, &scene, !colour_first);
+
+        let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+        let kept = resolve(&mut renderer, &scene, colour_first);
+        assert!(renderer.keep_textures(&mut scene) > 0);
+        assert!(!scene.textures()[0].has_pixels());
+        let made = resolve(&mut renderer, &scene, !colour_first);
+        assert_ne!(made, kept);
+        assert_eq!(renderer.missing_textures(), 0);
+        let get = |renderer: &Renderer, key| {
+            let texture = renderer.textures.get(key).expect("resident");
+            (texture.format(), texture.mip_level_count())
+        };
+        assert_eq!(get(&renderer, made), get(&fresh, expected));
+        for level in 0..get(&renderer, made).1 {
+            let (made, expected) = (
+                read(gpu, &renderer, made, level),
+                read(gpu, &fresh, expected, level),
+            );
+            let off = made
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max();
+            // A chain from the CPU is made again on the GPU, which rounds a little differently.
+            let allowed = u8::from(level > 0 && texture.has_cpu_mipmaps());
+            assert!(off <= Some(allowed), "level {level}: {off:?}");
+        }
+
+        // It can go and be made once more, and keeping the scene again keeps it as well.
+        renderer.textures.evict(|_| false);
+        assert!(renderer.textures.get(made).is_none() && renderer.textures.get(kept).is_some());
+        let again = resolve(&mut renderer, &scene, !colour_first);
+        assert_ne!(again, Some(STAND_IN));
+        renderer.keep_textures(&mut scene);
+        renderer.textures.evict(|_| false);
+        assert!(renderer.textures.get(again).is_some());
+    }
+
+    #[test]
+    fn a_texture_kept_as_colour_can_be_read_as_data_later_and_the_reverse() {
+        let Ok(gpu) = GpuContext::headless_with_texture_compression() else {
+            return;
+        };
+        let pixels: Vec<u8> = (0..32 * 16 * 4_u32).map(|i| (i * 37 % 251) as u8).collect();
+        let plain = Texture2D::from_rgba8(32, 16, pixels);
+        let halves = |size: usize| vec![(size * 9) as u8; size];
+        let supplied = (plain.clone()).with_mip_levels([halves(16 * 8 * 4), halves(8 * 4 * 4)]);
+        assert_eq!(supplied.mip_level_count(), 3);
+        // Block-compressed levels are copied as they are, where the device has the format.
+        let blocks = |count: usize| (0..count * 16).map(|i| (i * 53 % 239) as u8).collect();
+        let levels: [Vec<u8>; 3] = [blocks(8 * 4), blocks(4 * 2), blocks(2)];
+        let compressed = (supplied.clone())
+            .try_with_compressed(relic_core::CompressedFormat::Bc7, levels)
+            .expect("three whole levels");
+        for texture in [
+            plain.clone(),
+            plain.with_cpu_mipmaps(),
+            supplied,
+            compressed,
+        ] {
+            for colour_first in [true, false] {
+                assert_read_the_other_way(&gpu, &texture, colour_first);
+            }
+        }
     }
 }

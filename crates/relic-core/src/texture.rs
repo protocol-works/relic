@@ -451,6 +451,13 @@ impl Texture2D {
         self
     }
 
+    /// Whether the smaller levels were made by [`Self::with_cpu_mipmaps`], so that they follow the
+    /// sRGB flag. Still known after [`Self::release_pixels`].
+    #[inline]
+    pub const fn has_cpu_mipmaps(&self) -> bool {
+        self.mips_from_cpu_filter
+    }
+
     /// Replaces the sRGB transfer flag and refreshes [`Self::content_id`].
     ///
     /// A chain built by [`Self::with_cpu_mipmaps`] is rebuilt for the new flag, because it decides
