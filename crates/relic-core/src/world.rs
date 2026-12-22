@@ -377,6 +377,22 @@ impl Scene {
         }
     }
 
+    /// Releases the pixels ([`Texture2D::release_pixels`]) of every texture that still has them and
+    /// that `release` says yes to, and returns how many bytes of pixels this scene let go of.
+    /// Renderers call it for textures they keep the only copy of.
+    pub fn release_texture_pixels(&mut self, mut release: impl FnMut(&Texture2D) -> bool) -> u64 {
+        let mut bytes = 0;
+        for texture in &mut self.textures {
+            if texture.has_pixels() && release(texture) {
+                bytes += (texture.allocations())
+                    .map(|(_, size)| size as u64)
+                    .sum::<u64>();
+                texture.release_pixels();
+            }
+        }
+        bytes
+    }
+
     /// Adds a root transform group.
     pub fn add_group(&mut self, name: impl Into<String>, transform: Transform) -> Group {
         self.graph.add_root(name, transform)

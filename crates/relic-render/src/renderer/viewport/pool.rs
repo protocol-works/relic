@@ -10,7 +10,9 @@ use super::EmbeddedViewport;
 use crate::blit::BlitPass;
 use crate::context::TargetFormats;
 use crate::post::{EffectComposer, PostProcessConfig, sanitize_render_scale, scaled_extent};
-use crate::renderer::{RenderStats, Renderer, TextureBudget, WarmBudget, WarmProgress};
+use crate::renderer::{
+    KeptTextures, RenderStats, Renderer, TextureBudget, WarmBudget, WarmProgress,
+};
 
 #[derive(Debug)]
 struct ViewportSlotEntry {
@@ -34,6 +36,8 @@ pub struct ViewportPool {
     default_post_config: Option<PostProcessConfig>,
     slot_post_overrides: HashMap<u32, Option<PostProcessConfig>>,
     slots: HashMap<u32, ViewportSlotEntry>,
+    /// Textures only a dropped slot's renderer had, for the renderer that takes its place.
+    kept_textures: HashMap<u32, KeptTextures>,
     texture_budget: TextureBudget,
     render_scale: f32,
     frame: u64,
@@ -60,6 +64,7 @@ impl ViewportPool {
             default_post_config: Some(PostProcessConfig::default()),
             slot_post_overrides: HashMap::new(),
             slots: HashMap::new(),
+            kept_textures: HashMap::new(),
             texture_budget: TextureBudget::unlimited(),
             render_scale: 1.0,
             frame: 0,
@@ -121,14 +126,20 @@ impl ViewportPool {
     /// means none). Returns whether the sample count changed.
     ///
     /// A change drops every slot, so each one compiles its pipelines and uploads its scene
-    /// again on its next encode: call this for a settings change, not per frame.
+    /// again on its next encode: call this for a settings change, not per frame. Textures a slot
+    /// keeps the only copy of ([`Renderer::keep_textures`]) are handed on.
     pub fn set_samples(&mut self, samples: u32) -> bool {
         let samples = if samples >= 4 { 4 } else { 1 };
         if self.formats.samples == samples {
             return false;
         }
         self.formats.samples = samples;
-        self.slots.clear();
+        for (slot, mut entry) in self.slots.drain() {
+            let kept = entry.viewport.renderer_mut().take_kept_textures();
+            if !kept.is_empty() {
+                self.kept_textures.insert(slot, kept);
+            }
+        }
         true
     }
 
@@ -227,10 +238,14 @@ impl ViewportPool {
         let effective_post = self.slot_post_processing(slot);
         let texture_budget = self.texture_budget;
         let frame = self.frame;
+        let kept_textures = &mut self.kept_textures;
         let entry = self.slots.entry(slot).or_insert_with(|| {
             let mut viewport =
                 EmbeddedViewport::with_formats_and_post(device, formats, effective_post);
             viewport.set_texture_budget(texture_budget);
+            if let Some(kept) = kept_textures.remove(&slot) {
+                viewport.renderer_mut().adopt_kept_textures(kept);
+            }
             ViewportSlotEntry {
                 viewport,
                 last_used_frame: frame,
@@ -608,6 +623,7 @@ impl ViewportPool {
                 .compressed_textures
                 .saturating_add(s.compressed_textures);
             total.texture_bytes = total.texture_bytes.saturating_add(s.texture_bytes);
+            total.missing_textures = total.missing_textures.saturating_add(s.missing_textures);
             total.offscreen_views = total.offscreen_views.saturating_add(s.offscreen_views);
             total.cached_reflections = total
                 .cached_reflections
@@ -628,7 +644,12 @@ impl ViewportPool {
     /// Releases all GPU-allocated per-slot [`EmbeddedViewport`]s (for example when a host UI
     /// compositor's `wgpu::Device` / `DeviceKey` changes), preserving configured target formats and
     /// post-processing defaults/overrides for future frames.
+    ///
+    /// Textures a slot kept the only copy of ([`Renderer::keep_textures`]) are lost with it: they
+    /// show as a checkerboard and count in [`RenderStats::missing_textures`] until the host has
+    /// loaded them again.
     pub fn release_gpu(&mut self) {
         self.slots.clear();
+        self.kept_textures.clear();
     }
 }

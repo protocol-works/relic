@@ -199,8 +199,8 @@ pub use relic_core::{
     TerrainPalette,
 };
 pub use renderer::{
-    CpuFrameTimings, EmbeddedViewport, GpuOcclusionConfig, GpuOcclusionStats, RenderStats,
-    Renderer, SceneRenderer, TextureBudget, ViewportPool, WarmBudget, WarmProgress,
+    CpuFrameTimings, EmbeddedViewport, GpuOcclusionConfig, GpuOcclusionStats, KeptTextures,
+    RenderStats, Renderer, SceneRenderer, TextureBudget, ViewportPool, WarmBudget, WarmProgress,
 };
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 pub use shader_pass::{

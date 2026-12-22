@@ -12,6 +12,10 @@ use relic_core::{Scene, Texture2D, TextureFilter, TextureId, full_mip_level_coun
 use super::{Cached, Renderer};
 use crate::texture::{GpuTexture2D, GpuTextureDesc, MipGenerator};
 
+mod kept;
+
+pub use kept::KeptTextures;
+
 /// Residency budget capping the maximum uploaded dimension of 2D scene textures.
 ///
 /// Defaults to [`Self::unlimited`] (`max_texture_dim: None`), uploading textures at full
@@ -76,6 +80,9 @@ impl TextureBudget {
 /// A texture that holds data rather than colour can be read through [`Self::resolve_linear`],
 /// which uploads an sRGB-flagged one a second time as linear and remembers that copy in
 /// `linear_copies`.
+///
+/// An upload that is the only copy of its texture ([`Renderer::keep_textures`]) stays as long as
+/// the texture does, and a texture whose only copy was elsewhere resolves to a stand-in.
 #[derive(Debug)]
 enum PendingUpload {
     /// Base level `0` is already uploaded; generate mip levels `1..`.
@@ -107,6 +114,7 @@ pub(super) struct TextureCache {
     targets: HashMap<u64, GpuTexture2D>,
     bound_targets: HashMap<TextureId, u64>,
     hidden_target: Option<u64>,
+    kept: kept::Kept,
 }
 
 impl TextureCache {
@@ -117,15 +125,17 @@ impl TextureCache {
     }
 
     /// Updates the upload residency budget. Returns `true` if the budget changed and cached
-    /// uploads were cleared for re-upload at the new cap, or `false` if unchanged.
+    /// uploads were cleared for re-upload at the new cap (all but the kept ones, which nothing can
+    /// upload again), or `false` if unchanged.
     pub(super) fn set_budget(&mut self, budget: TextureBudget) -> bool {
         let normalized = budget.normalized();
         if self.budget == normalized {
             return false;
         }
         self.budget = normalized;
-        self.map.clear();
-        self.linear_copies.clear();
+        let kept = &self.kept;
+        self.map.retain(|key, _| kept.holds(*key));
+        self.linear_copies.retain(|_, copy| kept.holds(*copy));
         self.pending_mips.clear();
         true
     }
@@ -144,7 +154,7 @@ impl TextureCache {
             entry.last_used = frame;
             true
         } else {
-            false
+            self.kept.touch_missing(content_id, frame)
         }
     }
 
@@ -158,7 +168,7 @@ impl TextureCache {
         if let Some(&copy) = self.linear_copies.get(&key) {
             return self.touch(copy, frame);
         }
-        false
+        self.kept.touch_missing(key, frame)
     }
 
     /// Uploads (on first use) and returns the `content_id` of the texture registered at `id`.
@@ -210,6 +220,9 @@ impl TextureCache {
             entry.last_used = frame;
             return Some(key);
         }
+        if !tex.has_pixels() {
+            return Some(self.resolve_missing(device, queue, key, frame));
+        }
         let (gpu, pending) = upload_with_budget_deferred(
             &self.mips,
             device,
@@ -247,6 +260,9 @@ impl TextureCache {
         {
             entry.last_used = frame;
             return Some(copy);
+        }
+        if !tex.has_pixels() {
+            return Some(self.resolve_missing(device, queue, key, frame));
         }
         let linear = tex.clone().with_srgb(false);
         let copy = linear.content_id();
@@ -323,9 +339,13 @@ impl TextureCache {
         queue.submit([encoder.finish()]);
     }
 
-    /// Drops uploads whose `last_used` frame is not `fresh`, and forgets linear copies so dropped.
+    /// Drops uploads whose `last_used` frame is not `fresh`, except the only copies of textures
+    /// still in use, and forgets linear copies so dropped.
     pub(super) fn evict(&mut self, fresh: impl Fn(u64) -> bool) {
-        self.map.retain(|_, t| fresh(t.last_used));
+        self.kept.evict(&fresh);
+        let kept = &self.kept;
+        self.map
+            .retain(|key, t| fresh(t.last_used) || kept.holds(*key));
         let map = &self.map;
         self.linear_copies.retain(|_, copy| map.contains_key(copy));
     }
@@ -354,7 +374,7 @@ impl TextureCache {
         let key = key?;
         match self.map.get(&key) {
             Some(cached) => Some(&cached.value),
-            None => self.targets.get(&key),
+            None => self.targets.get(&key).or_else(|| self.kept.stand_in(key)),
         }
     }
 
@@ -808,13 +828,18 @@ impl Renderer {
     /// re-uploads.
     pub fn set_texture_budget(&mut self, budget: TextureBudget) {
         if self.textures.set_budget(budget) {
-            self.material_bgs.clear();
-            self.material_bg_generation = self.material_bg_generation.wrapping_add(1);
-            self.lightmaps.evict(&self.material_bgs);
-            self.surface_details.evict(&self.material_bgs);
-            self.sprite_bgs.clear();
-            self.points_bgs.clear();
+            self.forget_texture_bindings();
         }
+    }
+
+    /// Drops every bind group made from the cached textures, after some of them were replaced.
+    fn forget_texture_bindings(&mut self) {
+        self.material_bgs.clear();
+        self.material_bg_generation = self.material_bg_generation.wrapping_add(1);
+        self.lightmaps.evict(&self.material_bgs);
+        self.surface_details.evict(&self.material_bgs);
+        self.sprite_bgs.clear();
+        self.points_bgs.clear();
     }
 
     /// Active maximum uploaded 2D texture dimension (`None` = full resolution).

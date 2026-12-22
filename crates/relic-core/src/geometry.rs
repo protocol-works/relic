@@ -172,6 +172,12 @@ impl MeshData {
             .get_or_init(|| Arc::new(Bvh::build(&self.vertices, &self.indices)))
     }
 
+    /// The hierarchy, if it has been built and cached.
+    #[inline]
+    pub(crate) fn cached_bvh(&self) -> Option<&Arc<Bvh>> {
+        self.bvh_cache.get()
+    }
+
     /// Returns `true` if this mesh's acceleration [`Bvh`] has already been built and cached.
     #[inline]
     pub fn has_cached_bvh(&self) -> bool {

@@ -2262,7 +2262,7 @@ mod wireframe;
 
 pub use opaque::{GpuOcclusionConfig, GpuOcclusionStats};
 pub use stats::{CpuFrameTimings, RenderStats};
-pub use texture_cache::TextureBudget;
+pub use texture_cache::{KeptTextures, TextureBudget};
 pub use viewport::{EmbeddedViewport, ViewportPool};
 pub use warm::{WarmBudget, WarmProgress};
 

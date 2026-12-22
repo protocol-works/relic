@@ -105,6 +105,11 @@ pub struct IrradianceVolume {
 }
 
 impl IrradianceVolume {
+    /// Bytes the probes occupy.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.probes.capacity() * size_of::<AmbientCube>()
+    }
+
     /// A volume of black probes over the box from `min` to `max`, with `counts` probes along
     /// `X`, `Y` and `Z`.
     ///

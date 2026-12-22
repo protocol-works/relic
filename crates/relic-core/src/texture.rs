@@ -11,17 +11,21 @@ use crate::color::{linear_channel_to_srgb, srgb_channel_to_linear};
 
 mod compressed;
 mod pack;
+mod release;
 
 pub use compressed::{CompressedFamily, CompressedFormat, CompressedTexture};
+pub use release::TextureLife;
 
 /// Largest anisotropic filtering ratio accepted by [`Texture2D::with_anisotropy`].
 pub const MAX_ANISOTROPY: u8 = 16;
 
 static NEXT_CONTENT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// A new revision number, in an allocation that the texture and its clones share: once the last of
+/// them is dropped, a [`TextureLife`] made from it says so.
 #[inline]
-fn next_content_id() -> u64 {
-    NEXT_CONTENT_ID.fetch_add(1, Ordering::Relaxed)
+fn next_content_id() -> Arc<u64> {
+    Arc::new(NEXT_CONTENT_ID.fetch_add(1, Ordering::Relaxed))
 }
 
 #[inline]
@@ -189,6 +193,12 @@ fn downsample_rgba8(src: &[u8], (sw, sh): (u32, u32), (dw, dh): (u32, u32), srgb
 /// opaque ones, the color stored under the transparent texels blends into the lower levels, and
 /// the opaque area of an alpha cutout shrinks with distance.
 ///
+/// # Memory
+///
+/// A texture holds its pixels in main memory for as long as it lives, next to the renderer's copy
+/// on the GPU. A host that is short of main memory (a browser) can have the renderer keep that copy
+/// and let go of the pixels: see [`Self::release_pixels`].
+///
 /// The renderer samples all of a material's maps with the sampler of the first map it has
 /// (albedo, then normal, roughness, emissive, occlusion), so that map's wrap mode, filter and
 /// anisotropy apply to the others.
@@ -208,7 +218,7 @@ pub struct Texture2D {
     srgb: bool,
     wrap: TextureWrap,
     filter: TextureFilter,
-    content_id: u64,
+    content_id: Arc<u64>,
 }
 
 impl PartialEq for Texture2D {
@@ -222,7 +232,9 @@ impl PartialEq for Texture2D {
             && self.mips_from_cpu_filter == other.mips_from_cpu_filter
             && self.anisotropy == other.anisotropy
             && (self.content_id == other.content_id
-                || ((Arc::ptr_eq(&self.rgba, &other.rgba) || self.rgba[..] == other.rgba[..])
+                || (self.has_pixels()
+                    && other.has_pixels()
+                    && (Arc::ptr_eq(&self.rgba, &other.rgba) || self.rgba[..] == other.rgba[..])
                     && (Arc::ptr_eq(&self.mips, &other.mips) || self.mips[..] == other.mips[..])
                     && match (&self.compressed, &other.compressed) {
                         (Some(a), Some(b)) => a.same_content(b),
@@ -567,6 +579,9 @@ impl Texture2D {
     /// different mip chain that a renderer would prefer over this one.
     #[must_use]
     pub fn with_cpu_mipmaps(mut self) -> Self {
+        if !self.has_pixels() {
+            return self;
+        }
         let count = full_mip_level_count(self.width, self.height);
         let mut levels: Vec<Arc<[u8]>> = Vec::with_capacity(count as usize - 1);
         let mut size = (self.width, self.height);
@@ -610,7 +625,7 @@ impl Texture2D {
     /// Monotonically assigned revision identifier for GPU upload caching.
     #[inline]
     pub fn content_id(&self) -> u64 {
-        self.content_id
+        *self.content_id
     }
 
     /// Texture width in texels (`>= 1`).
@@ -625,7 +640,17 @@ impl Texture2D {
         self.height
     }
 
-    /// Raw tightly-packed `width * height * 4` RGBA8 pixel bytes.
+    /// Address and size of every allocation the pixels are kept in.
+    pub(crate) fn allocations(&self) -> impl Iterator<Item = (*const u8, usize)> + '_ {
+        std::iter::once(&self.rgba)
+            .chain(self.mips.iter())
+            .chain(self.compressed.iter().flat_map(CompressedTexture::levels))
+            .filter(|bytes| !bytes.is_empty())
+            .map(|bytes| (bytes.as_ptr(), bytes.len()))
+    }
+
+    /// Raw tightly-packed `width * height * 4` RGBA8 pixel bytes; empty once
+    /// [`Self::release_pixels`] has dropped them.
     #[inline]
     pub fn rgba(&self) -> &[u8] {
         &self.rgba

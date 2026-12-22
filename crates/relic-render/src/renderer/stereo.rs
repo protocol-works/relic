@@ -108,6 +108,7 @@ fn combine_stereo_stats(left_with_shared: RenderStats, right_eye_only: RenderSta
         cached_textures: right_eye_only.cached_textures,
         compressed_textures: right_eye_only.compressed_textures,
         texture_bytes: right_eye_only.texture_bytes,
+        missing_textures: right_eye_only.missing_textures,
         uploaded_instances: left_with_shared
             .uploaded_instances
             .saturating_add(right_eye_only.uploaded_instances),

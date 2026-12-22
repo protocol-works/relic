@@ -77,6 +77,7 @@ pub mod dynamic_bounce;
 pub mod environment;
 pub mod extrude;
 pub mod font;
+pub mod footprint;
 pub mod geometry;
 pub mod geometry_video;
 pub mod gizmo;
@@ -185,6 +186,7 @@ pub use extrude::{
     extrude_mesh,
 };
 pub use font::{Font, FontError, GlyphId, GlyphOutline, GlyphPoint, load_font_from_path};
+pub use footprint::{FootprintLedger, SceneFootprint};
 pub use geometry::{
     BoxGeometry, CapsuleGeometry, ConeGeometry, CylinderGeometry, Geometry, MeshData,
     PlaneGeometry, SphereGeometry, TorusGeometry, Vertex, box_mesh, capsule_mesh, cone_mesh,
@@ -266,7 +268,7 @@ pub use text::{
 };
 pub use texture::{
     CompressedFamily, CompressedFormat, CompressedTexture, MAX_ANISOTROPY, Texture2D,
-    TextureFilter, TextureId, TextureWrap, full_mip_level_count, mip_extent,
+    TextureFilter, TextureId, TextureLife, TextureWrap, full_mip_level_count, mip_extent,
 };
 pub use view::{
     BackgroundClickHandler, CameraView, Cx3d, HitEvent, HitHandler, HoverChangeHandler, Key3d,

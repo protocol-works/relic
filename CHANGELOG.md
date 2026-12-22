@@ -99,6 +99,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CPU `MeshPickTlas`, `QBVH` / `InstanceBvh`, `PhysicsWorld` & 50k Prep/Cull (`crates/relic-core`, `relic-physics`, `relic-render`):**
   - Added lazy Morton-sorted top-level AABB BVH (`world/pick_tlas.rs`, `~13,000×` faster 50k `Mesh` `pick_screen`), per-instance leaf pruning & 3-pass LSD radix sort in `InstanceBvh` (`12–14×` faster), cached `SceneGraph::world_visibility_slice()` & identity/translation parent fast paths, sign-indexed `WideNode` slab tests + deferred-division Möller–Trumbore in `bvh/wide.rs` (`-27.6%` `ns/ray`), static-body fast paths & SIMD early-skip in `relic-physics` (`-11%` to `-30%` `us/step`, bit-exact checksums), compact 16-byte `(u64, u32)` opaque sort indices, and `InstancedMesh`/`BatchedMesh` `Composer` fast paths (`-16%` to `-39%` on 50k moving scenes).
 
+### Features — Textures Kept on the GPU Alone
+
+- Added `Renderer::keep_textures` and `Renderer::keep_texture`: once a scene's textures are uploaded
+  (`warm_scene`), the renderer keeps its copies for as long as the textures are in use and the
+  scene drops their pixels from main memory, so a host with little of it, such as a browser with
+  its 4 GiB for a 32-bit program, can load one scene after another. Kept textures are never evicted
+  and cannot be uploaded again: a renderer without them, such as the one after a lost device, draws
+  a magenta checkerboard and counts it in `RenderStats::missing_textures` and
+  `Renderer::missing_textures`. `ViewportPool` hands them on when it replaces a renderer on the same
+  device; `Renderer::{take_kept_textures, adopt_kept_textures}` do the same by hand.
+- Added `Texture2D::{release_pixels, has_pixels, life}`, `TextureLife` and
+  `Scene::release_texture_pixels`, which the renderer builds on.
+- Added `SceneFootprint` and `FootprintLedger`: the bytes scenes hold in main memory by kind,
+  counting once what they share.
+
+### Changed
+
+- `InstancedMesh::set_geometry` takes over the given handle even when the geometry is equal, so
+  equal meshes can be shared afterwards. The version still changes only with the content.
+
 ### Features — Android Headsets & Mobile XR Performance in `relic-xr` (`openxr`)
 
 - `OpenXrBackend` runs on Android headsets (Meta Quest): it initializes the Android OpenXR loader with the JVM and activity registered in `ndk-context`, enables `XR_KHR_android_create_instance` where available, and holds last-tracked eye poses across brief tracking losses (`openxr_backend/poses.rs`).

@@ -194,6 +194,11 @@ impl CompressedTexture {
         self.format
     }
 
+    /// The stored levels, level `0` first.
+    pub(super) fn levels(&self) -> impl Iterator<Item = &Arc<[u8]>> {
+        self.levels.iter()
+    }
+
     /// Width in texels of the image the levels were built for.
     #[inline]
     pub fn width(&self) -> u32 {

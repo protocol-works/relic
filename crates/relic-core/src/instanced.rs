@@ -190,6 +190,18 @@ impl InstancedMesh {
         self
     }
 
+    /// Bytes the instances and their spatial indices occupy.
+    pub(crate) fn heap_bytes(&self) -> (usize, usize) {
+        let spare = (self.spare.lock().ok())
+            .and_then(|spare| spare.as_ref().map(InstanceBvh::heap_bytes))
+            .unwrap_or(0);
+        (
+            self.matrices.capacity() * size_of::<Mat4>()
+                + self.colors.capacity() * size_of::<[f32; 3]>(),
+            self.index.get().map_or(0, InstanceBvh::heap_bytes) + spare,
+        )
+    }
+
     /// Geometry every instance draws.
     #[inline]
     pub fn geometry(&self) -> &Geometry {
@@ -197,12 +209,16 @@ impl InstancedMesh {
     }
 
     /// Replaces the geometry every instance draws.
+    ///
+    /// Equal geometry changes nothing that is drawn, but its handle is still taken over, so
+    /// meshes that turn out to be the same can be made to share one [`crate::MeshData`].
     pub fn set_geometry(&mut self, geometry: impl Into<Geometry>) {
         let geometry = geometry.into();
-        if geometry == self.geometry {
+        let equal = geometry == self.geometry;
+        self.geometry = geometry;
+        if equal {
             return;
         }
-        self.geometry = geometry;
         self.recompute_geometry_aabb();
         self.pick_geometry.take();
         self.version += 1;
@@ -540,6 +556,14 @@ pub struct InstanceBvh {
 }
 
 impl InstanceBvh {
+    /// Bytes the index occupies outside itself.
+    fn heap_bytes(&self) -> usize {
+        (self.bounds.capacity() + self.boxes.capacity()) * size_of::<Aabb>()
+            + (self.keys.capacity() + self.chunk_versions.capacity()) * size_of::<u64>()
+            + (self.order.capacity() + self.slot_of.capacity() + self.level_starts.capacity())
+                * size_of::<u32>()
+    }
+
     /// Instances per leaf chunk.
     pub const CHUNK: usize = 32;
 

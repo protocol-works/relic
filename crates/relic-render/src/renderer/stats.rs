@@ -108,6 +108,11 @@ pub struct RenderStats {
     /// ([`crate::GpuTexture2D::byte_size`]). It leaves out default textures, IBL maps, the
     /// shadow atlas and render targets, and is the logical size, not what the driver allocates.
     pub texture_bytes: u64,
+    /// Textures drawn as a magenta checkerboard, now or within the last few seconds, because they
+    /// have released their pixels ([`relic_core::Texture2D::release_pixels`]) and this renderer
+    /// does not hold them: they were kept by another renderer, or lost with the device. Anything
+    /// but `0` means the host has to load them again.
+    pub missing_textures: u32,
     /// Instances of [`relic_core::InstancedMesh`] and [`relic_core::BatchedMesh`] nodes written
     /// to their retained GPU buffers this frame: `0` while nothing changed, the rewritten chunks
     /// after a few instances moved.
@@ -475,6 +480,7 @@ impl Renderer {
         }
         self.stats.compressed_textures = compressed;
         self.stats.texture_bytes = bytes;
+        self.stats.missing_textures = self.textures.missing();
         self.stats.cpu = CpuFrameTimings {
             prepare_us: cpu_phases.0,
             cull_us: cpu_phases.1,

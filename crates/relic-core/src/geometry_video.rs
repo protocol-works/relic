@@ -1020,6 +1020,9 @@ pub fn unpack_vat_position_texture(
     if cols < 2 || rows < 2 || texture.width() != cols * 2 || texture.height() != rows {
         return false;
     }
+    if !texture.has_pixels() {
+        return false;
+    }
     let w = cols as usize;
     let h = rows as usize;
     let tex_w = w * 2;

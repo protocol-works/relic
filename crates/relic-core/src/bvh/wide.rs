@@ -133,6 +133,13 @@ impl WideTree {
     pub(super) fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
+
+    /// Bytes the tree occupies outside itself.
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.nodes.capacity() * size_of::<WideNode>()
+            + self.packets.capacity() * size_of::<TriPacket>()
+            + self.meta.capacity() * size_of::<TriHitMeta>()
+    }
 }
 
 /// Evaluates `a * b + c` using a single hardware 4-wide FMA instruction where guaranteed

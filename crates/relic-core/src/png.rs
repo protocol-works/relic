@@ -119,8 +119,12 @@ fn predict(filter: u8, row: &[u8], prev: Option<&[u8]>, i: usize, bpp: usize) ->
 ///
 /// Each scanline picks the PNG filter minimizing the sum of absolute residuals. An `sRGB` chunk is
 /// written for textures flagged [`Texture2D::srgb`]; wrap and filter modes are sampler state and
-/// are not part of the image.
+/// are not part of the image. A texture whose pixels have been released
+/// ([`Texture2D::release_pixels`]) is encoded as a single transparent pixel, not as the image.
 pub fn encode_png(texture: &Texture2D) -> Vec<u8> {
+    if !texture.has_pixels() {
+        return encode_png(&Texture2D::solid_rgba8([0; 4], texture.srgb()));
+    }
     let (width, height) = (texture.width() as usize, texture.height() as usize);
     let pixels = texture.rgba().as_chunks::<4>().0;
     let opaque = pixels.iter().all(|p| p[3] == u8::MAX);
