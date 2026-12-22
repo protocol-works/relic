@@ -295,6 +295,8 @@ pub use water::{DEFAULT_RIPPLE_DAMPING, WaterRippleImpulse};
 pub use water::{Water, WaterEntry, WaterSurface, WaveLayer, ripple_normal_map};
 #[cfg(feature = "foliage-wind")]
 pub use wind::WindConfig;
+#[cfg(feature = "wide-lines")]
+pub use world::LineGlow;
 pub use world::{
     AnchorProjection, BatchedMeshEntry, Group, InstancedMeshEntry, LineEntry, LineSegments,
     LineVertexData, Mesh, MeshEntry, NodeMut, Points, PointsEntry, PointsMaterial, RibbonCurve,

@@ -244,6 +244,33 @@ impl LineVertexData {
     }
 }
 
+/// Makes a wide line shine like a gas-filled glass tube: a hot core as thick as the line, and a halo
+/// round it ([`LineSegments::with_glow`]).
+///
+/// The light is integrated along every segment, so pieces laid end to end join without a seam or a
+/// bright bead.
+#[cfg(feature = "wide-lines")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineGlow {
+    /// How far the halo reaches from the middle of the line, in line widths (`>= 1.0`).
+    pub reach: f32,
+    /// How bright the halo is next to the core (`>= 0.0`).
+    pub strength: f32,
+    /// How far the core turns from the line's color to white, `0.0..=1.0`.
+    pub heat: f32,
+}
+
+#[cfg(feature = "wide-lines")]
+impl Default for LineGlow {
+    fn default() -> Self {
+        Self {
+            reach: 8.0,
+            strength: 0.2,
+            heat: 0.5,
+        }
+    }
+}
+
 /// Disjoint 3D line-segment pairs (`THREE.LineSegments` analogue) for wireframes, floor grids,
 /// gizmo axes, bounding boxes, and debug rays.
 #[derive(Clone, Debug, PartialEq)]
@@ -269,6 +296,9 @@ pub struct LineSegments {
     /// HDR emissive intensity multiplier (`>= 0.0`, default `1.0`; values `> 1.0` trigger bloom).
     #[cfg(feature = "wide-lines")]
     pub emissive: f32,
+    /// Draws a wide line as a glowing tube.
+    #[cfg(feature = "wide-lines")]
+    pub glow: Option<LineGlow>,
 }
 
 impl LineSegments {
@@ -296,6 +326,8 @@ impl LineSegments {
             width_world: false,
             #[cfg(feature = "wide-lines")]
             emissive: 1.0,
+            #[cfg(feature = "wide-lines")]
+            glow: None,
         }
     }
 
@@ -326,6 +358,8 @@ impl LineSegments {
             width_world: false,
             #[cfg(feature = "wide-lines")]
             emissive: 1.0,
+            #[cfg(feature = "wide-lines")]
+            glow: None,
         }
     }
 
@@ -445,6 +479,15 @@ impl LineSegments {
         Self::from_colored_vertices(vertices).with_name("polyline")
     }
 
+    /// Draws a wide line as a glowing tube: additively and without writing depth, whatever
+    /// [`Self::blend_mode`] and [`Self::depth_write`] say.
+    #[cfg(feature = "wide-lines")]
+    #[must_use]
+    pub fn with_glow(mut self, glow: LineGlow) -> Self {
+        self.glow = Some(glow);
+        self
+    }
+
     /// Controls whether draws write to the depth buffer.
     #[must_use]
     pub fn with_depth_write(mut self, depth_write: bool) -> Self {
@@ -502,6 +545,9 @@ pub struct LineEntry {
     /// HDR emissive intensity multiplier (`>= 0.0`).
     #[cfg(feature = "wide-lines")]
     pub emissive: f32,
+    /// Draws a wide line as a glowing tube.
+    #[cfg(feature = "wide-lines")]
+    pub glow: Option<LineGlow>,
 }
 
 /// Appearance settings for a [`Points`] cloud (`THREE.PointsMaterial` analogue).

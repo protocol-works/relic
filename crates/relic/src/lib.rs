@@ -337,6 +337,8 @@ pub mod prelude {
         extract_graded_surface_nets, extract_surface_nets, smax_poly, smin_gradient_controlled,
         smin_poly,
     };
+    #[cfg(feature = "wide-lines")]
+    pub use relic_core::LineGlow;
     #[cfg(feature = "pbr-strand")]
     pub use relic_core::StrandParams;
     #[cfg(feature = "foliage-wind")]

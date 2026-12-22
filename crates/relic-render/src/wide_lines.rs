@@ -15,7 +15,7 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use relic_core::{Camera, Fog};
+use relic_core::{Camera, Fog, LineGlow};
 use wgpu::util::DeviceExt;
 
 use crate::color_hook::ColorHookBinding;
@@ -35,7 +35,7 @@ const ADDITIVE_BLENDING: wgpu::BlendState = wgpu::BlendState {
     },
 };
 
-/// One hardware-instanced 3D wide line segment (64 bytes, 16-byte aligned).
+/// One hardware-instanced 3D wide line segment (80 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct WideLineSegment {
@@ -49,6 +49,8 @@ pub struct WideLineSegment {
     pub color_start: [f32; 4],
     /// **Linear** RGBA color at the end endpoint.
     pub color_end: [f32; 4],
+    /// `[reach, strength, heat, 0.0]` of a [`LineGlow`]; a `reach` of `0.0` draws a plain line.
+    pub glow: [f32; 4],
 }
 
 impl WideLineSegment {
@@ -62,6 +64,7 @@ impl WideLineSegment {
             end_emissive: [end.x, end.y, end.z, 1.0],
             color_start: color,
             color_end: color,
+            glow: [0.0; 4],
         }
     }
 
@@ -75,6 +78,7 @@ impl WideLineSegment {
             end_emissive: [end.x, end.y, end.z, 1.0],
             color_start: color,
             color_end: color,
+            glow: [0.0; 4],
         }
     }
 
@@ -92,6 +96,21 @@ impl WideLineSegment {
     #[must_use]
     pub fn with_emissive(mut self, emissive: f32) -> Self {
         self.end_emissive[3] = emissive.max(0.0);
+        self
+    }
+}
+
+impl WideLineSegment {
+    /// Draws the segment as a glowing tube, for [`LineBlend::Additive`].
+    #[inline]
+    #[must_use]
+    pub fn with_glow(mut self, glow: LineGlow) -> Self {
+        self.glow = [
+            glow.reach.max(1.0),
+            glow.strength.max(0.0),
+            glow.heat.clamp(0.0, 1.0),
+            0.0,
+        ];
         self
     }
 }
@@ -167,11 +186,12 @@ impl WideLineUniforms {
     }
 }
 
-const WIDE_LINE_ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+const WIDE_LINE_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
     0 => Float32x4,
     1 => Float32x4,
     2 => Float32x4,
     3 => Float32x4,
+    4 => Float32x4,
 ];
 
 const WIDE_LINE_WGSL: &str = r#"
@@ -190,6 +210,7 @@ struct SegIn {
     @location(1) end_emissive: vec4<f32>,
     @location(2) color_start: vec4<f32>,
     @location(3) color_end: vec4<f32>,
+    @location(4) glow: vec4<f32>,
 };
 
 struct VertOut {
@@ -201,6 +222,7 @@ struct VertOut {
     @location(3) color: vec4<f32>,
     @location(4) world_pos: vec3<f32>,
     @location(5) inv_w: f32,
+    @location(6) @interpolate(flat) glow: vec3<f32>,
 };
 
 @vertex
@@ -224,6 +246,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, seg: SegIn) -> VertOut {
         out.color = vec4<f32>(0.0);
         out.world_pos = vec3<f32>(0.0);
         out.inv_w = 1.0;
+        out.glow = vec3<f32>(0.0);
         return out;
     }
     if clip_a.w < eps {
@@ -266,7 +289,10 @@ fn vs_main(@builtin(vertex_index) vid: u32, seg: SegIn) -> VertOut {
     }
 
     let aa = 1.5;
-    let pad = max(r_a, r_b) + aa;
+    // A halo reaches so many widths from the middle, which is twice as many radii.
+    let glows = seg.glow.x > 0.0;
+    let widest = select(max(r_a, r_b), max(max(r_a, r_b), 0.7) * 2.0 * seg.glow.x, glows);
+    let pad = widest + aa;
 
     // 2 triangles (6 vertices): (0, 1, 2), (2, 1, 3) across (start/end, -/+ perp).
     var is_end = false;
@@ -309,7 +335,39 @@ fn vs_main(@builtin(vertex_index) vid: u32, seg: SegIn) -> VertOut {
     out.color = mix(col_a * inv_a, col_b * inv_b, t);
     out.world_pos = mix(a_world * inv_a, b_world * inv_b, t);
     out.inv_w = mix(inv_a, inv_b, t);
+    out.glow = seg.glow.xyz;
     return out;
+}
+
+// The light of a segment at `d` from its axis, falling with the fourth and the second power of the
+// distance to each of its points: what one of its ends, `t` along the axis from here, adds to the
+// integral, as a share of an endless line. Neighbors add up to one line without a seam.
+fn sharp_end(t: f32, d2: f32) -> f32 {
+    let far = d2 + t * t;
+    return t * (3.0 * d2 + 2.0 * t * t) / (4.0 * far * sqrt(far));
+}
+
+fn wide_end(t: f32, d2: f32) -> f32 {
+    return 0.5 * t / sqrt(d2 + t * t);
+}
+
+// The core's light in `x`, the halo's in `y`, and in `z` how near the middle this is, which is the same
+// for all pieces of a line and so leaves their sum alone.
+fn tube_light(at: vec2<f32>, seg_len: f32, dist: f32, radius: f32, reach: f32) -> vec3<f32> {
+    // What is thinner than a pixel stays as wide as one and gets dimmer instead.
+    let r = max(radius, 0.7);
+    let dim = min(radius / 0.7, 1.0);
+    let y2 = at.y * at.y;
+    let core = y2 + 1.5 * r * r;
+    let ends = sharp_end(at.x, core) + sharp_end(seg_len - at.x, core);
+    let peak = 1.5 * r * r / core;
+    let edge = 2.0 * reach * r;
+    let near = 0.03 * edge * edge;
+    let halo = y2 + near;
+    let wide = wide_end(at.x, halo) + wide_end(seg_len - at.x, halo);
+    let fades = 1.0 - clamp(dist * dist / (edge * edge), 0.0, 1.0);
+    let light = vec2<f32>(peak * peak * ends, near / halo * wide * fades * fades);
+    return vec3<f32>(max(light, vec2<f32>(0.0)) * dim, peak * peak);
 }
 
 @fragment
@@ -319,6 +377,27 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let t = select(0.0, cx / seg_len, seg_len > 1e-4);
     let radius = mix(in.radius_a_b.x, in.radius_a_b.y, t);
     let dist_px = length(in.local_px - vec2<f32>(cx, 0.0));
+    if in.glow.x > 0.0 {
+        let light = tube_light(in.local_px, seg_len, dist_px, radius, in.glow.x);
+        let total = light.x + light.y * in.glow.y;
+        if total <= 0.0005 {
+            discard;
+        }
+        let color = in.color / in.inv_w;
+        let world_pos = in.world_pos / in.inv_w;
+        let white = vec3<f32>(max(color.r, max(color.g, color.b)));
+        let hot = mix(color.rgb, white, in.glow.z * light.z);
+        var shine = (hot * light.x + color.rgb * light.y * in.glow.y) * in.seg_len_emissive.y;
+        if u.fog_params.y > 0.0001 {
+            // Fog takes light away here; its own is behind the tube already.
+            let dist = length(world_pos - u.camera_pos.xyz);
+            shine *= 1.0 - clamp((dist - u.fog_params.x) / u.fog_params.y, 0.0, 1.0);
+        }
+        // The blending multiplies by alpha, which only says how much of the pixel is tube.
+        let alpha = clamp(total, 0.0, 1.0);
+        //@hook:        return vec4<f32>(_relic_hook(shine / alpha, world_pos), color.a * alpha);
+        return vec4<f32>(shine / alpha, color.a * alpha); //@nohook
+    }
     let coverage = 1.0 - smoothstep(max(radius - 0.75, 0.0), radius + 0.75, dist_px);
     if coverage <= 0.001 {
         discard;
@@ -555,6 +634,7 @@ pub(crate) fn push_transformed_wide_entry(
     width: f32,
     width_world: bool,
     emissive: f32,
+    glow: Option<LineGlow>,
 ) {
     let scale = if width_world {
         world.to_scale_rotation_translation().0.abs().max_element()
@@ -571,10 +651,10 @@ pub(crate) fn push_transformed_wide_entry(
         } else {
             WideLineSegment::px(a, b, effective_w, pair[0].color)
         };
-        out.push(
-            seg.with_colors(pair[0].color, pair[1].color)
-                .with_emissive(emissive),
-        );
+        let seg = seg
+            .with_colors(pair[0].color, pair[1].color)
+            .with_emissive(emissive);
+        out.push(glow.map_or(seg, |glow| seg.with_glow(glow)));
     }
 }
 
@@ -627,6 +707,10 @@ impl WideLinesState {
         entry: &relic_core::LineEntry,
         blend: LineBlend,
     ) {
+        let (blend, depth_write) = match entry.glow {
+            Some(_) => (LineBlend::Additive, false),
+            None => (blend, entry.depth_write),
+        };
         let start = self.segments.len() as u32;
         push_transformed_wide_entry(
             &mut self.segments,
@@ -635,12 +719,13 @@ impl WideLinesState {
             entry.width,
             entry.width_world,
             entry.emissive,
+            entry.glow,
         );
         let end = self.segments.len() as u32;
         if start == end {
             return;
         }
-        let target = if blend == LineBlend::Opaque && entry.depth_write {
+        let target = if blend == LineBlend::Opaque && depth_write {
             &mut self.opaque_draws
         } else {
             &mut self.transparent_draws
@@ -648,14 +733,14 @@ impl WideLinesState {
         if let Some(last) = target.last_mut()
             && last.range.end == start
             && last.blend == blend
-            && last.depth_write == entry.depth_write
+            && last.depth_write == depth_write
         {
             last.range.end = end;
         } else {
             target.push(WideLineDraw {
                 range: start..end,
                 blend,
-                depth_write: entry.depth_write,
+                depth_write,
             });
         }
     }
@@ -728,7 +813,7 @@ mod tests {
 
     #[test]
     fn wide_line_layouts_are_16_byte_aligned_and_polyline_builders_work() {
-        assert_eq!(std::mem::size_of::<WideLineSegment>(), 64);
+        assert_eq!(std::mem::size_of::<WideLineSegment>(), 80);
         assert_eq!(std::mem::size_of::<WideLineSegment>() % 16, 0);
         assert_eq!(std::mem::size_of::<WideLineUniforms>(), 128);
         assert_eq!(std::mem::size_of::<WideLineUniforms>() % 16, 0);
@@ -862,6 +947,60 @@ mod tests {
             (0..h).all(|y| (0..31).all(|x| !lit(x, y))),
             "nothing to the left"
         );
+    }
+
+    #[test]
+    fn a_glowing_tube_has_a_halo_and_no_bead_where_its_pieces_meet() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let formats = TargetFormats {
+            samples: 1,
+            ..TargetFormats::default()
+        };
+        let (w, h) = (128_u32, 64_u32);
+        let camera = OrthographicCamera::new(2.0, 1.0, 0.1, 20.0)
+            .look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO);
+        let uniforms = WideLineUniforms::new(&camera, w, h, None);
+        let glow = LineGlow {
+            reach: 5.0,
+            strength: 0.3,
+            heat: 0.5,
+        };
+        let picture = |ends: &[f32]| {
+            let target = OffscreenTarget::new(&gpu.device, w, h, formats);
+            let mut wide = WideLinePass::new(&gpu.device, formats, 8);
+            let pieces: Vec<_> = (ends.windows(2))
+                .map(|x| {
+                    let (a, b) = (Vec3::new(x[0], 0.0, 0.0), Vec3::new(x[1], 0.0, 0.0));
+                    WideLineSegment::px(a, b, 4.0, [0.0, 0.5, 0.5, 1.0]).with_glow(glow)
+                })
+                .collect();
+            wide.prepare(&gpu.device, &gpu.queue, &uniforms, &pieces);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = target.begin(&mut encoder, wgpu::Color::BLACK);
+                wide.draw(&mut pass, LineBlend::Additive, false);
+            }
+            gpu.queue.submit([encoder.finish()]);
+            target.read_rgba(&gpu.device, &gpu.queue).expect("readback")
+        };
+        let whole = picture(&[-1.5, 1.5]);
+        let pieces = picture(&[-1.5, -0.4, 0.0, 0.13, 1.5]);
+        let green = |x: u32, y: u32| whole[((y * w + x) * 4 + 1) as usize];
+        assert!(green(64, 32) > 160, "the core: {}", green(64, 32));
+        assert!(
+            (20..120).contains(&green(64, 40)),
+            "the halo: {}",
+            green(64, 40)
+        );
+        assert!(green(64, 36) > green(64, 40) && green(64, 40) > green(64, 46));
+        assert_eq!(green(64, 60), 0, "beyond its reach");
+        let core_red = whole[((32 * w + 64) * 4) as usize];
+        assert!(core_red > 60, "the core is hot: {core_red}");
+        for (i, (a, b)) in whole.iter().zip(&pieces).enumerate() {
+            assert!(a.abs_diff(*b) <= 6, "a seam at byte {i}: {a} and {b}");
+        }
     }
 
     #[test]
