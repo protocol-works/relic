@@ -7,7 +7,7 @@ use relic_example_scenes::SceneKind;
 use relic_rune::prelude::*;
 
 use super::compute_gpu::Tier4ComputeGpu;
-use super::feature_host::FeatureSplats;
+use super::feature_host::{FeatureDynamicBounceHost, FeatureSplats};
 use super::{AppState, StartupConfig, encode_png};
 
 /// Renders the 3D viewport of `cfg` headlessly (no window) and writes it to `out` as PNG.
@@ -26,6 +26,7 @@ pub(crate) fn run_headless_snap(
     let mut renderer = Renderer::new(&gpu.device, target.formats());
     let mut compute = Tier4ComputeGpu::default();
     let mut splats = FeatureSplats::default();
+    let mut bounce_host = FeatureDynamicBounceHost::default();
 
     let scene = cfg.scene.unwrap_or(SceneKind::Sculpture);
     let mut state = AppState {
@@ -88,6 +89,7 @@ pub(crate) fn run_headless_snap(
     if state.scene == SceneKind::Tier3Studio {
         state.tier3.sync_overlays(&camera);
     }
+    bounce_host.sync(&state, &mut renderer, 0.0);
     if let Some((stereo_views, display_mode)) = state.stereo_view(target.aspect())
         && matches!(
             display_mode,

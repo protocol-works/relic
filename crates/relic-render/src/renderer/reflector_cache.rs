@@ -259,6 +259,16 @@ pub(super) fn scene_reflection_signature(scene: &Scene) -> u64 {
         h.write_f32_norm(l.intensity);
         h.write_f32_norm(l.range);
     }
+    #[cfg(feature = "dynamic-bounce")]
+    {
+        h.mix_u64(scene.dynamic_bounce_lights().len() as u64);
+        for l in scene.dynamic_bounce_lights() {
+            h.write_f32_slice(&l.position.to_array());
+            h.write_f32_slice(&l.color);
+            h.write_f32_norm(l.intensity);
+            h.write_f32_norm(l.range);
+        }
+    }
     h.mix_u64(scene.spot_lights().len() as u64);
     for l in scene.spot_lights() {
         h.write_f32_slice(&l.position.to_array());

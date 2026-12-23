@@ -70,6 +70,8 @@ pub mod cull;
 pub mod curve;
 pub mod decal;
 mod draws_like;
+#[cfg(feature = "dynamic-bounce")]
+pub mod dynamic_bounce;
 pub mod environment;
 pub mod extrude;
 pub mod font;
@@ -161,6 +163,11 @@ pub use curve::{
 pub use decal::{
     DEFAULT_DECAL_NORMAL_OFFSET, Decal, DecalEntry, DecalGeometry, DecalMode, DecalProjector,
     decal_mesh,
+};
+#[cfg(feature = "dynamic-bounce")]
+pub use dynamic_bounce::{
+    BounceEmitter, BounceLightSample, DEFAULT_BOUNCE_DAMPING, DEFAULT_BOUNCE_NORMAL_OFFSET,
+    DynamicBounceConfig, DynamicBounceSolver, MAX_BOUNCE_CONE_RAYS, MAX_DYNAMIC_BOUNCE_LIGHTS,
 };
 pub use environment::{
     EnvPreset, EnvironmentConfig, EnvironmentMap, cubemap_face_direction, load_hdr_from_path,

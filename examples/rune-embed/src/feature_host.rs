@@ -7,9 +7,9 @@ use std::sync::OnceLock;
 
 use relic_example_scenes::{
     AntiAliasing, ControlInput, ControlKind, Detail, FeatureCinematic, FeatureDeck,
-    FeatureFroxelFog, FeatureId, FeatureLensFlare, FeatureRain, FeatureScene, FeatureSsao,
-    FeatureSsr, FeatureStereoMode, FeatureSubsurface, FeatureToneMapping, FeatureVbgi, Gesture,
-    HostSetup, LightShafts, SceneKind,
+    FeatureDynamicBounce, FeatureFroxelFog, FeatureId, FeatureLensFlare, FeatureRain, FeatureScene,
+    FeatureSsao, FeatureSsr, FeatureStereoMode, FeatureSubsurface, FeatureToneMapping, FeatureVbgi,
+    Gesture, HostSetup, LightShafts, SceneKind,
 };
 use relic_rune::prelude::*;
 
@@ -177,6 +177,17 @@ fn with_rain(config: PostProcessConfig, rain: Option<FeatureRain>) -> PostProces
             .with_streak_opacity(rain.streak_opacity)
             .with_time(rain.time),
     )
+}
+
+/// Converts a feature scene's [`FeatureDynamicBounce`] request into a [`DynamicBounceConfig`].
+pub(crate) fn dynamic_bounce_config(bounce: FeatureDynamicBounce) -> DynamicBounceConfig {
+    DynamicBounceConfig::new()
+        .with_enabled(bounce.enabled)
+        .with_bounce_strength(bounce.bounce_strength)
+        .with_bounce_range(bounce.bounce_range)
+        .with_rays_per_light(bounce.rays_per_light)
+        .with_normal_offset(bounce.normal_offset)
+        .with_temporal_damping(bounce.temporal_damping)
 }
 
 /// `config` with the stochastic screen-space reflections a feature scene asks for.
@@ -436,6 +447,18 @@ impl AppState {
         }
     }
 
+    /// Real-time 1-bounce flashlight / spotlight GI config requested by the active feature scene.
+    pub(crate) fn scene_dynamic_bounce(&self) -> Option<DynamicBounceConfig> {
+        match self.scene {
+            SceneKind::Feature(id) => self
+                .features
+                .get(id)
+                .dynamic_bounce()
+                .map(dynamic_bounce_config),
+            _ => None,
+        }
+    }
+
     /// The active camera: the feature scene's own if it has one, else the orbit camera, pulled
     /// back in a tall window so the scene still fits its width.
     pub(crate) fn camera(&self, aspect: f32) -> Camera {
@@ -651,6 +674,36 @@ impl FeatureSplats {
             splats.draw(pass, mesh);
             renderer.add_external_stats(1, mesh.len() as u64 * 2, 0);
         }
+    }
+}
+
+/// Host-side [`DynamicBounceSolver`] runner for feature scenes requesting
+/// [`FeatureScene::dynamic_bounce`] that have not already injected bounce lights onto their own
+/// [`Scene`].
+#[derive(Default)]
+pub(crate) struct FeatureDynamicBounceHost {
+    solver: DynamicBounceSolver,
+    last_scene: Option<SceneKind>,
+}
+
+impl FeatureDynamicBounceHost {
+    pub(crate) fn sync(&mut self, state: &AppState, renderer: &mut Renderer, dt: f32) {
+        if self.last_scene != Some(state.scene) {
+            self.last_scene = Some(state.scene);
+            self.solver.reset();
+        }
+        let Some(cfg) = state.scene_dynamic_bounce() else {
+            renderer.clear_dynamic_bounce_lights();
+            return;
+        };
+        let active_scene = state.active_scene();
+        if !active_scene.dynamic_bounce_lights().is_empty() {
+            // Scene already stepped its own `DynamicBounceSolver` onto `Scene`; avoid double VPLs.
+            renderer.clear_dynamic_bounce_lights();
+            return;
+        }
+        self.solver.set_config(cfg);
+        let _ = renderer.step_dynamic_bounce(&mut self.solver, active_scene, dt);
     }
 }
 
@@ -946,5 +999,24 @@ mod tests {
                 "the {name} also moved the orbit camera"
             );
         }
+    }
+
+    #[test]
+    fn dynamic_bounce_scene_exposes_live_vpl_config_and_toggles_cleanly() {
+        let (mut rt, id) = open("dynamic-bounce");
+        let cfg = rt
+            .state
+            .scene_dynamic_bounce()
+            .expect("dynamic-bounce config");
+        assert!(cfg.enabled);
+        assert_eq!(rt.state.active_scene().dynamic_bounce_lights().len(), 1);
+
+        click(&mut rt, &control_key(id, "bounce-enabled"));
+        let disabled = rt
+            .state
+            .scene_dynamic_bounce()
+            .expect("dynamic-bounce config");
+        assert!(!disabled.enabled);
+        assert!(rt.state.active_scene().dynamic_bounce_lights().is_empty());
     }
 }

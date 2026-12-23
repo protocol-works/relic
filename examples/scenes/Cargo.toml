@@ -22,6 +22,7 @@ aerial-perspective = ["relic-core/aerial-perspective"]
 pbr-dispersion = ["relic-core/pbr-dispersion"]
 pbr-sss = ["relic-core/pbr-sss"]
 weather-rain = ["relic-core/weather-rain"]
+dynamic-bounce = ["relic-core/dynamic-bounce"]
 
 [dependencies]
 relic-core = { path = "../../crates/relic-core" }

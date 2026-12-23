@@ -42,6 +42,8 @@ pbr-dispersion = []
 pbr-sss = []
 # Opt-in weather rain streaks and world-space dynamic wetness ripples (`RainConfig`).
 weather-rain = []
+# Opt-in dynamic 1-bounce flashlight & spotlight virtual point light GI (`DynamicBounceConfig`, `DynamicBounceSolver`).
+dynamic-bounce = []
 
 [dependencies]
 glam.workspace = true

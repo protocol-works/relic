@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Compact 32-Byte `f16`/`RGB9E5` `SplatPass` & Tighter Oriented-Ellipse Culling (`crates/relic-render/src/splat.rs`, `splat/{wgsl,gpu_sort,tests}.rs`):**
   - Packed `SplatPass` GPU attributes into two `Rgba32Uint` texels per splat (`32 B` vs `64 B`, `50%` memory/bandwidth reduction, `2×` device capacity, `wgpu::Features::empty()` compatible via core `unpack2x16float` + `RGB9E5` HDR color and `max_scale^2`-normalized `f16` covariance), enabling single-`textureLoad` `count_keys` GPU radix sort (`-15.1%` GPU sort time on 1M splats), and added exact oriented-ellipse AABB frustum culling (`extent_sigma * sqrt(a, c)`) ahead of eigendecomposition plus `d2 > 9.0` fragment early-discard.
 
+### Features — Wave 11: Dynamic 1-Bounce GI (`dynamic-bounce`), Volumetric Dust Motes (`dust-motes`) & Anisotropic Velvet / Strand PBR (`pbr-strand`)
+
+- **Real-Time Deterministic 1-Bounce Virtual Point Light GI (`--features dynamic-bounce`, default OFF):**
+  - Added opt-in default-OFF `dynamic-bounce` Cargo feature across `relic-core`, `relic-render`, `relic`, `relic-rune`, `examples/scenes`, and `examples/rune-embed` (`0 KB` default/WASM bloat, `wgpu::Features::empty()`, zero extra GPU passes, identical across Desktop, WebGPU, and single-pass `VK_KHR_multiview` VR).
+  - Added `DynamicBounceConfig`, `BounceEmitter`, `BounceLightSample`, and `DynamicBounceSolver` in `crates/relic-core/src/dynamic_bounce.rs`, tracing `1..=9` cone rays per active `SpotLight` (and registered `BounceEmitter`s) through `Scene`'s cached `MeshPickTlas` / SAH `Bvh` (`< 5 us` CPU, zero steady-state heap allocations), reading hit surface linear albedo + normal + incoming direct irradiance, and producing `dt`-damped, strictly `4π` energy-conserving colored bounce `PointLight`s offset along the hit normal via `Scene::step_dynamic_bounce` and `Renderer::step_dynamic_bounce`.
+  - Added the `dynamic-bounce` (`"Dynamic Bounce"`) showcase scene (`examples/scenes/src/feature/dynamic_bounce.rs`) staging an articulated searchlight sweeping across a dark architectural vault of terracotta red brick, burnished gold relief, deep teal ceramic tile, and a white Carrara marble barrel vault with live controls for `bounce-enabled`, `bounce-strength`, `bounce-range`, `sweep-speed`, `beam-intensity`, and `sweep`.
+
 ### Performance — Wave 10: Stereo Multiview GPU Hi-Z Occlusion Culling, `scene opaque` ALU/VGPRs & `transmission_grab` DMA/Mip-Skip
 
 - **Multiview Stereo `HiZPyramid` & Dual-Eye Conservative Two-Phase Occlusion Culling (`--features compute`, `crates/relic-render/src/compute/{hiz,cull*}.rs`, `renderer/{gpu_cull*,stereo_multiview,stereo}.rs`):**

@@ -80,6 +80,8 @@ impl Scene {
     pub fn clear_extra_lights(&mut self) {
         self.extra_directional_lights.clear();
         self.point_lights.clear();
+        #[cfg(feature = "dynamic-bounce")]
+        self.dynamic_bounce_lights.clear();
         self.spot_lights.clear();
         self.rect_area_lights.clear();
     }

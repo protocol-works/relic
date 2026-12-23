@@ -92,6 +92,8 @@ pub struct Scene {
     textures: Vec<Texture2D>,
     extra_directional_lights: Vec<DirectionalLight>,
     point_lights: Vec<PointLight>,
+    #[cfg(feature = "dynamic-bounce")]
+    pub(crate) dynamic_bounce_lights: Vec<PointLight>,
     spot_lights: Vec<SpotLight>,
     rect_area_lights: Vec<RectAreaLight>,
     outlined_nodes: Vec<NodeId>,
@@ -178,6 +180,8 @@ impl Scene {
             textures: Vec::new(),
             extra_directional_lights: Vec::new(),
             point_lights: Vec::new(),
+            #[cfg(feature = "dynamic-bounce")]
+            dynamic_bounce_lights: Vec::new(),
             spot_lights: Vec::new(),
             rect_area_lights: Vec::new(),
             outlined_nodes: Vec::new(),

@@ -13,6 +13,7 @@ mod baked_light;
 mod batching;
 mod camera_rigs;
 mod dispersion_decals;
+mod dynamic_bounce;
 mod fine_detail;
 mod geometry;
 mod gltf_export;
@@ -50,6 +51,7 @@ pub use baked_light::BakedLight;
 pub use batching::Batching;
 pub use camera_rigs::{CameraRigs, RigKind};
 pub use dispersion_decals::DispersionDecals;
+pub use dynamic_bounce::DynamicBounce;
 pub use fine_detail::FineDetail;
 pub use geometry::ProceduralGeometry;
 pub use gltf_export::GltfRoundTrip;
@@ -209,6 +211,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: RainStorm::INFO,
         build: || Box::new(RainStorm::new()),
+    },
+    FeatureEntry {
+        info: DynamicBounce::INFO,
+        build: || Box::new(DynamicBounce::new()),
     },
 ];
 
@@ -699,6 +705,24 @@ pub struct FeatureRain {
     pub time: f32,
 }
 
+/// Opt-in real-time 1-bounce flashlight & spotlight virtual point light GI settings a feature
+/// scene asks its host to evaluate (see [`FeatureScene::dynamic_bounce`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureDynamicBounce {
+    /// Whether 1-bounce VPL injection is enabled.
+    pub enabled: bool,
+    /// Indirect bounce strength multiplier (`0.0..=4.0`).
+    pub bounce_strength: f32,
+    /// Cutoff radius of each virtual bounce point light in world units.
+    pub bounce_range: f32,
+    /// Cone rays traced per spotlight (`1..=9`).
+    pub rays_per_light: u32,
+    /// World-space offset lifting VPLs along the hit surface normal (`>= 0.01`).
+    pub normal_offset: f32,
+    /// Exponential temporal smoothing rate in `1/s` (`0.0` = instant).
+    pub temporal_damping: f32,
+}
+
 /// Desktop / single-viewport display layout for a stereoscopic feature scene
 /// (see [`FeatureScene::stereo`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -912,6 +936,12 @@ pub trait FeatureScene {
     /// Single-pass HDR rain streaks & world-space wetness parameters the host should apply right
     /// now, if any.
     fn rain(&self) -> Option<FeatureRain> {
+        None
+    }
+
+    /// Real-time 1-bounce flashlight & spotlight GI parameters the host should evaluate right
+    /// now, if any.
+    fn dynamic_bounce(&self) -> Option<FeatureDynamicBounce> {
         None
     }
 

@@ -171,6 +171,11 @@ pub use post::{
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
 #[cfg(feature = "aerial-perspective")]
 pub use relic_core::{AERIAL_PERSPECTIVE_LUT_SIZE, AerialPerspectiveConfig};
+#[cfg(feature = "dynamic-bounce")]
+pub use relic_core::{
+    BounceEmitter, BounceLightSample, DEFAULT_BOUNCE_DAMPING, DEFAULT_BOUNCE_NORMAL_OFFSET,
+    DynamicBounceConfig, DynamicBounceSolver, MAX_BOUNCE_CONE_RAYS, MAX_DYNAMIC_BOUNCE_LIGHTS,
+};
 #[cfg(feature = "grass-blades")]
 pub use relic_core::{
     GrassFieldConfig, GrassInteractor, MAX_GRASS_AREA_SIZE, MAX_GRASS_BLADES,
