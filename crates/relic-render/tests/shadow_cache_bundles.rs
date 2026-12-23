@@ -104,6 +104,10 @@ fn static_shadow_tiles_skip_rerender_and_invalidate_on_edits() {
     let stats2 = renderer.stats();
     assert_eq!(stats2.shadow_tiles, 2);
     assert_eq!(stats2.cached_shadow_tiles, 2);
+    assert!(
+        stats2.draw_calls < stats1.draw_calls && stats2.triangles < stats1.triangles,
+        "a tile that is not drawn again counts no draws"
+    );
     assert_eq!(frame1, frame2, "cached shadow tiles must match frame 1");
 
     // Frame 3: move ONLY the spot light -> directional tile stays cached (1), spot tile redraws (1).
