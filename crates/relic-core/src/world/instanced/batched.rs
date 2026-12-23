@@ -1,20 +1,41 @@
 //! [`BatchedMesh`] attachments of a [`Scene`]: storage, keyed upserts, and picking through the
 //! spatial index of each geometry's instances.
 
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 
 use crate::batched::BatchedMesh;
 use crate::camera::Ray;
 use crate::geometry::Geometry;
 use crate::material::StandardMaterial;
-use crate::raycast::RayHit;
+use crate::raycast::{Aabb, InverseWorldRay, RayHit};
 use crate::scene::{NodeId, Transform};
 use crate::view::Key3d;
 
 use super::super::keyed::NodeAttachment;
 use super::super::query::is_node_or_descendant;
 use super::super::{Group, NodeMut, Scene};
-use super::{is_opaque, raycast_instances};
+use super::{is_opaque, raycast_instances_local};
+
+#[inline]
+fn local_ray_enters(origin: Vec3, inv_dir: Vec3, aabb: &Aabb, max_t: f32) -> Option<f32> {
+    let t0 = (aabb.min - origin) * inv_dir;
+    let t1 = (aabb.max - origin) * inv_dir;
+    let enter = t0.min(t1).max_element().max(0.0);
+    let exit = t0.max(t1).min_element();
+    (enter <= exit && enter < max_t).then_some(enter)
+}
+
+#[inline]
+fn safe_reciprocal(dir: Vec3) -> Vec3 {
+    let axis = |d: f32| {
+        if d.abs() < 1e-30 {
+            1e30_f32.copysign(d)
+        } else {
+            1.0 / d
+        }
+    };
+    Vec3::new(axis(dir.x), axis(dir.y), axis(dir.z))
+}
 
 /// Stored [`BatchedMesh`] attachment for a node in [`Scene`].
 #[derive(Clone, Debug)]
@@ -30,19 +51,68 @@ impl BatchedMeshEntry {
     /// `world` the world matrix of [`Self::node`]. The hit names the instance by its id in the
     /// batch.
     fn raycast(&self, ray: &Ray, world: Mat4, max_distance: f32) -> Option<RayHit<NodeId>> {
+        let geom_count = self.mesh.geometry_count();
+        if geom_count == 0 {
+            return None;
+        }
+        let is_identity = world == Mat4::IDENTITY;
+        let (local_origin, local_dir) = if is_identity {
+            (ray.origin, ray.dir)
+        } else {
+            let inv_ray = InverseWorldRay::new(ray, world, max_distance)?;
+            (inv_ray.local_origin, inv_ray.local_dir_unnorm)
+        };
+        let inv_dir = safe_reciprocal(local_dir);
         let double_sided = self.mesh.material.double_sided;
-        let mut best = None;
-        let mut nearest = max_distance;
-        for geometry_id in 0..self.mesh.geometry_count() as u32 {
+
+        // Collect and sort parts whose root AABB enters before `max_distance` front-to-back so
+        // nearby hits in later geometry parts prune distant chunks in other parts.
+        let mut inline_parts = [(0_u32, 0.0_f32); 16];
+        let mut overflow_parts = Vec::new();
+        let mut part_len = 0_usize;
+        for geometry_id in 0..geom_count as u32 {
             let Some(part) = self.mesh.part(geometry_id) else {
                 continue;
             };
-            let Some(mut hit) = raycast_instances(
+            let Some(root_aabb) = part.spatial_index().root_aabb() else {
+                continue;
+            };
+            let Some(enter) = local_ray_enters(local_origin, inv_dir, &root_aabb, max_distance)
+            else {
+                continue;
+            };
+            if geom_count <= inline_parts.len() {
+                inline_parts[part_len] = (geometry_id, enter);
+                part_len += 1;
+            } else {
+                overflow_parts.push((geometry_id, enter));
+            }
+        }
+        let candidates: &mut [(u32, f32)] = if geom_count <= inline_parts.len() {
+            &mut inline_parts[..part_len]
+        } else {
+            overflow_parts.as_mut_slice()
+        };
+        candidates.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+
+        let mut best = None;
+        let mut nearest = max_distance;
+        for &mut (geometry_id, enter) in candidates {
+            if enter >= nearest {
+                break;
+            }
+            let Some(part) = self.mesh.part(geometry_id) else {
+                continue;
+            };
+            let Some(mut hit) = raycast_instances_local(
                 self.node,
                 part.instances(),
                 double_sided,
                 ray,
                 world,
+                is_identity,
+                local_origin,
+                local_dir,
                 nearest,
             ) else {
                 continue;

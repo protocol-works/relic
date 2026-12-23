@@ -302,9 +302,20 @@ impl Skeleton {
     /// Computes final `joint_world * inverse_bind_matrix` skinning matrices for each joint
     /// (clamped to [`MAX_SKIN_JOINTS`]), transforming bind-space vertices directly into world space.
     pub fn compute_joint_matrices(&self, world_matrices: &[Mat4]) -> Vec<Mat4> {
+        let mut stack = [Mat4::IDENTITY; MAX_SKIN_JOINTS];
+        let count = self.compute_joint_matrices_stack(world_matrices, &mut stack);
+        stack[..count].to_vec()
+    }
+
+    /// Zero-allocation stack computation of up to [`MAX_SKIN_JOINTS`] final skinning matrices.
+    #[inline]
+    pub(crate) fn compute_joint_matrices_stack(
+        &self,
+        world_matrices: &[Mat4],
+        out: &mut [Mat4; MAX_SKIN_JOINTS],
+    ) -> usize {
         let count = self.joint_count();
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
+        for (i, slot) in out.iter_mut().enumerate().take(count) {
             let joint_world = world_matrices
                 .get(self.joints[i].index())
                 .copied()
@@ -314,9 +325,47 @@ impl Skeleton {
                 .get(i)
                 .copied()
                 .unwrap_or(Mat4::IDENTITY);
-            out.push(joint_world * ibm);
+            *slot = joint_world * ibm;
         }
-        out
+        count
+    }
+}
+
+/// Transforms a local normal `base_nrm` by the signed cofactor matrix of `skin_mat`'s upper `3×3`
+/// (`det.signum() * adj(M)^T * base_nrm`), avoiding `Mat3::determinant()` + `Mat3::inverse()`
+/// redundant cross products and scalar divisions before unit normalization.
+#[inline]
+fn transform_skin_cols_normal(c0: Vec3, c1: Vec3, c2: Vec3, base_nrm: Vec3) -> Vec3 {
+    let n0 = c1.cross(c2);
+    let det = c0.dot(n0);
+    let raw = if det.abs() > 1e-12 {
+        let n1 = c2.cross(c0);
+        let n2 = c0.cross(c1);
+        let adj = n0 * base_nrm.x + n1 * base_nrm.y + n2 * base_nrm.z;
+        if det < 0.0 { -adj } else { adj }
+    } else {
+        c0 * base_nrm.x + c1 * base_nrm.y + c2 * base_nrm.z
+    };
+    raw.normalize_or(Vec3::Y)
+}
+
+#[inline]
+fn normal_matrix_for_skin_mat(skin_mat: Mat4) -> Mat3 {
+    let c0 = skin_mat.x_axis.truncate();
+    let c1 = skin_mat.y_axis.truncate();
+    let c2 = skin_mat.z_axis.truncate();
+    let n0 = c1.cross(c2);
+    let det = c0.dot(n0);
+    if det.abs() > 1e-12 {
+        let n1 = c2.cross(c0);
+        let n2 = c0.cross(c1);
+        if det < 0.0 {
+            Mat3::from_cols(-n0, -n1, -n2)
+        } else {
+            Mat3::from_cols(n0, n1, n2)
+        }
+    } else {
+        Mat3::from_cols(c0, c1, c2)
     }
 }
 
@@ -607,13 +656,17 @@ impl SkinnedMeshEntry {
     /// Evaluates morph targets and 4-bone linear-blend skinning on the CPU into `out` world-space
     /// vertices using `world_matrices` from [`crate::SceneGraph::world_matrices`].
     pub fn evaluate_deformed_world_vertices(&self, world_matrices: &[Mat4], out: &mut Vec<Vertex>) {
-        self.evaluate_morphed_vertices(out);
-        if out.is_empty() {
+        if self.base_mesh.vertices.is_empty() {
+            out.clear();
             return;
         }
 
-        let joint_matrices = self.skeleton.compute_joint_matrices(world_matrices);
-        let fallback_world = if joint_matrices.is_empty() {
+        let mut joint_stack = [Mat4::IDENTITY; MAX_SKIN_JOINTS];
+        let joint_count = self
+            .skeleton
+            .compute_joint_matrices_stack(world_matrices, &mut joint_stack);
+        let joint_matrices = &joint_stack[..joint_count];
+        let fallback_world = if joint_count == 0 {
             world_matrices
                 .get(self.node.index())
                 .copied()
@@ -621,12 +674,38 @@ impl SkinnedMeshEntry {
         } else {
             Mat4::IDENTITY
         };
+        let fallback_nrm = normal_matrix_for_skin_mat(fallback_world);
+        let mut joint_nrms = [Mat3::IDENTITY; MAX_SKIN_JOINTS];
+        for (slot, &jm) in joint_nrms.iter_mut().zip(joint_matrices.iter()) {
+            *slot = normal_matrix_for_skin_mat(jm);
+        }
 
-        for (i, v) in out.iter_mut().enumerate() {
+        let deform_one = |i: usize, base_pos: Vec3, base_nrm: Vec3, uv: [f32; 2]| -> Vertex {
             let vj = self.joints.get(i).copied().unwrap_or([0; 4]);
             let vw = self.weights.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
 
-            let mut skin_mat = Mat4::ZERO;
+            // Fast single-bone rigid vertex path (common for 70-85% of character vertices).
+            if vw[0].is_finite()
+                && vw[0] > 1e-8
+                && (!vw[1].is_finite() || vw[1].abs() <= 1e-8)
+                && (!vw[2].is_finite() || vw[2].abs() <= 1e-8)
+                && (!vw[3].is_finite() || vw[3].abs() <= 1e-8)
+            {
+                let j0 = (vj[0] as usize).min(MAX_SKIN_JOINTS - 1);
+                let (m, nm) = if j0 < joint_count {
+                    (joint_matrices[j0] * vw[0], joint_nrms[j0])
+                } else {
+                    (fallback_world * vw[0], fallback_nrm)
+                };
+                let world_pos = (m * base_pos.extend(1.0)).truncate();
+                let world_nrm = (nm * base_nrm).normalize_or(Vec3::Y);
+                return Vertex::new(world_pos.to_array(), world_nrm.to_array(), uv);
+            }
+
+            let mut world_pos = Vec3::ZERO;
+            let mut c0 = Vec3::ZERO;
+            let mut c1 = Vec3::ZERO;
+            let mut c2 = Vec3::ZERO;
             let mut weight_sum = 0.0_f32;
             for k in 0..4 {
                 let w = vw[k];
@@ -634,25 +713,43 @@ impl SkinnedMeshEntry {
                     continue;
                 }
                 let j_idx = (vj[k] as usize).min(MAX_SKIN_JOINTS - 1);
-                let m = joint_matrices.get(j_idx).copied().unwrap_or(fallback_world);
-                skin_mat += m * w;
+                let m = if j_idx < joint_count {
+                    joint_matrices[j_idx]
+                } else {
+                    fallback_world
+                };
+                world_pos += m.transform_point3(base_pos) * w;
+                c0 += m.x_axis.truncate() * w;
+                c1 += m.y_axis.truncate() * w;
+                c2 += m.z_axis.truncate() * w;
                 weight_sum += w;
             }
             if weight_sum.abs() <= 1e-8 {
-                skin_mat = fallback_world;
+                let fallback_pos = fallback_world.transform_point3(base_pos);
+                let world_nrm = (fallback_nrm * base_nrm).normalize_or(Vec3::Y);
+                return Vertex::new(fallback_pos.to_array(), world_nrm.to_array(), uv);
             }
 
-            let base_pos = Vec3::from(v.pos);
-            let base_nrm = Vec3::from(v.normal);
-            let world_pos = (skin_mat * base_pos.extend(1.0)).truncate();
-            let upper = Mat3::from_mat4(skin_mat);
-            let world_nrm = if upper.determinant().abs() > 1e-12 {
-                (upper.inverse().transpose() * base_nrm).normalize_or(Vec3::Y)
-            } else {
-                (upper * base_nrm).normalize_or(Vec3::Y)
-            };
-            v.pos = world_pos.to_array();
-            v.normal = world_nrm.to_array();
+            let world_nrm = transform_skin_cols_normal(c0, c1, c2, base_nrm);
+            Vertex::new(world_pos.to_array(), world_nrm.to_array(), uv)
+        };
+
+        if self.has_active_morphs() {
+            evaluate_morph_vertices(
+                &self.base_mesh.vertices,
+                &self.morph_targets,
+                &self.morph_weights,
+                out,
+            );
+            for (i, v) in out.iter_mut().enumerate() {
+                *v = deform_one(i, Vec3::from(v.pos), Vec3::from(v.normal), v.uv);
+            }
+        } else {
+            out.clear();
+            out.reserve(self.base_mesh.vertices.len());
+            for (i, v) in self.base_mesh.vertices.iter().enumerate() {
+                out.push(deform_one(i, Vec3::from(v.pos), Vec3::from(v.normal), v.uv));
+            }
         }
     }
 
@@ -730,38 +827,56 @@ impl SkinnedMeshEntry {
         if base_verts.is_empty() {
             return;
         }
-        let active_morphs = self.has_active_morphs();
-        for (i, v) in base_verts.iter().enumerate() {
-            let mut pos = Vec3::from(v.pos);
-            if active_morphs {
-                for (target, &w) in self.morph_targets.iter().zip(self.morph_weights.iter()) {
-                    if !w.is_finite() || w.abs() <= 1e-6 {
-                        continue;
-                    }
-                    if let Some(&delta) = target.position_deltas.get(i) {
-                        pos += Vec3::from(delta) * w;
-                    }
+        if self.has_active_morphs() {
+            out.extend(base_verts.iter().map(|v| Vec3::from(v.pos)));
+            for (target, &w) in self.morph_targets.iter().zip(self.morph_weights.iter()) {
+                if !w.is_finite() || w.abs() <= 1e-6 {
+                    continue;
+                }
+                for (pos, &delta) in out.iter_mut().zip(target.position_deltas.iter()) {
+                    *pos += Vec3::from(delta) * w;
                 }
             }
-            let skin_mat = self.vertex_skin_matrix(i, joint_matrices, fallback_world);
-            out.push((skin_mat * pos.extend(1.0)).truncate());
+            for (i, pos) in out.iter_mut().enumerate() {
+                *pos = self.deform_vertex_point(i, *pos, joint_matrices, fallback_world);
+            }
+        } else {
+            for (i, v) in base_verts.iter().enumerate() {
+                out.push(self.deform_vertex_point(
+                    i,
+                    Vec3::from(v.pos),
+                    joint_matrices,
+                    fallback_world,
+                ));
+            }
         }
     }
 
     #[inline]
-    fn vertex_skin_matrix(
+    fn deform_vertex_point(
         &self,
         vertex_index: usize,
+        pos: Vec3,
         joint_matrices: &[Mat4],
         fallback_world: Mat4,
-    ) -> Mat4 {
+    ) -> Vec3 {
         let vj = self.joints.get(vertex_index).copied().unwrap_or([0; 4]);
         let vw = self
             .weights
             .get(vertex_index)
             .copied()
             .unwrap_or([1.0, 0.0, 0.0, 0.0]);
-        let mut skin_mat = Mat4::ZERO;
+        if vw[0].is_finite()
+            && vw[0] > 1e-8
+            && (!vw[1].is_finite() || vw[1].abs() <= 1e-8)
+            && (!vw[2].is_finite() || vw[2].abs() <= 1e-8)
+            && (!vw[3].is_finite() || vw[3].abs() <= 1e-8)
+        {
+            let j0 = (vj[0] as usize).min(MAX_SKIN_JOINTS - 1);
+            let m = joint_matrices.get(j0).copied().unwrap_or(fallback_world);
+            return m.transform_point3(pos) * vw[0];
+        }
+        let mut acc = Vec3::ZERO;
         let mut weight_sum = 0.0_f32;
         for k in 0..4 {
             let w = vw[k];
@@ -770,13 +885,13 @@ impl SkinnedMeshEntry {
             }
             let j_idx = (vj[k] as usize).min(MAX_SKIN_JOINTS - 1);
             let m = joint_matrices.get(j_idx).copied().unwrap_or(fallback_world);
-            skin_mat += m * w;
+            acc += m.transform_point3(pos) * w;
             weight_sum += w;
         }
         if weight_sum.abs() <= 1e-8 {
-            fallback_world
+            fallback_world.transform_point3(pos)
         } else {
-            skin_mat
+            acc
         }
     }
 
@@ -797,8 +912,12 @@ impl SkinnedMeshEntry {
             return None;
         }
 
-        let joint_matrices = self.skeleton.compute_joint_matrices(world_matrices);
-        let fallback_world = if joint_matrices.is_empty() {
+        let mut joint_stack = [Mat4::IDENTITY; MAX_SKIN_JOINTS];
+        let joint_count = self
+            .skeleton
+            .compute_joint_matrices_stack(world_matrices, &mut joint_stack);
+        let joint_matrices = &joint_stack[..joint_count];
+        let fallback_world = if joint_count == 0 {
             world_matrices
                 .get(self.node.index())
                 .copied()
@@ -806,8 +925,8 @@ impl SkinnedMeshEntry {
         } else {
             Mat4::IDENTITY
         };
-        let mut positions = Vec::new();
-        self.evaluate_deformed_world_positions(&joint_matrices, fallback_world, &mut positions);
+        let mut positions = Vec::with_capacity(self.base_mesh.vertices.len());
+        self.evaluate_deformed_world_positions(joint_matrices, fallback_world, &mut positions);
 
         let cull_backfaces = !double_sided;
         let mut best: Option<(f32, f32, f32, usize, [usize; 3])> = None;

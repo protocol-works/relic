@@ -22,6 +22,7 @@ use crate::scene::NodeId;
 use crate::texture::{Texture2D, TextureWrap};
 use crate::world::Scene;
 
+use super::bvh::OccluderBvh;
 use super::incoming::{Gathered, Incoming, Received};
 use super::{
     RUNTIME_DIRECT_LIGHT_SCALE, RUNTIME_DIRECTIONAL_TINT, RUNTIME_EMISSIVE_SCALE,
@@ -213,6 +214,7 @@ pub(super) struct SurfaceHit {
 /// A scene's lights and occluders, frozen for a bake.
 pub(super) struct BakeWorld {
     occluders: Vec<Occluder>,
+    occluder_bvh: OccluderBvh,
     directional: Vec<DirectionalLight>,
     points: Vec<PointLight>,
     spots: Vec<(SpotLight, Option<Texture2D>)>,
@@ -243,7 +245,9 @@ impl BakeWorld {
     /// `shared` holds meshes the caller already materialized, so they and their BVHs are not
     /// built a second time.
     pub(super) fn new(scene: &Scene, shared: &HashMap<NodeId, Arc<MeshData>>) -> Self {
+        let _ = scene.graph().world_visibility_slice();
         let mut occluders = Vec::new();
+        let mut occluder_aabbs = Vec::new();
         let mut bounds: Option<Aabb> = None;
         for entry in scene.meshes() {
             if !entry.cast_shadow
@@ -263,11 +267,15 @@ impl BakeWorld {
             if !determinant.is_finite() || determinant.abs() <= 1e-12 {
                 continue;
             }
+            if mesh.triangle_count() >= 24 {
+                mesh.warm_bvh();
+            }
             let inverse = world.inverse();
             let world_aabb = transform_aabb(local_aabb, world);
             bounds = Some(bounds.map_or(world_aabb, |b| {
                 Aabb::new(b.min.min(world_aabb.min), b.max.max(world_aabb.max))
             }));
+            occluder_aabbs.push(world_aabb);
             let material = &entry.material;
             let color = Vec3::from(material.color);
             let is_shaded = entry.shader.is_none();
@@ -324,8 +332,10 @@ impl BakeWorld {
                 )
             });
         let extent = bounds.map_or(1.0, |b| b.size().max_element());
+        let occluder_bvh = OccluderBvh::build(&occluder_aabbs);
         Self {
             occluders,
+            occluder_bvh,
             directional,
             points: scene
                 .point_lights()
@@ -358,26 +368,51 @@ impl BakeWorld {
 
     /// The nearest surface along `ray` closer than `max_distance`.
     pub(super) fn closest(&self, ray: &Ray, max_distance: f32) -> Option<SurfaceHit> {
-        let mut best: Option<SurfaceHit> = None;
-        let mut limit = max_distance;
-        for occluder in &self.occluders {
-            if raycast_aabb_distance(ray, &occluder.world_aabb, limit).is_none() {
-                continue;
+        if self.occluders.len() < 16 {
+            let mut best: Option<SurfaceHit> = None;
+            let mut limit = max_distance;
+            for occluder in &self.occluders {
+                if raycast_aabb_distance(ray, &occluder.world_aabb, limit).is_none() {
+                    continue;
+                }
+                let Some(hit) = occluder.raycast(ray, limit, false) else {
+                    continue;
+                };
+                limit = hit.distance;
+                best = Some(hit);
             }
-            let Some(hit) = occluder.raycast(ray, limit) else {
-                continue;
-            };
-            limit = hit.distance;
-            best = Some(hit);
+            return best;
         }
-        best
+        self.occluder_bvh
+            .closest_hit(ray, max_distance, |occ_idx, best_dist, best_idx| {
+                let occluder = &self.occluders[occ_idx];
+                let allow_equal = best_idx != usize::MAX && occ_idx < best_idx;
+                let aabb_cutoff = if allow_equal && best_dist.is_finite() {
+                    best_dist.next_up()
+                } else {
+                    best_dist
+                };
+                raycast_aabb_distance(ray, &occluder.world_aabb, aabb_cutoff)?;
+                let hit = occluder.raycast(ray, best_dist, allow_equal)?;
+                if hit.distance >= max_distance {
+                    return None;
+                }
+                Some((hit.distance, hit))
+            })
     }
 
     /// Whether anything blocks the segment of `ray` up to `max_distance`.
     fn occluded(&self, ray: &Ray, max_distance: f32) -> bool {
-        self.occluders.iter().any(|occluder| {
+        if self.occluders.len() < 16 {
+            return self.occluders.iter().any(|occluder| {
+                raycast_aabb_distance(ray, &occluder.world_aabb, max_distance).is_some()
+                    && occluder.raycast(ray, max_distance, false).is_some()
+            });
+        }
+        self.occluder_bvh.any_hit(ray, max_distance, |occ_idx| {
+            let occluder = &self.occluders[occ_idx];
             raycast_aabb_distance(ray, &occluder.world_aabb, max_distance).is_some()
-                && occluder.raycast(ray, max_distance).is_some()
+                && occluder.raycast(ray, max_distance, false).is_some()
         })
     }
 
@@ -710,7 +745,7 @@ impl BakeWorld {
 }
 
 impl Occluder {
-    fn raycast(&self, ray: &Ray, max_distance: f32) -> Option<SurfaceHit> {
+    fn raycast(&self, ray: &Ray, max_distance: f32, allow_equal: bool) -> Option<SurfaceHit> {
         let local_origin = self.inverse.transform_point3(ray.origin);
         let local_dir = self.inverse.transform_vector3(ray.dir);
         let stretch = local_dir.length();
@@ -723,7 +758,11 @@ impl Occluder {
         };
         let local_hit = self.mesh.raycast_sided(&local_ray, true)?;
         let distance = local_hit.distance / stretch;
-        if distance >= max_distance {
+        if if allow_equal {
+            distance > max_distance
+        } else {
+            distance >= max_distance
+        } {
             return None;
         }
         // The winding of the triangle, seen in world space, says which side was hit.

@@ -140,6 +140,30 @@ pub struct SceneNode {
     pub transform: Transform,
 }
 
+const NONE_SLOT: u32 = u32::MAX;
+
+#[inline]
+fn vec3_bits_eq(a: Vec3, b: Vec3) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.z.to_bits() == b.z.to_bits()
+}
+
+#[inline]
+fn quat_bits_eq(a: Quat, b: Quat) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.z.to_bits() == b.z.to_bits()
+        && a.w.to_bits() == b.w.to_bits()
+}
+
+#[inline]
+fn transform_srs_bits_eq(a: &Transform, b: &Transform) -> bool {
+    vec3_bits_eq(a.position, b.position)
+        && quat_bits_eq(a.rotation, b.rotation)
+        && vec3_bits_eq(a.scale, b.scale)
+}
+
 /// Arena-allocated parent → child scene graph.
 ///
 /// Parents are always created before children (`parent.index() < child.index()`), so the arena
@@ -152,6 +176,10 @@ pub struct SceneGraph {
     slots: Vec<Option<SceneNode>>,
     generations: Vec<u32>,
     child_counts: Vec<u32>,
+    first_child: Vec<u32>,
+    last_child: Vec<u32>,
+    prev_sibling: Vec<u32>,
+    next_sibling: Vec<u32>,
     free_slots: BTreeSet<usize>,
     live_count: usize,
     base_generation: u32,
@@ -197,10 +225,87 @@ impl SceneGraph {
         let _ = self.cached_visible.take();
     }
 
+    #[inline]
+    fn invalidate_matrices_only(&mut self) {
+        self.version = self.version.wrapping_add(1);
+        let _ = self.cached_worlds.take();
+    }
+
+    /// Inserts `child_idx` into `parent_idx`'s intrusive doubly-linked child list in ascending
+    /// arena index order (`O(1)` when appending at the tail, which is the common case).
+    fn link_child(&mut self, parent_idx: usize, child_idx: usize) {
+        let c = child_idx as u32;
+        self.prev_sibling[child_idx] = NONE_SLOT;
+        self.next_sibling[child_idx] = NONE_SLOT;
+        if let Some(cnt) = self.child_counts.get_mut(parent_idx) {
+            *cnt = cnt.saturating_add(1);
+        }
+        let last = self.last_child[parent_idx];
+        if last == NONE_SLOT {
+            self.first_child[parent_idx] = c;
+            self.last_child[parent_idx] = c;
+            return;
+        }
+        if c > last {
+            self.next_sibling[last as usize] = c;
+            self.prev_sibling[child_idx] = last;
+            self.last_child[parent_idx] = c;
+            return;
+        }
+        let mut cur = self.first_child[parent_idx];
+        while cur != NONE_SLOT && cur < c {
+            cur = self.next_sibling[cur as usize];
+        }
+        if cur == NONE_SLOT {
+            self.next_sibling[last as usize] = c;
+            self.prev_sibling[child_idx] = last;
+            self.last_child[parent_idx] = c;
+        } else {
+            let prev = self.prev_sibling[cur as usize];
+            self.prev_sibling[child_idx] = prev;
+            self.next_sibling[child_idx] = cur;
+            self.prev_sibling[cur as usize] = c;
+            if prev == NONE_SLOT {
+                self.first_child[parent_idx] = c;
+            } else {
+                self.next_sibling[prev as usize] = c;
+            }
+        }
+    }
+
+    /// Unlinks `child_idx` from `parent_idx`'s intrusive doubly-linked child list in `O(1)`.
+    fn unlink_child(&mut self, parent_idx: usize, child_idx: usize) {
+        let prev = self.prev_sibling[child_idx];
+        let next = self.next_sibling[child_idx];
+        if prev == NONE_SLOT {
+            if self.first_child.get(parent_idx).copied() == Some(child_idx as u32) {
+                self.first_child[parent_idx] = next;
+            }
+        } else if let Some(slot) = self.next_sibling.get_mut(prev as usize) {
+            *slot = next;
+        }
+        if next == NONE_SLOT {
+            if self.last_child.get(parent_idx).copied() == Some(child_idx as u32) {
+                self.last_child[parent_idx] = prev;
+            }
+        } else if let Some(slot) = self.prev_sibling.get_mut(next as usize) {
+            *slot = prev;
+        }
+        self.prev_sibling[child_idx] = NONE_SLOT;
+        self.next_sibling[child_idx] = NONE_SLOT;
+        if let Some(cnt) = self.child_counts.get_mut(parent_idx) {
+            *cnt = cnt.saturating_sub(1);
+        }
+    }
+
     /// Removes every node, invalidating all [`NodeId`]s (including future reuse of slot `0`).
     pub fn clear(&mut self) {
         self.slots.clear();
         self.child_counts.clear();
+        self.first_child.clear();
+        self.last_child.clear();
+        self.prev_sibling.clear();
+        self.next_sibling.clear();
         self.free_slots.clear();
         self.live_count = 0;
         self.base_generation = self.max_generation.wrapping_add(1);
@@ -236,19 +341,19 @@ impl SceneGraph {
             parent,
             transform,
         };
-        if let Some(p) = parent
-            && let Some(cnt) = self.child_counts.get_mut(p.index())
-        {
-            *cnt = cnt.saturating_add(1);
-        }
         self.live_count += 1;
         self.invalidate_worlds();
         if let Some(reuse_idx) = self.free_slots.range(min_index..).next().copied() {
             self.free_slots.remove(&reuse_idx);
             if let Some(slot) = self.slots.get_mut(reuse_idx) {
                 *slot = Some(node);
-                if let Some(cnt) = self.child_counts.get_mut(reuse_idx) {
-                    *cnt = 0;
+                self.child_counts[reuse_idx] = 0;
+                self.first_child[reuse_idx] = NONE_SLOT;
+                self.last_child[reuse_idx] = NONE_SLOT;
+                self.prev_sibling[reuse_idx] = NONE_SLOT;
+                self.next_sibling[reuse_idx] = NONE_SLOT;
+                if let Some(p) = parent {
+                    self.link_child(p.index(), reuse_idx);
                 }
                 let generation = self
                     .generations
@@ -261,6 +366,13 @@ impl SceneGraph {
         let idx = self.slots.len();
         self.slots.push(Some(node));
         self.child_counts.push(0);
+        self.first_child.push(NONE_SLOT);
+        self.last_child.push(NONE_SLOT);
+        self.prev_sibling.push(NONE_SLOT);
+        self.next_sibling.push(NONE_SLOT);
+        if let Some(p) = parent {
+            self.link_child(p.index(), idx);
+        }
         let generation = if idx < self.generations.len() {
             self.generations[idx]
         } else {
@@ -276,6 +388,60 @@ impl SceneGraph {
         self.is_live(id) && self.child_counts.get(id.index()).copied().unwrap_or(0) > 0
     }
 
+    /// Visits every descendant of `id` (excluding `id` itself) in `O(|subtree|)` using intrusive
+    /// child links (allocation-free up to depth 32).
+    pub(crate) fn for_each_descendant(&self, id: NodeId, mut f: impl FnMut(NodeId)) {
+        if !self.has_children(id) {
+            return;
+        }
+        let first = self.first_child[id.index()];
+        if first == NONE_SLOT {
+            return;
+        }
+        let mut inline_stack = [0_u32; 32];
+        let mut sp = 1_usize;
+        inline_stack[0] = first;
+        let mut overflow: Vec<u32> = Vec::new();
+
+        loop {
+            let cur = if let Some(top) = overflow.pop() {
+                top
+            } else if sp > 0 {
+                sp -= 1;
+                inline_stack[sp]
+            } else {
+                break;
+            };
+            let cur_idx = cur as usize;
+            let next_sib = self.next_sibling[cur_idx];
+            if next_sib != NONE_SLOT {
+                if sp < inline_stack.len() && overflow.is_empty() {
+                    inline_stack[sp] = next_sib;
+                    sp += 1;
+                } else {
+                    overflow.push(next_sib);
+                }
+            }
+            if self.slots.get(cur_idx).is_some_and(Option::is_some) {
+                let generation = self
+                    .generations
+                    .get(cur_idx)
+                    .copied()
+                    .unwrap_or(self.base_generation);
+                f(NodeId::new(cur_idx, generation));
+                let kid = self.first_child[cur_idx];
+                if kid != NONE_SLOT {
+                    if sp < inline_stack.len() && overflow.is_empty() {
+                        inline_stack[sp] = kid;
+                        sp += 1;
+                    } else {
+                        overflow.push(kid);
+                    }
+                }
+            }
+        }
+    }
+
     /// Collects `id` and all of its descendants in ascending topological order (`id` first).
     /// Returns an empty `Vec` if `id` is not live.
     pub fn subtree_nodes(&self, id: NodeId) -> Vec<NodeId> {
@@ -285,25 +451,11 @@ impl SceneGraph {
         if !self.has_children(id) {
             return vec![id];
         }
-        let mut out = vec![id];
-        let base = id.index();
-        let span = self.slots.len() - base;
-        let mut in_subtree = vec![false; span];
-        in_subtree[0] = true;
-        for idx in (base + 1)..self.slots.len() {
-            if let Some(node) = &self.slots[idx]
-                && let Some(parent) = node.parent
-                && parent.index() >= base
-                && in_subtree[parent.index() - base]
-            {
-                in_subtree[idx - base] = true;
-                let generation = self
-                    .generations
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(self.base_generation);
-                out.push(NodeId::new(idx, generation));
-            }
+        let mut out = Vec::with_capacity(1 + self.child_counts[id.index()] as usize);
+        out.push(id);
+        self.for_each_descendant(id, |desc| out.push(desc));
+        if !out.is_sorted() {
+            out.sort_unstable();
         }
         out
     }
@@ -327,30 +479,33 @@ impl SceneGraph {
                 self.max_generation = *gen_slot;
             }
         }
-        if let Some(p) = removed.parent
-            && let Some(cnt) = self.child_counts.get_mut(p.index())
-        {
-            *cnt = cnt.saturating_sub(1);
+        if let Some(p) = removed.parent {
+            self.unlink_child(p.index(), idx);
         }
         self.live_count = self.live_count.saturating_sub(1);
-        let had_children = self.child_counts.get(idx).copied().unwrap_or(0) > 0;
-        if let Some(cnt) = self.child_counts.get_mut(idx) {
-            *cnt = 0;
-        }
-        if had_children {
-            for child_slot in self.slots.iter_mut().skip(idx + 1) {
-                if let Some(child) = child_slot
-                    && child.parent == Some(id)
-                {
-                    child.parent = None;
-                }
+        let mut child_cur = self.first_child[idx];
+        self.first_child[idx] = NONE_SLOT;
+        self.last_child[idx] = NONE_SLOT;
+        self.child_counts[idx] = 0;
+        while child_cur != NONE_SLOT {
+            let c_idx = child_cur as usize;
+            let next = self.next_sibling[c_idx];
+            self.prev_sibling[c_idx] = NONE_SLOT;
+            self.next_sibling[c_idx] = NONE_SLOT;
+            if let Some(Some(child)) = self.slots.get_mut(c_idx) {
+                child.parent = None;
             }
+            child_cur = next;
         }
         self.free_slots.insert(idx);
         while self.slots.last().is_some_and(Option::is_none) {
             let popped_idx = self.slots.len() - 1;
             self.slots.pop();
             self.child_counts.pop();
+            self.first_child.pop();
+            self.last_child.pop();
+            self.prev_sibling.pop();
+            self.next_sibling.pop();
             self.free_slots.remove(&popped_idx);
         }
         self.invalidate_worlds();
@@ -395,15 +550,11 @@ impl SceneGraph {
             return true;
         }
         node.parent = parent;
-        if let Some(old_p) = old_parent
-            && let Some(cnt) = self.child_counts.get_mut(old_p.index())
-        {
-            *cnt = cnt.saturating_sub(1);
+        if let Some(old_p) = old_parent {
+            self.unlink_child(old_p.index(), id.index());
         }
-        if let Some(new_p) = parent
-            && let Some(cnt) = self.child_counts.get_mut(new_p.index())
-        {
-            *cnt = cnt.saturating_add(1);
+        if let Some(new_p) = parent {
+            self.link_child(new_p.index(), id.index());
         }
         self.invalidate_worlds();
         true
@@ -428,6 +579,123 @@ impl SceneGraph {
             .get_mut(id.index())
             .and_then(Option::as_mut)
             .map(|n| &mut n.transform)
+    }
+
+    /// Replaces `id`'s local [`Transform`] in place, invalidating cached world matrices only when
+    /// translation, rotation, or scale bits change and cached visibility only when `visible`
+    /// changes. Returns `true` if `id` is live.
+    pub(crate) fn set_transform_if_changed(&mut self, id: NodeId, next: Transform) -> bool {
+        if !self.is_live(id) {
+            return false;
+        }
+        let Some(Some(node)) = self.slots.get_mut(id.index()) else {
+            return false;
+        };
+        let srs_changed = !transform_srs_bits_eq(&node.transform, &next);
+        let vis_changed = node.transform.visible != next.visible;
+        node.transform = next;
+        if srs_changed {
+            self.invalidate_matrices_only();
+        }
+        if vis_changed {
+            let _ = self.cached_visible.take();
+        }
+        true
+    }
+
+    /// Updates `id`'s local translation if any component bit differs.
+    #[inline]
+    pub(crate) fn set_position_if_changed(&mut self, id: NodeId, position: Vec3) -> bool {
+        if !self.is_live(id) {
+            return false;
+        }
+        let Some(Some(node)) = self.slots.get_mut(id.index()) else {
+            return false;
+        };
+        if !vec3_bits_eq(node.transform.position, position) {
+            node.transform.position = position;
+            self.invalidate_matrices_only();
+        }
+        true
+    }
+
+    /// Updates `id`'s local rotation if any component bit differs.
+    #[inline]
+    pub(crate) fn set_rotation_if_changed(&mut self, id: NodeId, rotation: Quat) -> bool {
+        if !self.is_live(id) {
+            return false;
+        }
+        let Some(Some(node)) = self.slots.get_mut(id.index()) else {
+            return false;
+        };
+        if !quat_bits_eq(node.transform.rotation, rotation) {
+            node.transform.rotation = rotation;
+            self.invalidate_matrices_only();
+        }
+        true
+    }
+
+    /// Updates `id`'s local scale if any component bit differs.
+    #[inline]
+    pub(crate) fn set_scale_if_changed(&mut self, id: NodeId, scale: Vec3) -> bool {
+        if !self.is_live(id) {
+            return false;
+        }
+        let Some(Some(node)) = self.slots.get_mut(id.index()) else {
+            return false;
+        };
+        if !vec3_bits_eq(node.transform.scale, scale) {
+            node.transform.scale = scale;
+            self.invalidate_matrices_only();
+        }
+        true
+    }
+
+    /// Applies optional animated `(position, rotation, scale)` channels in one slot lookup,
+    /// invalidating cached world matrices only if at least one component bit changed.
+    #[inline]
+    pub(crate) fn set_trs_if_changed(
+        &mut self,
+        id: NodeId,
+        position: Option<Vec3>,
+        rotation: Option<Quat>,
+        scale: Option<Vec3>,
+    ) -> bool {
+        if !self.is_live(id) {
+            return false;
+        }
+        let Some(Some(node)) = self.slots.get_mut(id.index()) else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(p) = position
+            && !vec3_bits_eq(node.transform.position, p)
+        {
+            node.transform.position = p;
+            changed = true;
+        }
+        if let Some(r) = rotation
+            && !quat_bits_eq(node.transform.rotation, r)
+        {
+            node.transform.rotation = r;
+            changed = true;
+        }
+        if let Some(s) = scale
+            && !vec3_bits_eq(node.transform.scale, s)
+        {
+            node.transform.scale = s;
+            changed = true;
+        }
+        if changed {
+            self.invalidate_matrices_only();
+        }
+        true
+    }
+
+    /// Upper bound on currently allocated arena slot indices (`slots.len()`).
+    #[inline]
+    pub(crate) fn slot_capacity(&self) -> usize {
+        self.slots.len()
     }
 
     /// Sets `id`'s local visibility flag; returns `false` if `id` is unknown or stale.
@@ -460,15 +728,44 @@ impl SceneGraph {
         })
     }
 
-    /// Direct children of `id`.
+    /// Direct children of `id` in ascending arena (topological) order (`O(degree)`).
     pub fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-        self.iter()
-            .filter(move |(_, n)| n.parent == Some(id))
-            .map(|(cid, _)| cid)
+        let mut next = if self.is_live(id) {
+            self.first_child
+                .get(id.index())
+                .copied()
+                .unwrap_or(NONE_SLOT)
+        } else {
+            NONE_SLOT
+        };
+        std::iter::from_fn(move || {
+            while next != NONE_SLOT {
+                let idx = next as usize;
+                next = self.next_sibling.get(idx).copied().unwrap_or(NONE_SLOT);
+                if self.slots.get(idx).is_some_and(Option::is_some) {
+                    let generation = self
+                        .generations
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(self.base_generation);
+                    return Some(NodeId::new(idx, generation));
+                }
+            }
+            None
+        })
     }
 
     /// `false` if this node or any ancestor is hidden (or the id is unknown/stale).
+    #[inline]
     pub fn world_visible(&self, id: NodeId) -> bool {
+        if !self.is_live(id) {
+            return false;
+        }
+        if let Some(cached) = self.cached_visible.get()
+            && let Some(&vis) = cached.get(id.index())
+        {
+            return vis;
+        }
         let mut cur = Some(id);
         while let Some(nid) = cur {
             let Some(node) = self.node(nid) else {
@@ -718,5 +1015,64 @@ mod tests {
         assert_ne!(a2, a);
         assert!(g.node(a).is_none());
         assert!(g.node(a2).is_some());
+    }
+
+    #[test]
+    fn intrusive_children_and_subtree_preserve_topological_order_and_idempotent_setters_keep_caches()
+     {
+        let mut g = SceneGraph::new();
+        let root = g.add_root("root", Transform::from_xyz(1.0, 2.0, 3.0));
+        let hole_a = g.add_child(root, "hole_a", Transform::IDENTITY);
+        let kept_mid = g.add_child(root, "kept_mid", Transform::IDENTITY);
+        let hole_b = g.add_child(root, "hole_b", Transform::IDENTITY);
+        let kept_hi = g.add_child(root, "kept_hi", Transform::IDENTITY);
+
+        // Free slots 1 and 3, then add a new child of `root` (reuses slot 1 < kept_mid=2)
+        // and another child of `root` (reuses slot 3 between kept_mid=2 and kept_hi=4).
+        assert!(g.remove(hole_a));
+        assert!(g.remove(hole_b));
+        let reused_lo = g.add_child(root, "reused_lo", Transform::IDENTITY);
+        let reused_mid = g.add_child(root, "reused_mid", Transform::IDENTITY);
+        let leaf = g.add_child(kept_mid, "leaf", Transform::IDENTITY);
+
+        assert_eq!(reused_lo.index(), 1);
+        assert_eq!(reused_mid.index(), 3);
+        assert_eq!(
+            g.children(root).collect::<Vec<_>>(),
+            vec![reused_lo, kept_mid, reused_mid, kept_hi]
+        );
+        assert_eq!(
+            g.subtree_nodes(root),
+            vec![root, reused_lo, kept_mid, reused_mid, kept_hi, leaf]
+        );
+
+        // Reparent `reused_mid` (3) under `kept_mid` (2 < 3) and check both sibling lists.
+        assert!(g.set_parent(reused_mid, Some(kept_mid)));
+        assert_eq!(
+            g.children(root).collect::<Vec<_>>(),
+            vec![reused_lo, kept_mid, kept_hi]
+        );
+        assert_eq!(
+            g.children(kept_mid).collect::<Vec<_>>(),
+            vec![reused_mid, leaf]
+        );
+
+        // Populate both caches and verify bit-identical setter calls do not bump `version` or drop caches.
+        let _ = g.world_matrices_slice();
+        let _ = g.world_visibility_slice();
+        let v0 = g.version();
+        assert!(g.has_cached_world_matrices());
+        assert!(g.set_position_if_changed(root, Vec3::new(1.0, 2.0, 3.0)));
+        assert!(g.set_rotation_if_changed(root, Quat::IDENTITY));
+        assert!(g.set_scale_if_changed(root, Vec3::ONE));
+        assert!(g.set_transform_if_changed(root, Transform::from_xyz(1.0, 2.0, 3.0)));
+        assert_eq!(g.version(), v0);
+        assert!(g.has_cached_world_matrices());
+
+        // Real translation update invalidates matrices while keeping visibility consistent.
+        assert!(g.set_position_if_changed(root, Vec3::new(4.0, 2.0, 3.0)));
+        assert_ne!(g.version(), v0);
+        assert!(!g.has_cached_world_matrices());
+        assert!(g.world_visible(leaf));
     }
 }

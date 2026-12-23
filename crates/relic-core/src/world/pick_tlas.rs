@@ -1,12 +1,16 @@
-//! Lazily cached top-level AABB BVH ([`MeshPickTlas`]) over [`super::Scene::meshes`] for
-//! `O(log N)` scene picking ([`super::Scene::pick_within`]) on large mesh-node scenes.
+//! Lazily cached, buffer-recycling top-level AABB BVH ([`MeshPickTlas`]) over
+//! [`super::Scene::meshes`] for `O(log N)` scene picking ([`super::Scene::pick_within`]) and
+//! anchor line-of-sight occlusion ([`super::Scene::project_anchor`]) on large mesh-node scenes.
+
+use std::collections::HashMap;
+use std::sync::RwLock;
 
 use glam::{Mat4, Vec3};
 
-use super::query::pierces_local_aabb_within;
 use super::{MeshEntry, Scene, raycast_geometry_entry_within, raycast_morphed_mesh_entry};
 use crate::camera::Ray;
 use crate::geometry::{Geometry, MeshData};
+use crate::instanced::radix_sort_morton_keys;
 use crate::raycast::{Aabb, RayHit};
 use crate::scene::NodeId;
 use crate::transform_aabb;
@@ -64,11 +68,156 @@ fn ray_enters(origin: Vec3, inv_dir: Vec3, aabb: &Aabb, max_t: f32) -> Option<f3
     (exit >= enter && enter < max_t).then_some(enter)
 }
 
+/// Bit-exact `O(1)` hash key for deduplicating parametric primitive [`Geometry`] variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ParametricKey {
+    Cylinder {
+        rt: u32,
+        rb: u32,
+        h: u32,
+        seg: u32,
+        open: bool,
+    },
+    Cone {
+        r: u32,
+        h: u32,
+        seg: u32,
+        open: bool,
+    },
+    Torus {
+        r: u32,
+        tube: u32,
+        rad: u32,
+        tub: u32,
+    },
+    Capsule {
+        r: u32,
+        len: u32,
+        cap: u32,
+        rad: u32,
+    },
+}
+
+impl ParametricKey {
+    #[inline]
+    fn from_geometry(geometry: &Geometry) -> Option<Self> {
+        match *geometry {
+            Geometry::Cylinder {
+                radius_top,
+                radius_bottom,
+                height,
+                radial_segments,
+                open_ended,
+            } => Some(Self::Cylinder {
+                rt: radius_top.to_bits(),
+                rb: radius_bottom.to_bits(),
+                h: height.to_bits(),
+                seg: radial_segments,
+                open: open_ended,
+            }),
+            Geometry::Cone {
+                radius,
+                height,
+                radial_segments,
+                open_ended,
+            } => Some(Self::Cone {
+                r: radius.to_bits(),
+                h: height.to_bits(),
+                seg: radial_segments,
+                open: open_ended,
+            }),
+            Geometry::Torus {
+                radius,
+                tube,
+                radial_segments,
+                tubular_segments,
+            } => Some(Self::Torus {
+                r: radius.to_bits(),
+                tube: tube.to_bits(),
+                rad: radial_segments,
+                tub: tubular_segments,
+            }),
+            Geometry::Capsule {
+                radius,
+                length,
+                cap_segments,
+                radial_segments,
+            } => Some(Self::Capsule {
+                r: radius.to_bits(),
+                len: length.to_bits(),
+                cap: cap_segments,
+                rad: radial_segments,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Thread-safe, buffer-recycling holder for [`MeshPickTlas`] on [`Scene`].
+///
+/// Unlike a one-shot `OnceLock`, mutations through [`crate::NodeMut`] or [`Scene::transform_mut`]
+/// never poison picking into a permanent `O(N)` fallback: stale revisions refresh in place in
+/// `O(N)` using 3-pass 10-bit radix sort while reusing all existing heap allocations and cached
+/// parametric primitive BVHs.
+#[derive(Debug, Default)]
+pub(crate) struct MeshPickTlasSlot {
+    inner: RwLock<MeshPickTlas>,
+}
+
+impl Clone for MeshPickTlasSlot {
+    fn clone(&self) -> Self {
+        let cloned = self.inner.read().map(|g| g.clone()).unwrap_or_default();
+        Self {
+            inner: RwLock::new(cloned),
+        }
+    }
+}
+
+impl MeshPickTlasSlot {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.clear_all();
+        }
+    }
+
+    pub(super) fn with_valid<R>(
+        &self,
+        graph_version: u64,
+        meshes_revision: u64,
+        meshes: &[MeshEntry],
+        worlds: &[Mat4],
+        f: impl FnOnce(&MeshPickTlas) -> R,
+    ) -> Option<R> {
+        if let Ok(read_guard) = self.inner.read()
+            && read_guard.is_valid(graph_version, meshes_revision, meshes.len())
+        {
+            return Some(f(&read_guard));
+        }
+        if let Ok(mut write_guard) = self.inner.write() {
+            if !write_guard.is_valid(graph_version, meshes_revision, meshes.len()) {
+                write_guard.rebuild_in_place(graph_version, meshes_revision, meshes, worlds);
+            }
+            return Some(f(&write_guard));
+        }
+        None
+    }
+}
+
 /// Morton-sorted bottom-up binary AABB BVH over a scene's [`MeshEntry`] list.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct MeshPickTlas {
-    /// [`crate::SceneGraph`] version at the time this TLAS was built.
+    built: bool,
     graph_version: u64,
+    meshes_revision: u64,
+    mesh_count: usize,
+    bounded: Vec<(u32, Aabb)>,
+    keys: Vec<u64>,
+    keys_scratch: Vec<u64>,
     /// Mesh indices ordered by 30-bit Morton code of world AABB centroid.
     order: Vec<u32>,
     /// World AABB per leaf slot, parallel to `order` (so leaf tests stay contiguous in L1).
@@ -81,51 +230,83 @@ pub(crate) struct MeshPickTlas {
     unbounded: Vec<u32>,
     /// Deduplicated parametric primitive meshes (`Cylinder`, `Cone`, `Torus`, `Capsule`) with
     /// their lazily cached BVHs, indexed by `parametric_slot[mesh_idx]`.
-    parametric_meshes: Vec<(Geometry, MeshData, Aabb)>,
+    pub(super) parametric_meshes: Vec<(MeshData, Aabb)>,
+    parametric_lookup: HashMap<ParametricKey, u16>,
     /// Per-mesh index into `parametric_meshes`, or `u16::MAX` for analytic/custom/morphed meshes.
-    parametric_slot: Vec<u16>,
+    pub(super) parametric_slot: Vec<u16>,
 }
 
 impl MeshPickTlas {
-    pub(super) fn build(graph_version: u64, meshes: &[MeshEntry], worlds: &[Mat4]) -> Self {
-        let mut bounded: Vec<(u32, Aabb)> = Vec::with_capacity(meshes.len());
-        let mut unbounded = Vec::new();
-        let mut parametric_meshes: Vec<(Geometry, MeshData, Aabb)> = Vec::new();
-        let mut parametric_slot = vec![u16::MAX; meshes.len()];
+    #[inline]
+    fn is_valid(&self, graph_version: u64, meshes_revision: u64, mesh_count: usize) -> bool {
+        self.built
+            && self.graph_version == graph_version
+            && self.meshes_revision == meshes_revision
+            && self.mesh_count == mesh_count
+    }
+
+    fn clear_all(&mut self) {
+        self.built = false;
+        self.bounded.clear();
+        self.keys.clear();
+        self.keys_scratch.clear();
+        self.order.clear();
+        self.slot_bounds.clear();
+        self.boxes.clear();
+        self.level_starts.clear();
+        self.unbounded.clear();
+        self.parametric_meshes.clear();
+        self.parametric_lookup.clear();
+        self.parametric_slot.clear();
+    }
+
+    fn rebuild_in_place(
+        &mut self,
+        graph_version: u64,
+        meshes_revision: u64,
+        meshes: &[MeshEntry],
+        worlds: &[Mat4],
+    ) {
+        let topology_changed = !self.built
+            || self.meshes_revision != meshes_revision
+            || self.mesh_count != meshes.len();
+
+        self.built = true;
+        self.graph_version = graph_version;
+        self.meshes_revision = meshes_revision;
+        self.mesh_count = meshes.len();
+
+        self.bounded.clear();
+        self.bounded.reserve(meshes.len());
+        self.unbounded.clear();
+
+        if topology_changed {
+            self.parametric_slot.clear();
+            self.parametric_slot.resize(meshes.len(), u16::MAX);
+        }
+
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
 
         for (i, entry) in meshes.iter().enumerate() {
             if entry.has_active_morphs() {
-                unbounded.push(i as u32);
+                self.unbounded.push(i as u32);
                 continue;
             }
             let Some(local_aabb) = entry.geometry.local_aabb() else {
-                unbounded.push(i as u32);
+                self.unbounded.push(i as u32);
                 continue;
             };
-            if matches!(
-                entry.geometry,
-                Geometry::Cylinder { .. }
-                    | Geometry::Cone { .. }
-                    | Geometry::Torus { .. }
-                    | Geometry::Capsule { .. }
-            ) {
-                if let Some(pos) = parametric_meshes
-                    .iter()
-                    .position(|(g, _, _)| g == &entry.geometry)
-                {
-                    if pos < usize::from(u16::MAX) {
-                        parametric_slot[i] = pos as u16;
-                    }
-                } else if parametric_meshes.len() < usize::from(u16::MAX) {
-                    let slot = parametric_meshes.len() as u16;
-                    parametric_meshes.push((
-                        entry.geometry.clone(),
-                        entry.geometry.to_mesh_data(),
-                        local_aabb,
-                    ));
-                    parametric_slot[i] = slot;
+            if topology_changed && let Some(pkey) = ParametricKey::from_geometry(&entry.geometry) {
+                if let Some(&slot) = self.parametric_lookup.get(&pkey) {
+                    self.parametric_slot[i] = slot;
+                } else if self.parametric_meshes.len() < usize::from(u16::MAX) {
+                    let slot = self.parametric_meshes.len() as u16;
+                    let data = entry.geometry.to_mesh_data();
+                    let _ = data.local_aabb();
+                    self.parametric_meshes.push((data, local_aabb));
+                    self.parametric_lookup.insert(pkey, slot);
+                    self.parametric_slot[i] = slot;
                 }
             }
             let world = worlds
@@ -134,95 +315,72 @@ impl MeshPickTlas {
                 .unwrap_or(Mat4::IDENTITY);
             let wb = transform_aabb(local_aabb, world);
             if !wb.min.is_finite() || !wb.max.is_finite() {
-                unbounded.push(i as u32);
+                self.unbounded.push(i as u32);
                 continue;
             }
             let c = (wb.min + wb.max) * 0.5;
             lo = lo.min(c);
             hi = hi.max(c);
-            bounded.push((i as u32, wb));
+            self.bounded.push((i as u32, wb));
         }
 
-        if bounded.is_empty() {
-            return Self {
-                graph_version,
-                order: Vec::new(),
-                slot_bounds: Vec::new(),
-                boxes: Vec::new(),
-                level_starts: Vec::new(),
-                unbounded,
-                parametric_meshes,
-                parametric_slot,
-            };
+        self.order.clear();
+        self.slot_bounds.clear();
+        self.boxes.clear();
+        self.level_starts.clear();
+
+        if self.bounded.is_empty() {
+            return;
         }
 
         let inv_extent = 1023.0 / (hi - lo).max_element().max(1e-20);
-        let mut keys: Vec<u64> = bounded
-            .iter()
-            .enumerate()
-            .map(|(bi, &(_, wb))| {
+        self.keys.clear();
+        self.keys
+            .extend(self.bounded.iter().enumerate().map(|(bi, &(_, wb))| {
                 let q = (((wb.min + wb.max) * 0.5 - lo) * inv_extent)
                     .clamp(Vec3::ZERO, Vec3::splat(1023.0));
                 let code = spread_bits(q.x as u32)
                     | (spread_bits(q.y as u32) << 1)
                     | (spread_bits(q.z as u32) << 2);
                 (u64::from(code) << 32) | (bi as u64)
-            })
-            .collect();
-        keys.sort_unstable();
+            }));
+        radix_sort_morton_keys(&mut self.keys, &mut self.keys_scratch);
 
-        let mut order = Vec::with_capacity(bounded.len());
-        let mut slot_bounds = Vec::with_capacity(bounded.len());
-        for key in &keys {
-            let (mesh_idx, wb) = bounded[*key as u32 as usize];
-            order.push(mesh_idx);
-            slot_bounds.push(wb);
+        self.order.reserve(self.bounded.len());
+        self.slot_bounds.reserve(self.bounded.len());
+        for &key in &self.keys {
+            let (mesh_idx, wb) = self.bounded[key as u32 as usize];
+            self.order.push(mesh_idx);
+            self.slot_bounds.push(wb);
         }
 
-        let chunk_count = order.len().div_ceil(CHUNK);
-        let mut boxes = Vec::with_capacity(chunk_count * 2);
-        for chunk in slot_bounds.chunks(CHUNK) {
+        let chunk_count = self.order.len().div_ceil(CHUNK);
+        self.boxes.reserve(chunk_count * 2);
+        for chunk in self.slot_bounds.chunks(CHUNK) {
             let b = chunk
                 .iter()
                 .copied()
                 .reduce(union_aabb)
                 .unwrap_or(ZERO_AABB);
-            boxes.push(b);
+            self.boxes.push(b);
         }
 
-        let mut level_starts = Vec::with_capacity(16);
-        level_starts.push(0_u32);
+        self.level_starts.push(0_u32);
         let mut level_len = chunk_count;
         while level_len > 1 {
-            let start = boxes.len() - level_len;
+            let start = self.boxes.len() - level_len;
             for pair in 0..level_len.div_ceil(2) {
-                let left = boxes[start + pair * 2];
+                let left = self.boxes[start + pair * 2];
                 let merged = if pair * 2 + 1 < level_len {
-                    union_aabb(left, boxes[start + pair * 2 + 1])
+                    union_aabb(left, self.boxes[start + pair * 2 + 1])
                 } else {
                     left
                 };
-                boxes.push(merged);
+                self.boxes.push(merged);
             }
-            level_starts.push((start + level_len) as u32);
+            self.level_starts.push((start + level_len) as u32);
             level_len = level_len.div_ceil(2);
         }
-
-        Self {
-            graph_version,
-            order,
-            slot_bounds,
-            boxes,
-            level_starts,
-            unbounded,
-            parametric_meshes,
-            parametric_slot,
-        }
-    }
-
-    #[inline]
-    pub(super) fn graph_version(&self) -> u64 {
-        self.graph_version
     }
 
     #[inline]
@@ -304,6 +462,81 @@ impl MeshPickTlas {
             }
         }
     }
+
+    /// Early-exit any-hit traversal returning `true` on the first mesh for which `occludes(idx)`
+    /// reports an intersection closer than `cutoff`.
+    pub(super) fn traverse_any(
+        &self,
+        ray: &Ray,
+        cutoff: f32,
+        mut occludes: impl FnMut(usize) -> bool,
+    ) -> bool {
+        for &mesh_idx in &self.unbounded {
+            if occludes(mesh_idx as usize) {
+                return true;
+            }
+        }
+
+        let Some(top) = self.level_starts.len().checked_sub(1) else {
+            return false;
+        };
+        let origin = ray.origin;
+        let inv_dir = safe_reciprocal(ray.dir);
+        let Some(root_enter) = ray_enters(origin, inv_dir, &self.node_aabb(top, 0), cutoff) else {
+            return false;
+        };
+
+        let mut stack = [(0_usize, 0_usize, 0.0_f32); MAX_LEVELS * 2];
+        let mut depth = 1;
+        stack[0] = (top, 0, root_enter);
+
+        while depth > 0 {
+            depth -= 1;
+            let (level, index, enter) = stack[depth];
+            if enter >= cutoff {
+                continue;
+            }
+            if level == 0 {
+                let start = index * CHUNK;
+                let end = (start + CHUNK).min(self.order.len());
+                for slot in start..end {
+                    if ray_enters(origin, inv_dir, &self.slot_bounds[slot], cutoff).is_some()
+                        && occludes(self.order[slot] as usize)
+                    {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            let below = self.level_len(level - 1);
+            let left = index * 2;
+            let left_enter = ray_enters(origin, inv_dir, &self.node_aabb(level - 1, left), cutoff);
+            let right_enter = (left + 1 < below)
+                .then(|| {
+                    ray_enters(
+                        origin,
+                        inv_dir,
+                        &self.node_aabb(level - 1, left + 1),
+                        cutoff,
+                    )
+                })
+                .flatten();
+            let mut children = [
+                left_enter.map(|t| (level - 1, left, t)),
+                right_enter.map(|t| (level - 1, left + 1, t)),
+            ];
+            if let [Some(a), Some(b)] = children
+                && a.2 < b.2
+            {
+                children.swap(0, 1);
+            }
+            for child in children.into_iter().flatten() {
+                stack[depth] = child;
+                depth += 1;
+            }
+        }
+        false
+    }
 }
 
 impl Scene {
@@ -318,63 +551,64 @@ impl Scene {
 
         if self.meshes.len() >= TLAS_MIN_MESHES {
             let graph_version = self.graph.version();
-            let tlas = self
-                .mesh_pick_tlas
-                .get_or_init(|| MeshPickTlas::build(graph_version, &self.meshes, worlds));
-            if tlas.graph_version() == graph_version {
-                tlas.traverse(ray, initial_limit, |entry_idx, limit| {
-                    let entry = &self.meshes[entry_idx];
-                    if !entry.pickable || !self.graph.world_visible(entry.node) {
-                        return limit;
-                    }
-                    let world = worlds
-                        .get(entry.node.index())
-                        .copied()
-                        .unwrap_or(Mat4::IDENTITY);
-                    let double_sided = entry.is_double_sided();
-                    let pslot = tlas
-                        .parametric_slot
-                        .get(entry_idx)
-                        .copied()
-                        .unwrap_or(u16::MAX);
-                    let candidate = if pslot != u16::MAX {
-                        let (_, mesh_data, local_aabb) = &tlas.parametric_meshes[pslot as usize];
-                        if !pierces_local_aabb_within(ray, local_aabb, world, limit) {
-                            None
-                        } else {
-                            mesh_data
-                                .raycast_world_with_aabb(ray, local_aabb, world, double_sided)
-                                .filter(|h| h.distance <= limit)
-                                .map(|h| (h.distance, h.normal, h.uv, Some(h.face_index)))
+            let meshes_revision = self.meshes_tlas_revision;
+            let used_tlas = self.mesh_pick_tlas.with_valid(
+                graph_version,
+                meshes_revision,
+                &self.meshes,
+                worlds,
+                |tlas| {
+                    tlas.traverse(ray, initial_limit, |entry_idx, limit| {
+                        let entry = &self.meshes[entry_idx];
+                        if !entry.pickable || !self.graph.world_visible(entry.node) {
+                            return limit;
                         }
-                    } else if entry.has_active_morphs() {
-                        raycast_morphed_mesh_entry(entry, world, double_sided, ray, limit)
-                    } else {
-                        raycast_geometry_entry_within(
-                            &entry.geometry,
-                            world,
-                            double_sided,
-                            ray,
-                            limit,
-                        )
-                    };
-                    if let Some((distance, normal, uv, face_index)) = candidate
-                        && distance <= max_distance
-                        && best.is_none_or(|bh| distance < bh.distance)
-                    {
-                        *best = Some(RayHit {
-                            tag: entry.node,
-                            distance,
-                            point: ray.at(distance),
-                            normal,
-                            uv,
-                            face_index,
-                            instance_id: None,
-                        });
-                        return distance.min(max_distance);
-                    }
-                    limit
-                });
+                        let world = worlds
+                            .get(entry.node.index())
+                            .copied()
+                            .unwrap_or(Mat4::IDENTITY);
+                        let double_sided = entry.is_double_sided();
+                        let pslot = tlas
+                            .parametric_slot
+                            .get(entry_idx)
+                            .copied()
+                            .unwrap_or(u16::MAX);
+                        let candidate = if pslot != u16::MAX {
+                            let (mesh_data, local_aabb) = &tlas.parametric_meshes[pslot as usize];
+                            mesh_data
+                                .raycast_world_within(ray, local_aabb, world, double_sided, limit)
+                                .map(|h| (h.distance, h.normal, h.uv, Some(h.face_index)))
+                        } else if entry.has_active_morphs() {
+                            raycast_morphed_mesh_entry(entry, world, double_sided, ray, limit)
+                        } else {
+                            raycast_geometry_entry_within(
+                                &entry.geometry,
+                                world,
+                                double_sided,
+                                ray,
+                                limit,
+                            )
+                        };
+                        if let Some((distance, normal, uv, face_index)) = candidate
+                            && distance <= max_distance
+                            && best.is_none_or(|bh| distance < bh.distance)
+                        {
+                            *best = Some(RayHit {
+                                tag: entry.node,
+                                distance,
+                                point: ray.at(distance),
+                                normal,
+                                uv,
+                                face_index,
+                                instance_id: None,
+                            });
+                            return distance.min(max_distance);
+                        }
+                        limit
+                    });
+                },
+            );
+            if used_tlas.is_some() {
                 return;
             }
         }
@@ -595,7 +829,7 @@ mod tests {
     use crate::world::{Mesh, Scene};
 
     #[test]
-    fn mesh_pick_tlas_tracks_mutations_visibility_removals_and_parametric_primitives() {
+    fn mesh_pick_tlas_tracks_mutations_nodemut_visibility_removals_and_parametric_primitives() {
         let mut scene = Scene::new();
         let mat = StandardMaterial::default();
         let mut nodes = Vec::new();
@@ -611,6 +845,7 @@ mod tests {
             let id = scene.add_mesh(Mesh::new(geom, mat).with_transform(
                 Transform::from_xyz(x, 0.0, z).with_rotation(Quat::from_rotation_y(i as f32 * 0.2)),
             ));
+            let _ = scene.bind_key(("m", i), id);
             nodes.push(id);
         }
 
@@ -625,10 +860,11 @@ mod tests {
         assert!(scene.set_visible(nodes[9], true));
         assert_eq!(scene.pick(&ray_to_9).map(|h| h.tag), Some(nodes[9]));
 
-        // Moving node 9 invalidates the TLAS and updates pick position.
-        if let Some(t) = scene.transform_mut(nodes[9]) {
-            t.position = glam::Vec3::new(-10.0, 0.0, -10.0);
-        }
+        // Moving node 9 via NodeMut::set_xyz refreshes the TLAS in place without degrading to O(N).
+        scene
+            .node_mut(("m", 9_usize))
+            .expect("node 9")
+            .set_xyz(-10.0, 0.0, -10.0);
         assert!(scene.pick(&ray_to_9).is_none());
         let moved_ray = Ray::new(glam::Vec3::new(-10.0, 5.0, -10.0), glam::Vec3::NEG_Y);
         assert_eq!(scene.pick(&moved_ray).map(|h| h.tag), Some(nodes[9]));
@@ -636,5 +872,65 @@ mod tests {
         // Removing node 9 invalidates the TLAS cleanly.
         assert!(scene.remove_node(nodes[9]));
         assert!(scene.pick(&moved_ray).is_none());
+    }
+
+    #[test]
+    fn tlas_accelerates_anchor_occlusion_and_preserves_world_cache_on_unchanged_keyed_sync() {
+        use crate::camera::PerspectiveCamera;
+
+        let mut scene = Scene::new();
+        let mat = StandardMaterial::default();
+        for i in 0..40_usize {
+            let x = ((i % 8) as f32 - 3.5) * 2.0;
+            let z = -4.0 - (i / 8) as f32 * 2.0;
+            scene
+                .upsert_mesh(("grid", i), BoxGeometry::cube(0.8), mat)
+                .set_xyz(x, 0.0, z);
+        }
+        let target = scene
+            .upsert_mesh("target", CapsuleGeometry::new(0.4, 0.8, 4, 8), mat)
+            .set_xyz(0.0, 0.0, -6.0)
+            .id();
+        let blocker = scene
+            .upsert_mesh("blocker", CylinderGeometry::uniform(1.2, 2.0, 12), mat)
+            .set_xyz(0.0, 0.0, -3.0)
+            .id();
+
+        let cam = PerspectiveCamera::new(0.8, 16.0 / 9.0, 0.1, 100.0)
+            .look_at(
+                glam::Vec3::new(0.0, 0.0, 2.0),
+                glam::Vec3::new(0.0, 0.0, -6.0),
+            )
+            .into_camera();
+
+        // Blocked by opaque cylinder at z = -3.
+        let p_occ = scene
+            .project_node_anchor(&cam, target, glam::Vec3::ZERO, 1280.0, 720.0)
+            .expect("projected");
+        assert!(p_occ.occluded);
+
+        // Switching blocker material to glass via NodeMut makes target unoccluded without rebuilding TLAS.
+        scene
+            .node_mut("blocker")
+            .expect("blocker")
+            .set_material(StandardMaterial::glass(0x88ccff, 0.35));
+        let p_glass = scene
+            .project_node_anchor(&cam, target, glam::Vec3::ZERO, 1280.0, 720.0)
+            .expect("projected through glass");
+        assert!(!p_glass.occluded);
+
+        // Re-running an unchanged keyed upsert sync keeps cached world matrices intact.
+        let _ = scene.graph().world_matrices_slice();
+        let v_before = scene.graph().version();
+        for i in 0..40_usize {
+            let x = ((i % 8) as f32 - 3.5) * 2.0;
+            let z = -4.0 - (i / 8) as f32 * 2.0;
+            scene
+                .upsert_mesh(("grid", i), BoxGeometry::cube(0.8), mat)
+                .set_xyz(x, 0.0, z);
+        }
+        assert_eq!(scene.graph().version(), v_before);
+        assert!(scene.graph().has_cached_world_matrices());
+        let _ = blocker;
     }
 }

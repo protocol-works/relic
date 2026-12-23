@@ -12,7 +12,7 @@ use glam::{Mat4, Vec2, Vec3};
 
 use crate::bvh::Bvh;
 use crate::camera::Ray;
-use crate::raycast::{Aabb, TriangleHit, raycast_aabb, raycast_triangle};
+use crate::raycast::{Aabb, InverseWorldRay, TriangleHit, raycast_triangle};
 
 /// One vertex of a [`MeshData`]: position, unit outward normal, and `[0..1]` UV coordinates.
 #[repr(C)]
@@ -340,35 +340,36 @@ impl MeshData {
         world: Mat4,
         double_sided: bool,
     ) -> Option<TriangleHit> {
-        if ray.dir.length_squared() < 1e-12 {
+        self.raycast_world_within(ray, local_aabb, world, double_sided, f32::INFINITY)
+    }
+
+    pub(crate) fn raycast_world_within(
+        &self,
+        ray: &Ray,
+        local_aabb: &Aabb,
+        world: Mat4,
+        double_sided: bool,
+        max_world_dist: f32,
+    ) -> Option<TriangleHit> {
+        let inv_ray = InverseWorldRay::new(ray, world, max_world_dist)?;
+        if !inv_ray.pierces_aabb(local_aabb) {
             return None;
         }
-        let det = world.determinant();
-        if det.abs() <= 1e-12 {
-            return None;
-        }
-        let inv = world.inverse();
-        let local_origin = inv.transform_point3(ray.origin);
-        let local_dir_unnorm = inv.transform_vector3(ray.dir);
-        let local_dir_len = local_dir_unnorm.length();
+        let local_dir_len = inv_ray.local_dir_unnorm.length();
         if local_dir_len <= 1e-12 {
             return None;
         }
         let local_ray = Ray {
-            origin: local_origin,
-            dir: local_dir_unnorm / local_dir_len,
+            origin: inv_ray.local_origin,
+            dir: inv_ray.local_dir_unnorm / local_dir_len,
         };
-        raycast_aabb(&local_ray, local_aabb)?;
-        let local_hit = self.raycast_local_inner(&local_ray, double_sided, det < 0.0)?;
+        let local_hit = self.raycast_local_inner(&local_ray, double_sided, inv_ray.det_negative)?;
         let point = world.transform_point3(local_hit.point);
         let distance = (point - ray.origin).dot(ray.dir).max(0.0);
-        let mut normal = inv
-            .transpose()
-            .transform_vector3(local_hit.normal)
-            .normalize_or(Vec3::Y);
-        if normal.dot(ray.dir) > 0.0 {
-            normal = -normal;
+        if distance > max_world_dist {
+            return None;
         }
+        let normal = inv_ray.world_normal(local_hit.normal, ray.dir);
         Some(TriangleHit {
             distance,
             point,

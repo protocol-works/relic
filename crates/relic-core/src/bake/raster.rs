@@ -258,47 +258,114 @@ pub(super) fn dilate(
     height: u32,
     passes: u32,
 ) {
+    const OFFSETS: [(i64, i64); 8] = [
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+        (-1, 0),
+        (1, 0),
+        (-1, 1),
+        (0, 1),
+        (1, 1),
+    ];
     let (w, h) = (width as i64, height as i64);
-    for _ in 0..passes {
-        let mut filled: Vec<(usize, Vec3)> = Vec::new();
-        for y in 0..h {
-            for x in 0..w {
-                let slot = (y * w + x) as usize;
-                if valid[slot] {
-                    continue;
+    if passes == 0 || w <= 0 || h <= 0 {
+        return;
+    }
+
+    let sample_ring = |x: i64, y: i64, texels: &[Vec3], valid: &[bool]| -> Option<Vec3> {
+        let (mut sum, mut count) = (Vec3::ZERO, 0.0_f32);
+        for (dx, dy) in OFFSETS {
+            let (nx, ny) = (x + dx, y + dy);
+            if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                continue;
+            }
+            let neighbour = (ny * w + nx) as usize;
+            if valid[neighbour] {
+                sum += texels[neighbour];
+                count += 1.0;
+            }
+        }
+        (count > 0.0).then(|| sum / count)
+    };
+
+    let mut filled: Vec<(usize, Vec3)> = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let slot = (y * w + x) as usize;
+            if !valid[slot]
+                && let Some(avg) = sample_ring(x, y, texels, valid)
+            {
+                filled.push((slot, avg));
+            }
+        }
+    }
+    if filled.is_empty() {
+        return;
+    }
+    for &(slot, value) in &filled {
+        texels[slot] = value;
+        valid[slot] = true;
+    }
+    if passes == 1 {
+        return;
+    }
+
+    let total = (w * h) as usize;
+    let mut queued = vec![false; total];
+    let mut frontier = Vec::with_capacity(filled.len() * 2);
+    let mut next_frontier = Vec::new();
+
+    for &(slot, _) in &filled {
+        let (x, y) = ((slot as i64) % w, (slot as i64) / w);
+        for (dx, dy) in OFFSETS {
+            let (nx, ny) = (x + dx, y + dy);
+            if nx >= 0 && ny >= 0 && nx < w && ny < h {
+                let nslot = (ny * w + nx) as usize;
+                if !valid[nslot] && !queued[nslot] {
+                    queued[nslot] = true;
+                    frontier.push(nslot);
                 }
-                let (mut sum, mut count) = (Vec3::ZERO, 0.0);
-                for (dx, dy) in [
-                    (-1, -1),
-                    (0, -1),
-                    (1, -1),
-                    (-1, 0),
-                    (1, 0),
-                    (-1, 1),
-                    (0, 1),
-                    (1, 1),
-                ] {
-                    let (nx, ny) = (x + dx, y + dy);
-                    if nx < 0 || ny < 0 || nx >= w || ny >= h {
-                        continue;
-                    }
-                    let neighbour = (ny * w + nx) as usize;
-                    if valid[neighbour] {
-                        sum += texels[neighbour];
-                        count += 1.0;
-                    }
-                }
-                if count > 0.0 {
-                    filled.push((slot, sum / count));
-                }
+            }
+        }
+    }
+
+    for _ in 1..passes {
+        if frontier.is_empty() {
+            break;
+        }
+        filled.clear();
+        for &slot in &frontier {
+            queued[slot] = false;
+            if valid[slot] {
+                continue;
+            }
+            let (x, y) = ((slot as i64) % w, (slot as i64) / w);
+            if let Some(avg) = sample_ring(x, y, texels, valid) {
+                filled.push((slot, avg));
             }
         }
         if filled.is_empty() {
             break;
         }
-        for (slot, value) in filled {
+        next_frontier.clear();
+        for &(slot, value) in &filled {
             texels[slot] = value;
             valid[slot] = true;
         }
+        for &(slot, _) in &filled {
+            let (x, y) = ((slot as i64) % w, (slot as i64) / w);
+            for (dx, dy) in OFFSETS {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx >= 0 && ny >= 0 && nx < w && ny < h {
+                    let nslot = (ny * w + nx) as usize;
+                    if !valid[nslot] && !queued[nslot] {
+                        queued[nslot] = true;
+                        next_frontier.push(nslot);
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut frontier, &mut next_frontier);
     }
 }

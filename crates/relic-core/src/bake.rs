@@ -30,6 +30,7 @@
 //! every random number comes from [`crate::math::hash`], and the result does not depend on how
 //! many threads traced it.
 
+mod bvh;
 mod direction;
 mod incoming;
 mod raster;
@@ -41,7 +42,7 @@ mod direction_tests;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3};
@@ -233,14 +234,22 @@ impl BakeSettings {
         self.bounces.min(MAX_BAKE_BOUNCES)
     }
 
-    fn receives(&self, entry: &MeshEntry, scene: &Scene) -> bool {
+    fn receiver_filter(&self) -> Option<HashSet<NodeId>> {
+        self.receivers
+            .as_ref()
+            .map(|nodes| nodes.iter().copied().collect())
+    }
+
+    fn receives_with_filter(
+        &self,
+        entry: &MeshEntry,
+        scene: &Scene,
+        receiver_set: Option<&HashSet<NodeId>>,
+    ) -> bool {
         entry.shader.is_none()
             && !entry.material.shadow_catcher
             && scene.graph().world_visible(entry.node)
-            && self
-                .receivers
-                .as_ref()
-                .is_none_or(|nodes| nodes.contains(&entry.node))
+            && receiver_set.is_none_or(|set| set.contains(&entry.node))
     }
 }
 
@@ -510,11 +519,13 @@ fn pack_receivers(
 pub fn generate_lightmap_uvs(scene: &mut Scene, settings: &BakeSettings) -> Vec<NodeId> {
     let padding = settings.effective_padding();
     let max_resolution = settings.max_side().saturating_sub(padding * 2);
+    let _ = scene.graph().world_visibility_slice();
+    let receiver_set = settings.receiver_filter();
     // Every receiver, with the mesh to unwrap where it has no lightmap UVs of its own.
     let receivers: Vec<(NodeId, Arc<MeshData>, Mat4, bool)> = scene
         .meshes()
         .iter()
-        .filter(|entry| settings.receives(entry, scene))
+        .filter(|entry| settings.receives_with_filter(entry, scene, receiver_set.as_ref()))
         .map(|entry| {
             let mesh = entry_mesh(entry);
             let unwrap = !mesh.has_lightmap_uvs() && entry.morph_targets.is_empty();
@@ -613,10 +624,12 @@ fn bake_lightmaps_on(scene: &Scene, settings: &BakeSettings, threads: usize) -> 
     };
 
     // The meshes to bake and the world length their lightmap UVs span.
+    let _ = scene.graph().world_visibility_slice();
+    let receiver_set = settings.receiver_filter();
     let mut receivers: Vec<(NodeId, Arc<MeshData>, Mat4)> = Vec::new();
     let mut scales: Vec<f64> = Vec::new();
     for entry in scene.meshes() {
-        if !settings.receives(entry, scene) {
+        if !settings.receives_with_filter(entry, scene, receiver_set.as_ref()) {
             continue;
         }
         let mesh = entry_mesh(entry);
