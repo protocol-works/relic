@@ -5,7 +5,10 @@ use std::io::Cursor;
 use png::{BitDepth, ColorType, Decoder, Limits, Transformations};
 use relic_core::Texture2D;
 
-use crate::{DecodeLimits, ImageError, texture_from_rgba8};
+use crate::{
+    DecodeLimits, ImageError, expand_gray_alpha_to_rgba, expand_gray_to_rgba, expand_rgb_to_rgba,
+    texture_from_rgba8,
+};
 
 /// Decoder working memory allowed on top of the output buffer (zlib window, scanline buffers).
 const WORKING_BYTES: u64 = 16 << 20;
@@ -69,22 +72,18 @@ pub(crate) fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<Texture2D, Im
                 .ok_or_else(|| err("unsupported output layout"))?
         }
         (ColorType::Rgba, BitDepth::Eight) => buf,
-        (ColorType::Rgb, BitDepth::Eight) => expand(&buf, 3, |p| [p[0], p[1], p[2], 255]),
-        (ColorType::GrayscaleAlpha, BitDepth::Eight) => {
-            expand(&buf, 2, |p| [p[0], p[0], p[0], p[1]])
+        (ColorType::Rgb, BitDepth::Eight) => {
+            expand_rgb_to_rgba(&buf).ok_or_else(|| err("image dimensions overflow"))?
         }
-        (ColorType::Grayscale, BitDepth::Eight) => expand(&buf, 1, |p| [p[0], p[0], p[0], 255]),
+        (ColorType::GrayscaleAlpha, BitDepth::Eight) => {
+            expand_gray_alpha_to_rgba(&buf).ok_or_else(|| err("image dimensions overflow"))?
+        }
+        (ColorType::Grayscale, BitDepth::Eight) => {
+            expand_gray_to_rgba(&buf).ok_or_else(|| err("image dimensions overflow"))?
+        }
         _ => return Err(err("unsupported output layout")),
     };
     texture_from_rgba8(width, height, rgba, ImageError::Png)
-}
-
-fn expand(src: &[u8], channels: usize, to_rgba: impl Fn(&[u8]) -> [u8; 4]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(src.len() / channels * 4);
-    for px in src.chunks_exact(channels) {
-        out.extend_from_slice(&to_rgba(px));
-    }
-    out
 }
 
 /// Looks up rows of packed `depth`-bit palette indices. An index past the end of the palette is
@@ -107,14 +106,46 @@ fn expand_indexed(
         let a = alpha.get(index).copied().unwrap_or(255);
         *entry = [rgb[0], rgb[1], rgb[2], a];
     }
-    let mask = (1_usize << depth) - 1;
-    let mut out = Vec::with_capacity(rows.len() / line_size * width * 4);
-    for row in rows.chunks_exact(line_size) {
-        for x in 0..width {
-            let bit = x * depth;
-            let shift = 8 - depth - bit % 8;
-            let index = (usize::from(row[bit / 8]) >> shift) & mask;
-            out.extend_from_slice(&table[index]);
+    let row_count = rows.len() / line_size;
+    let row_bytes = width.checked_mul(4)?;
+    let mut out = vec![0_u8; row_count.checked_mul(row_bytes)?];
+    if depth == 8 {
+        for (dst_row, src_row) in out
+            .chunks_exact_mut(row_bytes)
+            .zip(rows.chunks_exact(line_size))
+        {
+            for (dst, &idx) in dst_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&src_row[..width])
+            {
+                *dst = table[usize::from(idx)];
+            }
+        }
+    } else {
+        let mask = (1_u8 << depth) - 1;
+        let per_byte = 8 / depth;
+        for (dst_row, src_row) in out
+            .chunks_exact_mut(row_bytes)
+            .zip(rows.chunks_exact(line_size))
+        {
+            let dst_pixels = dst_row.as_chunks_mut::<4>().0;
+            let mut x = 0;
+            for &byte in src_row {
+                let mut shift = 8 - depth;
+                for _ in 0..per_byte {
+                    if x >= width {
+                        break;
+                    }
+                    dst_pixels[x] = table[usize::from((byte >> shift) & mask)];
+                    x += 1;
+                    shift = shift.saturating_sub(depth);
+                }
+                if x >= width {
+                    break;
+                }
+            }
         }
     }
     Some(out)

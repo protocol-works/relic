@@ -6,7 +6,7 @@ use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
-use crate::{DecodeLimits, ImageError, texture_from_rgba8};
+use crate::{DecodeLimits, ImageError, expand_rgb_to_rgba, texture_from_rgba8};
 
 fn err(e: impl ToString) -> ImageError {
     ImageError::Jpeg(e.to_string().trim_matches('"').to_owned())
@@ -31,10 +31,7 @@ pub(crate) fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<Texture2D, Im
     limits.check(width, height)?;
 
     let rgb = decoder.decode().map_err(err)?;
-    let mut rgba = Vec::with_capacity(rgb.len() / 3 * 4);
-    for &[r, g, b] in rgb.as_chunks::<3>().0 {
-        rgba.extend_from_slice(&[r, g, b, 255]);
-    }
+    let rgba = expand_rgb_to_rgba(&rgb).ok_or_else(|| err("image dimensions overflow"))?;
     texture_from_rgba8(width, height, rgba, ImageError::Jpeg)
 }
 
@@ -119,9 +116,7 @@ fn next_segment<'a>(
     in_scans: bool,
 ) -> Result<(u8, &'a [u8]), ImageError> {
     let marker = loop {
-        while *bytes.get(*at).ok_or_else(truncated)? != 0xff {
-            *at += 1;
-        }
+        *at = find_ff(bytes, *at).ok_or_else(truncated)?;
         let marker = *bytes.get(*at + 1).ok_or_else(truncated)?;
         match marker {
             0xff => *at += 1,
@@ -141,6 +136,53 @@ fn next_segment<'a>(
     Ok((marker, segment))
 }
 
+/// Scans `bytes[start..]` for the next `0xff` byte 8 bytes at a time using safe SWAR.
+fn find_ff(bytes: &[u8], start: usize) -> Option<usize> {
+    let rest = bytes.get(start..)?;
+    let (chunks, tail) = rest.as_chunks::<8>();
+    for (ci, chunk) in chunks.iter().enumerate() {
+        // `!word` has a zero byte at every position where `word` held `0xff`.
+        let z = !u64::from_ne_bytes(*chunk);
+        if (z.wrapping_sub(0x0101_0101_0101_0101) & !z & 0x8080_8080_8080_8080) != 0 {
+            let off = chunk.iter().position(|&b| b == 0xff)?;
+            return Some(start + ci * 8 + off);
+        }
+    }
+    let tail_off = tail.iter().position(|&b| b == 0xff)?;
+    Some(start + chunks.len() * 8 + tail_off)
+}
+
 fn truncated() -> ImageError {
     err("truncated file: no end-of-image marker")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_ff;
+
+    #[test]
+    fn find_ff_matches_linear_scan_across_swar_chunk_and_tail_boundaries() {
+        for len in 0..=32 {
+            let mut buf = vec![0x42_u8; len];
+            assert_eq!(find_ff(&buf, 0), None);
+            for pos in 0..len {
+                buf[pos] = 0xff;
+                for start in 0..=len {
+                    let expected = buf[start..]
+                        .iter()
+                        .position(|&b| b == 0xff)
+                        .map(|o| start + o);
+                    assert_eq!(
+                        find_ff(&buf, start),
+                        expected,
+                        "len={len} pos={pos} start={start}"
+                    );
+                }
+                buf[pos] = 0x42;
+            }
+        }
+        // High-bit bytes (`0x80..=0xfe`) and `0x00` must never false-positive as `0xff`.
+        let non_ff: Vec<u8> = (0_u8..=0xfe).collect();
+        assert_eq!(find_ff(&non_ff, 0), None);
+    }
 }

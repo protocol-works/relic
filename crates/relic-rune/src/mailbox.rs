@@ -86,6 +86,7 @@ struct SlotMailbox {
     key_to_slot: HashMap<Key3d, u32>,
     entries: HashMap<u32, SlotMailboxEntry>,
     last_registered_slot: Option<u32>,
+    hovered_slot_count: usize,
 }
 
 impl Default for SlotMailbox {
@@ -95,6 +96,7 @@ impl Default for SlotMailbox {
             key_to_slot: HashMap::new(),
             entries: HashMap::new(),
             last_registered_slot: None,
+            hovered_slot_count: 0,
         }
     }
 }
@@ -219,9 +221,14 @@ pub(crate) fn push_slot_input(slot: u32, input: SlotInput) {
 
 /// Queues [`SlotInput::PointerLeave`] on every slot that currently holds a hovered 3D node (invoked
 /// when the pointer moves onto an [`crate::occlude_orbit`] 2D HUD panel).
+///
+/// Runs in `O(1)` when no 3D slot is currently hovered.
 pub(crate) fn broadcast_occluder_hover_clear() {
     MAILBOX.with(|m| {
         let mut mb = m.borrow_mut();
+        if mb.hovered_slot_count == 0 {
+            return;
+        }
         for entry in mb.entries.values_mut() {
             if entry.hovered_any && !matches!(entry.inputs.last(), Some(SlotInput::PointerLeave)) {
                 entry.inputs.push(SlotInput::PointerLeave);
@@ -236,13 +243,17 @@ pub(crate) struct PulledSlotFrame<S: 'static> {
     pub(crate) el_postfx_override: Option<Option<PostProcessConfig>>,
     pub(crate) ui_observes_hover: bool,
     pub(crate) ui_queries_3d_projection: bool,
-    pub(crate) inputs: Vec<SlotInput>,
     pub(crate) returned_scene: Option<Scene>,
 }
 
-/// Drains pending slot registration, queued inputs, UI observation flags, and any previously lent
+/// Drains pending slot registration, queued inputs (reusing both mailbox and caller `Vec`
+/// capacities with zero per-frame heap allocation), UI observation flags, and any previously lent
 /// [`Scene`] for `slot`.
-pub(crate) fn pull_slot_frame<S: 'static>(slot: u32) -> PulledSlotFrame<S> {
+pub(crate) fn pull_slot_frame_into<S: 'static>(
+    slot: u32,
+    inputs_out: &mut Vec<SlotInput>,
+) -> PulledSlotFrame<S> {
+    inputs_out.clear();
     MAILBOX.with(|m| {
         let mut mb = m.borrow_mut();
         let Some(entry) = mb.entries.get_mut(&slot) else {
@@ -252,7 +263,6 @@ pub(crate) fn pull_slot_frame<S: 'static>(slot: u32) -> PulledSlotFrame<S> {
                 el_postfx_override: None,
                 ui_observes_hover: false,
                 ui_queries_3d_projection: false,
-                inputs: Vec::new(),
                 returned_scene: None,
             };
         };
@@ -269,16 +279,23 @@ pub(crate) fn pull_slot_frame<S: 'static>(slot: u32) -> PulledSlotFrame<S> {
             entry.ui_queries_3d_projection = false;
         }
         let returned_scene = entry.anchor.take().map(|snap| snap.scene);
+        inputs_out.append(&mut entry.inputs);
         PulledSlotFrame {
             spec,
             view_dirty,
             el_postfx_override: entry.el_postfx_override,
             ui_observes_hover,
             ui_queries_3d_projection,
-            inputs: std::mem::take(&mut entry.inputs),
             returned_scene,
         }
     })
+}
+
+#[cfg(test)]
+pub(crate) fn pull_slot_frame<S: 'static>(slot: u32) -> (PulledSlotFrame<S>, Vec<SlotInput>) {
+    let mut inputs = Vec::new();
+    let frame = pull_slot_frame_into(slot, &mut inputs);
+    (frame, inputs)
 }
 
 /// Drains only the updated [`SceneSlotSpec<S>`] and UI query flags produced by the compositor's own
@@ -333,6 +350,7 @@ pub(crate) fn publish_slot_snapshot(
     MAILBOX.with(|m| {
         let mut mb = m.borrow_mut();
         let entry = mb.entries.entry(slot).or_default();
+        let prev_hovered = entry.hovered_any;
         entry.hovered_any = hovered_any;
         entry.host_observes_hover = host_observes_hover;
         if entry.hovered_chain.as_slice() != hovered_chain {
@@ -348,6 +366,11 @@ pub(crate) fn publish_slot_snapshot(
             viewport_origin,
             viewport_size,
         });
+        match (prev_hovered, hovered_any) {
+            (false, true) => mb.hovered_slot_count = mb.hovered_slot_count.saturating_add(1),
+            (true, false) => mb.hovered_slot_count = mb.hovered_slot_count.saturating_sub(1),
+            _ => {}
+        }
     });
 }
 
@@ -358,6 +381,7 @@ pub(crate) fn clear_slots_runtime_state(slots: impl IntoIterator<Item = u32>) {
         let mut mb = m.borrow_mut();
         for slot in slots {
             if let Some(entry) = mb.entries.get_mut(&slot) {
+                let was_hovered = entry.hovered_any;
                 entry.inputs.clear();
                 entry.hovered_any = false;
                 entry.host_observes_hover = false;
@@ -367,6 +391,9 @@ pub(crate) fn clear_slots_runtime_state(slots: impl IntoIterator<Item = u32>) {
                 entry.ui_queries_3d_projection = false;
                 entry.stats = RenderStats::default();
                 entry.anchor = None;
+                if was_hovered {
+                    mb.hovered_slot_count = mb.hovered_slot_count.saturating_sub(1);
+                }
             }
         }
     });
@@ -378,11 +405,15 @@ pub(crate) fn prune_evicted_slots(slots: impl IntoIterator<Item = u32>) {
     let _ = MAILBOX.try_with(|m| {
         let mut mb = m.borrow_mut();
         for slot in slots {
-            if let Some(removed) = mb.entries.remove(&slot)
-                && let Some(key) = removed.key
-                && mb.key_to_slot.get(&key) == Some(&slot)
-            {
-                mb.key_to_slot.remove(&key);
+            if let Some(removed) = mb.entries.remove(&slot) {
+                if removed.hovered_any {
+                    mb.hovered_slot_count = mb.hovered_slot_count.saturating_sub(1);
+                }
+                if let Some(key) = removed.key
+                    && mb.key_to_slot.get(&key) == Some(&slot)
+                {
+                    mb.key_to_slot.remove(&key);
+                }
             }
             if mb.last_registered_slot == Some(slot) {
                 mb.last_registered_slot = None;
@@ -405,9 +436,9 @@ pub fn scene_anchor(
 ) -> Option<AnchorProjection> {
     let vp_key = viewport_key.into();
     let n_key = node_key.into();
-    let slot = lookup_slot_key(&vp_key)?;
     MAILBOX.with(|m| {
         let mut mb = m.borrow_mut();
+        let slot = *mb.key_to_slot.get(&vp_key)?;
         let entry = mb.entries.get_mut(&slot)?;
         entry.ui_queries_3d_projection = true;
         let snap = entry.anchor.as_ref()?;
@@ -431,9 +462,9 @@ pub fn scene_window_anchor(
 ) -> Option<AnchorProjection> {
     let vp_key = viewport_key.into();
     let n_key = node_key.into();
-    let slot = lookup_slot_key(&vp_key)?;
     MAILBOX.with(|m| {
         let mut mb = m.borrow_mut();
+        let slot = *mb.key_to_slot.get(&vp_key)?;
         let entry = mb.entries.get_mut(&slot)?;
         entry.ui_queries_3d_projection = true;
         let snap = entry.anchor.as_ref()?;
@@ -458,11 +489,11 @@ pub fn scene_window_anchor(
 pub fn scene_is_hovered(viewport_key: impl Into<Key3d>, node_key: impl Into<Key3d>) -> bool {
     let vp_key = viewport_key.into();
     let n_key = node_key.into();
-    let Some(slot) = lookup_slot_key(&vp_key) else {
-        return false;
-    };
     MAILBOX.with(|m| {
         let mut mb = m.borrow_mut();
+        let Some(&slot) = mb.key_to_slot.get(&vp_key) else {
+            return false;
+        };
         let Some(entry) = mb.entries.get_mut(&slot) else {
             return false;
         };
@@ -474,11 +505,11 @@ pub fn scene_is_hovered(viewport_key: impl Into<Key3d>, node_key: impl Into<Key3
 /// Latest GPU [`RenderStats`] recorded for the retained 3D viewport `viewport_key`.
 pub fn scene_stats(viewport_key: impl Into<Key3d>) -> RenderStats {
     let vp_key = viewport_key.into();
-    let Some(slot) = lookup_slot_key(&vp_key) else {
-        return RenderStats::default();
-    };
     MAILBOX.with(|m| {
         let mut mb = m.borrow_mut();
+        let Some(&slot) = mb.key_to_slot.get(&vp_key) else {
+            return RenderStats::default();
+        };
         let Some(entry) = mb.entries.get_mut(&slot) else {
             return RenderStats::default();
         };

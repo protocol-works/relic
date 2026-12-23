@@ -85,6 +85,8 @@ pub mod prelude {
 }
 
 #[cfg(test)]
+mod audit_tests;
+#[cfg(test)]
 mod taa_tests;
 
 #[cfg(test)]
@@ -1151,16 +1153,16 @@ mod tests {
         push_slot_input(slot, SlotInput::Zoom { factor: 0.9 });
         push_slot_input(slot, SlotInput::Zoom { factor: 0.8 });
 
-        let pulled = pull_slot_frame::<()>(slot);
-        assert_eq!(pulled.inputs.len(), 3);
-        match pulled.inputs[0] {
+        let (_, inputs) = pull_slot_frame::<()>(slot);
+        assert_eq!(inputs.len(), 3);
+        match inputs[0] {
             SlotInput::Orbit { dx, dy } => {
                 assert!((dx - 5.5).abs() < 1e-6);
                 assert!((dy - 3.0).abs() < 1e-6);
             }
             other => panic!("expected coalesced Orbit, got {other:?}"),
         }
-        match pulled.inputs[1] {
+        match inputs[1] {
             SlotInput::Pan { dx, dy, viewport_h } => {
                 assert!((dx - 0.5).abs() < 1e-6);
                 assert!((dy - 5.0).abs() < 1e-6);
@@ -1168,7 +1170,7 @@ mod tests {
             }
             other => panic!("expected coalesced Pan, got {other:?}"),
         }
-        match pulled.inputs[2] {
+        match inputs[2] {
             SlotInput::Zoom { factor } => {
                 assert!((factor - 0.72).abs() < 1e-6);
             }
