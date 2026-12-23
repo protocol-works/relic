@@ -270,11 +270,10 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
             let kind = pos_kind.w;
 
             if kind < 0.5 {
-                let dir_range = light.dir_range;
                 let color_int = light.color_intensity;
                 let l_color = color_int.rgb;
                 let l_intensity = color_int.w;
-                let l = normalize(dir_range.xyz);
+                let l = light.dir_range.xyz;
                 if !found_dir {
                     primary_key_dir = l;
                     primary_key_tint = l_color;
@@ -317,20 +316,14 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                 lo += eval_lean_direct_brdf(surf, l, ndotl, rad);
             } else if kind < 1.5 {
                 let to_light = pos_kind.xyz - in.world_pos;
-                let range = light.dir_range.w;
+                let dr = light.dir_range;
                 let dist2 = dot(to_light, to_light);
-                if (range > 0.0 && dist2 >= range * range) || dot(n, to_light) <= 0.0 {
+                if dist2 >= dr.x || dot(n, to_light) <= 0.0 {
                     continue;
                 }
-                let color_int = light.color_intensity;
-                let l_intensity = color_int.w;
-                if l_intensity <= 0.0 {
-                    continue;
-                }
-                let atten = distance_attenuation_sq(dist2, range);
-                if atten <= 0.0 {
-                    continue;
-                }
+                let r2 = dist2 * dr.y;
+                let win = 1.0 - r2 * r2;
+                let atten = (win * win) / max(dist2, 0.04);
                 let l = to_light * inverseSqrt(max(dist2, 1e-8));
                 let ndotl = dot(n, l);
                 let spot_shadow = light.spot_shadow;
@@ -349,7 +342,7 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                         continue;
                     }
                 }
-                let rad = color_int.rgb * (l_intensity * 2.35 * atten * shadow);
+                let rad = light.color_intensity.rgb * (dr.z * atten * shadow);
                 lo += eval_lean_direct_brdf(surf, l, ndotl, rad);
             } else if kind < 2.5 {
                 let to_light = pos_kind.xyz - in.world_pos;
@@ -362,7 +355,7 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                 let spot_shadow = light.spot_shadow;
                 let l = to_light * inverseSqrt(max(dist2, 1e-8));
                 let cos_outer = spot_shadow.y;
-                let cos_theta = dot(l, normalize(dir_range.xyz));
+                let cos_theta = dot(l, dir_range.xyz);
                 if cos_theta <= cos_outer {
                     continue;
                 }
@@ -407,8 +400,7 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
             } else if kind < 3.5 {
                 let color_int = light.color_intensity;
                 if color_int.w > 0.0 {
-                    let up = normalize(light.dir_range.xyz);
-                    let hemi_t = dot(n, up) * 0.5 + 0.5;
+                    let hemi_t = dot(n, light.dir_range.xyz) * 0.5 + 0.5;
                     hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
                 }
             } else {
@@ -501,10 +493,11 @@ fn eval_lean_direct_brdf_h(
     let ndoth = max(dot(surf.n, h), 0.0h);
     let vdoth = max(dot(surf.v, h), 0.0h);
     let nxh = cross(surf.n, h);
-    let k = 0.2820948h / (dot(nxh, nxh) * surf.inv_alpha + (ndoth * ndoth) * surf.alpha);
-    let vis_l = 1.0h / (ndotl * (1.0h - surf.k_direct) + surf.k_direct);
-    let kv = min(k * surf.vis_v, 180.0h);
-    let kl = min(k * vis_l, 180.0h);
+    let d_root = dot(nxh, nxh) * surf.inv_alpha + (ndoth * ndoth) * surf.alpha;
+    let g_l = ndotl * (1.0h - surf.k_direct) + surf.k_direct;
+    let kl_raw = 0.2820948h / (d_root * g_l);
+    let kv = min(kl_raw * (g_l * surf.vis_v), 180.0h);
+    let kl = min(kl_raw, 180.0h);
     let f = f_schlick_h(vdoth, surf.f0);
     let spec = (kv * kl) * f * (vec3<f16>(1.0h) + surf.f0 * surf.ms_k);
     let base = (vec3<f16>(1.0h) - f) * surf.albedo_diff + spec;
@@ -554,17 +547,16 @@ pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.l
             let kind = pos_kind.w;
 
             if (kind < 0.5) {
-                let dir_range = light.dir_range;
                 let color_int = light.color_intensity;
                 let l_color = color_int.rgb;
                 let l_intensity = color_int.w;
-                let l = normalize(dir_range.xyz);
+                let l = light.dir_range.xyz;
+                let l_h = vec3<f16>(l);
                 if (!found_dir) {
-                    primary_key_dir = l;
-                    primary_key_tint = l_color;
+                    primary_key_dir = l_h;
+                    primary_key_tint = vec3<f16>(min(l_color, vec3<f32>(65504.0)));
                     found_dir = true;
                 }
-                let l_h = vec3<f16>(l);
                 let ndotl_h = dot(surf.n, l_h);
                 if ((l_intensity <= 0.0) || (ndotl_h <= 0.0h)) {
                     continue;
@@ -602,20 +594,14 @@ pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.l
                 lo += eval_lean_direct_brdf_h(surf, l_h, ndotl_h, rad);
             } else if (kind < 1.5) {
                 let to_light = pos_kind.xyz - in.world_pos;
-                let range = light.dir_range.w;
+                let dr = light.dir_range;
                 let dist2 = dot(to_light, to_light);
-                if (((range > 0.0) && (dist2 >= range * range)) || (dot(n, to_light) <= 0.0)) {
+                if ((dist2 >= dr.x) || (dot(vec3<f32>(surf.n), to_light) <= 0.0)) {
                     continue;
                 }
-                let color_int = light.color_intensity;
-                let l_intensity = color_int.w;
-                if (l_intensity <= 0.0) {
-                    continue;
-                }
-                let atten = distance_attenuation_sq(dist2, range);
-                if (atten <= 0.0) {
-                    continue;
-                }
+                let r2 = dist2 * dr.y;
+                let win = 1.0 - r2 * r2;
+                let atten = (win * win) / max(dist2, 0.04);
                 let l = to_light * inverseSqrt(max(dist2, 1e-8));
                 let l_h = vec3<f16>(l);
                 let ndotl_h = max(dot(surf.n, l_h), 0.0h);
@@ -638,20 +624,20 @@ pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.l
                         continue;
                     }
                 }
-                let rad = color_int.rgb * (l_intensity * 2.35 * atten * shadow);
+                let rad = light.color_intensity.rgb * (dr.z * atten * shadow);
                 lo += eval_lean_direct_brdf_h(surf, l_h, ndotl_h, rad);
             } else if (kind < 2.5) {
                 let to_light = pos_kind.xyz - in.world_pos;
                 let dir_range = light.dir_range;
                 let range = dir_range.w;
                 let dist2 = dot(to_light, to_light);
-                if (((range > 0.0) && (dist2 >= range * range)) || (dot(n, to_light) <= 0.0)) {
+                if (((range > 0.0) && (dist2 >= range * range)) || (dot(vec3<f32>(surf.n), to_light) <= 0.0)) {
                     continue;
                 }
                 let spot_shadow = light.spot_shadow;
                 let l = to_light * inverseSqrt(max(dist2, 1e-8));
                 let cos_outer = spot_shadow.y;
-                let cos_theta = dot(l, normalize(dir_range.xyz));
+                let cos_theta = dot(l, dir_range.xyz);
                 if (cos_theta <= cos_outer) {
                     continue;
                 }
@@ -700,8 +686,7 @@ pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.l
             } else if (kind < 3.5) {
                 let color_int = light.color_intensity;
                 if (color_int.w > 0.0) {
-                    let up = normalize(light.dir_range.xyz);
-                    let hemi_t = dot(n, up) * 0.5 + 0.5;
+                    let hemi_t = dot(vec3<f32>(surf.n), light.dir_range.xyz) * 0.5 + 0.5;
                     hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
                 }
             } else {
@@ -727,22 +712,16 @@ pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.l
 /// `ndotl`, `ndoth`, `vdoth`, GGX NDF/visibility, Schlick Fresnel, and diffuse+specular BRDF in
 /// `f16` / `vec3<f16>`, and accumulates outgoing radiance into `lo: vec3<f32>`.
 pub(crate) const MESH_PLAIN_POINT_BODY_F16_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
-                            let range = u.lights[i].dir_range.w;
+                            let dr = u.lights[i].dir_range;
                             let dist2 = dot(to_light, to_light);
                             let n_dot_tl = dot(vec3<f32>(p_n), to_light);
-                            if (((range > 0.0) && (dist2 >= range * range)) || (n_dot_tl <= 0.0)) {
-                                continue;
-                            }
-                            let color_int = u.lights[i].color_intensity;
-                            let l_intensity = color_int.w;
-                            if (l_intensity <= 0.0) {
+                            if ((dist2 >= dr.x) || (n_dot_tl <= 0.0)) {
                                 continue;
                             }
                             let inv_dist = inverseSqrt(max(dist2, 1e-8));
-                            let atten = point_attenuation_inv(dist2, inv_dist, range);
-                            if (atten <= 0.0) {
-                                continue;
-                            }
+                            let r2 = dist2 * dr.y;
+                            let win = 1.0 - r2 * r2;
+                            let atten = min(inv_dist * inv_dist, 25.0) * (win * win);
                             let l_h = vec3<f16>(to_light * inv_dist);
                             let ndotl_f = min(n_dot_tl * inv_dist, 1.0);
                             let ndotl = f16(ndotl_f);
@@ -750,12 +729,13 @@ pub(crate) const MESH_PLAIN_POINT_BODY_F16_WGSL: &str = r#"                     
                             let ndoth = max(dot(p_n, h), 0.0h);
                             let vdoth = max(dot(p_v, h), 0.0h);
                             let nxh = cross(p_n, h);
-                            let k = 0.2820948h / (dot(nxh, nxh) * p_inv_alpha + (ndoth * ndoth) * p_alpha);
-                            let vis_l = 1.0h / (ndotl * (1.0h - p_k) + p_k);
-                            let kv = min(k * p_vis_v, 180.0h);
-                            let kl = min(k * vis_l, 180.0h);
-                            let f = f_schlick_h(vdoth, p_f0);
-                            let spec = (kv * kl) * f * p_ms;
-                            let rad = color_int.rgb * (l_intensity * 2.35 * atten * ndotl_f);
-                            lo += vec3<f32>((vec3<f16>(1.0h) - f) * p_diff + spec) * rad;
+                            let d_root = dot(nxh, nxh) * p_inv_alpha + (ndoth * ndoth) * p_alpha;
+                            let g_l = ndotl * p_omk + p_k;
+                            let kl_raw = 0.2820948h / (d_root * g_l);
+                            let kv = min(kl_raw * (g_l * p_vis_v), 180.0h);
+                            let kl = min(kl_raw, 180.0h);
+                            let x5 = pow5_h(clamp(1.0h - vdoth, 0.0h, 1.0h));
+                            let spec_f = p_spec0 + (p_ms - p_spec0) * x5;
+                            let rad = u.lights[i].color_intensity.rgb * (dr.z * atten * ndotl_f);
+                            lo += vec3<f32>(p_diff_k * (1.0h - x5) + spec_f * (kv * kl)) * rad;
 "#;

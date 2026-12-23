@@ -134,25 +134,25 @@ fn sample_shadow_projected_pcf(
 
     let ux = vec2<f32>(ca * pcf_radius.x, sa * pcf_radius.y);
     let uy = vec2<f32>(-sa * pcf_radius.x, ca * pcf_radius.y);
-    let tap0 = clamp(base_uv, uv_min, uv_max);
     let tap1 = clamp(base_uv - 0.7071 * ux + 0.2929 * uy, uv_min, uv_max);
     let tap2 = clamp(base_uv + 0.2588 * ux + 0.9659 * uy, uv_min, uv_max);
     let tap3 = clamp(base_uv + 0.8660 * ux - 0.1500 * uy, uv_min, uv_max);
     let tap4 = clamp(base_uv - 0.2929 * ux - 0.8485 * uy, uv_min, uv_max);
-    let sum5 = textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap0, ref_depth)
-        + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap1, ref_depth)
+    let sum4 = textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap1, ref_depth)
         + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap2, ref_depth)
         + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap3, ref_depth)
         + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap4, ref_depth);
-    if ((pcss_radius <= 0.0) && ((sum5 <= 0.0) || (sum5 >= 5.0))) {
-        return sum5 * 0.2;
+    if ((pcss_radius <= 0.0) && ((sum4 <= 0.0) || (sum4 >= 4.0))) {
+        return sum4 * 0.25;
     }
+    let tap0 = clamp(base_uv, uv_min, uv_max);
     let tap5 = clamp(base_uv - 0.3827 * ux + 0.7239 * uy, uv_min, uv_max);
     let tap6 = clamp(base_uv + 0.5412 * ux + 0.3827 * uy, uv_min, uv_max);
     let tap7 = clamp(base_uv + 0.3536 * ux - 0.6830 * uy, uv_min, uv_max);
     let tap8 = clamp(base_uv - 0.8365 * ux - 0.3536 * uy, uv_min, uv_max);
 
-    let sum = sum5
+    let sum = sum4
+        + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap0, ref_depth)
         + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap5, ref_depth)
         + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap6, ref_depth)
         + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap7, ref_depth)
@@ -224,6 +224,8 @@ fn sample_csm_shadow_pcf(
 ) -> f32 {
     let shadow_count = u32(u.counts.y);
     let ndotl = clamp(dot(geom_n, light_dir), 0.0, 1.0);
+    let base_bias = geom_n * (normal_offset * (1.0 - 0.5 * ndotl));
+    let ndc_xy_max = 1.0 - 2.0 * CSM_EDGE_MIN;
     // The first cascade that holds the receiver decides (cross-fading into the next cascade near
     // its border); failing that, the first one it lies past the far side of.
     var past_far = cascade_count;
@@ -238,73 +240,69 @@ fn sample_csm_shadow_pcf(
         if slot.atlas_rect_bias.z <= 0.0 {
             continue;
         }
-        let offset_scale = 1.0 + 0.5 * f32(c);
-        let offset_pos = world_pos + geom_n * (normal_offset * offset_scale * (1.0 - 0.5 * ndotl));
+        let offset_pos = world_pos + base_bias * (1.0 + 0.5 * f32(c));
         let clip = slot.light_view_proj * vec4<f32>(offset_pos, 1.0);
         if clip.w > 1e-6 {
-            let ndc = clip.xyz / clip.w;
-            let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-            let beside = local_uv.x < CSM_EDGE_MIN || local_uv.x > 1.0 - CSM_EDGE_MIN
-                || local_uv.y < CSM_EDGE_MIN || local_uv.y > 1.0 - CSM_EDGE_MIN;
-            if !beside && ndc.z >= CSM_EDGE_MIN && ndc.z <= 1.0 - CSM_EDGE_MIN {
-                let rb = slot.atlas_rect_bias;
-                let s0 = sample_shadow_projected_pcf(
-                    rb.xy,
-                    vec2<f32>(rb.z),
-                    rb.w,
-                    local_uv,
-                    ndc.z,
-                    ndotl,
-                    frag_xy,
-                    get_shadow_pcss_radius(slot_idx),
-                );
-                let edge_margin = min(
-                    min(local_uv.x, 1.0 - local_uv.x),
-                    min(min(local_uv.y, 1.0 - local_uv.y), min(ndc.z, 1.0 - ndc.z)),
-                );
-                let next_idx = slot_idx + 1u;
-                if edge_margin < CSM_BLEND_END && c + 1u < cascade_count && next_idx < shadow_count {
-                    let next_slot = get_shadow_slot(next_idx);
-                    if next_slot.atlas_rect_bias.z > 0.0 {
-                        let next_scale = 1.0 + 0.5 * f32(c + 1u);
-                        let next_pos = world_pos
-                            + geom_n * (normal_offset * next_scale * (1.0 - 0.5 * ndotl));
-                        let next_clip = next_slot.light_view_proj * vec4<f32>(next_pos, 1.0);
-                        if next_clip.w > 1e-6 {
-                            let next_ndc = next_clip.xyz / next_clip.w;
-                            let next_uv = vec2<f32>(
-                                next_ndc.x * 0.5 + 0.5,
-                                0.5 - next_ndc.y * 0.5,
-                            );
-                            let next_ok = next_uv.x >= CSM_EDGE_MIN
-                                && next_uv.x <= 1.0 - CSM_EDGE_MIN
-                                && next_uv.y >= CSM_EDGE_MIN
-                                && next_uv.y <= 1.0 - CSM_EDGE_MIN
-                                && next_ndc.z >= 0.0;
-                            if next_ok {
-                                let blend = 1.0 - smoothstep(CSM_EDGE_MIN, CSM_BLEND_END, edge_margin);
-                                let nrb = next_slot.atlas_rect_bias;
-                                let s1 = sample_shadow_projected_pcf(
-                                    nrb.xy,
-                                    vec2<f32>(nrb.z),
-                                    nrb.w,
-                                    next_uv,
-                                    next_ndc.z,
-                                    ndotl,
-                                    frag_xy,
-                                    get_shadow_pcss_radius(next_idx),
-                                );
-                                return mix(s0, s1, blend);
+            let inv_w = 1.0 / clip.w;
+            let ndc = clip.xyz * inv_w;
+            if max(abs(ndc.x), abs(ndc.y)) <= ndc_xy_max {
+                let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                if ndc.z >= CSM_EDGE_MIN && ndc.z <= 1.0 - CSM_EDGE_MIN {
+                    let rb = slot.atlas_rect_bias;
+                    let s0 = sample_shadow_projected_pcf(
+                        rb.xy,
+                        vec2<f32>(rb.z),
+                        rb.w,
+                        local_uv,
+                        ndc.z,
+                        ndotl,
+                        frag_xy,
+                        get_shadow_pcss_radius(slot_idx),
+                    );
+                    let edge_margin = min(
+                        min(local_uv.x, 1.0 - local_uv.x),
+                        min(min(local_uv.y, 1.0 - local_uv.y), min(ndc.z, 1.0 - ndc.z)),
+                    );
+                    let next_idx = slot_idx + 1u;
+                    if edge_margin < CSM_BLEND_END && c + 1u < cascade_count && next_idx < shadow_count {
+                        let next_slot = get_shadow_slot(next_idx);
+                        if next_slot.atlas_rect_bias.z > 0.0 {
+                            let next_pos = world_pos + base_bias * (1.0 + 0.5 * f32(c + 1u));
+                            let next_clip = next_slot.light_view_proj * vec4<f32>(next_pos, 1.0);
+                            if next_clip.w > 1e-6 {
+                                let next_ndc = next_clip.xyz * (1.0 / next_clip.w);
+                                if max(abs(next_ndc.x), abs(next_ndc.y)) <= ndc_xy_max
+                                    && next_ndc.z >= 0.0
+                                {
+                                    let next_uv = vec2<f32>(
+                                        next_ndc.x * 0.5 + 0.5,
+                                        0.5 - next_ndc.y * 0.5,
+                                    );
+                                    let blend =
+                                        1.0 - smoothstep(CSM_EDGE_MIN, CSM_BLEND_END, edge_margin);
+                                    let nrb = next_slot.atlas_rect_bias;
+                                    let s1 = sample_shadow_projected_pcf(
+                                        nrb.xy,
+                                        vec2<f32>(nrb.z),
+                                        nrb.w,
+                                        next_uv,
+                                        next_ndc.z,
+                                        ndotl,
+                                        frag_xy,
+                                        get_shadow_pcss_radius(next_idx),
+                                    );
+                                    return mix(s0, s1, blend);
+                                }
                             }
                         }
                     }
+                    return s0;
                 }
-                return s0;
-            }
-            if !beside && ndc.z > 1.0 - CSM_EDGE_MIN && past_far == cascade_count {
-                past_far = c;
-                past_far_uv = local_uv;
-                past_far_z = ndc.z;
+                if ndc.z > 1.0 - CSM_EDGE_MIN && past_far == cascade_count {
+                    past_far = c;
+                    past_far_uv = local_uv;
+                    past_far_z = ndc.z;
+                }
             }
         }
     }

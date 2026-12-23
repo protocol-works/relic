@@ -830,11 +830,26 @@ impl Renderer {
         }
         // Only reuse when water/decals did not require per-eye frustum re-collection.
         if !scene.waters().is_empty() || !scene.decals().is_empty() {
+            let prev_mips = self.scene_capture.needs_mips();
             let water_captures =
                 self.collect_water(device, queue, scene, camera, target_size.is_some());
             self.collect_decals(device, queue, scene, camera, target_size);
-            self.scene_capture =
-                super::SceneCapture::of(!self.transmissive_draws.is_empty(), water_captures);
+            self.scene_capture = super::SceneCapture::of(
+                !self.transmissive_draws.is_empty(),
+                prev_mips,
+                water_captures,
+            );
+            if self.scene_capture.any() {
+                let gw = (self.viewport[0].round() as u32).max(1);
+                let gh = (self.viewport[1].round() as u32).max(1);
+                let want_mips = self.scene_capture.needs_mips();
+                let color_fmt = self.formats.color;
+                let grab = self.transmission_grab.get_or_insert_with(|| {
+                    TransmissionGrabChain::new_for_target(device, gw, gh, color_fmt, want_mips)
+                });
+                grab.ensure_for_target(device, gw, gh, color_fmt, want_mips);
+                self.transmission_last_used_frame = self.frame;
+            }
         }
 
         let t_prepare = stats::FrameClock::start();
@@ -1049,7 +1064,8 @@ impl Renderer {
                 && let Some(grab) = &mut self.transmission_grab
             {
                 let mips = self.scene_capture.needs_mips();
-                grab.capture_target_levels(device, queue, encoder, offscreen, mips);
+                let timer = self.gpu_timer.as_ref().map(crate::timing::GpuTimer::passes);
+                grab.capture_target_levels(device, queue, encoder, offscreen, mips, timer);
             }
             self.offscreen
                 .water

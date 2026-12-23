@@ -516,6 +516,7 @@ impl Renderer {
             } else {
                 0.0
             },
+            grab_max_mip: (!self.scene_capture.needs_mips()).then_some(0.0),
         };
         (lighting, shadow_frustums, frame)
     }
@@ -560,6 +561,7 @@ impl Renderer {
             fog_probe_light: shared_lit.fog_probe_light,
             texture_lod_bias: self.lit_frame.base_texture_lod_bias
                 + self.lit_frame.texture_lod_bias,
+            grab_max_mip: (!self.scene_capture.needs_mips()).then_some(0.0),
         }
     }
 

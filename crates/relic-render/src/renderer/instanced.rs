@@ -663,6 +663,7 @@ impl Renderer {
                         transmissive.push(TransmissiveItem {
                             depth,
                             order: transmissive.len(),
+                            needs_mips: super::water::material_needs_transmission_mips(material),
                             kind: TransmissiveKind::Batch(draw),
                         });
                     } else if material.is_transparent() {
@@ -699,6 +700,7 @@ impl Renderer {
                     transmissive.push(TransmissiveItem {
                         depth,
                         order: transmissive.len(),
+                        needs_mips: super::water::material_needs_transmission_mips(material),
                         kind: TransmissiveKind::Batch(draw),
                     });
                 } else if material.is_transparent() {

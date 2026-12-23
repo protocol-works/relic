@@ -118,6 +118,7 @@ pub(super) enum TransmissiveKind {
 pub(super) struct TransmissiveItem {
     pub(super) depth: f32,
     pub(super) order: usize,
+    pub(super) needs_mips: bool,
     pub(super) kind: TransmissiveKind,
 }
 

@@ -613,6 +613,7 @@ impl Renderer {
                 transmissive.push(TransmissiveItem {
                     depth: view_depth(center),
                     order: transmissive.len(),
+                    needs_mips: super::water::material_needs_transmission_mips(&entry.material),
                     kind: TransmissiveKind::Vat(Box::new(item)),
                 });
             } else if entry.material.is_transparent() {

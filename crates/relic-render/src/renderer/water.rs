@@ -50,25 +50,44 @@ struct ReflectionSlot {
     last_used: u64,
 }
 
+/// Minimum base perceptual roughness on a transmissive material before blurred downsample mips
+/// (`mip 1..=4`) are generated on [`TransmissionGrabChain`]. Clear glass / prisms / diamonds
+/// (`roughness < 0.08`, no roughness map) sample `mip 0` directly, skipping all 4 mip passes.
+pub(super) const TRANSMISSIVE_MIP_ROUGHNESS_MIN: f32 = 0.08;
+
+/// Returns `true` when a transmissive material requires the blurred [`TransmissionGrabChain`]
+/// mip pyramid rather than `mip 0` alone.
+#[inline]
+pub(super) const fn material_needs_transmission_mips(m: &relic_core::StandardMaterial) -> bool {
+    m.roughness_map.is_some() || m.roughness >= TRANSMISSIVE_MIP_ROUGHNESS_MIN
+}
+
 /// How much of the opaque scene a frame copies for what it draws over it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SceneCapture {
     /// Nothing reads the opaque scene.
     #[default]
     None,
-    /// Only water reads it, at full resolution: the copy without its blurred mips.
+    /// Only `mip 0` is read (water or clear low-roughness `< 0.08` refractive glass): copies the
+    /// resolved opaque scene without running the blurred mip-downsample passes.
     Copy,
-    /// Refractive meshes read it blurred by their roughness: the copy and its mip pyramid.
+    /// Rough refractive meshes (`roughness >= 0.08` or roughness-mapped) read the blurred mip
+    /// pyramid: copies `mip 0` and downsamples `mip 1..=4`.
     Pyramid,
 }
 
 impl SceneCapture {
-    /// What a frame needs when `transmissive` meshes and water that `water_captures` are drawn.
-    pub(super) const fn of(transmissive: bool, water_captures: bool) -> Self {
-        match (transmissive, water_captures) {
-            (true, _) => Self::Pyramid,
-            (false, true) => Self::Copy,
-            (false, false) => Self::None,
+    /// What a frame needs when `transmissive` meshes (`transmissive_needs_mips` if any has
+    /// `roughness >= 0.08` or a roughness map) and water that `water_captures` are drawn.
+    pub(super) const fn of(
+        transmissive: bool,
+        transmissive_needs_mips: bool,
+        water_captures: bool,
+    ) -> Self {
+        match (transmissive, transmissive_needs_mips, water_captures) {
+            (true, true, _) => Self::Pyramid,
+            (true, false, _) | (false, _, true) => Self::Copy,
+            (false, _, false) => Self::None,
         }
     }
 
@@ -680,16 +699,29 @@ mod tests {
     use super::SceneCapture;
 
     #[test]
-    fn water_alone_copies_the_scene_without_the_blurred_mips() {
-        assert_eq!(SceneCapture::of(false, false), SceneCapture::None);
+    fn water_and_clear_glass_copy_mip0_only_while_rough_glass_builds_blurred_mips() {
+        use relic_core::StandardMaterial;
+
+        assert_eq!(SceneCapture::of(false, false, false), SceneCapture::None);
         assert!(!SceneCapture::None.any());
-        let water = SceneCapture::of(false, true);
+        let water = SceneCapture::of(false, false, true);
         assert!(water.any() && !water.needs_mips(), "water reads mip 0 only");
+
+        let clear_glass = StandardMaterial::refractive_glass(0xd8f3ff, 1.52, 0.04);
+        assert!(!super::material_needs_transmission_mips(&clear_glass));
+        let frosted_glass = StandardMaterial::refractive_glass(0xd8f3ff, 1.52, 0.22);
+        assert!(super::material_needs_transmission_mips(&frosted_glass));
+
         for water_captures in [false, true] {
-            let glass = SceneCapture::of(true, water_captures);
+            let clear = SceneCapture::of(true, false, water_captures);
             assert!(
-                glass.any() && glass.needs_mips(),
-                "refraction blurs by roughness"
+                clear.any() && !clear.needs_mips(),
+                "clear glass (roughness < 0.08) reads mip 0 without downsample mips"
+            );
+            let rough = SceneCapture::of(true, true, water_captures);
+            assert!(
+                rough.any() && rough.needs_mips(),
+                "frosted glass blurs by roughness across the mip pyramid"
             );
         }
     }

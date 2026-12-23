@@ -991,7 +991,9 @@ impl Renderer {
             }
         }
 
+        let mut transmissive_needs_mips = false;
         for item in scratch.transmissive.drain(..) {
+            transmissive_needs_mips |= item.needs_mips;
             match item.kind {
                 TransmissiveKind::Batch(draw) => {
                     self.transmissive_draws.push(TransmissiveDraw::Mesh(draw));
@@ -1090,7 +1092,11 @@ impl Renderer {
         let water_captures =
             self.collect_water(device, queue, scene, camera, target_size.is_some());
         self.collect_decals(device, queue, scene, camera, target_size);
-        self.scene_capture = SceneCapture::of(!self.transmissive_draws.is_empty(), water_captures);
+        self.scene_capture = SceneCapture::of(
+            !self.transmissive_draws.is_empty(),
+            transmissive_needs_mips,
+            water_captures,
+        );
 
         // 6b. Back-to-front transparent phase (farthest first, stable index tie-break).
         scratch
@@ -1281,10 +1287,12 @@ impl Renderer {
         if self.scene_capture.any() {
             let gw = (self.viewport[0].round() as u32).max(1);
             let gh = (self.viewport[1].round() as u32).max(1);
-            let grab = self
-                .transmission_grab
-                .get_or_insert_with(|| TransmissionGrabChain::new(device, gw, gh));
-            grab.ensure_size(device, gw, gh);
+            let want_mips = self.scene_capture.needs_mips();
+            let color_fmt = self.formats.color;
+            let grab = self.transmission_grab.get_or_insert_with(|| {
+                TransmissionGrabChain::new_for_target(device, gw, gh, color_fmt, want_mips)
+            });
+            grab.ensure_for_target(device, gw, gh, color_fmt, want_mips);
             self.transmission_last_used_frame = frame;
         }
         let formats = self.formats;
@@ -2105,7 +2113,13 @@ impl Renderer {
                 && let Some(grab) = &mut self.transmission_grab
             {
                 let mips = self.scene_capture.needs_mips();
-                grab.capture_target_levels(device, queue, encoder, target, mips);
+                let timer = self
+                    .offscreen
+                    .pass
+                    .is_none()
+                    .then(|| self.gpu_timer.as_ref().map(crate::timing::GpuTimer::passes))
+                    .flatten();
+                grab.capture_target_levels(device, queue, encoder, target, mips, timer);
             }
             self.offscreen.water.capture_depth(device, encoder, target);
             self.decals.capture_depth(device, encoder, target);
