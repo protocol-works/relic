@@ -155,7 +155,8 @@ pub use curve::{
     LineCurve2, LineCurve3, QuadraticBezierCurve, QuadraticBezierCurve2, QuadraticBezierCurve3,
 };
 pub use decal::{
-    DEFAULT_DECAL_NORMAL_OFFSET, Decal, DecalEntry, DecalGeometry, DecalProjector, decal_mesh,
+    DEFAULT_DECAL_NORMAL_OFFSET, Decal, DecalEntry, DecalGeometry, DecalMode, DecalProjector,
+    decal_mesh,
 };
 pub use environment::{
     EnvPreset, EnvironmentConfig, EnvironmentMap, cubemap_face_direction, load_hdr_from_path,

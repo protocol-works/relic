@@ -36,6 +36,8 @@ lens-flare = []
 # Opt-in Hillaire 2020 32×32×32 Rayleigh + Mie aerial-perspective volume LUT configuration
 # (`AerialPerspectiveConfig` on `AtmosphereConfig`).
 aerial-perspective = []
+# Opt-in spectral glass dispersion (`KHR_materials_dispersion`, `StandardMaterial::dispersion`).
+pbr-dispersion = []
 
 [dependencies]
 glam.workspace = true

@@ -122,6 +122,19 @@ impl DecalProjector {
 #[derive(Clone, Copy, Debug)]
 pub struct DecalGeometry;
 
+/// Compositing mode of a screen-space projected [`Decal`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DecalMode {
+    /// Standard alpha-blended albedo decal that paints its own lit color over the surface.
+    #[default]
+    Albedo,
+    /// Porosity & wetness weathering decal using premultiplied-alpha compositing: darkens the
+    /// underlying surface albedo without overwriting its texture, lowers effective roughness for
+    /// wet specular and grazing Fresnel sheen, and optionally perturbs surface normals and
+    /// deposits a subtle stain tint (water stains, damp plaster, oil slicks, moss streaks).
+    Weathering,
+}
+
 /// Screen-space projected decal volume (`[-0.5, 0.5]^3` in local space) rendered over opaque
 /// scene geometry by `relic-render`'s `DecalPass`.
 ///
@@ -135,7 +148,8 @@ pub struct Decal {
     pub name: String,
     /// Local transform defining the `[-0.5, 0.5]^3` projection box.
     pub transform: Transform,
-    /// Albedo + alpha texture projected across the decal volume.
+    /// Albedo + alpha texture projected across the decal volume (in [`DecalMode::Weathering`],
+    /// the alpha channel masks the weathering area and RGB tints any optional stain deposit).
     pub albedo_map: TextureId,
     /// **Linear** RGB color multiplier applied to `albedo_map` (default `[1.0, 1.0, 1.0]`).
     pub color: [f32; 3],
@@ -149,6 +163,21 @@ pub struct Decal {
     /// fade, higher values fade out more aggressively as the surface normal diverges from the
     /// decal's local `±Z` axis).
     pub normal_fade: f32,
+    /// Compositing mode ([`DecalMode::Albedo`] or [`DecalMode::Weathering`]).
+    pub mode: DecalMode,
+    /// Porosity albedo-darkening factor in `0.0..=1.0` used in [`DecalMode::Weathering`]
+    /// (`0.0` = no darkening, `1.0` = deep porous moisture absorption).
+    pub porosity: f32,
+    /// Optional tinted stain / moss / grime deposit strength in `0.0..=1.0` used in
+    /// [`DecalMode::Weathering`] (`0.0` = pure wetness/porosity darkening without overwriting
+    /// base albedo).
+    pub stain_opacity: f32,
+    /// Optional tangent-space normal map (`srgb = false`) perturbing the surface normal during
+    /// decal specular and weathering shading.
+    pub normal_map: Option<TextureId>,
+    /// Strength of tangent-space normal perturbation when [`Self::normal_map`] is bound
+    /// (default `1.0`).
+    pub normal_scale: f32,
     /// Initial scene-graph visibility of the decal node (default `true`).
     pub visible: bool,
 }
@@ -164,6 +193,11 @@ impl Default for Decal {
             roughness: None,
             wetness: 0.0,
             normal_fade: 0.35,
+            mode: DecalMode::Albedo,
+            porosity: 0.0,
+            stain_opacity: 0.0,
+            normal_map: None,
+            normal_scale: 1.0,
             visible: true,
         }
     }
@@ -174,6 +208,22 @@ impl Decal {
     pub fn new(albedo_map: TextureId) -> Self {
         Self {
             albedo_map,
+            ..Self::default()
+        }
+    }
+
+    /// Creates a porosity & wetness weathering decal (`DecalMode::Weathering`) masked by
+    /// `mask_map`'s alpha channel (`wetness = 0.8`, `porosity = 0.75`, `roughness = Some(0.08)`,
+    /// `stain_opacity = 0.0`) so it darkens porous underlying surfaces and adds wet specular sheen
+    /// without overwriting their base albedo.
+    pub fn weathering(mask_map: TextureId) -> Self {
+        Self {
+            albedo_map: mask_map,
+            mode: DecalMode::Weathering,
+            wetness: 0.8,
+            porosity: 0.75,
+            roughness: Some(0.08),
+            stain_opacity: 0.0,
             ..Self::default()
         }
     }
@@ -297,6 +347,54 @@ impl Decal {
         self
     }
 
+    /// Sets the decal compositing mode ([`DecalMode::Albedo`] or [`DecalMode::Weathering`]).
+    #[inline]
+    #[must_use]
+    pub const fn with_mode(mut self, mode: DecalMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Sets porosity albedo-darkening strength in `0.0..=1.0` for [`DecalMode::Weathering`].
+    #[inline]
+    #[must_use]
+    pub fn with_porosity(mut self, porosity: f32) -> Self {
+        if porosity.is_finite() {
+            self.porosity = porosity.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    /// Sets optional tinted stain / moss / grime deposit opacity in `0.0..=1.0` for
+    /// [`DecalMode::Weathering`].
+    #[inline]
+    #[must_use]
+    pub fn with_stain_opacity(mut self, stain_opacity: f32) -> Self {
+        if stain_opacity.is_finite() {
+            self.stain_opacity = stain_opacity.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    /// Attaches an optional tangent-space normal map (`srgb = false`) for surface normal
+    /// perturbation.
+    #[inline]
+    #[must_use]
+    pub const fn with_normal_map(mut self, normal_map: TextureId) -> Self {
+        self.normal_map = Some(normal_map);
+        self
+    }
+
+    /// Sets tangent-space normal perturbation strength (`0.0..=4.0`, default `1.0`).
+    #[inline]
+    #[must_use]
+    pub fn with_normal_scale(mut self, normal_scale: f32) -> Self {
+        if normal_scale.is_finite() {
+            self.normal_scale = normal_scale.clamp(0.0, 4.0);
+        }
+        self
+    }
+
     /// Sets initial scene-graph visibility of the decal node.
     #[inline]
     #[must_use]
@@ -324,6 +422,16 @@ pub struct DecalEntry {
     pub wetness: f32,
     /// Grazing-angle normal fade strength in `0.0..=1.0`.
     pub normal_fade: f32,
+    /// Compositing mode ([`DecalMode::Albedo`] or [`DecalMode::Weathering`]).
+    pub mode: DecalMode,
+    /// Porosity albedo-darkening factor in `0.0..=1.0`.
+    pub porosity: f32,
+    /// Optional tinted stain deposit strength in `0.0..=1.0`.
+    pub stain_opacity: f32,
+    /// Optional tangent-space normal map for normal perturbation.
+    pub normal_map: Option<TextureId>,
+    /// Strength of tangent-space normal perturbation.
+    pub normal_scale: f32,
 }
 
 impl DecalGeometry {

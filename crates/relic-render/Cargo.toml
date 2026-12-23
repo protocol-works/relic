@@ -93,6 +93,10 @@ lens-flare = ["relic-core/lens-flare"]
 # (`AerialPerspectiveConfig`, `AerialPerspectiveSources`). Default OFF so slim default/WASM builds
 # pay zero code size when unused.
 aerial-perspective = ["atmosphere", "relic-core/aerial-perspective"]
+# Opt-in spectral glass dispersion (`KHR_materials_dispersion`) 3-tap RGB chromatic refraction in
+# the transmissive PBR shader. Default OFF so slim default/WASM builds pay zero code size when
+# unused.
+pbr-dispersion = ["relic-core/pbr-dispersion"]
 
 [dependencies]
 bytemuck.workspace = true

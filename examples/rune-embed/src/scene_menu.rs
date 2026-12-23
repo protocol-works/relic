@@ -91,7 +91,7 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
             "area-lights" | "light-shafts" | "baked-light" | "vbgi-atmosphere" | "sky-clouds"
             | "wet-reflections" | "aerial-gtso" => SceneCategory::Lighting,
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
-            | "grass-meadow" => SceneCategory::Materials,
+            | "grass-meadow" | "dispersion-decals" => SceneCategory::Materials,
             "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod" => {
                 SceneCategory::Geometry
             }
@@ -124,6 +124,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "pbr-papers" => "Sheen, anisotropy & iridescence BRDFs",
             "living-water" => "Animated ocean waves & foliage wind",
             "grass-meadow" => "50K+ Bezier grass blades, wind & trampling",
+            "dispersion-decals" => "Spectral glass dispersion & weathering decals",
             "neon-crt" => "Emissive ribbons & CRT phosphor pass",
             "primitives" => "Parametric solids & smooth normals",
             "geometry" => "Extrusions, lathes & spline sweeps",
@@ -164,6 +165,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "pbr-papers",
             "living-water",
             "grass-meadow",
+            "dispersion-decals",
             "neon-crt",
         ],
         SceneCategory::Geometry => &[

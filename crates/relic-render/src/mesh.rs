@@ -408,7 +408,17 @@ impl InstanceData {
     #[must_use]
     pub fn with_transmission(mut self, transmission: f32, ior: f32, thickness: f32) -> Self {
         self.clear_translucency();
-        self.physical_params[2] = transmission.clamp(0.0, 1.0);
+        #[cfg(feature = "pbr-dispersion")]
+        {
+            let (_, dispersion) =
+                instance_ext::unpack_transmission_and_dispersion(self.physical_params[2]);
+            self.physical_params[2] =
+                instance_ext::pack_transmission_and_dispersion(transmission, dispersion);
+        }
+        #[cfg(not(feature = "pbr-dispersion"))]
+        {
+            self.physical_params[2] = transmission.clamp(0.0, 1.0);
+        }
         self.physical_params[3] = ior.clamp(1.0, 2.5);
         self.shadow_flags[3] = thickness.max(0.0);
         self
@@ -585,6 +595,8 @@ mod uniforms;
 pub(crate) use uniforms::MeshUniforms;
 
 pub(crate) mod depth_wgsl;
+#[cfg(feature = "pbr-dispersion")]
+pub(crate) mod dispersion_wgsl;
 pub(crate) mod glint_wgsl;
 pub(crate) mod instance_ext;
 pub(crate) mod lean_wgsl;

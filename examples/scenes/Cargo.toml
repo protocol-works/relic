@@ -19,6 +19,7 @@ terrain-clipmaps = ["relic-core/terrain-clipmaps"]
 grass-blades = ["relic-core/grass-blades"]
 lens-flare = ["relic-core/lens-flare"]
 aerial-perspective = ["relic-core/aerial-perspective"]
+pbr-dispersion = ["relic-core/pbr-dispersion"]
 
 [dependencies]
 relic-core = { path = "../../crates/relic-core" }

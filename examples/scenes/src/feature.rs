@@ -12,6 +12,7 @@ mod audio_pulse;
 mod baked_light;
 mod batching;
 mod camera_rigs;
+mod dispersion_decals;
 mod fine_detail;
 mod geometry;
 mod gltf_export;
@@ -46,6 +47,7 @@ pub use audio_pulse::{AudioPulse, SynthPattern};
 pub use baked_light::BakedLight;
 pub use batching::Batching;
 pub use camera_rigs::{CameraRigs, RigKind};
+pub use dispersion_decals::DispersionDecals;
 pub use fine_detail::FineDetail;
 pub use geometry::ProceduralGeometry;
 pub use gltf_export::GltfRoundTrip;
@@ -191,6 +193,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: AerialGtso::INFO,
         build: || Box::new(AerialGtso::new()),
+    },
+    FeatureEntry {
+        info: DispersionDecals::INFO,
+        build: || Box::new(DispersionDecals::new()),
     },
 ];
 

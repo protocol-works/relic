@@ -31,6 +31,11 @@ impl Scene {
             roughness: decal.roughness,
             wetness: decal.wetness,
             normal_fade: decal.normal_fade,
+            mode: decal.mode,
+            porosity: decal.porosity,
+            stain_opacity: decal.stain_opacity,
+            normal_map: decal.normal_map,
+            normal_scale: decal.normal_scale,
         });
         node
     }
@@ -91,5 +96,20 @@ mod tests {
         scene.clear();
         assert!(scene.decals().is_empty());
         assert!(scene.decal_mut(d2).is_none());
+
+        let nrm: TextureId = scene.add_texture(Texture2D::solid_rgba8([128, 128, 255, 255], false));
+        let w = scene.add_decal(
+            Decal::weathering(tex)
+                .with_porosity(0.85)
+                .with_stain_opacity(0.2)
+                .with_normal_map(nrm)
+                .with_normal_scale(1.25),
+        );
+        let entry = scene.decals().iter().find(|d| d.node == w).expect("entry");
+        assert_eq!(entry.mode, crate::decal::DecalMode::Weathering);
+        assert!((entry.porosity - 0.85).abs() < 1e-6);
+        assert!((entry.stain_opacity - 0.2).abs() < 1e-6);
+        assert_eq!(entry.normal_map, Some(nrm));
+        assert!((entry.normal_scale - 1.25).abs() < 1e-6);
     }
 }

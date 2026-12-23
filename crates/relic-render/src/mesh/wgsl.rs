@@ -1084,8 +1084,8 @@ pub(crate) fn mesh_fragment_wgsl_mode_with(
     } else {
         (BASE_SAMPLES_WGSL, BASE_ALBEDO_WGSL, BASE_NORMAL_WGSL, "")
     };
-    if caps.shader_f16 {
-        return wgsl_f16::build_full_physical_f16_fragment_wgsl(
+    let wgsl = if caps.shader_f16 {
+        wgsl_f16::build_full_physical_f16_fragment_wgsl(
             samples,
             albedo,
             normal,
@@ -1095,31 +1095,35 @@ pub(crate) fn mesh_fragment_wgsl_mode_with(
             detail_helpers,
             MESH_FRAGMENT_TAIL_WGSL,
             caps.subgroups,
-        );
-    }
-    let cluster_init = light_cluster_uniform_init_wgsl(caps.subgroups);
-    format!(
-        "{}{}{}{}{}\n{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{GLINT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}{helpers}{detail_helpers}",
-        MESH_FRAGMENT_HEAD_WGSL
-            .replace("/*MATERIAL_SAMPLES*/", samples)
-            .replace("/*CLUSTER_MASK*/", cluster_init)
-            .replace("/*ALBEDO*/", albedo)
-            .replace("/*NORMAL*/", normal)
-            .replace("/*CUTOUT*/", cutout)
-            .replace("/*SHADOW_FADE*/", shadow_fade)
-            .replace("/*TRANSLUCENCY*/", SURFACE_TRANSLUCENCY_WGSL)
-            .replace("/*SHADOW_SAMPLING*/", SHADOW_SAMPLING_WGSL),
-        light_prefix_loop_wgsl_with(MESH_LIGHT_BODY_WGSL, caps.subgroups),
-        MESH_FRAGMENT_MID_WGSL.replace("/*TRANSLUCENT_AMBIENT*/", TRANSLUCENT_AMBIENT_WGSL),
-        light_point_tail_loop_wgsl_with(
-            MESH_PLAIN_POINT_BODY_WGSL,
-            MESH_UNSHADOWED_POINT_BODY_WGSL,
-            false,
-        ),
-        MESH_FRAGMENT_TAIL_WGSL,
-        crate::post::TONEMAP_AGX_WGSL,
-        lit_irradiance_volume_wgsl()
-    )
+        )
+    } else {
+        let cluster_init = light_cluster_uniform_init_wgsl(caps.subgroups);
+        format!(
+            "{}{}{}{}{}\n{}\n{LIGHT_CLUSTER_WGSL}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{GLINT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}{helpers}{detail_helpers}",
+            MESH_FRAGMENT_HEAD_WGSL
+                .replace("/*MATERIAL_SAMPLES*/", samples)
+                .replace("/*CLUSTER_MASK*/", cluster_init)
+                .replace("/*ALBEDO*/", albedo)
+                .replace("/*NORMAL*/", normal)
+                .replace("/*CUTOUT*/", cutout)
+                .replace("/*SHADOW_FADE*/", shadow_fade)
+                .replace("/*TRANSLUCENCY*/", SURFACE_TRANSLUCENCY_WGSL)
+                .replace("/*SHADOW_SAMPLING*/", SHADOW_SAMPLING_WGSL),
+            light_prefix_loop_wgsl_with(MESH_LIGHT_BODY_WGSL, caps.subgroups),
+            MESH_FRAGMENT_MID_WGSL.replace("/*TRANSLUCENT_AMBIENT*/", TRANSLUCENT_AMBIENT_WGSL),
+            light_point_tail_loop_wgsl_with(
+                MESH_PLAIN_POINT_BODY_WGSL,
+                MESH_UNSHADOWED_POINT_BODY_WGSL,
+                false,
+            ),
+            MESH_FRAGMENT_TAIL_WGSL,
+            crate::post::TONEMAP_AGX_WGSL,
+            lit_irradiance_volume_wgsl()
+        )
+    };
+    #[cfg(feature = "pbr-dispersion")]
+    let wgsl = super::dispersion_wgsl::apply_dispersion_wgsl(wgsl);
+    wgsl
 }
 
 /// The lit mesh shader module; see [`mesh_fragment_wgsl`] for `coverage`.

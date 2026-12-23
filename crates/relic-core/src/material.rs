@@ -148,6 +148,10 @@ pub struct StandardMaterial {
     /// default `0.0`; see [`Self::with_wind_sway`]).
     #[cfg(feature = "foliage-wind")]
     pub wind_sway: f32,
+    /// Spectral glass dispersion strength (`KHR_materials_dispersion`: `20 / V_d`, default `0.0`
+    /// = non-dispersive; see [`Self::with_dispersion`]).
+    #[cfg(feature = "pbr-dispersion")]
+    pub dispersion: f32,
 }
 
 /// Alias for [`StandardMaterial`].
@@ -221,6 +225,8 @@ impl StandardMaterial {
             hex_tiling: false,
             #[cfg(feature = "foliage-wind")]
             wind_sway: 0.0,
+            #[cfg(feature = "pbr-dispersion")]
+            dispersion: 0.0,
         }
     }
 

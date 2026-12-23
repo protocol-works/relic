@@ -27,6 +27,7 @@ terrain-clipmaps = ["relic/terrain-clipmaps"]
 grass-blades = ["relic/grass-blades"]
 lens-flare = ["relic/lens-flare"]
 aerial-perspective = ["relic/aerial-perspective"]
+pbr-dispersion = ["relic/pbr-dispersion"]
 tooling = ["rune/tooling"]
 
 [dependencies]
