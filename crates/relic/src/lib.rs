@@ -383,6 +383,10 @@ pub mod prelude {
         closest_points_segment_segment, collide_bodies, collide_shapes,
     };
     pub use relic_render::wgpu;
+    #[cfg(feature = "aerial-perspective")]
+    pub use relic_render::{
+        AERIAL_PERSPECTIVE_LUT_SIZE, AerialPerspectiveConfig, AerialPerspectiveSources,
+    };
     pub use relic_render::{
         BOKEH_SENSOR_HEIGHT_M, BlitPass, BlitSource, BloomConfig, BokehConfig, CameraBinding,
         ContactShadowConfig, CpuFrameTimings, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES,
@@ -399,22 +403,22 @@ pub mod prelude {
         MAX_RADIANCE_CASCADES, MAX_SHADOW_MAPS, MAX_SMAA_SEARCH_STEPS, MAX_SPOT_GOBOS,
         MAX_SSR_STEPS, MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES, MIN_RADIANCE_CASCADES,
         MULTISAMPLE_ARRAY_FEATURES, MULTIVIEW_FEATURES, MaterialBindGroup, MeshPipelineKey,
-        MipGenerator, OUTLINE_MASK_FORMAT, OffscreenTarget, OutlineConfig, OutlineMaskPipeline,
-        PointInstance, PointsPass, PointsUniforms, PostProcessConfig, PrimBlendMode,
-        RadianceCascadesConfig, RelicModel, RelicScene, RenderError, RenderStats, Renderer,
-        RibbonPass, RibbonVertex, SHADER_PRELUDE_WGSL, SHADER_PROBE_LIGHT_WGSL, SHADOW_ATLAS_SIZE,
-        SceneLighting, SceneRenderer, SceneUniforms, ShaderDrawCall, ShaderPass, ShadowAtlas,
-        ShadowPass, ShadowQuality, ShadowTile, SkyboxParams, SkyboxPass, SmaaConfig,
+        MipGenerator, OUTLINE_MASK_FORMAT, OcclusionIblSources, OffscreenTarget, OutlineConfig,
+        OutlineMaskPipeline, PointInstance, PointsPass, PointsUniforms, PostProcessConfig,
+        PrimBlendMode, RadianceCascadesConfig, RelicModel, RelicScene, RenderError, RenderStats,
+        Renderer, RibbonPass, RibbonVertex, SHADER_PRELUDE_WGSL, SHADER_PROBE_LIGHT_WGSL,
+        SHADOW_ATLAS_SIZE, SceneLighting, SceneRenderer, SceneUniforms, ShaderDrawCall, ShaderPass,
+        ShadowAtlas, ShadowPass, ShadowQuality, ShadowTile, SkyboxParams, SkyboxPass, SmaaConfig,
         SpriteInstance, SpritePass, SpriteUniforms, SsaoConfig, SsrConfig, SsrSurfacePipeline,
         TAA_REACTIVE_MASK_FORMAT, TEXTURE_COMPRESSION_FEATURES, TRANSMISSION_GRAB_MIPS, TaaConfig,
         TargetFormats, TextureBudget, ToneMapping, TransmissionGrabChain, ViewportPool,
-        VignetteConfig, WarmBudget, WarmProgress, csm_directional_matrices,
-        directional_shadow_matrix, normalize_multiview_samples, point_light_shadow_matrices,
-        push_polyline_ribbon, push_ribbon, push_transformed_segments, spot_shadow_matrix,
-        supported_gpu_timing_features, supported_multisample_array_features,
-        supported_multiview_features, supported_texture_compression, supports_compressed_format,
-        supports_gpu_timings, supports_multisample_array, supports_multiview,
-        supports_multiview_samples,
+        VignetteConfig, WarmBudget, WarmProgress, bent_specular_occlusion,
+        csm_directional_matrices, directional_shadow_matrix, normalize_multiview_samples,
+        point_light_shadow_matrices, push_polyline_ribbon, push_ribbon, push_transformed_segments,
+        specular_occlusion, spot_shadow_matrix, supported_gpu_timing_features,
+        supported_multisample_array_features, supported_multiview_features,
+        supported_texture_compression, supports_compressed_format, supports_gpu_timings,
+        supports_multisample_array, supports_multiview, supports_multiview_samples,
     };
     #[cfg(feature = "postfx-cinematic")]
     pub use relic_render::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};

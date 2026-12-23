@@ -25,6 +25,7 @@ use super::shafts::ShaftStage;
 #[cfg(feature = "postfx-extended")]
 use super::smaa::SmaaStage;
 use super::ssao::SsaoPipelines;
+use super::ssao_bent::SsaoBentPipelines;
 #[cfg(feature = "postfx-extended")]
 use super::ssr::SsrStage;
 use super::taa_stage::TaaStage;
@@ -44,6 +45,9 @@ enum PostWarmTask {
         format: wgpu::TextureFormat,
     },
     Ssao {
+        multisampled: bool,
+    },
+    SsaoBent {
         multisampled: bool,
     },
     Vbgi {
@@ -92,6 +96,7 @@ enum PostWarmResult {
         pipeline: wgpu::RenderPipeline,
     },
     Ssao(SsaoPipelines),
+    SsaoBent(SsaoBentPipelines),
     Vbgi(VbgiPipelines),
     BloomWidePrefilter(wgpu::RenderPipeline),
     OutlineMask(OutlineMaskPipeline),
@@ -258,6 +263,21 @@ impl EffectComposer {
                     remaining += 1;
                 }
             }
+            if cfg.ssao.bent_normals {
+                let bent_slot = if multisampled {
+                    &self.ssao_bent_msaa
+                } else {
+                    &self.ssao_bent_1x
+                };
+                if bent_slot.get().is_none() {
+                    if compiled < max_pipelines {
+                        tasks.push(PostWarmTask::SsaoBent { multisampled });
+                        compiled += 1;
+                    } else {
+                        remaining += 1;
+                    }
+                }
+            }
         }
 
         // 4. VBGI pipelines.
@@ -325,7 +345,9 @@ impl EffectComposer {
         }
 
         // 7. Lazy opt-in HDR chain & AA stages.
-        if cfg.contact_shadows.active() && self.lazy.occlusion.is_none() {
+        if (cfg.contact_shadows.active() || cfg.ssao.bent_normals_active())
+            && self.lazy.occlusion.is_none()
+        {
             if compiled < max_pipelines {
                 tasks.push(PostWarmTask::Occlusion);
                 compiled += 1;
@@ -459,6 +481,9 @@ impl EffectComposer {
                 PostWarmTask::Ssao { multisampled } => {
                     PostWarmResult::Ssao(SsaoPipelines::new(device, multisampled))
                 }
+                PostWarmTask::SsaoBent { multisampled } => {
+                    PostWarmResult::SsaoBent(SsaoBentPipelines::new(device, multisampled))
+                }
                 PostWarmTask::Vbgi { multisampled } => {
                     PostWarmResult::Vbgi(VbgiPipelines::new(device, multisampled))
                 }
@@ -549,6 +574,14 @@ impl EffectComposer {
                         &self.ssao_msaa
                     } else {
                         &self.ssao_1x
+                    };
+                    let _ = slot.get_or_init(|| pipelines);
+                }
+                PostWarmResult::SsaoBent(pipelines) => {
+                    let slot = if multisampled {
+                        &self.ssao_bent_msaa
+                    } else {
+                        &self.ssao_bent_1x
                     };
                     let _ = slot.get_or_init(|| pipelines);
                 }

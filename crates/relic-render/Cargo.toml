@@ -89,6 +89,10 @@ grass-blades = ["relic-core/grass-blades"]
 # piggybacking on `EffectComposer`'s bloom pyramid (`LensFlareConfig`).
 # Default OFF so slim default/WASM builds pay zero code size when unused.
 lens-flare = ["relic-core/lens-flare"]
+# Opt-in Hillaire 2020 32×32×32 `Rgba16Float` Rayleigh + Mie aerial-perspective volume LUT
+# (`AerialPerspectiveConfig`, `AerialPerspectiveSources`). Default OFF so slim default/WASM builds
+# pay zero code size when unused.
+aerial-perspective = ["atmosphere", "relic-core/aerial-perspective"]
 
 [dependencies]
 bytemuck.workspace = true

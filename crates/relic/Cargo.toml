@@ -69,6 +69,9 @@ terrain-clipmaps = ["relic-core/terrain-clipmaps", "relic-render/terrain-clipmap
 grass-blades = ["relic-core/grass-blades", "relic-render/grass-blades"]
 # Opt-in screen-space anamorphic lens flare & chromatic ghosts (`LensFlareConfig`).
 lens-flare = ["relic-core/lens-flare", "relic-render/lens-flare"]
+# Opt-in Hillaire 2020 32×32×32 `Rgba16Float` Rayleigh + Mie aerial-perspective volume LUT
+# (`AerialPerspectiveConfig`, `AerialPerspectiveSources`).
+aerial-perspective = ["relic-core/aerial-perspective", "relic-render/aerial-perspective"]
 # PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
 image = ["dep:relic-image"]
 # KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.

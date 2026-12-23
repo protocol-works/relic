@@ -9,7 +9,7 @@ use super::Renderer;
 use super::opaque::GpuIndirectKind;
 #[cfg(feature = "volumetric-clouds")]
 use crate::post::VolumetricCloudSources;
-use crate::post::{EffectComposer, FroxelFogSources, LightShaftSources};
+use crate::post::{EffectComposer, FroxelFogSources, LightShaftSources, OcclusionIblSources};
 use crate::target::OffscreenTarget;
 
 /// Direction toward the light that casts contact shadows: the scene's directional light, or
@@ -120,6 +120,8 @@ impl Renderer {
         composer.set_contact_shadow_light(contact_shadow_light(scene));
         #[cfg(feature = "volumetric-clouds")]
         composer.set_volumetric_clouds(VolumetricCloudSources::from_scene(scene));
+        #[cfg(feature = "aerial-perspective")]
+        self.feed_aerial_perspective(composer, device, queue, encoder, scene);
         let depth_reader = composer.needs_scene_depth();
         let prev_hdr = self.hdr_output;
         self.hdr_output = true;
@@ -150,6 +152,7 @@ impl Renderer {
         }
         self.feed_light_shafts(composer);
         self.feed_froxel_fog(composer);
+        self.feed_occlusion_ibl(composer, scene);
         self.encode_taa_velocity(composer, device, queue, encoder, scene, &jittered);
         self.encode_ssr_surface_if_needed(composer, device, queue, encoder, &jittered);
 
@@ -243,6 +246,85 @@ impl Renderer {
             )
             .with_spot_gobo(self.lit_frame.gobo_binding.clone())
         }));
+    }
+
+    /// Hands `composer` this frame's active IBL cubemaps and ambient terms when bent-normal GTSO
+    /// and IBL steering are active.
+    pub(super) fn feed_occlusion_ibl(&self, composer: &mut EffectComposer, scene: &Scene) {
+        if !composer.config().ssao.bent_normals_active() {
+            composer.set_occlusion_ibl_sources(None);
+            return;
+        }
+        let ambient_i = scene.ambient_light.intensity.max(0.0);
+        let ambient_rgb = scene.ambient_light.color.map(|c| c.max(0.0) * ambient_i);
+        let env_scale = scene.environment_intensity.max(0.0);
+        let resolved = if let Some(cfg) = scene.environment() {
+            self.ibl_cache
+                .get()
+                .and_then(|c| c.peek_cached(cfg.map.content_id()))
+                .map(|env| (env, (cfg.intensity * env_scale).max(0.0), cfg.rotation_yaw))
+        } else {
+            #[cfg(feature = "atmosphere")]
+            {
+                scene.atmosphere().and_then(|atmo| {
+                    self.atmosphere
+                        .peek_cached_ibl(atmo, scene.directional_light.direction)
+                        .map(|env| (env, env_scale, 0.0))
+                })
+            }
+            #[cfg(not(feature = "atmosphere"))]
+            {
+                None
+            }
+        };
+        let sources = match resolved {
+            Some((env, ibl_intensity, rotation_yaw)) => OcclusionIblSources {
+                irradiance_view: Some(env.irradiance_view().clone()),
+                prefiltered_view: Some(env.prefiltered_view().clone()),
+                ibl_intensity,
+                rotation_yaw,
+                ambient_rgb,
+                environment_intensity: env_scale,
+            },
+            None => OcclusionIblSources {
+                irradiance_view: None,
+                prefiltered_view: None,
+                ibl_intensity: 0.0,
+                rotation_yaw: 0.0,
+                ambient_rgb,
+                environment_intensity: env_scale,
+            },
+        };
+        composer.set_occlusion_ibl_sources(Some(sources));
+    }
+
+    /// Rebuilds (only on cache miss) and binds the `32 × 32 × 32` `Rgba16Float` Hillaire 2020
+    /// Aerial Perspective Volume LUT paired with [`Scene::atmosphere`].
+    #[cfg(feature = "aerial-perspective")]
+    pub(super) fn feed_aerial_perspective(
+        &mut self,
+        composer: &mut EffectComposer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+    ) {
+        let sources = if scene.environment().is_none()
+            && let Some(atmo) = scene.atmosphere()
+        {
+            let timer = self.gpu_timer.as_ref().map(|t| t.passes());
+            self.atmosphere.resolve_aerial_perspective(
+                device,
+                queue,
+                Some(encoder),
+                timer,
+                atmo,
+                scene.directional_light.direction,
+            )
+        } else {
+            None
+        };
+        composer.set_aerial_perspective(sources);
     }
 
     pub(super) fn encode_outline_mask_if_needed(

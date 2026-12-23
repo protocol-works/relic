@@ -33,6 +33,9 @@ terrain-clipmaps = []
 grass-blades = []
 # Opt-in screen-space anamorphic lens flare & chromatic ghosts configuration (`LensFlareConfig`).
 lens-flare = []
+# Opt-in Hillaire 2020 32×32×32 Rayleigh + Mie aerial-perspective volume LUT configuration
+# (`AerialPerspectiveConfig` on `AtmosphereConfig`).
+aerial-perspective = []
 
 [dependencies]
 glam.workspace = true

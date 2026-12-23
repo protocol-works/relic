@@ -26,6 +26,7 @@ audio-reactive = ["relic/audio-reactive"]
 terrain-clipmaps = ["relic/terrain-clipmaps"]
 grass-blades = ["relic/grass-blades"]
 lens-flare = ["relic/lens-flare"]
+aerial-perspective = ["relic/aerial-perspective"]
 tooling = ["rune/tooling"]
 
 [dependencies]

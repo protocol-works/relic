@@ -6,6 +6,7 @@
 //! its camera framing) and declares its controls as data ([`Control`]), so a host can render a
 //! panel and route input back through [`FeatureScene::apply`] with no per-scene UI code.
 
+mod aerial_gtso;
 mod area_lights;
 mod audio_pulse;
 mod baked_light;
@@ -39,6 +40,7 @@ use relic_core::{Camera, Font, GaussianSplatCloud, Ray, Scene, XrStereoViews};
 
 use crate::perf::CameraPreset;
 
+pub use aerial_gtso::AerialGtso;
 pub use area_lights::AreaLights;
 pub use audio_pulse::{AudioPulse, SynthPattern};
 pub use baked_light::BakedLight;
@@ -185,6 +187,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: GrassMeadow::INFO,
         build: || Box::new(GrassMeadow::new()),
+    },
+    FeatureEntry {
+        info: AerialGtso::INFO,
+        build: || Box::new(AerialGtso::new()),
     },
 ];
 
@@ -555,6 +561,22 @@ pub struct FeatureVbgi {
     pub radius: f32,
 }
 
+/// Ambient occlusion, octahedral bent-normal IBL steering, and Jiménez GTSO settings a feature
+/// scene asks its host to apply (see [`FeatureScene::ssao`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureSsao {
+    /// Whether SSAO executes.
+    pub enabled: bool,
+    /// View-space hemisphere sampling radius in world units.
+    pub radius: f32,
+    /// Ambient occlusion contrast multiplier.
+    pub intensity: f32,
+    /// Whether compact octahedral bent normals, Jiménez GTSO, and bent-normal IBL steering run.
+    pub bent_normals: bool,
+    /// Strength (`0.0..=1.0`) of Jiménez GTSO and bent-normal IBL steering.
+    pub specular_occlusion: f32,
+}
+
 /// Froxel volumetric fog settings a feature scene asks its host to apply (see
 /// [`FeatureScene::froxel_fog`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -798,6 +820,12 @@ pub trait FeatureScene {
     /// Visibility-bitmask SSGI parameters the host should apply right now, or `None` to keep the
     /// host's default SSAO settings.
     fn vbgi(&self) -> Option<FeatureVbgi> {
+        None
+    }
+
+    /// Ambient occlusion, octahedral bent-normal, and Jiménez GTSO parameters the host should
+    /// apply right now, or `None` to keep the host's default SSAO settings.
+    fn ssao(&self) -> Option<FeatureSsao> {
         None
     }
 

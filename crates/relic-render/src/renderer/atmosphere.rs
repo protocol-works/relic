@@ -350,6 +350,8 @@ pub(super) struct AtmosphereState {
     ibl_baker: Option<AtmosphereIblBaker>,
     cached_ibls: Vec<CachedAtmosphereIbl>,
     bake_count: u64,
+    #[cfg(feature = "aerial-perspective")]
+    aerial_lut: Option<crate::atmosphere_lut::AerialPerspectiveLut>,
 }
 
 /// Zero-sized stub when the `atmosphere` feature is disabled.
@@ -551,6 +553,41 @@ impl AtmosphereState {
     pub(super) const fn bake_count(&self) -> u64 {
         self.bake_count
     }
+
+    pub(super) fn peek_cached_ibl(
+        &self,
+        config: &AtmosphereConfig,
+        sun_dir: Vec3,
+    ) -> Option<&IblEnvironment> {
+        let key = config.cache_key(sun_dir);
+        self.cached_ibls
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| &e.env)
+    }
+
+    #[cfg(feature = "aerial-perspective")]
+    pub(super) fn resolve_aerial_perspective(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: Option<&mut wgpu::CommandEncoder>,
+        timer: Option<&crate::timing::PassTimer>,
+        config: &AtmosphereConfig,
+        sun_dir: Vec3,
+    ) -> Option<crate::atmosphere_lut::AerialPerspectiveSources> {
+        config.aerial_cache_key(sun_dir)?;
+        let lut = self
+            .aerial_lut
+            .get_or_insert_with(|| crate::atmosphere_lut::AerialPerspectiveLut::new(device));
+        lut.get_or_bake(device, queue, encoder, timer, config, sun_dir)
+    }
+
+    #[cfg(feature = "aerial-perspective")]
+    #[inline]
+    pub(super) fn aerial_bake_count(&self) -> u64 {
+        self.aerial_lut.as_ref().map_or(0, |l| l.bake_count())
+    }
 }
 
 #[cfg(not(feature = "atmosphere"))]
@@ -720,6 +757,17 @@ impl Renderer {
     #[inline]
     pub fn atmosphere_bake_count(&self) -> u64 {
         self.atmosphere.bake_count()
+    }
+
+    /// Total number of `32 × 32 × 32` `Rgba16Float` Hillaire 2020 Aerial Perspective Volume LUT
+    /// rebuilds executed by this renderer since construction (`--features aerial-perspective`).
+    ///
+    /// Remains constant (`0` steady-state delta, even while orbiting/moving the camera) whenever
+    /// [`AtmosphereConfig::aerial_cache_key`] hits the cached volume.
+    #[cfg(feature = "aerial-perspective")]
+    #[inline]
+    pub fn aerial_perspective_bake_count(&self) -> u64 {
+        self.atmosphere.aerial_bake_count()
     }
 }
 

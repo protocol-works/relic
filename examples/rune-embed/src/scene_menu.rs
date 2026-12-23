@@ -89,7 +89,7 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
         | SceneKind::Tier4Arena => SceneCategory::Showcase,
         SceneKind::Feature(id) => match id.info().id {
             "area-lights" | "light-shafts" | "baked-light" | "vbgi-atmosphere" | "sky-clouds"
-            | "wet-reflections" => SceneCategory::Lighting,
+            | "wet-reflections" | "aerial-gtso" => SceneCategory::Lighting,
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
             | "grass-meadow" => SceneCategory::Materials,
             "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod" => {
@@ -118,6 +118,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "vbgi-atmosphere" => "1-bounce VBGI, physical sky & LOD",
             "sky-clouds" => "Raymarched volumetric cloudscape",
             "wet-reflections" => "Rain-slicked puddles & stochastic SSR",
+            "aerial-gtso" => "Bent-normal GTSO & 32³ aerial LUT",
             "fine-detail" => "Micro-normal & parallax relief detail",
             "surface-detail" => "Layered roughness & normal maps",
             "pbr-papers" => "Sheen, anisotropy & iridescence BRDFs",
@@ -155,6 +156,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "vbgi-atmosphere",
             "sky-clouds",
             "wet-reflections",
+            "aerial-gtso",
         ],
         SceneCategory::Materials => &[
             "fine-detail",
@@ -659,7 +661,7 @@ mod tests {
             );
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
-        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 6);
+        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 7);
         assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 6);

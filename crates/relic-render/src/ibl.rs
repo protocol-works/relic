@@ -666,6 +666,12 @@ impl IblCache {
         &self.brdf_lut_view
     }
 
+    /// Returns a previously baked [`IblEnvironment`] for `content_id` without mutating cache state.
+    #[inline]
+    pub(crate) fn peek_cached(&self, content_id: u64) -> Option<&IblEnvironment> {
+        self.environments.get(&content_id).map(|c| &c.env)
+    }
+
     /// Trilinear `ClampToEdge` sampler shared across IBL textures.
     #[inline]
     pub fn sampler(&self) -> &wgpu::Sampler {

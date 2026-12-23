@@ -7,8 +7,8 @@
 
 use super::config::SsaoConfig;
 use super::shaders::{
-    FULLSCREEN_VS_WGSL, MULTI_BOUNCE_AO_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL,
-    VBGI_RECEIVER_WGSL,
+    FULLSCREEN_VS_WGSL, GTSO_BENT_IBL_WGSL, MULTI_BOUNCE_AO_WGSL, SSAO_DEPTH_1X_DECL,
+    SSAO_DEPTH_MSAA_DECL, VBGI_RECEIVER_WGSL,
 };
 
 /// Ambient-occlusion mode folded by [`super::contact::OcclusionStage`].
@@ -20,6 +20,11 @@ pub(super) enum OcclusionAoMode {
     FullSsao { multi_bounce: bool },
     /// Half- or quarter-resolution SSAO (`2×2` vectorized depth-aware bilateral upsample).
     BilateralSsao { multi_bounce: bool },
+    /// Native-resolution bent-normal SSAO with Jiménez GTSO + bent-normal IBL steering.
+    FullBentSsao { multi_bounce: bool },
+    /// Half- or quarter-resolution bent-normal SSAO (`2×2` depth-aware bilateral upsample of AO +
+    /// octahedral bent normal) with Jiménez GTSO + bent-normal IBL steering.
+    BilateralBentSsao { multi_bounce: bool },
     /// Visibility-Bitmask SSGI (`1`-bounce indirect GI + AO).
     Vbgi { bilateral: bool, multi_bounce: bool },
 }
@@ -40,6 +45,16 @@ impl OcclusionKey {
                 bilateral: ssao.is_downsampled(),
                 multi_bounce: ssao.multi_bounce,
             }
+        } else if ssao.bent_normals {
+            if ssao.is_downsampled() {
+                OcclusionAoMode::BilateralBentSsao {
+                    multi_bounce: ssao.multi_bounce,
+                }
+            } else {
+                OcclusionAoMode::FullBentSsao {
+                    multi_bounce: ssao.multi_bounce,
+                }
+            }
         } else if ssao.is_downsampled() {
             OcclusionAoMode::BilateralSsao {
                 multi_bounce: ssao.multi_bounce,
@@ -56,8 +71,18 @@ impl OcclusionKey {
         self.contact
             || matches!(
                 self.ao_mode,
-                OcclusionAoMode::BilateralSsao { .. } | OcclusionAoMode::Vbgi { .. }
+                OcclusionAoMode::BilateralSsao { .. }
+                    | OcclusionAoMode::FullBentSsao { .. }
+                    | OcclusionAoMode::BilateralBentSsao { .. }
+                    | OcclusionAoMode::Vbgi { .. }
             )
+    }
+
+    fn needs_bent_gtso(self) -> bool {
+        matches!(
+            self.ao_mode,
+            OcclusionAoMode::FullBentSsao { .. } | OcclusionAoMode::BilateralBentSsao { .. }
+        )
     }
 
     fn needs_multi_bounce(self) -> bool {
@@ -65,6 +90,8 @@ impl OcclusionKey {
             self.ao_mode,
             OcclusionAoMode::FullSsao { multi_bounce: true }
                 | OcclusionAoMode::BilateralSsao { multi_bounce: true }
+                | OcclusionAoMode::FullBentSsao { multi_bounce: true }
+                | OcclusionAoMode::BilateralBentSsao { multi_bounce: true }
                 | OcclusionAoMode::Vbgi {
                     multi_bounce: true,
                     ..
@@ -81,11 +108,14 @@ const OCCLUSION_HEADER_WGSL: &str = r#"
 struct OcclusionUniforms {
     proj: mat4x4<f32>,
     inv_proj: mat4x4<f32>,
+    inv_view: mat4x4<f32>,
     viewport: vec4<f32>,
     light_dir: vec4<f32>,
     params: vec4<f32>,
     params2: vec4<f32>,
     params3: vec4<f32>,
+    ibl_params: vec4<f32>,
+    ambient_env: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: OcclusionUniforms;
@@ -399,19 +429,30 @@ pub(super) fn build_occlusion_wgsl(key: OcclusionKey, msaa: bool) -> String {
     }
     if matches!(
         key.ao_mode,
-        OcclusionAoMode::BilateralSsao { .. } | OcclusionAoMode::Vbgi { .. }
+        OcclusionAoMode::BilateralSsao { .. }
+            | OcclusionAoMode::FullBentSsao { .. }
+            | OcclusionAoMode::BilateralBentSsao { .. }
+            | OcclusionAoMode::Vbgi { .. }
     ) {
         src.push_str("@group(0) @binding(4) var lin_sampler: sampler;\n");
     }
     if matches!(
         key.ao_mode,
         OcclusionAoMode::BilateralSsao { .. }
+            | OcclusionAoMode::FullBentSsao { .. }
+            | OcclusionAoMode::BilateralBentSsao { .. }
             | OcclusionAoMode::Vbgi {
                 bilateral: true,
                 ..
             }
     ) {
         src.push_str("@group(0) @binding(5) var ao_norm_tex: texture_2d<f32>;\n");
+    }
+    if key.needs_bent_gtso() {
+        src.push_str(
+            "@group(0) @binding(6) var ibl_irr_tex: texture_cube<f32>;\n\
+             @group(0) @binding(7) var ibl_pref_tex: texture_cube<f32>;\n",
+        );
     }
 
     if key.needs_multi_bounce() {
@@ -435,6 +476,12 @@ pub(super) fn build_occlusion_wgsl(key: OcclusionKey, msaa: bool) -> String {
             src.push_str(BILATERAL_SSAO_OCC_WGSL);
             src.push('\n');
         }
+        OcclusionAoMode::FullBentSsao { .. } | OcclusionAoMode::BilateralBentSsao { .. } => {
+            src.push_str(BILATERAL_SSAO_OCC_WGSL);
+            src.push('\n');
+            src.push_str(GTSO_BENT_IBL_WGSL);
+            src.push('\n');
+        }
         OcclusionAoMode::Vbgi {
             bilateral: true, ..
         } => {
@@ -442,6 +489,60 @@ pub(super) fn build_occlusion_wgsl(key: OcclusionKey, msaa: bool) -> String {
             src.push('\n');
         }
         _ => {}
+    }
+
+    if key.needs_bent_gtso() {
+        src.push_str(
+            "@fragment\nfn fs_occlusion(in: FsOut) -> @location(0) vec4<f32> {\n    \
+             let px = clamp_px(vec2<i32>(in.position.xy));\n    \
+             let color = textureLoad(color_tex, px, 0);\n    \
+             let rgb = max(color.rgb, vec3<f32>(0.0));\n    \
+             let d_c = load_depth(px);\n    \
+             if d_c >= 0.99999 {\n        \
+                 return vec4<f32>(rgb, color.a);\n    \
+             }\n",
+        );
+        match key.ao_mode {
+            OcclusionAoMode::FullBentSsao { multi_bounce } => {
+                src.push_str(
+                    "    let ao_s = textureLoad(ao_tex, px, 0);\n    \
+                     let ao = ao_s.r;\n    \
+                     let bent_v = oct_decode_bent(ao_s.gb);\n",
+                );
+                if multi_bounce {
+                    src.push_str(
+                        "    let diff_vis = multi_bounce_ao(ao, estimate_hdr_albedo(rgb));\n",
+                    );
+                } else {
+                    src.push_str("    let diff_vis = vec3<f32>(ao);\n");
+                }
+            }
+            OcclusionAoMode::BilateralBentSsao { multi_bounce } => {
+                src.push_str(
+                    "    let ao_b = bilateral_upsample_ao_bent_occ(in.uv, px, d_c);\n    \
+                     let ao = ao_b.x;\n    \
+                     let bent_v = ao_b.yzw;\n",
+                );
+                if multi_bounce {
+                    src.push_str(
+                        "    let diff_vis = multi_bounce_ao(ao, estimate_hdr_albedo(rgb));\n",
+                    );
+                } else {
+                    src.push_str("    let diff_vis = vec3<f32>(ao);\n");
+                }
+            }
+            _ => unreachable!(),
+        }
+        if key.contact {
+            src.push_str("    let contact_vis = 1.0 - u.params.z * contact_shadow(px, d_c);\n");
+        } else {
+            src.push_str("    let contact_vis = 1.0;\n");
+        }
+        src.push_str(
+            "    let out_rgb = apply_gtso_and_bent_ibl(rgb, px, d_c, ao, diff_vis, bent_v, contact_vis);\n    \
+             return vec4<f32>(out_rgb, color.a);\n}\n",
+        );
+        return src;
     }
 
     src.push_str(
@@ -458,7 +559,9 @@ pub(super) fn build_occlusion_wgsl(key: OcclusionKey, msaa: bool) -> String {
     if key.needs_depth() {
         src.push_str("    let d_c = load_depth(px);\n    if d_c < 0.99999 {\n");
         match key.ao_mode {
-            OcclusionAoMode::Off => {}
+            OcclusionAoMode::Off
+            | OcclusionAoMode::FullBentSsao { .. }
+            | OcclusionAoMode::BilateralBentSsao { .. } => {}
             OcclusionAoMode::FullSsao { multi_bounce } => {
                 src.push_str("        let ao = textureLoad(ao_tex, px, 0).r;\n");
                 if multi_bounce {
@@ -560,6 +663,14 @@ mod tests {
                 multi_bounce: false,
             },
             OcclusionAoMode::BilateralSsao { multi_bounce: true },
+            OcclusionAoMode::FullBentSsao {
+                multi_bounce: false,
+            },
+            OcclusionAoMode::FullBentSsao { multi_bounce: true },
+            OcclusionAoMode::BilateralBentSsao {
+                multi_bounce: false,
+            },
+            OcclusionAoMode::BilateralBentSsao { multi_bounce: true },
             OcclusionAoMode::Vbgi {
                 bilateral: false,
                 multi_bounce: false,

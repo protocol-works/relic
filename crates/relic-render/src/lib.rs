@@ -53,6 +53,8 @@
 #![warn(clippy::expect_used, clippy::panic)]
 
 mod area_light;
+#[cfg(feature = "aerial-perspective")]
+pub mod atmosphere_lut;
 #[cfg(feature = "audio-reactive")]
 pub mod audio_spectrum;
 pub mod blit;
@@ -99,6 +101,8 @@ pub mod wide_lines;
 #[cfg(feature = "xr")]
 pub mod xr;
 
+#[cfg(feature = "aerial-perspective")]
+pub use atmosphere_lut::AerialPerspectiveSources;
 #[cfg(feature = "audio-reactive")]
 pub use audio_spectrum::{GpuAudioSpectrum, RelicAudioUniform, SHADER_AUDIO_WGSL};
 pub use blit::{BlitPass, BlitSource};
@@ -144,10 +148,10 @@ pub use post::{
     FroxelFogSources, LightShaftConfig, LightShaftLights, LightShaftSources, MAX_BLOOM_MIPS,
     MAX_CONTACT_SHADOW_STEPS, MAX_FROXEL_LIGHTS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS,
     MAX_RADIANCE_CASCADES, MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS, MAX_TAA_SAMPLES,
-    MAX_TAA_SETTLE_FRAMES, MIN_RADIANCE_CASCADES, OUTLINE_MASK_FORMAT, OutlineConfig,
-    OutlineMaskPipeline, PostProcessConfig, RadianceCascadesConfig, SmaaConfig, SsaoConfig,
-    SsrConfig, SsrSurfacePipeline, TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping,
-    VignetteConfig,
+    MAX_TAA_SETTLE_FRAMES, MIN_RADIANCE_CASCADES, OUTLINE_MASK_FORMAT, OcclusionIblSources,
+    OutlineConfig, OutlineMaskPipeline, PostProcessConfig, RadianceCascadesConfig, SmaaConfig,
+    SsaoConfig, SsrConfig, SsrSurfacePipeline, TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping,
+    VignetteConfig, bent_specular_occlusion, specular_occlusion,
 };
 #[cfg(feature = "postfx-cinematic")]
 pub use post::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
@@ -160,6 +164,8 @@ pub use post::{
 };
 #[cfg(feature = "reflector")]
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
+#[cfg(feature = "aerial-perspective")]
+pub use relic_core::{AERIAL_PERSPECTIVE_LUT_SIZE, AerialPerspectiveConfig};
 #[cfg(feature = "grass-blades")]
 pub use relic_core::{
     GrassFieldConfig, GrassInteractor, MAX_GRASS_AREA_SIZE, MAX_GRASS_BLADES,
