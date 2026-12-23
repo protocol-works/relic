@@ -46,6 +46,8 @@ weather-rain = []
 dynamic-bounce = []
 # Opt-in illuminated volumetric dust motes (`DustMotesConfig` on `Scene`).
 dust-motes = []
+# Opt-in dual-lobe anisotropic velvet / hair / brushed microfiber strand shading (`StrandParams`).
+pbr-strand = []
 
 [dependencies]
 glam.workspace = true

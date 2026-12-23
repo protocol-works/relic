@@ -32,6 +32,7 @@ pbr-sss = ["relic/pbr-sss"]
 weather-rain = ["relic/weather-rain"]
 dynamic-bounce = ["relic/dynamic-bounce"]
 dust-motes = ["relic/dust-motes"]
+pbr-strand = ["relic/pbr-strand"]
 tooling = ["rune/tooling"]
 
 [dependencies]

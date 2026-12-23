@@ -36,6 +36,7 @@ mod surface_detail;
 mod terrain_cdlod;
 mod text;
 mod vbgi_atmosphere;
+mod velvet_strand;
 mod wet_reflections;
 
 use std::path::Path;
@@ -74,6 +75,7 @@ pub use surface_detail::SurfaceDetail;
 pub use terrain_cdlod::TerrainCdlod;
 pub use text::Typography;
 pub use vbgi_atmosphere::VbgiAtmosphere;
+pub use velvet_strand::VelvetStrand;
 pub use wet_reflections::WetReflections;
 
 /// Static description of a feature scene, shown in menus and the info panel.
@@ -221,6 +223,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: DustMotesAtrium::INFO,
         build: || Box::new(DustMotesAtrium::new()),
+    },
+    FeatureEntry {
+        info: VelvetStrand::INFO,
+        build: || Box::new(VelvetStrand::new()),
     },
 ];
 

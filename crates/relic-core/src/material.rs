@@ -12,8 +12,13 @@ use crate::color::{hex_rgb, srgb_to_linear};
 use crate::texture::TextureId;
 
 mod physical_ext;
+#[cfg(feature = "pbr-strand")]
+mod strand;
 mod surface_detail;
 mod thin_ext;
+
+#[cfg(feature = "pbr-strand")]
+pub use strand::StrandParams;
 
 pub use surface_detail::{
     DETAIL_NEUTRAL, DetailMap, MAX_PARALLAX_STEPS, PARALLAX_MIN_COS, Parallax, blend_detail_normal,
@@ -152,6 +157,10 @@ pub struct StandardMaterial {
     /// = non-dispersive; see [`Self::with_dispersion`]).
     #[cfg(feature = "pbr-dispersion")]
     pub dispersion: f32,
+    /// Optional dual-lobe anisotropic strand (Kajiya–Kay / Marschner) and grazing Charlie
+    /// microfiber velvet parameters (default `None`; see [`Self::with_strand`]).
+    #[cfg(feature = "pbr-strand")]
+    pub strand: Option<StrandParams>,
 }
 
 /// Alias for [`StandardMaterial`].
@@ -227,6 +236,8 @@ impl StandardMaterial {
             wind_sway: 0.0,
             #[cfg(feature = "pbr-dispersion")]
             dispersion: 0.0,
+            #[cfg(feature = "pbr-strand")]
+            strand: None,
         }
     }
 

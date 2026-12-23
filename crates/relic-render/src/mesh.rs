@@ -610,6 +610,8 @@ mod pipeline_key;
 mod retained;
 pub(crate) mod shadow_wgsl;
 mod shared;
+#[cfg(feature = "pbr-strand")]
+pub(crate) mod strand_wgsl;
 mod surface_detail_wgsl;
 pub(crate) mod translucency_wgsl;
 #[cfg_attr(not(feature = "vat"), expect(dead_code, reason = "used by vat"))]

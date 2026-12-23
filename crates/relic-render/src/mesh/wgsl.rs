@@ -1126,6 +1126,8 @@ pub(crate) fn mesh_fragment_wgsl_mode_with(
     };
     #[cfg(feature = "pbr-dispersion")]
     let wgsl = super::dispersion_wgsl::apply_dispersion_wgsl(wgsl);
+    #[cfg(feature = "pbr-strand")]
+    let wgsl = super::strand_wgsl::apply_strand_wgsl(wgsl);
     wgsl
 }
 

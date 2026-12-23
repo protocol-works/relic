@@ -24,6 +24,7 @@ pbr-sss = ["relic-core/pbr-sss"]
 weather-rain = ["relic-core/weather-rain"]
 dynamic-bounce = ["relic-core/dynamic-bounce"]
 dust-motes = ["relic-core/dust-motes"]
+pbr-strand = ["relic-core/pbr-strand"]
 
 [dependencies]
 relic-core = { path = "../../crates/relic-core" }

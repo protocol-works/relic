@@ -82,6 +82,8 @@ weather-rain = ["relic-core/weather-rain", "relic-render/weather-rain"]
 dynamic-bounce = ["relic-core/dynamic-bounce", "relic-render/dynamic-bounce"]
 # Opt-in GPU-instanced illuminated volumetric dust motes (`DustMotesConfig`, `DustMotesPass`).
 dust-motes = ["relic-core/dust-motes", "relic-render/dust-motes"]
+# Opt-in dual-lobe anisotropic velvet / hair / brushed microfiber strand shading (`StrandParams`).
+pbr-strand = ["relic-core/pbr-strand", "relic-render/pbr-strand"]
 # PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
 image = ["dep:relic-image"]
 # KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.

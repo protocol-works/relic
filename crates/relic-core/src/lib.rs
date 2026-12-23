@@ -212,6 +212,8 @@ pub use irradiance_volume::{AmbientCube, IrradianceVolume, MAX_IRRADIANCE_ATLAS_
 pub use lens_flare::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
 pub use lightmap::{Lightmap, LightmapFilter};
 pub use lod::{Lod, LodEntry, LodLevel, LodSelection, LodThreshold, projected_screen_height};
+#[cfg(feature = "pbr-strand")]
+pub use material::StrandParams;
 pub use material::{
     AmbientLight, BlendMode, DEFAULT_ALPHA_MIP_SCALE, DETAIL_NEUTRAL, DetailMap, DirectionalLight,
     Fog, HemisphereLight, MAX_PARALLAX_STEPS, Material, MeshPhysicalMaterial, PARALLAX_MIN_COS,
