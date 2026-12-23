@@ -759,9 +759,18 @@ impl SkinnedMeshPass {
         true
     }
 
-    /// Evicts `mesh_id` from the GPU mesh cache, returning `true` if present.
+    /// Evicts `mesh_id` from the GPU mesh cache, returning `true` if present. Its GPU memory is
+    /// freed at once, so no encoder that draws it may still be waiting to be submitted.
     pub fn remove_mesh(&mut self, mesh_id: u64) -> bool {
-        self.meshes.remove(&mesh_id).is_some()
+        let Some(mesh) = self.meshes.remove(&mesh_id) else {
+            return false;
+        };
+        mesh.vertex_buf.destroy();
+        mesh.index_buf.destroy();
+        if let Some(buffer) = mesh.lightmap_uv_buf {
+            buffer.destroy();
+        }
+        true
     }
 
     /// Clears all cached GPU meshes and prepared draw records.

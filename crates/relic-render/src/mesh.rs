@@ -925,6 +925,23 @@ impl InstancedMeshPass {
         }
     }
 
+    /// Frees the GPU memory of the pass at once and returns `false`, for the `retain` of a cache
+    /// that lets go of it. Dropping the pass is not enough in a browser, where a dropped buffer
+    /// keeps its memory until the page collects garbage, which it does without knowing how much
+    /// GPU memory waits for it. Only for a pass that no unsubmitted encoder refers to.
+    pub(crate) fn destroy_buffers(&self) -> bool {
+        self.buffers().for_each(wgpu::Buffer::destroy);
+        false
+    }
+
+    /// Every GPU buffer the pass owns.
+    pub(crate) fn buffers(&self) -> impl Iterator<Item = &wgpu::Buffer> {
+        [&self.vertex_buf, &self.index_buf, &self.instance_buf]
+            .into_iter()
+            .chain(self.lightmap_uv_buf.as_ref())
+            .chain(self.uniform_buf.get())
+    }
+
     /// Maximum instances per frame before [`Self::ensure_capacity`] reallocates.
     pub fn capacity(&self) -> usize {
         self.capacity
