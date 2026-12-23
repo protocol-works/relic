@@ -109,6 +109,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a magenta checkerboard and counts it in `RenderStats::missing_textures` and
   `Renderer::missing_textures`. A texture kept as colour that is later read as data, or the
   reverse, is copied on the GPU, and several renderers can each keep the copies they have.
+  Dynamic bounce light reads kept textures as white, so do not keep those of a scene that uses it.
   `ViewportPool` hands them on when it replaces a renderer on the same
   device; `Renderer::{take_kept_textures, adopt_kept_textures}` do the same by hand.
 - Added `Texture2D::{release_pixels, has_pixels, has_cpu_mipmaps, life}`, `TextureLife` and

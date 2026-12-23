@@ -44,9 +44,10 @@ impl Texture2D {
     /// checkerboard in its place and counts it in its statistics.
     ///
     /// Without pixels [`Self::rgba`] is empty, a changed copy (`with_*`) is a new revision that no
-    /// renderer has, and what is computed from pixels finds none: the light baker reads white, a
-    /// packed map cannot be made, and a file export writes a single transparent pixel. Make
-    /// derived textures first.
+    /// renderer has, and what is computed from pixels finds none: the light baker and
+    /// `dynamic_bounce` read white, a packed map cannot be made, and a file export writes
+    /// a single transparent pixel. Make derived textures first, and leave the textures of surfaces
+    /// and gobos that dynamic bounce light reads as they are.
     pub fn release_pixels(&mut self) -> bool {
         if !self.has_pixels() {
             return false;

@@ -227,6 +227,10 @@ impl Renderer {
     /// Its smaller mip levels are made anew for the other flag, except supplied and
     /// block-compressed ones, which are copied.
     ///
+    /// What reads pixels on the CPU while the scene runs finds none afterwards: with
+    /// `step_dynamic_bounce` every kept albedo map and gobo counts as white, so do not keep
+    /// the textures of a scene that uses it.
+    ///
     /// The price is GPU memory: a kept texture is never evicted, however long it is not drawn, and
     /// a [`crate::TextureBudget`] set later does not shrink it. It belongs to this renderer:
     /// one that has no copy, or this one's successor after a lost device, draws a magenta
