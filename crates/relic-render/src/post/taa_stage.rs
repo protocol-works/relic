@@ -30,6 +30,8 @@ use crate::context::{DEPTH_FORMAT, uniform_entry};
 use crate::texture::sampled_texture_entry;
 
 mod composer;
+#[cfg(feature = "compute")]
+mod compute;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -150,18 +152,20 @@ impl TaaTargets {
         let size = (output.0.max(1), output.1.max(1));
         let input = (input.0.max(1), input.1.max(1));
         let none = wgpu::TextureUsages::empty();
+        #[cfg(feature = "compute")]
+        let out_extra = if compute::supports_taa_compute(device, format) {
+            wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::STORAGE_BINDING
+        } else {
+            wgpu::TextureUsages::COPY_SRC
+        };
+        #[cfg(not(feature = "compute"))]
+        let out_extra = wgpu::TextureUsages::COPY_SRC;
         Self {
             width: size.0,
             height: size.1,
             format,
             input,
-            out: Target::new(
-                device,
-                "relic-taa-out",
-                size,
-                format,
-                wgpu::TextureUsages::COPY_SRC,
-            ),
+            out: Target::new(device, "relic-taa-out", size, format, out_extra),
             history: Target::new(
                 device,
                 "relic-taa-history",
@@ -209,9 +213,13 @@ impl TaaTargets {
 pub(super) struct TaaStage {
     ubo: wgpu::Buffer,
     pipeline: Option<ResolvePipeline>,
+    #[cfg(feature = "compute")]
+    compute: Option<compute::TaaComputePipeline>,
     velocity: TaaVelocityPipeline,
     targets: Option<TaaTargets>,
     bind_group: Option<wgpu::BindGroup>,
+    #[cfg(feature = "compute")]
+    compute_bind_group: Option<wgpu::BindGroup>,
     present_bind_group: Option<wgpu::BindGroup>,
     history: TaaHistory,
     /// Sequence length the history was accumulated with.
@@ -243,9 +251,13 @@ impl TaaStage {
         Self {
             ubo: uniform_buffer::<TaaUniforms>(device, "relic-taa-ub"),
             pipeline: None,
+            #[cfg(feature = "compute")]
+            compute: None,
             velocity: TaaVelocityPipeline::new(device),
             targets: None,
             bind_group: None,
+            #[cfg(feature = "compute")]
+            compute_bind_group: None,
             present_bind_group: None,
             history: TaaHistory::default(),
             samples: 0,
@@ -319,6 +331,10 @@ impl TaaStage {
         if !fits {
             self.targets = Some(TaaTargets::new(device, input, output, format));
             self.bind_group = None;
+            #[cfg(feature = "compute")]
+            {
+                self.compute_bind_group = None;
+            }
             self.present_bind_group = None;
             self.history.reset();
             self.prev_camera = None;
@@ -347,8 +363,23 @@ impl TaaStage {
             self.bind_group = None;
             self.present_bind_group = None;
         }
+        #[cfg(feature = "compute")]
+        let use_compute = compute::supports_taa_compute(cx.device, format);
+        #[cfg(feature = "compute")]
+        if use_compute {
+            if self.compute.as_ref().is_none_or(|c| c.msaa != cx.msaa) {
+                self.compute = Some(compute::TaaComputePipeline::new(cx.device, cx.msaa));
+                self.compute_bind_group = None;
+            }
+        } else {
+            self.compute_bind_group = None;
+        }
         if cx.rebuild {
             self.bind_group = None;
+            #[cfg(feature = "compute")]
+            {
+                self.compute_bind_group = None;
+            }
             self.present_bind_group = None;
         }
         self.ensure_targets(
@@ -357,6 +388,16 @@ impl TaaStage {
             cx.taa_output,
             cx.hdr_format,
         );
+        #[cfg(feature = "compute")]
+        if use_compute && let (Some(comp), Some(t)) = (&mut self.compute, &self.targets) {
+            if t.upscaled() {
+                comp.ensure_upscale(cx.device);
+            }
+            if self.compute_bind_group.is_none() {
+                self.compute_bind_group = Some(comp.create_bind_group(cx, &self.ubo, color, t));
+            }
+            return t.out.view.clone();
+        }
         if let (Some(pipe), Some(t)) = (&mut self.pipeline, &self.targets)
             && t.upscaled()
             && pipe.upscale.is_none()
@@ -462,11 +503,16 @@ impl TaaStage {
         if blend.capture {
             self.ensure_backdrop(cx.device);
         }
-        let (Some(pipe), Some(t), Some(bind_group)) =
-            (&self.pipeline, &self.targets, &self.bind_group)
-        else {
+        let (Some(pipe), Some(t)) = (&self.pipeline, &self.targets) else {
             return;
         };
+        #[cfg(feature = "compute")]
+        let has_resolve_bg = self.compute_bind_group.is_some() || self.bind_group.is_some();
+        #[cfg(not(feature = "compute"))]
+        let has_resolve_bg = self.bind_group.is_some();
+        if !has_resolve_bg {
+            return;
+        }
         let output = {
             let (w, h) = (t.width as f32, t.height as f32);
             [w, h, 1.0 / w, 1.0 / h]
@@ -525,18 +571,30 @@ impl TaaStage {
                 size,
             );
         }
-        let resolve = match &pipe.upscale {
-            Some(upscale) if t.upscaled() => upscale,
-            _ => &pipe.pipeline,
-        };
-        fullscreen_pass(
-            encoder,
-            "relic-taa-resolve-pass",
-            &t.out.view,
-            resolve,
-            bind_group,
-            cx.sub_timestamps("taa resolve", "taa:resolve"),
-        );
+        #[cfg(feature = "compute")]
+        let resolved_on_compute =
+            if let (Some(comp), Some(comp_bg)) = (&self.compute, &self.compute_bind_group) {
+                comp.encode(cx, encoder, comp_bg, t);
+                true
+            } else {
+                false
+            };
+        #[cfg(not(feature = "compute"))]
+        let resolved_on_compute = false;
+        if !resolved_on_compute && let Some(bind_group) = &self.bind_group {
+            let resolve = match &pipe.upscale {
+                Some(upscale) if t.upscaled() => upscale,
+                _ => &pipe.pipeline,
+            };
+            fullscreen_pass(
+                encoder,
+                "relic-taa-resolve-pass",
+                &t.out.view,
+                resolve,
+                bind_group,
+                cx.sub_timestamps("taa resolve", "taa:resolve"),
+            );
+        }
         encoder.copy_texture_to_texture(
             t.out.texture.as_image_copy(),
             t.history.texture.as_image_copy(),
@@ -560,6 +618,10 @@ impl TaaStage {
     pub(super) fn release(&mut self) {
         self.targets = None;
         self.bind_group = None;
+        #[cfg(feature = "compute")]
+        {
+            self.compute_bind_group = None;
+        }
         self.present_bind_group = None;
         self.history.reset();
         self.prev_camera = None;

@@ -148,7 +148,7 @@ fn load_span(px: vec2<i32>) -> i32 {
 fn fs_outline(in: FsOut) -> @location(0) vec4<f32> {
     let px = clamp_px(vec2<i32>(in.uv * u.params.xy));
     if load_span(px) == SPAN_BIAS {
-        discard;
+        return vec4<f32>(0.0);
     }
 
     // Distances are in mask pixels; `u.params.w` is mask pixels per output pixel, below `1`
@@ -191,13 +191,13 @@ fn fs_outline(in: FsOut) -> @location(0) vec4<f32> {
     }
 
     if min_dist2 >= max_dist2 {
-        discard;
+        return vec4<f32>(0.0);
     }
 
     let min_dist = sqrt(min_dist2);
     let ring_aa = 1.0 - smoothstep(max(thickness - 0.5 * scale, 0.0), max_edge, min_dist);
     if ring_aa <= 1e-3 {
-        discard;
+        return vec4<f32>(0.0);
     }
 
     let mask_depth = textureLoad(outline_depth_tex, nearest_px, 0);
@@ -206,7 +206,7 @@ fn fs_outline(in: FsOut) -> @location(0) vec4<f32> {
     let vis_opacity = select(1.0, clamp(u.color_occluded.w, 0.0, 1.0), is_occluded);
     let out_alpha = ring_aa * vis_opacity;
     if out_alpha <= 1e-3 {
-        discard;
+        return vec4<f32>(0.0);
     }
 
     return vec4<f32>(max(u.color_occluded.rgb, vec3<f32>(0.0)), out_alpha);

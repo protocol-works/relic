@@ -38,6 +38,7 @@ mod clouds_wgsl;
 mod composite;
 mod config;
 mod contact;
+mod contact_wgsl;
 mod film;
 mod froxel;
 mod froxel_sources;
@@ -46,6 +47,8 @@ mod introspect;
 mod lens_flare;
 mod outline;
 mod outline_mask;
+#[cfg(feature = "compute")]
+mod outline_tile;
 mod pass_timer;
 mod radiance_cascades;
 mod shaders;
@@ -61,6 +64,10 @@ mod ssr_surface_wgsl;
 mod ssr_wgsl;
 mod stage;
 mod taa;
+#[cfg(feature = "compute")]
+mod taa_compute_wgsl;
+#[cfg(feature = "compute")]
+mod taa_compute_wgsl_f16;
 mod taa_stage;
 mod taa_velocity;
 mod taa_watch;
@@ -1029,7 +1036,8 @@ impl EffectComposer {
         width: u32,
         height: u32,
     ) {
-        let _ = (width, height);
+        let out_w = width.max(1);
+        let out_h = height.max(1);
         let hdr_w = self.hdr_target.width().max(1) as f32;
         let hdr_h = self.hdr_target.height().max(1) as f32;
 
@@ -1091,6 +1099,12 @@ impl EffectComposer {
             self.attachments.outline = None;
         }
         self.ensure_composite_bg(device);
+
+        // Pre-dispatch selection outline horizontal span + active-tile classification early so
+        // tiled GPUs overlap it with SSAO, TAA, Bloom, and Tone Mapping.
+        if run_outline {
+            self.encode_outline_span(device, queue, encoder, belt.as_deref_mut(), out_w, out_h);
+        }
 
         // Stage 1: Classic SSAO or Visibility-Bitmask SSGI (VBGI) + separable bilateral blur.
         if run_vbgi {
@@ -1333,13 +1347,11 @@ impl EffectComposer {
         }
 
         if run_smaa {
-            self.encode_smaa(
-                queue,
-                encoder,
-                belt.as_deref_mut(),
-                aa_dst_view,
-                aa_dst_format,
-            );
+            #[cfg(feature = "postfx-cinematic")]
+            let smaa_belt = belt.as_deref_mut();
+            #[cfg(not(feature = "postfx-cinematic"))]
+            let smaa_belt = belt;
+            self.encode_smaa(queue, encoder, smaa_belt, aa_dst_view, aa_dst_format);
         }
 
         #[cfg(feature = "postfx-cinematic")]
@@ -1348,7 +1360,7 @@ impl EffectComposer {
                 device,
                 queue,
                 encoder,
-                belt.as_deref_mut(),
+                belt,
                 camera,
                 run_fxaa || run_smaa,
                 dst_view,
@@ -1358,7 +1370,7 @@ impl EffectComposer {
 
         // Stage 5: Optional anti-aliased multi-pixel ring/SDF selection outline composite.
         if run_outline {
-            self.encode_outline_overlay(device, queue, encoder, belt, dst_view, dst_format);
+            self.encode_outline_overlay(device, encoder, dst_view, dst_format);
         }
     }
 }

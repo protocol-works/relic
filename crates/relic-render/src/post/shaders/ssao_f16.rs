@@ -41,6 +41,7 @@ struct SsaoUniforms {
 @group(0) @binding(2) var depth_pyr_tex: texture_2d<f32>;
 
 const KERNEL_NEAR_H: vec3<f16> = vec3<f16>(0.044h, 0.000h, 0.125h);
+const INV_STEP_AO: array<f32, 4> = array<f32, 4>(0.5, 0.25, 0.125, 0.0625);
 
 fn clamp_px(px: vec2<i32>) -> vec2<i32> {
     let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
@@ -107,9 +108,9 @@ fn accum_pyr_tap_h(
     let mip = min(raw_mip, max_pyr_mip);
     let shift = vec2<u32>(u32(mip));
     let mip_dims = max(pyr0_dims >> shift, vec2<i32>(1));
-    let step_ao = f32(2u << u32(mip));
+    let inv_step_ao = INV_STEP_AO[u32(mip) & 3u];
     let s_mip_px = clamp(
-        vec2<i32>(floor((s_uv * u.ao_dims.xy - vec2<f32>(0.5)) / step_ao + vec2<f32>(0.5))),
+        vec2<i32>(floor((s_uv * u.ao_dims.xy - vec2<f32>(0.5)) * inv_step_ao + vec2<f32>(0.5))),
         vec2<i32>(0),
         mip_dims - vec2<i32>(1),
     );
@@ -129,7 +130,8 @@ fn accum_pyr_tap_h(
         );
         let v = p_s - p_c;
         if dot(v, n_f) >= f32(k.z) * radius + eff_bias {
-            let ratio = f16(clamp(1.0 / max(length(v) * inv_radius, 1e-4), 0.0, 1.0));
+            let _ = inv_radius;
+            let ratio = f16(clamp(radius * inverseSqrt(max(dot(v, v), 1e-12)), 0.0, 1.0));
             return ratio * ratio * (3.0h - 2.0h * ratio);
         }
     }
@@ -237,7 +239,7 @@ fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
                         );
                         let v0 = p_s0 - p_c;
                         if dot(v0, n_f) >= f32(KERNEL_NEAR_H.z) * radius + eff_bias {
-                            let r0 = f16(clamp(1.0 / max(length(v0) * inv_radius, 1e-4), 0.0, 1.0));
+                            let r0 = f16(clamp(radius * inverseSqrt(max(dot(v0, v0), 1e-12)), 0.0, 1.0));
                             occlusion += r0 * r0 * (3.0h - 2.0h * r0);
                         }
                     }

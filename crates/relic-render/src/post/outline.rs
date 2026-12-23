@@ -10,6 +10,11 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 
+#[cfg(feature = "compute")]
+use super::outline_tile::{
+    OUTLINE_TILE_SIZE, OutlineTileBuffers, OutlineTileClassifier, OutlineTileUniforms,
+    supports_outline_tile_compute, tile_search_reach,
+};
 use super::shaders::{
     FULLSCREEN_VS_WGSL, OUTLINE_OVERLAY_BODY_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL,
 };
@@ -85,6 +90,10 @@ pub(super) struct OutlineOverlayPipelines {
     pub(super) bgl: wgpu::BindGroupLayout,
     pub(super) pl: wgpu::PipelineLayout,
     pub(super) pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    #[cfg(feature = "compute")]
+    pub(super) tile_classifier: Option<OutlineTileClassifier>,
+    #[cfg(feature = "compute")]
+    pub(super) tile_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     span_bgl: wgpu::BindGroupLayout,
     span_pipeline: wgpu::RenderPipeline,
 }
@@ -175,17 +184,43 @@ impl OutlineOverlayPipelines {
                 Some(wgpu::BlendState::ALPHA_BLENDING),
             ),
         );
+        #[cfg(feature = "compute")]
+        let (tile_classifier, tile_pipelines) = if supports_outline_tile_compute(device) {
+            let classifier = OutlineTileClassifier::new(
+                device,
+                &bgl,
+                depth_decl,
+                SPAN_BIAS_WGSL,
+                OUTLINE_OVERLAY_BODY_WGSL,
+            );
+            let mut tp = HashMap::new();
+            tp.insert(
+                FXAA_INTERMEDIATE_FORMAT,
+                classifier.build_tile_draw_pipeline(device, FXAA_INTERMEDIATE_FORMAT),
+            );
+            (Some(classifier), tp)
+        } else {
+            (None, HashMap::new())
+        };
         Self {
             shader,
             bgl,
             pl,
             pipelines,
+            #[cfg(feature = "compute")]
+            tile_classifier,
+            #[cfg(feature = "compute")]
+            tile_pipelines,
             span_bgl,
             span_pipeline,
         }
     }
 
     pub(super) fn has_format(&self, format: wgpu::TextureFormat) -> bool {
+        #[cfg(feature = "compute")]
+        if self.tile_classifier.is_some() && !self.tile_pipelines.contains_key(&format) {
+            return false;
+        }
         self.pipelines.contains_key(&format)
     }
 
@@ -207,18 +242,31 @@ impl OutlineOverlayPipelines {
 
     pub(super) fn insert_format_pipeline(
         &mut self,
+        #[cfg(feature = "compute")] device: &wgpu::Device,
         format: wgpu::TextureFormat,
         pipeline: wgpu::RenderPipeline,
     ) {
         self.pipelines.entry(format).or_insert(pipeline);
+        #[cfg(feature = "compute")]
+        if let Some(classifier) = &self.tile_classifier {
+            self.tile_pipelines
+                .entry(format)
+                .or_insert_with(|| classifier.build_tile_draw_pipeline(device, format));
+        }
     }
 
     pub(super) fn ensure_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if self.pipelines.contains_key(&format) {
-            return;
+        if !self.pipelines.contains_key(&format) {
+            let pipeline = self.build_format_pipeline(device, format);
+            self.pipelines.insert(format, pipeline);
         }
-        let pipeline = self.build_format_pipeline(device, format);
-        self.pipelines.insert(format, pipeline);
+        #[cfg(feature = "compute")]
+        if let Some(classifier) = &self.tile_classifier
+            && !self.tile_pipelines.contains_key(&format)
+        {
+            let tile_pipe = classifier.build_tile_draw_pipeline(device, format);
+            self.tile_pipelines.insert(format, tile_pipe);
+        }
     }
 }
 
@@ -233,6 +281,8 @@ pub(super) struct OutlineAttachments {
     span_view: wgpu::TextureView,
     span_bg: wgpu::BindGroup,
     pub(super) outline_bg: wgpu::BindGroup,
+    #[cfg(feature = "compute")]
+    tile_buffers: Option<OutlineTileBuffers>,
 }
 
 impl EffectComposer {
@@ -314,6 +364,12 @@ impl EffectComposer {
                 },
             ],
         });
+        #[cfg(feature = "compute")]
+        let tile_buffers = outline_pipes.tile_classifier.as_ref().map(|classifier| {
+            let (ow, oh) = self.output_size();
+            let cap = ow.max(w).div_ceil(OUTLINE_TILE_SIZE) * oh.max(h).div_ceil(OUTLINE_TILE_SIZE);
+            OutlineTileBuffers::new(device, classifier, &span_view, cap)
+        });
         self.attachments.outline = Some(OutlineAttachments {
             width: w,
             height: h,
@@ -324,6 +380,8 @@ impl EffectComposer {
             span_view,
             span_bg,
             outline_bg,
+            #[cfg(feature = "compute")]
+            tile_buffers,
         });
     }
 
@@ -337,16 +395,26 @@ impl EffectComposer {
         (self.hdr_target.width() as f32 / output_w.max(1) as f32).min(1.0)
     }
 
-    /// Draws the outline ring over `dst_view` from the stamped mask.
-    pub(super) fn encode_outline_overlay(
+    /// Encodes the horizontal silhouette span search (and, when compute is active, active `16×16`
+    /// output-tile classification) early in `encode_post` so tiled GPUs overlap it with SSAO, TAA,
+    /// Bloom, and Tone Mapping before the final `outline:overlay` composite.
+    pub(super) fn encode_outline_span(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         belt: Option<&mut wgpu::util::StagingBelt>,
-        dst_view: &wgpu::TextureView,
-        dst_format: wgpu::TextureFormat,
+        out_width: u32,
+        out_height: u32,
     ) {
+        #[cfg(not(feature = "compute"))]
+        let _ = (out_width, out_height);
+        #[cfg(feature = "compute")]
+        let mut belt = belt;
+        let mask_w = self.hdr_target.width().max(1);
+        let mask_h = self.hdr_target.height().max(1);
+        let thickness_px = self.config.outline.thickness_px.clamp(0.5, 8.0);
+        let mask_per_output = self.outline_mask_per_output_pixel();
         let outline_u = OutlineOverlayUniforms {
             color_occluded: [
                 self.config.outline.color[0].max(0.0),
@@ -354,22 +422,128 @@ impl EffectComposer {
                 self.config.outline.color[2].max(0.0),
                 self.config.outline.occluded_opacity.clamp(0.0, 1.0),
             ],
-            params: [
-                self.hdr_target.width().max(1) as f32,
-                self.hdr_target.height().max(1) as f32,
-                self.config.outline.thickness_px.clamp(0.5, 8.0),
-                self.outline_mask_per_output_pixel(),
-            ],
+            params: [mask_w as f32, mask_h as f32, thickness_px, mask_per_output],
         };
+        #[cfg(feature = "compute")]
+        let span_belt = belt.as_deref_mut();
+        #[cfg(not(feature = "compute"))]
+        let span_belt = belt;
         crate::upload::write_buffer_maybe_belt(
             queue,
             encoder,
-            belt,
+            span_belt,
             &self.outline_uniform_buf,
             0,
             bytemuck::bytes_of(&outline_u),
         );
 
+        let _ = self.active_outline_pipelines_mut(device);
+        let pipes = if self.hdr_target.samples() > 1 {
+            self.outline_msaa.as_ref()
+        } else {
+            self.outline_1x.as_ref()
+        };
+        #[cfg(feature = "compute")]
+        if let (Some(pipes_ref), Some(outline_att)) = (pipes, &mut self.attachments.outline)
+            && let Some(classifier) = &pipes_ref.tile_classifier
+        {
+            let (ow, oh) = (out_width.max(1), out_height.max(1));
+            let needed = ow.div_ceil(OUTLINE_TILE_SIZE) * oh.div_ceil(OUTLINE_TILE_SIZE);
+            if outline_att
+                .tile_buffers
+                .as_ref()
+                .is_none_or(|b| b.capacity_tiles < needed)
+            {
+                outline_att.tile_buffers = Some(OutlineTileBuffers::new(
+                    device,
+                    classifier,
+                    &outline_att.span_view,
+                    needed,
+                ));
+            }
+        }
+
+        let Some(outline_att) = &self.attachments.outline else {
+            return;
+        };
+        if let Some(span_pipeline) = pipes.map(|p| &p.span_pipeline) {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("relic-outline-span-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &outline_att.span_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.sub_timestamps("outline", "outline:span"),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(span_pipeline);
+            pass.set_bind_group(0, &outline_att.span_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        #[cfg(feature = "compute")]
+        if let (Some(classifier), Some(tb)) = (
+            pipes.and_then(|p| p.tile_classifier.as_ref()),
+            outline_att.tile_buffers.as_ref(),
+        ) {
+            let (ow, oh) = (out_width.max(1), out_height.max(1));
+            let tiles_x = ow.div_ceil(OUTLINE_TILE_SIZE);
+            let tiles_y = oh.div_ceil(OUTLINE_TILE_SIZE);
+            let tile_u = OutlineTileUniforms {
+                dims: [ow, oh, mask_w, mask_h],
+                params: [
+                    tile_search_reach(thickness_px, mask_per_output),
+                    tiles_x,
+                    tiles_y,
+                    tb.capacity_tiles,
+                ],
+            };
+            crate::upload::write_buffer_maybe_belt(
+                queue,
+                encoder,
+                belt.as_deref_mut(),
+                &tb.ubo,
+                0,
+                bytemuck::bytes_of(&tile_u),
+            );
+            let indirect_reset: [u32; 4] = [6, 0, 0, 0];
+            crate::upload::write_buffer_maybe_belt(
+                queue,
+                encoder,
+                belt,
+                &tb.indirect_buf,
+                0,
+                bytemuck::bytes_of(&indirect_reset),
+            );
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("relic-outline-tile-classify-pass"),
+                timestamp_writes: crate::timing::sub_compute_pass_writes(
+                    self.pass_timer.as_ref(),
+                    "outline",
+                    "outline:span",
+                ),
+            });
+            cpass.set_pipeline(&classifier.classify_pipeline);
+            cpass.set_bind_group(0, &tb.classify_bg, &[]);
+            cpass.dispatch_workgroups(tiles_x, tiles_y, 1);
+        }
+    }
+
+    /// Draws the outline ring over `dst_view` from the precomputed span (and active tile list).
+    pub(super) fn encode_outline_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        dst_view: &wgpu::TextureView,
+        dst_format: wgpu::TextureFormat,
+    ) {
         self.active_outline_pipelines_mut(device)
             .ensure_format(device, dst_format);
         let pipes = if self.hdr_target.samples() > 1 {
@@ -377,32 +551,37 @@ impl EffectComposer {
         } else {
             self.outline_1x.as_ref()
         };
-        let outline_pipeline = pipes.and_then(|p| p.pipelines.get(&dst_format));
-        let span_pipeline = pipes.map(|p| &p.span_pipeline);
-        if let (Some(outline_pipeline), Some(outline_att)) =
-            (outline_pipeline, &self.attachments.outline)
-        {
-            if let Some(span_pipeline) = span_pipeline {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("relic-outline-span-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &outline_att.span_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: self.sub_timestamps("outline", "outline:span"),
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(span_pipeline);
-                pass.set_bind_group(0, &outline_att.span_bg, &[]);
-                pass.draw(0..3, 0..1);
-            }
+        let Some(outline_att) = &self.attachments.outline else {
+            return;
+        };
+        #[cfg(feature = "compute")]
+        if let (Some(tile_pipeline), Some(tb)) = (
+            pipes.and_then(|p| p.tile_pipelines.get(&dst_format)),
+            outline_att.tile_buffers.as_ref(),
+        ) {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("relic-outline-overlay-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: dst_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.sub_timestamps("outline", "outline:overlay"),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(tile_pipeline);
+            pass.set_bind_group(0, &outline_att.outline_bg, &[]);
+            pass.set_bind_group(1, &tb.draw_bg, &[]);
+            pass.draw_indirect(&tb.indirect_buf, 0);
+            return;
+        }
+        if let Some(outline_pipeline) = pipes.and_then(|p| p.pipelines.get(&dst_format)) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("relic-outline-overlay-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

@@ -292,13 +292,17 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
                     z_s,
                 );
                 let v_f = p_s - p_c;
+                let v_dot_n = dot(v_f, n_c_f);
+                if v_dot_n <= bias {
+                    continue;
+                }
                 let dist2 = dot(v_f, v_f);
                 if dist2 <= 1e-8 || dist2 >= r_gi2 {
                     continue;
                 }
                 let inv_dist = inverseSqrt(dist2);
                 let dist = dist2 * inv_dist;
-                if dot(v_f, n_c_f) <= bias + dist * 0.015 {
+                if v_dot_n <= bias + dist * 0.015 {
                     continue;
                 }
 

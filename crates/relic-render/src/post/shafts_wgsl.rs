@@ -27,7 +27,7 @@ struct ShaftUniforms {
     viewport: vec4<f32>,
     half: vec4<f32>,
     params: vec4<f32>,
-    // [intensity, light_count, sky_mask, 0.0]
+    // [intensity, light_count, sky_mask, alpha_stores_distance]
     params2: vec4<f32>,
     // [frame_phase, temporal_blend, history_valid, 0.0]
     temporal: vec4<f32>,
@@ -156,42 +156,52 @@ fn sample_shaft_gobo(slot_idx: u32, p: vec3<f32>) -> vec3<f32> {
     return max(texel.rgb, vec3<f32>(0.0)) * clamp(texel.a, 0.0, 1.0);
 }
 
-// `x` = fraction of light reaching `p` through shadow slot `idx`; `y` = 1.0 when `p` lies inside
-// the slot's frustum by `margin`, 0.5 when it lies past the far side but inside it sideways, and
-// 0.0 otherwise. Past the far side compares at the far plane, so the casters the slot recorded
-// still shadow it; in front of the near side or beside the frustum is lit.
-fn slot_light(idx: u32, p: vec3<f32>, margin: f32) -> vec2<f32> {
-    let slot = u.shadows[min(idx, 15u)];
-    let tile_size = slot.atlas_rect_bias.z;
-    let clip = slot.light_view_proj * vec4<f32>(p, 1.0);
+fn slot_light_clip(
+    clip: vec4<f32>,
+    rect_bias: vec4<f32>,
+    margin: f32,
+    half_texel: vec2<f32>,
+) -> vec2<f32> {
+    let tile_size = rect_bias.z;
     if tile_size <= 0.0 || clip.w <= 1e-6 {
         return vec2<f32>(1.0, 0.0);
     }
-    let ndc = clip.xyz / clip.w;
+    let inv_w = 1.0 / clip.w;
+    let ndc = clip.xyz * inv_w;
     let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let lo = margin;
     let hi = 1.0 - margin;
     if local_uv.x < lo || local_uv.x > hi || local_uv.y < lo || local_uv.y > hi || ndc.z < lo {
         return vec2<f32>(1.0, 0.0);
     }
-    let tile_min = slot.atlas_rect_bias.xy;
-    let half_texel = 0.5 / vec2<f32>(textureDimensions(shadow_atlas));
+    let tile_min = rect_bias.xy;
     let uv = clamp(
         tile_min + local_uv * tile_size,
         tile_min + half_texel,
         tile_min + vec2<f32>(tile_size) - half_texel,
     );
-    let ref_depth = clamp(ndc.z - slot.atlas_rect_bias.w, 0.0, 1.0);
+    let ref_depth = clamp(ndc.z - rect_bias.w, 0.0, 1.0);
     let lit = textureSampleCompareLevel(shadow_atlas, shadow_sampler, uv, ref_depth);
     return vec2<f32>(lit, select(1.0, 0.5, ndc.z > hi));
 }
 
+fn slot_light(idx: u32, p: vec3<f32>, margin: f32, half_texel: vec2<f32>) -> vec2<f32> {
+    let slot = u.shadows[min(idx, 15u)];
+    return slot_light_clip(
+        slot.light_view_proj * vec4<f32>(p, 1.0),
+        slot.atlas_rect_bias,
+        margin,
+        half_texel,
+    );
+}
+
 // Light reaching `p` from a directional light: the first cascade that contains it decides, then
 // the first one it lies past the far side of.
-fn directional_light(base_slot: u32, cascades: u32, p: vec3<f32>) -> f32 {
+fn directional_light(base_slot: u32, cascades: u32, p: vec3<f32>, half_texel: vec2<f32>) -> f32 {
     var past_far = vec2<f32>(1.0, 0.0);
+    let margin = select(0.0, 0.02, cascades > 1u);
     for (var c: u32 = 0u; c < cascades; c = c + 1u) {
-        let lit = slot_light(base_slot + c, p, select(0.0, 0.02, cascades > 1u));
+        let lit = slot_light(base_slot + c, p, margin, half_texel);
         if lit.y > 0.75 {
             return lit.x;
         }
@@ -215,28 +225,37 @@ fn distance_attenuation_sq(dist2: f32, cutoff_range: f32) -> f32 {
 // Henyey-Greenstein phase function scaled so that even scattering (`g = 0`) is `1.0`.
 fn phase(cos_theta: f32, g: f32) -> f32 {
     let g2 = g * g;
-    return (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4), 1.5);
+    let d = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4);
+    return (1.0 - g2) * inverseSqrt(d) / d;
 }
 
 // Light scattered toward the camera at `p` along the unit view ray `ray`.
-fn scattered(p: vec3<f32>, ray: vec3<f32>) -> vec3<f32> {
+fn scattered(
+    p: vec3<f32>,
+    ray: vec3<f32>,
+    half_texel: vec2<f32>,
+    dir_rad_phase: array<vec3<f32>, 4>,
+    spot_axes: array<vec3<f32>, 4>,
+    active_mask: u32,
+) -> vec3<f32> {
     let g = u.params.w;
-    let count = u32(u.params2.y);
+    let count = min(u32(u.params2.y), 4u);
     var sum = vec3<f32>(0.0);
     for (var i: u32 = 0u; i < count; i = i + 1u) {
+        if ((active_mask & (1u << i)) == 0u) {
+            continue;
+        }
         let light = u.lights[i];
-        let radiance = light.color_intensity.rgb * light.color_intensity.w;
         if light.pos_kind.w < 0.5 {
             let slot = u32(max(light.spot_shadow.z, 0.0) + 0.5);
-            let l = normalize(light.dir_range.xyz);
             let cascades = clamp(u32(light.spot_shadow.x + 0.5), 1u, 4u);
-            sum += radiance * (directional_light(slot, cascades, p) * phase(dot(ray, l), g));
+            sum += dir_rad_phase[i] * directional_light(slot, cascades, p, half_texel);
         } else {
             let to_light = light.pos_kind.xyz - p;
             let dist2 = dot(to_light, to_light);
             let l = to_light * inverseSqrt(max(dist2, 1e-8));
             let cos_outer = light.spot_shadow.y;
-            let cos_theta = dot(l, normalize(light.dir_range.xyz));
+            let cos_theta = dot(l, spot_axes[i]);
             if cos_theta <= cos_outer {
                 continue;
             }
@@ -248,11 +267,12 @@ fn scattered(p: vec3<f32>, ray: vec3<f32>) -> vec3<f32> {
             var vis = 1.0;
             if light.spot_shadow.z >= -0.25 {
                 let slot = u32(light.spot_shadow.z + 0.5);
-                vis = slot_light(slot, p, 0.0).x;
+                vis = slot_light(slot, p, 0.0, half_texel).x;
             }
             if vis <= 0.0 {
                 continue;
             }
+            let radiance = light.color_intensity.rgb * light.color_intensity.w;
             var beam = radiance * (falloff * vis * phase(dot(ray, l), g));
             let gobo_slot = shaft_gobo_slot(i);
             if gobo_slot >= 0 {
@@ -269,16 +289,17 @@ fn fs_march(in: FsOut) -> @location(0) vec4<f32> {
     let half_px = clamp_half(vec2<i32>(in.position.xy));
     let px = full_px(half_px);
     let depth = load_depth(px);
+    let out_alpha = select(1.0, min(view_distance(depth), 65500.0), u.params2.w > 0.5);
     // Optional sky masking: suppress volumetric scatter on unoccluded sky / far-plane pixels.
     if u.params2.z > 0.5 && depth >= 0.99999 {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return vec4<f32>(0.0, 0.0, 0.0, out_alpha);
     }
     let uv = (vec2<f32>(px) + vec2<f32>(0.5)) * u.viewport.zw;
     let origin = world_at(uv, 0.0);
     let span = world_at(uv, depth) - origin;
     let span_len = length(span);
     if span_len <= 1e-5 {
-        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        return vec4<f32>(0.0, 0.0, 0.0, out_alpha);
     }
     let ray = span / span_len;
     var t_start = 0.0;
@@ -288,24 +309,142 @@ fn fs_march(in: FsOut) -> @location(0) vec4<f32> {
         t_start = max(t_start, hit.x);
         t_end = min(t_end, hit.y);
         if t_end <= t_start + 1e-5 {
-            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            return vec4<f32>(0.0, 0.0, 0.0, out_alpha);
         }
     }
     let density = u.params.x;
     let steps = u32(clamp(u.params.z, 1.0, 64.0));
     let step_len = (t_end - t_start) / f32(steps);
+    let half_texel = vec2<f32>(0.5) / vec2<f32>(max(textureDimensions(shadow_atlas), vec2<u32>(1u)));
 
-    // Interleaved gradient noise shifts each pixel's samples so banding turns into fine grain.
-    // When temporal accumulation is active, `u.temporal.x` advances the IGN phase each frame.
     let jitter_px = vec2<f32>(half_px) + vec2<f32>(5.588238 * u.temporal.x);
     let ign = fract(52.9829189 * fract(0.06711056 * jitter_px.x + 0.00583715 * jitter_px.y));
+    let haze_t0 = ign * step_len;
+    var p = origin + ray * (t_start + haze_t0);
+    let dp = ray * step_len;
+    var atten = exp(-density * haze_t0);
+    let atten_step = exp(-density * step_len);
+    let scale = density * step_len * u.params2.x;
+    let count = min(u32(u.params2.y), 4u);
+    let g = u.params.w;
+
+    // Fast path for the common single directional sun/CSM light: hoist all cascade clip-space
+    // affine origins & step deltas outside the raymarch loop (`mat4x4 * vec4` -> 1 `vec4` add/step).
+    if count == 1u && u.lights[0].pos_kind.w < 0.5 {
+        let light0 = u.lights[0];
+        let base_slot = u32(max(light0.spot_shadow.z, 0.0) + 0.5);
+        let cascades = clamp(u32(light0.spot_shadow.x + 0.5), 1u, 4u);
+        let margin = select(0.0, 0.02, cascades > 1u);
+        let l_dir = normalize(light0.dir_range.xyz);
+        let rad_phase = (light0.color_intensity.rgb * light0.color_intensity.w) * phase(dot(ray, l_dir), g);
+
+        let s0 = u.shadows[min(base_slot, 15u)];
+        let s1 = u.shadows[min(base_slot + 1u, 15u)];
+        let s2 = u.shadows[min(base_slot + 2u, 15u)];
+        let s3 = u.shadows[min(base_slot + 3u, 15u)];
+        var clip0 = s0.light_view_proj * vec4<f32>(p, 1.0);
+        var clip1 = s1.light_view_proj * vec4<f32>(p, 1.0);
+        var clip2 = s2.light_view_proj * vec4<f32>(p, 1.0);
+        var clip3 = s3.light_view_proj * vec4<f32>(p, 1.0);
+        let dclip0 = s0.light_view_proj * vec4<f32>(dp, 0.0);
+        let dclip1 = s1.light_view_proj * vec4<f32>(dp, 0.0);
+        let dclip2 = s2.light_view_proj * vec4<f32>(dp, 0.0);
+        let dclip3 = s3.light_view_proj * vec4<f32>(dp, 0.0);
+
+        var vis_accum = 0.0;
+        for (var i: u32 = 0u; i < steps; i = i + 1u) {
+            var vis = 1.0;
+            var decided = false;
+            var past_far = vec2<f32>(1.0, 0.0);
+
+            let l0 = slot_light_clip(clip0, s0.atlas_rect_bias, margin, half_texel);
+            if l0.y > 0.75 {
+                vis = l0.x;
+                decided = true;
+            } else if l0.y > 0.25 {
+                past_far = l0;
+            }
+            if !decided && cascades > 1u {
+                let l1 = slot_light_clip(clip1, s1.atlas_rect_bias, margin, half_texel);
+                if l1.y > 0.75 {
+                    vis = l1.x;
+                    decided = true;
+                } else if l1.y > 0.25 && past_far.y < 0.25 {
+                    past_far = l1;
+                }
+            }
+            if !decided && cascades > 2u {
+                let l2 = slot_light_clip(clip2, s2.atlas_rect_bias, margin, half_texel);
+                if l2.y > 0.75 {
+                    vis = l2.x;
+                    decided = true;
+                } else if l2.y > 0.25 && past_far.y < 0.25 {
+                    past_far = l2;
+                }
+            }
+            if !decided && cascades > 3u {
+                let l3 = slot_light_clip(clip3, s3.atlas_rect_bias, margin, half_texel);
+                if l3.y > 0.75 {
+                    vis = l3.x;
+                    decided = true;
+                } else if l3.y > 0.25 && past_far.y < 0.25 {
+                    past_far = l3;
+                }
+            }
+            if !decided {
+                vis = past_far.x;
+            }
+            vis_accum += vis * atten;
+            clip0 += dclip0;
+            clip1 += dclip1;
+            clip2 += dclip2;
+            clip3 += dclip3;
+            atten *= atten_step;
+        }
+        return vec4<f32>(rad_phase * (vis_accum * scale), out_alpha);
+    }
+
+    var dir_rad_phase = array<vec3<f32>, 4>(
+        vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),
+    );
+    var spot_axes = array<vec3<f32>, 4>(
+        vec3<f32>(0.0, 0.0, 1.0),
+        vec3<f32>(0.0, 0.0, 1.0),
+        vec3<f32>(0.0, 0.0, 1.0),
+        vec3<f32>(0.0, 0.0, 1.0),
+    );
+    var active_mask: u32 = 0u;
+    for (var li: u32 = 0u; li < count; li = li + 1u) {
+        let light = u.lights[li];
+        if light.pos_kind.w < 0.5 {
+            let l_dir = normalize(light.dir_range.xyz);
+            dir_rad_phase[li] = (light.color_intensity.rgb * light.color_intensity.w) * phase(dot(ray, l_dir), g);
+            active_mask = (active_mask | (1u << li));
+        } else {
+            let cutoff = light.dir_range.w;
+            var in_range = true;
+            if cutoff > 0.0 {
+                let t_near = clamp(dot(light.pos_kind.xyz - origin, ray), t_start, t_end);
+                let diff = light.pos_kind.xyz - (origin + ray * t_near);
+                in_range = dot(diff, diff) < cutoff * cutoff;
+            }
+            if in_range {
+                spot_axes[li] = normalize(light.dir_range.xyz);
+                active_mask = (active_mask | (1u << li));
+            }
+        }
+    }
+    if active_mask == 0u {
+        return vec4<f32>(0.0, 0.0, 0.0, out_alpha);
+    }
+
     var sum = vec3<f32>(0.0);
     for (var i: u32 = 0u; i < steps; i = i + 1u) {
-        let haze_t = (f32(i) + ign) * step_len;
-        let t = t_start + haze_t;
-        sum += scattered(origin + ray * t, ray) * exp(-density * haze_t);
+        sum += scattered(p, ray, half_texel, dir_rad_phase, spot_axes, active_mask) * atten;
+        p += dp;
+        atten *= atten_step;
     }
-    return vec4<f32>(sum * (density * step_len * u.params2.x), 1.0);
+    return vec4<f32>(sum * scale, out_alpha);
 }
 "#;
 
@@ -313,20 +452,26 @@ fn fs_march(in: FsOut) -> @location(0) vec4<f32> {
 pub(super) const SHAFT_BLUR_WGSL: &str = r#"
 @group(0) @binding(2) var src_tex: texture_2d<f32>;
 
+const SHAFT_BLUR_FALLOFF: array<f32, 3> = array<f32, 3>(0.8025188, 0.4147829, 0.1380692);
+
 fn blur(center_px: vec2<i32>, axis: vec2<i32>) -> vec4<f32> {
-    let center = half_distance(center_px);
-    var sum = textureLoad(src_tex, center_px, 0).rgb;
+    let has_alpha_dist = u.params2.w > 0.5;
+    let center_texel = textureLoad(src_tex, center_px, 0);
+    let center = select(half_distance(center_px), center_texel.a, has_alpha_dist);
+    var sum = center_texel.rgb;
     var weight = 1.0;
     for (var i: i32 = 1; i <= 3; i = i + 1) {
-        let falloff = exp(-0.22 * f32(i * i));
+        let falloff = SHAFT_BLUR_FALLOFF[i - 1];
         for (var side: i32 = -1; side <= 1; side = side + 2) {
             let tap = clamp_half(center_px + axis * (i * side));
-            let w = falloff * depth_weight(center, half_distance(tap));
-            sum += textureLoad(src_tex, tap, 0).rgb * w;
+            let tap_texel = textureLoad(src_tex, tap, 0);
+            let tap_dist = select(half_distance(tap), tap_texel.a, has_alpha_dist);
+            let w = falloff * depth_weight(center, tap_dist);
+            sum += tap_texel.rgb * w;
             weight += w;
         }
     }
-    return vec4<f32>(sum / weight, 1.0);
+    return vec4<f32>(sum / weight, select(1.0, center, has_alpha_dist));
 }
 
 @fragment
@@ -346,24 +491,31 @@ pub(super) const SHAFT_BLUR_TEMPORAL_WGSL: &str = r#"
 @group(0) @binding(3) var history_tex: texture_2d<f32>;
 @group(0) @binding(4) var history_sampler: sampler;
 
+const SHAFT_BLUR_FALLOFF_T: array<f32, 3> = array<f32, 3>(0.8025188, 0.4147829, 0.1380692);
+
 @fragment
 fn fs_blur_v_temporal(in: FsOut) -> @location(0) vec4<f32> {
     let half_px = clamp_half(vec2<i32>(in.position.xy));
-    let center_dist = half_distance(half_px);
-    var sum = textureLoad(src_tex, half_px, 0).rgb;
+    let has_alpha_dist = u.params2.w > 0.5;
+    let center_texel = textureLoad(src_tex, half_px, 0);
+    let center_dist = select(half_distance(half_px), center_texel.a, has_alpha_dist);
+    let out_alpha = select(1.0, center_dist, has_alpha_dist);
+    var sum = center_texel.rgb;
     var weight = 1.0;
     for (var i: i32 = 1; i <= 3; i = i + 1) {
-        let falloff = exp(-0.22 * f32(i * i));
+        let falloff = SHAFT_BLUR_FALLOFF_T[i - 1];
         for (var side: i32 = -1; side <= 1; side = side + 2) {
             let tap = clamp_half(half_px + vec2<i32>(0, i * side));
-            let w = falloff * depth_weight(center_dist, half_distance(tap));
-            sum += textureLoad(src_tex, tap, 0).rgb * w;
+            let tap_texel = textureLoad(src_tex, tap, 0);
+            let tap_dist = select(half_distance(tap), tap_texel.a, has_alpha_dist);
+            let w = falloff * depth_weight(center_dist, tap_dist);
+            sum += tap_texel.rgb * w;
             weight += w;
         }
     }
     let current = sum / weight;
     if u.temporal.z < 0.5 || u.temporal.y <= 0.0 {
-        return vec4<f32>(current, 1.0);
+        return vec4<f32>(current, out_alpha);
     }
 
     let full = full_px(half_px);
@@ -372,16 +524,14 @@ fn fs_blur_v_temporal(in: FsOut) -> @location(0) vec4<f32> {
     let world_pos = world_at(uv, depth);
     let prev_clip = u.prev_view_proj * vec4<f32>(world_pos, 1.0);
     if prev_clip.w <= 1e-6 {
-        return vec4<f32>(current, 1.0);
+        return vec4<f32>(current, out_alpha);
     }
     let prev_ndc = prev_clip.xy / prev_clip.w;
     let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
     if prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0 {
-        return vec4<f32>(current, 1.0);
+        return vec4<f32>(current, out_alpha);
     }
 
-    // Variance-guided 3x3 spatial neighborhood clamp around `current` prevents disocclusion
-    // ghosting without passing vertical IGN step variance through tight min/max bounds.
     var m1 = vec3<f32>(0.0);
     var m2 = vec3<f32>(0.0);
     for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
@@ -401,7 +551,7 @@ fn fs_blur_v_temporal(in: FsOut) -> @location(0) vec4<f32> {
         nb_max,
     );
     let blended = mix(current, hist, u.temporal.y);
-    return vec4<f32>(blended, 1.0);
+    return vec4<f32>(blended, out_alpha);
 }
 "#;
 
@@ -420,7 +570,7 @@ fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
     }
     let center = view_distance(depth);
 
-    // Bilinear upsample that favors half-resolution texels on the same surface as this pixel.
+    let has_alpha_dist = u.params2.w > 0.5;
     let pos = (vec2<f32>(px) + vec2<f32>(0.5)) * 0.5 - vec2<f32>(0.5);
     let base = vec2<i32>(floor(pos));
     let f = pos - floor(pos);
@@ -431,14 +581,49 @@ fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
         for (var i: i32 = 0; i <= 1; i = i + 1) {
             let tap = clamp_half(base + vec2<i32>(i, j));
             let bilinear = select(1.0 - f.x, f.x, i == 1) * select(1.0 - f.y, f.y, j == 1);
-            let shaft = textureLoad(shaft_tex, tap, 0).rgb;
-            let w = bilinear * depth_weight(center, half_distance(tap));
-            sum += shaft * w;
+            let shaft_texel = textureLoad(shaft_tex, tap, 0);
+            let tap_dist = select(half_distance(tap), shaft_texel.a, has_alpha_dist);
+            let w = bilinear * depth_weight(center, tap_dist);
+            sum += shaft_texel.rgb * w;
             weight += w;
-            plain += shaft * bilinear;
+            plain += shaft_texel.rgb * bilinear;
         }
     }
     let shafts = select(plain, sum / max(weight, 1e-5), weight > 1e-3);
     return vec4<f32>(max(color.rgb, vec3<f32>(0.0)) + shafts, color.a);
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use wgpu::naga::front::wgsl;
+    use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    use super::*;
+    use crate::post::shaders::{FULLSCREEN_VS_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL};
+
+    #[test]
+    fn all_light_shaft_wgsl_passes_validate() {
+        for (depth_label, depth_decl) in
+            [("1x", SSAO_DEPTH_1X_DECL), ("msaa", SSAO_DEPTH_MSAA_DECL)]
+        {
+            for (pass_label, body) in [
+                ("march", SHAFT_MARCH_WGSL),
+                ("blur", SHAFT_BLUR_WGSL),
+                ("blur_temporal", SHAFT_BLUR_TEMPORAL_WGSL),
+                ("composite", SHAFT_COMPOSITE_WGSL),
+            ] {
+                let src =
+                    format!("{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{SHAFT_COMMON_WGSL}\n{body}");
+                let module = wgsl::parse_str(&src).unwrap_or_else(|e| {
+                    panic!("shafts {pass_label} ({depth_label}) parse error: {e}")
+                });
+                Validator::new(ValidationFlags::all(), Capabilities::empty())
+                    .validate(&module)
+                    .unwrap_or_else(|e| {
+                        panic!("shafts {pass_label} ({depth_label}) validation error: {e:?}")
+                    });
+            }
+        }
+    }
+}

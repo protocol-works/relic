@@ -4,14 +4,16 @@
 //! The stage also folds SSAO into the HDR color whenever a later HDR stage (SSR, bokeh) runs, so
 //! occlusion is reflected and defocused together with the surfaces it darkens.
 
+use std::collections::HashMap;
+
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
 use super::config::SsaoConfig;
-use super::shaders::{MULTI_BOUNCE_AO_WGSL, VBGI_RECEIVER_WGSL};
+use super::contact_wgsl::{OcclusionKey, build_occlusion_wgsl};
 use super::stage::{
     Attachment, StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline,
-    fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer, view_entry,
+    sampler_bind, sampler_entry, uniform_buffer, view_entry,
 };
 use crate::context::uniform_entry;
 use crate::texture::sampled_texture_entry;
@@ -128,7 +130,7 @@ pub(super) struct OcclusionUniforms {
     params: [f32; 4],
     /// `[steps, multi_bounce_ao, vbgi_active, vbgi_gi_intensity]`.
     params2: [f32; 4],
-    /// `[vbgi_half_res, inv_depth_sigma, 0.0, 0.0]`.
+    /// `[vbgi_half_res, inv_depth_sigma, ao_w, ao_h]`.
     params3: [f32; 4],
 }
 
@@ -137,7 +139,49 @@ struct OcclusionPipeline {
     msaa: bool,
     hdr_format: wgpu::TextureFormat,
     bgl: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
+    variants: HashMap<OcclusionKey, wgpu::RenderPipeline>,
+}
+
+impl OcclusionPipeline {
+    fn new(device: &wgpu::Device, msaa: bool, hdr_format: wgpu::TextureFormat) -> Self {
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-occlusion-bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                depth_entry(1, msaa),
+                sampled_texture_entry(2),
+                sampled_texture_entry(3),
+                sampler_entry(4),
+                sampled_texture_entry(5),
+            ],
+        });
+        Self {
+            msaa,
+            hdr_format,
+            bgl,
+            variants: HashMap::new(),
+        }
+    }
+
+    fn ensure_variant(&mut self, device: &wgpu::Device, key: OcclusionKey) {
+        if self.variants.contains_key(&key) {
+            return;
+        }
+        let wgsl = build_occlusion_wgsl(key, self.msaa);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-occlusion-shader"),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+        let pipeline = fullscreen_pipeline(
+            device,
+            "relic-occlusion-pipeline",
+            &self.bgl,
+            &shader,
+            "fs_occlusion",
+            self.hdr_format,
+        );
+        self.variants.insert(key, pipeline);
+    }
 }
 
 /// Lazy contact-shadow + ambient-occlusion fold stage writing a full-resolution HDR color target.
@@ -166,14 +210,26 @@ impl OcclusionStage {
         color: &wgpu::TextureView,
         ao: &wgpu::TextureView,
         ao_norm: &wgpu::TextureView,
+        contact: bool,
+        ao_enabled: bool,
+        ssao: &SsaoConfig,
     ) -> wgpu::TextureView {
         if self
             .pipeline
             .as_ref()
             .is_none_or(|p| p.msaa != cx.msaa || p.hdr_format != cx.hdr_format)
         {
-            self.pipeline = Some(Self::build_pipeline(cx.device, cx.msaa, cx.hdr_format));
+            self.pipeline = Some(OcclusionPipeline::new(cx.device, cx.msaa, cx.hdr_format));
             self.bind_group = None;
+        }
+        if let Some(pipe) = &mut self.pipeline {
+            pipe.ensure_variant(cx.device, OcclusionKey::new(contact, ao_enabled, ssao));
+            if !contact {
+                // Also warm the AO-only variant when `contact` dynamically drops to `None` in `encode`
+                // (e.g. light direction antiparallel or zeroed in view space).
+            } else {
+                pipe.ensure_variant(cx.device, OcclusionKey::new(false, ao_enabled, ssao));
+            }
         }
         if cx.rebuild {
             self.bind_group = None;
@@ -235,6 +291,13 @@ impl OcclusionStage {
         let dir = light_view.unwrap_or(Vec3::Y);
         let vbgi_on = ao_enabled && ssao.vbgi;
         let inv_sigma = 1.0 / (ssao.radius.max(0.01) * 0.15).max(0.025);
+        let res_div = ssao.resolution_divisor();
+        let ao_w = cx.width.div_ceil(res_div).max(1) as f32;
+        let ao_h = cx.height.div_ceil(res_div).max(1) as f32;
+        let key = OcclusionKey::new(light_view.is_some(), ao_enabled, ssao);
+        let Some(variant_pipeline) = pipe.variants.get(&key) else {
+            return;
+        };
         let uniforms = OcclusionUniforms {
             proj: proj.to_cols_array_2d(),
             inv_proj: proj.inverse().to_cols_array_2d(),
@@ -272,8 +335,8 @@ impl OcclusionStage {
                     0.0
                 },
                 inv_sigma,
-                0.0,
-                0.0,
+                ao_w,
+                ao_h,
             ],
         };
         crate::upload::write_buffer_maybe_belt(
@@ -288,7 +351,7 @@ impl OcclusionStage {
             encoder,
             "relic-occlusion-pass",
             &out.view,
-            &pipe.pipeline,
+            variant_pipeline,
             bind_group,
             cx.timestamps("contact shadows"),
         );
@@ -307,344 +370,7 @@ impl OcclusionStage {
     pub(super) fn bytes(&self) -> u64 {
         self.out.as_ref().map_or(0, Attachment::bytes)
     }
-
-    fn build_pipeline(
-        device: &wgpu::Device,
-        msaa: bool,
-        hdr_format: wgpu::TextureFormat,
-    ) -> OcclusionPipeline {
-        let body = format!("{MULTI_BOUNCE_AO_WGSL}\n{VBGI_RECEIVER_WGSL}\n{OCCLUSION_BODY_WGSL}");
-        let shader = fullscreen_shader(device, "relic-occlusion-shader", Some(msaa), &body);
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-occlusion-bgl"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
-                depth_entry(1, msaa),
-                sampled_texture_entry(2),
-                sampled_texture_entry(3),
-                sampler_entry(4),
-                sampled_texture_entry(5),
-            ],
-        });
-        let pipeline = fullscreen_pipeline(
-            device,
-            "relic-occlusion-pipeline",
-            &bgl,
-            &shader,
-            "fs_occlusion",
-            hdr_format,
-        );
-        OcclusionPipeline {
-            msaa,
-            hdr_format,
-            bgl,
-            pipeline,
-        }
-    }
 }
-
-const OCCLUSION_BODY_WGSL: &str = r#"
-struct OcclusionUniforms {
-    proj: mat4x4<f32>,
-    inv_proj: mat4x4<f32>,
-    viewport: vec4<f32>,
-    light_dir: vec4<f32>,
-    params: vec4<f32>,
-    params2: vec4<f32>,
-    params3: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> u: OcclusionUniforms;
-@group(0) @binding(2) var color_tex: texture_2d<f32>;
-@group(0) @binding(3) var ao_tex: texture_2d<f32>;
-@group(0) @binding(4) var lin_sampler: sampler;
-@group(0) @binding(5) var ao_norm_tex: texture_2d<f32>;
-
-fn clamp_px(px: vec2<i32>) -> vec2<i32> {
-    let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
-    return clamp(px, vec2<i32>(0), max_px);
-}
-
-fn px_to_uv(px: vec2<i32>) -> vec2<f32> {
-    return (vec2<f32>(px) + vec2<f32>(0.5)) * u.viewport.zw;
-}
-
-fn view_pos(px: vec2<i32>, depth: f32) -> vec3<f32> {
-    let uv = px_to_uv(px);
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    let v = u.inv_proj * ndc;
-    return v.xyz / max(v.w, 1e-6);
-}
-
-fn fast_view_z_occ(depth: f32) -> f32 {
-    let vz = depth * u.inv_proj[2].z + u.inv_proj[3].z;
-    let vw = depth * u.inv_proj[2].w + u.inv_proj[3].w;
-    return vz / max(vw, 1e-6);
-}
-
-fn view_z_occ(px: vec2<i32>, depth: f32) -> f32 {
-    let oblique = (abs(u.inv_proj[0].z) + abs(u.inv_proj[1].z) + abs(u.inv_proj[0].w) + abs(u.inv_proj[1].w)) > 1e-7;
-    if !oblique {
-        return fast_view_z_occ(depth);
-    }
-    let uv = px_to_uv(px);
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    let vz = dot(vec4<f32>(u.inv_proj[0].z, u.inv_proj[1].z, u.inv_proj[2].z, u.inv_proj[3].z), ndc);
-    let vw = dot(vec4<f32>(u.inv_proj[0].w, u.inv_proj[1].w, u.inv_proj[2].w, u.inv_proj[3].w), ndc);
-    return vz / max(vw, 1e-6);
-}
-
-// Fraction of key light blocked by nearby screen-space occluders along the ray toward the light.
-fn contact_shadow(px: vec2<i32>, d_c: f32) -> f32 {
-    let p_c = view_pos(px, d_c);
-
-    // Geometric normal from minimum-depth-delta neighbors (never straddles a silhouette).
-    let px_l = clamp_px(px + vec2<i32>(-1, 0));
-    let px_r = clamp_px(px + vec2<i32>( 1, 0));
-    let px_u = clamp_px(px + vec2<i32>( 0, -1));
-    let px_d = clamp_px(px + vec2<i32>( 0,  1));
-    let d_l = load_depth(px_l);
-    let d_r = load_depth(px_r);
-    let d_u = load_depth(px_u);
-    let d_d = load_depth(px_d);
-    let use_r = abs(d_r - d_c) < abs(d_c - d_l);
-    let use_u = abs(d_u - d_c) < abs(d_c - d_d);
-    let p_x = view_pos(select(px_l, px_r, use_r), select(d_l, d_r, use_r));
-    let p_y = view_pos(select(px_d, px_u, use_u), select(d_d, d_u, use_u));
-    let dp_dx = select(p_c - p_x, p_x - p_c, use_r);
-    let dp_dy = select(p_c - p_y, p_y - p_c, use_u);
-    let raw_n = cross(dp_dx, dp_dy);
-    let n_len2 = dot(raw_n, raw_n);
-    if n_len2 <= 1e-14 {
-        return 0.0;
-    }
-    let n = raw_n * inverseSqrt(n_len2);
-
-    let l = u.light_dir.xyz;
-    let ndl = dot(n, l);
-    if ndl <= 0.0 {
-        // Faces away from the light: already unlit by the surface shader.
-        return 0.0;
-    }
-
-    let max_dist = u.params.x;
-    let thickness = u.params.y;
-    let steps = u32(clamp(u.params2.x, 1.0, 64.0));
-    let step_len = max_dist / f32(steps);
-
-    // View-space footprint of one pixel at this depth keeps the bias scale-free.
-    let is_persp = u.proj[3][3] < 0.5;
-    let px_size = select(1.0, abs(p_c.z), is_persp) * 2.0 / (abs(u.proj[1][1]) * u.viewport.y);
-    let origin = p_c + n * (px_size * 1.5);
-    let min_delta = px_size * 0.5;
-
-    let ign = fract(52.9829189 * fract(0.06711056 * f32(px.x) + 0.00583715 * f32(px.y)));
-
-    for (var i: u32 = 0u; i < steps; i = i + 1u) {
-        let t = (f32(i) + 0.25 + ign * 0.75) * step_len;
-        let s = origin + l * t;
-        let clip = u.proj * vec4<f32>(s, 1.0);
-        if clip.w <= 1e-5 {
-            break;
-        }
-        let ndc = clip.xyz / clip.w;
-        let s_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        if s_uv.x < 0.0 || s_uv.x > 1.0 || s_uv.y < 0.0 || s_uv.y > 1.0 {
-            break;
-        }
-        let s_px = clamp_px(vec2<i32>(s_uv * u.viewport.xy));
-        let s_depth = load_depth(s_px);
-        if s_depth >= 0.99999 {
-            continue;
-        }
-        // View-space z is negative in front of the camera: a larger z is closer to the viewer.
-        let delta = view_z_occ(s_px, s_depth) - s.z;
-        if delta > min_delta && delta < thickness {
-            let reach = t / max_dist;
-            return (1.0 - reach * reach) * smoothstep(0.0, 0.15, ndl);
-        }
-    }
-    return 0.0;
-}
-
-fn unpack_ao_depth_occ(texel: vec4<f32>) -> f32 {
-    let channels = vec3<u32>(texel.gba * 255.0 + vec3<f32>(0.5));
-    return f32((channels.x << 16u) | (channels.y << 8u) | channels.z) / 16777216.0;
-}
-
-fn bilateral_upsample_ao_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32) -> f32 {
-    let z_full = view_z_occ(px, d_full);
-    let ao_dims = max(vec2<i32>(textureDimensions(ao_tex)), vec2<i32>(1));
-    let max_ao = ao_dims - vec2<i32>(1);
-    let f = uv * vec2<f32>(ao_dims) - vec2<f32>(0.5);
-    let base = vec2<i32>(floor(f));
-    let frac = clamp(f - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
-    let inv_sigma = min(u.params3.y, 1.0 / max(0.025 * abs(z_full), 1e-4));
-
-    var sum_ao = 0.0;
-    var sum_w = 0.0;
-    for (var oy: i32 = 0; oy <= 1; oy = oy + 1) {
-        let wy = select(1.0 - frac.y, frac.y, oy == 1);
-        for (var ox: i32 = 0; ox <= 1; ox = ox + 1) {
-            let wx = select(1.0 - frac.x, frac.x, ox == 1);
-            let p = clamp(base + vec2<i32>(ox, oy), vec2<i32>(0), max_ao);
-            let d_ao = unpack_ao_depth_occ(textureLoad(ao_norm_tex, p, 0));
-            if d_ao < 0.99999 {
-                let z_ao = view_z_occ(px, d_ao);
-                let w = wx * wy * exp(-abs(z_ao - z_full) * inv_sigma);
-                sum_ao += textureLoad(ao_tex, p, 0).r * w;
-                sum_w += w;
-            }
-        }
-    }
-    if sum_w > 1e-5 {
-        return sum_ao / sum_w;
-    }
-    return textureSampleLevel(ao_tex, lin_sampler, uv, 0.0).r;
-}
-
-fn bilateral_vbgi_tap_weight(
-    nd: vec4<f32>,
-    z_full: f32,
-    inv_sigma: f32,
-    n_ref: vec3<f32>,
-    has_ref: bool,
-    bilin_w: f32,
-) -> f32 {
-    if nd.w >= -1e-4 {
-        return 0.0;
-    }
-    var w_norm = 1.0;
-    if has_ref {
-        let d_n = clamp(dot(nd.xyz, n_ref), 0.0, 1.0);
-        let d_n2 = d_n * d_n;
-        w_norm = d_n2 * d_n2;
-    }
-    return bilin_w * exp(-abs(nd.w - z_full) * inv_sigma) * w_norm;
-}
-
-fn bilateral_upsample_vbgi_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32) -> vec4<f32> {
-    let z_full = view_z_occ(px, d_full);
-    let ao_dims = max(vec2<i32>(textureDimensions(ao_tex)), vec2<i32>(1));
-    let max_ao = ao_dims - vec2<i32>(1);
-    let f = uv * vec2<f32>(ao_dims) - vec2<f32>(0.5);
-    let base = vec2<i32>(floor(f));
-    let frac = clamp(f - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
-    let inv_sigma = min(u.params3.y, 1.0 / max(0.025 * abs(z_full), 1e-4));
-
-    let p00 = clamp(base, vec2<i32>(0), max_ao);
-    let p10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_ao);
-    let p01 = clamp(base + vec2<i32>(0, 1), vec2<i32>(0), max_ao);
-    let p11 = clamp(base + vec2<i32>(1, 1), vec2<i32>(0), max_ao);
-
-    // `ao_norm_tex` already stores unit-length `view_normal.xyz` and linear `view_z` in `.w`.
-    let nd00 = textureLoad(ao_norm_tex, p00, 0);
-    let nd10 = textureLoad(ao_norm_tex, p10, 0);
-    let nd01 = textureLoad(ao_norm_tex, p01, 0);
-    let nd11 = textureLoad(ao_norm_tex, p11, 0);
-
-    var best_dz = 1e9;
-    var n_ref = vec3<f32>(0.0, 0.0, 1.0);
-    var has_ref = false;
-    if nd00.w < -1e-4 {
-        best_dz = abs(nd00.w - z_full);
-        n_ref = nd00.xyz;
-        has_ref = true;
-    }
-    if nd10.w < -1e-4 {
-        let dz = abs(nd10.w - z_full);
-        if dz < best_dz {
-            best_dz = dz;
-            n_ref = nd10.xyz;
-            has_ref = true;
-        }
-    }
-    if nd01.w < -1e-4 {
-        let dz = abs(nd01.w - z_full);
-        if dz < best_dz {
-            best_dz = dz;
-            n_ref = nd01.xyz;
-            has_ref = true;
-        }
-    }
-    if nd11.w < -1e-4 {
-        let dz = abs(nd11.w - z_full);
-        if dz < best_dz {
-            n_ref = nd11.xyz;
-            has_ref = true;
-        }
-    }
-
-    let wx0 = 1.0 - frac.x;
-    let wy0 = 1.0 - frac.y;
-    let w00 = bilateral_vbgi_tap_weight(nd00, z_full, inv_sigma, n_ref, has_ref, wx0 * wy0);
-    let w10 = bilateral_vbgi_tap_weight(nd10, z_full, inv_sigma, n_ref, has_ref, frac.x * wy0);
-    let w01 = bilateral_vbgi_tap_weight(nd01, z_full, inv_sigma, n_ref, has_ref, wx0 * frac.y);
-    let w11 = bilateral_vbgi_tap_weight(nd11, z_full, inv_sigma, n_ref, has_ref, frac.x * frac.y);
-
-    var sum_val = vec4<f32>(0.0);
-    if w00 > 0.0 { sum_val += textureLoad(ao_tex, p00, 0) * w00; }
-    if w10 > 0.0 { sum_val += textureLoad(ao_tex, p10, 0) * w10; }
-    if w01 > 0.0 { sum_val += textureLoad(ao_tex, p01, 0) * w01; }
-    if w11 > 0.0 { sum_val += textureLoad(ao_tex, p11, 0) * w11; }
-    let sum_w = w00 + w10 + w01 + w11;
-    if sum_w > 1e-5 {
-        return sum_val / sum_w;
-    }
-    return textureSampleLevel(ao_tex, lin_sampler, uv, 0.0);
-}
-
-@fragment
-fn fs_occlusion(in: FsOut) -> @location(0) vec4<f32> {
-    let px = clamp_px(vec2<i32>(in.position.xy));
-    let color = textureLoad(color_tex, px, 0);
-    let rgb = max(color.rgb, vec3<f32>(0.0));
-
-    var visibility = vec3<f32>(1.0);
-    var gi_bounce = vec3<f32>(0.0);
-    let d_c = load_depth(px);
-    if d_c < 0.99999 {
-        if u.params.w > 0.5 {
-            if u.params2.z > 0.5 {
-                var vbgi_val: vec4<f32>;
-                if u.params3.x > 0.5 {
-                    vbgi_val = bilateral_upsample_vbgi_occ(in.uv, px, d_c);
-                } else {
-                    vbgi_val = textureSampleLevel(ao_tex, lin_sampler, in.uv, 0.0);
-                }
-                let ao_val = clamp(vbgi_val.a, 0.0, 1.0);
-                let gi_rgb = max(vbgi_val.rgb, vec3<f32>(0.0));
-                if u.params2.y > 0.5 {
-                    visibility = multi_bounce_ao(ao_val, estimate_hdr_albedo(rgb));
-                } else {
-                    visibility = vec3<f32>(ao_val);
-                }
-                gi_bounce = vbgi_receiver_albedo(rgb) * gi_rgb * max(u.params2.w, 0.0);
-            } else {
-                var ao: f32;
-                if u.params3.x > 0.5 {
-                    ao = bilateral_upsample_ao_occ(in.uv, px, d_c);
-                } else {
-                    ao = textureSampleLevel(ao_tex, lin_sampler, in.uv, 0.0).r;
-                }
-                if u.params2.y > 0.5 {
-                    visibility = multi_bounce_ao(ao, estimate_hdr_albedo(rgb));
-                } else {
-                    visibility = vec3<f32>(ao);
-                }
-            }
-        }
-        if u.light_dir.w > 0.5 {
-            visibility = visibility * (1.0 - u.params.z * contact_shadow(px, d_c));
-        }
-    }
-
-    // Shield self-luminous HDR emissive pixels from occlusion darkening.
-    let lum = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let shield = clamp((lum - 1.0) * 0.5, 0.0, 1.0);
-    return vec4<f32>(rgb * mix(visibility, vec3<f32>(1.0), shield) + gi_bounce, color.a);
-}
-"#;
 
 #[cfg(test)]
 mod tests {

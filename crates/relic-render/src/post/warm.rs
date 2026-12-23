@@ -584,7 +584,12 @@ impl EffectComposer {
                         self.outline_1x
                             .get_or_insert_with(|| OutlineOverlayPipelines::new(device, false))
                     };
-                    overlay.insert_format_pipeline(color_format, pipeline);
+                    overlay.insert_format_pipeline(
+                        #[cfg(feature = "compute")]
+                        device,
+                        color_format,
+                        pipeline,
+                    );
                 }
                 PostWarmResult::Occlusion(stage) => {
                     self.lazy.occlusion = Some(stage);
