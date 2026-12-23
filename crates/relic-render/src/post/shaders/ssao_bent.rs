@@ -626,16 +626,17 @@ fn specular_occlusion(ndotv: f32, ao: f32, roughness: f32) -> f32 {
     return clamp(pow(max(nv + v, 1e-5), exponent) - 1.0 + v, 0.0, 1.0);
 }
 
-// Directional reflection-vs-bent-normal cone intersection (`sin^2(theta_v) = ao => cos(theta_v) = sqrt(1 - ao)`).
-// For `ao == 1.0`, `cos_v == 0.0` so every upper-hemisphere reflection (`dot(refl, N) >= 0`) returns `1.0`.
-// When `refl` points into an occluding wall away from `bent_n`, `dot(refl, bent_n) < cos_v` smoothly
-// extinguishes the blocked specular reflection.
+// Smooth directional reflection-vs-bent-normal cone visibility.
+// Avoids `sqrt(1 - ao)` (whose derivative diverges as `ao -> 1`, amplifying tiny `±0.05` SSAO
+// noise on grazing open surfaces into 0..1 zebra bands) while still extinguishing reflections
+// pointing into occluding walls inside real crevices (`ao < 0.7`).
 fn bent_cone_specular_occlusion(refl: vec3<f32>, bent_n: vec3<f32>, ao: f32, roughness: f32) -> f32 {
-    let v = clamp(ao, 0.0, 1.0);
-    let cos_v = sqrt(max(1.0 - v, 0.0));
+    let occ = clamp(1.0 - ao, 0.0, 1.0);
+    let cos_v = min(occ * 1.45, 0.92);
     let lobe_soft = max(roughness * roughness, 0.06) + 0.18;
     let cos_rb = dot(refl, bent_n);
-    return smoothstep(cos_v - lobe_soft, cos_v, cos_rb);
+    let cone = smoothstep(cos_v - lobe_soft, cos_v, cos_rb);
+    return mix(1.0, cone, smoothstep(0.10, 0.32, occ));
 }
 
 fn reconstruct_view_normal_occ(px: vec2<i32>, d_c: f32) -> vec3<f32> {
