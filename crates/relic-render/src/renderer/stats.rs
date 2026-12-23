@@ -344,6 +344,11 @@ impl Renderer {
             draw_calls = draw_calls.saturating_add(grass.draw_count());
             triangles = triangles.saturating_add(grass.triangle_count());
         }
+        #[cfg(feature = "dust-motes")]
+        if let Some(dust_motes) = &self.dust_motes {
+            draw_calls = draw_calls.saturating_add(dust_motes.draw_count());
+            triangles = triangles.saturating_add(dust_motes.triangle_count());
+        }
         if self.backdrop.is_active() {
             draw_calls = draw_calls.saturating_add(1);
             triangles = triangles.saturating_add(1);

@@ -70,6 +70,10 @@ pub mod cull;
 pub mod curve;
 pub mod decal;
 mod draws_like;
+#[cfg(feature = "dust-motes")]
+pub mod dust_motes;
+#[cfg(feature = "dynamic-bounce")]
+pub mod dynamic_bounce;
 pub mod environment;
 pub mod extrude;
 pub mod font;
@@ -162,6 +166,16 @@ pub use decal::{
     DEFAULT_DECAL_NORMAL_OFFSET, Decal, DecalEntry, DecalGeometry, DecalMode, DecalProjector,
     decal_mesh,
 };
+#[cfg(feature = "dust-motes")]
+pub use dust_motes::{
+    DEFAULT_DUST_MOTE_COUNT, DEFAULT_DUST_MOTE_TINT_HEX, DustMotesConfig, MAX_DUST_MOTE_SIZE,
+    MAX_DUST_MOTES, MIN_DUST_MOTE_SIZE,
+};
+#[cfg(feature = "dynamic-bounce")]
+pub use dynamic_bounce::{
+    BounceEmitter, BounceLightSample, DEFAULT_BOUNCE_DAMPING, DEFAULT_BOUNCE_NORMAL_OFFSET,
+    DynamicBounceConfig, DynamicBounceSolver, MAX_BOUNCE_CONE_RAYS, MAX_DYNAMIC_BOUNCE_LIGHTS,
+};
 pub use environment::{
     EnvPreset, EnvironmentConfig, EnvironmentMap, cubemap_face_direction, load_hdr_from_path,
     parse_hdr, write_hdr,
@@ -198,6 +212,8 @@ pub use irradiance_volume::{AmbientCube, IrradianceVolume, MAX_IRRADIANCE_ATLAS_
 pub use lens_flare::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
 pub use lightmap::{Lightmap, LightmapFilter};
 pub use lod::{Lod, LodEntry, LodLevel, LodSelection, LodThreshold, projected_screen_height};
+#[cfg(feature = "pbr-strand")]
+pub use material::StrandParams;
 pub use material::{
     AmbientLight, BlendMode, DEFAULT_ALPHA_MIP_SCALE, DETAIL_NEUTRAL, DetailMap, DirectionalLight,
     Fog, HemisphereLight, MAX_PARALLAX_STEPS, Material, MeshPhysicalMaterial, PARALLAX_MIN_COS,

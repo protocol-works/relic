@@ -411,6 +411,177 @@ impl Scene {
             }
         }
     }
+
+    /// Traces `ray` up to `max_distance` against all visible opaque (non-transparent,
+    /// non-transmissive, non-wireframe, non-shadow-catcher) [`MeshEntry`] and [`crate::LodEntry`]
+    /// surfaces, reusing [`MeshPickTlas`] with zero per-frame allocations.
+    #[cfg(feature = "dynamic-bounce")]
+    pub(crate) fn trace_bounce_surface_within(
+        &self,
+        ray: &Ray,
+        max_distance: f32,
+    ) -> Option<BounceSurfaceHit<'_>> {
+        if ray.dir.length_squared() < 1e-12 || !max_distance.is_finite() || max_distance <= 0.0 {
+            return None;
+        }
+        let worlds = self.graph.world_matrices_slice();
+        let mut best: Option<BounceSurfaceHit<'_>> = None;
+
+        if self.meshes.len() >= TLAS_MIN_MESHES {
+            let graph_version = self.graph.version();
+            let tlas = self
+                .mesh_pick_tlas
+                .get_or_init(|| MeshPickTlas::build(graph_version, &self.meshes, worlds));
+            if tlas.graph_version() == graph_version {
+                tlas.traverse(ray, max_distance, |entry_idx, limit| {
+                    let entry = &self.meshes[entry_idx];
+                    if !super::is_mesh_entry_opaque(entry)
+                        || entry.material.shadow_catcher
+                        || !self.graph.world_visible(entry.node)
+                    {
+                        return limit;
+                    }
+                    let world = worlds
+                        .get(entry.node.index())
+                        .copied()
+                        .unwrap_or(Mat4::IDENTITY);
+                    let double_sided = entry.is_double_sided();
+                    let pslot = tlas
+                        .parametric_slot
+                        .get(entry_idx)
+                        .copied()
+                        .unwrap_or(u16::MAX);
+                    let candidate = if pslot != u16::MAX {
+                        let (_, mesh_data, local_aabb) = &tlas.parametric_meshes[pslot as usize];
+                        if !pierces_local_aabb_within(ray, local_aabb, world, limit) {
+                            None
+                        } else {
+                            mesh_data
+                                .raycast_world_with_aabb(ray, local_aabb, world, double_sided)
+                                .filter(|h| h.distance <= limit)
+                                .map(|h| (h.distance, h.normal, h.uv))
+                        }
+                    } else if entry.has_active_morphs() {
+                        raycast_morphed_mesh_entry(entry, world, double_sided, ray, limit)
+                            .map(|(d, n, uv, _)| (d, n, uv))
+                    } else {
+                        raycast_geometry_entry_within(
+                            &entry.geometry,
+                            world,
+                            double_sided,
+                            ray,
+                            limit,
+                        )
+                        .map(|(d, n, uv, _)| (d, n, uv))
+                    };
+                    if let Some((distance, normal, uv)) = candidate
+                        && distance <= max_distance
+                        && best.is_none_or(|bh| distance < bh.distance)
+                    {
+                        best = Some(BounceSurfaceHit {
+                            node: entry.node,
+                            distance,
+                            point: ray.at(distance),
+                            normal,
+                            uv,
+                            material: &entry.material,
+                        });
+                        return distance.min(max_distance);
+                    }
+                    limit
+                });
+            }
+        } else {
+            let mut limit = max_distance;
+            for entry in &self.meshes {
+                if !super::is_mesh_entry_opaque(entry)
+                    || entry.material.shadow_catcher
+                    || !self.graph.world_visible(entry.node)
+                {
+                    continue;
+                }
+                let world = worlds
+                    .get(entry.node.index())
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                let double_sided = entry.is_double_sided();
+                let candidate = if entry.has_active_morphs() {
+                    raycast_morphed_mesh_entry(entry, world, double_sided, ray, limit)
+                        .map(|(d, n, uv, _)| (d, n, uv))
+                } else {
+                    raycast_geometry_entry_within(&entry.geometry, world, double_sided, ray, limit)
+                        .map(|(d, n, uv, _)| (d, n, uv))
+                };
+                if let Some((distance, normal, uv)) = candidate
+                    && distance <= max_distance
+                    && best.is_none_or(|bh| distance < bh.distance)
+                {
+                    best = Some(BounceSurfaceHit {
+                        node: entry.node,
+                        distance,
+                        point: ray.at(distance),
+                        normal,
+                        uv,
+                        material: &entry.material,
+                    });
+                    limit = distance.min(max_distance);
+                }
+            }
+        }
+
+        for lod in &self.lods {
+            if lod.material.is_transparent()
+                || lod.material.is_transmissive()
+                || lod.material.wireframe
+                || lod.material.shadow_catcher
+                || !lod.material.depth_write
+                || !self.graph.world_visible(lod.node)
+            {
+                continue;
+            }
+            let world = worlds
+                .get(lod.node.index())
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            let world_pos = world.w_axis.truncate();
+            let Some((_, geometry)) = lod.select_level(ray.origin, world_pos) else {
+                continue;
+            };
+            let limit = best.map_or(max_distance, |bh| bh.distance.min(max_distance));
+            if let Some((distance, normal, uv, _)) = raycast_geometry_entry_within(
+                geometry,
+                world,
+                lod.material.double_sided,
+                ray,
+                limit,
+            ) && distance <= max_distance
+                && best.is_none_or(|bh| distance < bh.distance)
+            {
+                best = Some(BounceSurfaceHit {
+                    node: lod.node,
+                    distance,
+                    point: ray.at(distance),
+                    normal,
+                    uv,
+                    material: &lod.material,
+                });
+            }
+        }
+
+        best
+    }
+}
+
+/// Surface intersection result returned by [`Scene::trace_bounce_surface_within`].
+#[cfg(feature = "dynamic-bounce")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BounceSurfaceHit<'a> {
+    pub(crate) node: NodeId,
+    pub(crate) distance: f32,
+    pub(crate) point: Vec3,
+    pub(crate) normal: Vec3,
+    pub(crate) uv: glam::Vec2,
+    pub(crate) material: &'a crate::material::StandardMaterial,
 }
 
 #[cfg(test)]

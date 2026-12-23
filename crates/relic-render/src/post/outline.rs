@@ -327,10 +327,10 @@ impl EffectComposer {
         });
     }
 
-    /// Mask pixels per output pixel: below `1` while TAA upscales, since the mask is drawn at
-    /// the scene's size and the ring over the larger output.
+    /// Mask pixels per output pixel: below `1` while temporal or spatial upscaling is active,
+    /// since the mask is drawn at the scene's size and the ring over the larger output.
     fn outline_mask_per_output_pixel(&self) -> f32 {
-        if !self.taa_upscaling() {
+        if !self.upscaling() {
             return 1.0;
         }
         let (output_w, _) = self.output_size();

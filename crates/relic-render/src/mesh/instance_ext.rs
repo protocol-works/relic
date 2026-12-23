@@ -176,6 +176,73 @@ pub(crate) fn unpack_transmission_and_dispersion(packed: f32) -> (f32, f32) {
     let dispersion = ((bits >> 10) & 4095) as f32 * (10.0 / 4095.0);
     (transmission, dispersion)
 }
+
+/// Packs `(primary_shift, primary_gloss, primary_strength)` of [`relic_core::StrandParams`] into
+/// a 23-bit exact non-negative `f32` for [`InstanceData::aniso_film`]`[2]`, matching
+/// `unpack_strand_primary` in WGSL.
+#[cfg(feature = "pbr-strand")]
+pub(crate) fn pack_strand_primary(shift: f32, gloss: f32, strength: f32) -> f32 {
+    let s = if shift.is_finite() {
+        shift.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let g = if gloss.is_finite() {
+        gloss.clamp(0.0, 1.0)
+    } else {
+        0.72
+    };
+    let k = if strength.is_finite() {
+        strength.clamp(0.0, 2.0)
+    } else {
+        0.9
+    };
+    let s_q = ((s + 1.0) * 0.5 * 255.0).round().clamp(0.0, 255.0) as u32;
+    let g_q = (g * 255.0).round().clamp(0.0, 255.0) as u32;
+    let k_q = ((k * 0.5) * 127.0).round().clamp(0.0, 127.0) as u32;
+    ((s_q << 15) | (g_q << 7) | k_q) as f32
+}
+
+/// Unpacks `(primary_shift, primary_gloss, primary_strength)` encoded by [`pack_strand_primary`],
+/// mirroring `unpack_strand_primary` in WGSL.
+#[cfg(all(feature = "pbr-strand", test))]
+pub(crate) fn unpack_strand_primary(packed: f32) -> (f32, f32, f32) {
+    let bits = (packed.max(0.0) + 0.5).floor() as u32;
+    let shift = ((bits >> 15) & 255) as f32 * (2.0 / 255.0) - 1.0;
+    let gloss = ((bits >> 7) & 255) as f32 * (1.0 / 255.0);
+    let strength = (bits & 127) as f32 * (2.0 / 127.0);
+    (shift, gloss, strength)
+}
+
+/// Packs `(secondary_shift, secondary_gloss)` of [`relic_core::StrandParams`] into a 22-bit exact
+/// non-negative `f32` for [`InstanceData::aniso_film`]`[3]`, matching `unpack_strand_secondary`
+/// in WGSL.
+#[cfg(feature = "pbr-strand")]
+pub(crate) fn pack_strand_secondary(shift: f32, gloss: f32) -> f32 {
+    let s = if shift.is_finite() {
+        shift.clamp(-1.0, 1.0)
+    } else {
+        0.22
+    };
+    let g = if gloss.is_finite() {
+        gloss.clamp(0.0, 1.0)
+    } else {
+        0.42
+    };
+    let s_q = ((s + 1.0) * 0.5 * 2047.0).round().clamp(0.0, 2047.0) as u32;
+    let g_q = (g * 2047.0).round().clamp(0.0, 2047.0) as u32;
+    ((s_q << 11) | g_q) as f32
+}
+
+/// Unpacks `(secondary_shift, secondary_gloss)` encoded by [`pack_strand_secondary`], mirroring
+/// `unpack_strand_secondary` in WGSL.
+#[cfg(all(feature = "pbr-strand", test))]
+pub(crate) fn unpack_strand_secondary(packed: f32) -> (f32, f32) {
+    let bits = (packed.max(0.0) + 0.5).floor() as u32;
+    let shift = ((bits >> 11) & 2047) as f32 * (2.0 / 2047.0) - 1.0;
+    let gloss = (bits & 2047) as f32 * (1.0 / 2047.0);
+    (shift, gloss)
+}
 /// Per-channel Beer–Lambert coefficients as the shaders expect them: finite and non-negative.
 pub(crate) fn pack_absorption(absorption: [f32; 3]) -> [f32; 3] {
     absorption.map(|sigma| {
@@ -302,6 +369,12 @@ impl InstanceData {
         let instance = instance.with_wind_sway(m.wind_sway);
         #[cfg(feature = "pbr-dispersion")]
         let instance = instance.with_dispersion(m.dispersion);
+        #[cfg(feature = "pbr-strand")]
+        let instance = if let Some(strand) = m.strand {
+            instance.with_strand(strand)
+        } else {
+            instance
+        };
         let instance = if m.emissive < 0.0 {
             instance.emissive()
         } else {
@@ -474,6 +547,29 @@ impl InstanceData {
     pub fn with_glints(mut self, strength: f32, density: f32) -> Self {
         let (ao, _, _) = unpack_ao_and_glints(self.shadow_flags[1]);
         self.shadow_flags[1] = pack_ao_and_glints(ao, strength, density);
+        self
+    }
+
+    /// Encodes dual-lobe anisotropic strand (Kajiya–Kay / Marschner) and grazing Charlie
+    /// microfiber velvet parameters into the existing 192-byte [`InstanceData`] layout (zero extra
+    /// bytes, 16-byte aligned).
+    #[cfg(feature = "pbr-strand")]
+    #[inline]
+    #[must_use]
+    pub fn with_strand(mut self, strand: relic_core::StrandParams) -> Self {
+        let p = strand.clamped();
+        let sec = [
+            (p.secondary_tint[0] * p.secondary_strength).clamp(0.0, 2.0),
+            (p.secondary_tint[1] * p.secondary_strength).clamp(0.0, 2.0),
+            (p.secondary_tint[2] * p.secondary_strength).clamp(0.0, 2.0),
+        ];
+        self.volume_iridescence = [sec[0], sec[1], sec[2], -(1.0 + p.velvet_fuzz)];
+        self.aniso_film = [
+            p.tangent_rotation.cos(),
+            p.tangent_rotation.sin(),
+            pack_strand_primary(p.primary_shift, p.primary_gloss, p.primary_strength),
+            pack_strand_secondary(p.secondary_shift, p.secondary_gloss),
+        ];
         self
     }
 }
@@ -699,5 +795,41 @@ mod tests {
                 assert!((got_d - disp).abs() < 3e-3, "disp {disp} -> {got_d}");
             }
         }
+    }
+
+    #[cfg(feature = "pbr-strand")]
+    #[test]
+    fn strand_packing_round_trips_and_keeps_instance_data_192_bytes() {
+        assert_eq!(std::mem::size_of::<InstanceData>(), 192);
+        assert_eq!(std::mem::size_of::<InstanceData>() % 16, 0);
+
+        for shift in [-0.85_f32, -0.15, 0.0, 0.25, 0.9] {
+            for gloss in [0.05_f32, 0.42, 0.78, 1.0] {
+                let p1 = pack_strand_primary(shift, gloss, 1.15);
+                let (s1, g1, k1) = unpack_strand_primary(p1);
+                assert!((s1 - shift).abs() < 1e-2, "shift {shift} -> {s1}");
+                assert!((g1 - gloss).abs() < 5e-3, "gloss {gloss} -> {g1}");
+                assert!((k1 - 1.15).abs() < 2e-2, "strength 1.15 -> {k1}");
+
+                let p2 = pack_strand_secondary(shift, gloss);
+                let (s2, g2) = unpack_strand_secondary(p2);
+                assert!((s2 - shift).abs() < 2e-3, "shift2 {shift} -> {s2}");
+                assert!((g2 - gloss).abs() < 1e-3, "gloss2 {gloss} -> {g2}");
+            }
+        }
+
+        let mat = StandardMaterial::dielectric_hex(0x9b1824, 0.55)
+            .with_strand(relic_core::StrandParams::velvet(1.2));
+        let inst = InstanceData::for_material(
+            &mat,
+            true,
+            Vec3::ZERO,
+            (Vec3::ONE, Vec3::ONE),
+            Quat::IDENTITY,
+        );
+        assert!(
+            (inst.volume_iridescence[3] - (-2.2)).abs() < 1e-5,
+            "sentinel + velvet_fuzz encoded in volume_iridescence[3]"
+        );
     }
 }

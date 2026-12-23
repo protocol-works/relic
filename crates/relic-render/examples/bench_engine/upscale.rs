@@ -10,7 +10,7 @@
 //! With `--gpu-timings` (and an adapter with timestamp queries) each row is followed by the
 //! median GPU time of every pass ([`GpuTimings`]); the slot blit is the host's pass and untimed.
 
-use relic_render::{RenderStats, ViewportPool};
+use relic_render::{RenderStats, UpscaleConfig, ViewportPool};
 
 use super::report::{BenchReport, BenchRow, PassSamples, TimingFlags};
 use super::*;
@@ -39,6 +39,8 @@ pub(crate) fn bench_temporal_upscaling(
         .with_temporal(true)
         .with_vbgi(true);
     let upscaled = pbr_bench_postfx().with_taa(TaaConfig::new().with_upscaling(true));
+    let sgsr_fxaa = pbr_bench_postfx().with_upscale(UpscaleConfig::new());
+    let sgsr_taa = taa.with_upscale(UpscaleConfig::new());
     let heavy = |post: PostProcessConfig| post.with_light_shafts(LightShaftConfig::new());
     let heavy_bounds = |post: PostProcessConfig| {
         post.with_light_shafts(
@@ -62,7 +64,11 @@ pub(crate) fn bench_temporal_upscaling(
         ("native 2560x1440 TAA (half VBGI)", taa_half_vbgi, 1.0),
         ("native 2560x1440 TAA (qtr VBGI) ", taa_qtr_vbgi, 1.0),
         ("67% TAA upscaling (1715x965)    ", upscaled, 0.67),
+        ("67% SGSR+RCAS FXAA (1715x965)   ", sgsr_fxaa, 0.67),
+        ("67% TAA + SGSR+RCAS (1715x965)  ", sgsr_taa, 0.67),
         ("50% TAA upscaling (1280x720)    ", upscaled, 0.5),
+        ("50% SGSR+RCAS FXAA (1280x720)   ", sgsr_fxaa, 0.5),
+        ("50% TAA + SGSR+RCAS (1280x720)  ", sgsr_taa, 0.5),
         ("50% TAA + bilinear stretch      ", taa, 0.5),
         ("+ shafts, native TAA            ", heavy(taa), 1.0),
         ("+ shafts bounds, native TAA     ", heavy_bounds(taa), 1.0),

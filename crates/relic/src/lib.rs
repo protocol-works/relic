@@ -295,6 +295,8 @@ pub use relic_render::wgpu;
 
 /// The most commonly used Relic types in one import.
 pub mod prelude {
+    #[cfg(feature = "pbr-strand")]
+    pub use relic_core::StrandParams;
     #[cfg(feature = "foliage-wind")]
     pub use relic_core::WindConfig;
     pub use relic_core::color::{hex_rgb, linear_to_srgb, mix_rgb, shade_rgb, srgb_to_linear};
@@ -361,6 +363,11 @@ pub mod prelude {
         torus_mesh, transform_aabb, triangulate_polygon, tube_mesh, unpack_vat_position_texture,
         unwrap_lightmap_uvs, vat_carrier_mesh, write_glb, write_hdr, write_obj,
     };
+    #[cfg(feature = "dynamic-bounce")]
+    pub use relic_core::{
+        BounceEmitter, BounceLightSample, DEFAULT_BOUNCE_DAMPING, DEFAULT_BOUNCE_NORMAL_OFFSET,
+        DynamicBounceConfig, DynamicBounceSolver, MAX_BOUNCE_CONE_RAYS, MAX_DYNAMIC_BOUNCE_LIGHTS,
+    };
     #[cfg(feature = "water-ripples")]
     pub use relic_core::{DEFAULT_RIPPLE_DAMPING, WaterRippleImpulse};
     #[cfg(feature = "ktx2")]
@@ -392,10 +399,10 @@ pub mod prelude {
     pub use relic_render::{
         BOKEH_SENSOR_HEIGHT_M, BlitPass, BlitSource, BloomConfig, BokehConfig, CameraBinding,
         ContactShadowConfig, CpuFrameTimings, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES,
-        DEFAULT_SHADOW_BIAS, DEPTH_FORMAT, DefaultTextures, DummyIbl, EffectComposer,
-        EmbeddedViewport, FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z, FilmGrainConfig,
-        FroxelFogConfig, FroxelFogLights, FroxelFogSources, GPU_TIMING_FEATURES, GpuBlendMode,
-        GpuContext, GpuContextOptions, GpuFilterMode, GpuLight, GpuOcclusionConfig,
+        DEFAULT_SHADOW_BIAS, DEFAULT_UPSCALE_SHARPNESS, DEPTH_FORMAT, DefaultTextures, DummyIbl,
+        EffectComposer, EmbeddedViewport, FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z,
+        FilmGrainConfig, FroxelFogConfig, FroxelFogLights, FroxelFogSources, GPU_TIMING_FEATURES,
+        GpuBlendMode, GpuContext, GpuContextOptions, GpuFilterMode, GpuLight, GpuOcclusionConfig,
         GpuOcclusionStats, GpuShadowSlot, GpuSpotGobo, GpuTexture2D, GpuTextureDesc,
         GpuTimingDetail, GpuTimings, GpuWrapMode, IBL_BRDF_LUT_SIZE, IBL_IRRADIANCE_SIZE,
         IBL_SPECULAR_MIPS, IBL_SPECULAR_SIZE, IblCache, IblEnvironment, InstanceData,
@@ -411,16 +418,17 @@ pub mod prelude {
         Renderer, RibbonPass, RibbonVertex, SHADER_PRELUDE_WGSL, SHADER_PROBE_LIGHT_WGSL,
         SHADOW_ATLAS_SIZE, SceneLighting, SceneRenderer, SceneUniforms, ShaderDrawCall, ShaderPass,
         ShadowAtlas, ShadowPass, ShadowQuality, ShadowTile, SkyboxParams, SkyboxPass, SmaaConfig,
-        SpriteInstance, SpritePass, SpriteUniforms, SsaoConfig, SsrConfig, SsrSurfacePipeline,
-        TAA_REACTIVE_MASK_FORMAT, TEXTURE_COMPRESSION_FEATURES, TRANSMISSION_GRAB_MIPS, TaaConfig,
-        TargetFormats, TextureBudget, ToneMapping, TransmissionGrabChain, ViewportPool,
-        VignetteConfig, WarmBudget, WarmProgress, bent_specular_occlusion,
-        csm_directional_matrices, directional_shadow_matrix, normalize_multiview_samples,
-        point_light_shadow_matrices, push_polyline_ribbon, push_ribbon, push_transformed_segments,
-        specular_occlusion, spot_shadow_matrix, supported_gpu_timing_features,
-        supported_multisample_array_features, supported_multiview_features,
-        supported_texture_compression, supports_compressed_format, supports_gpu_timings,
-        supports_multisample_array, supports_multiview, supports_multiview_samples,
+        SpatialUpscalePass, SpriteInstance, SpritePass, SpriteUniforms, SsaoConfig, SsrConfig,
+        SsrSurfacePipeline, TAA_REACTIVE_MASK_FORMAT, TEXTURE_COMPRESSION_FEATURES,
+        TRANSMISSION_GRAB_MIPS, TaaConfig, TargetFormats, TextureBudget, ToneMapping,
+        TransmissionGrabChain, UpscaleConfig, UpscaleFilter, ViewportPool, VignetteConfig,
+        WarmBudget, WarmProgress, bent_specular_occlusion, csm_directional_matrices,
+        directional_shadow_matrix, normalize_multiview_samples, point_light_shadow_matrices,
+        push_polyline_ribbon, push_ribbon, push_transformed_segments, specular_occlusion,
+        spot_shadow_matrix, supported_gpu_timing_features, supported_multisample_array_features,
+        supported_multiview_features, supported_texture_compression, supports_compressed_format,
+        supports_gpu_timings, supports_multisample_array, supports_multiview,
+        supports_multiview_samples,
     };
     #[cfg(feature = "postfx-cinematic")]
     pub use relic_render::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
@@ -429,6 +437,12 @@ pub mod prelude {
         ClothParams, ClothPins, GpuClothVertex, GpuColliderBody, GpuColliderShape, GpuCullReadback,
         GpuParticleParams, GpuParticleSystem, GpuSimParticle, GpuSpringCloth, HIZ_FORMAT,
         HiZPyramid, MAX_GPU_COLLIDER_PRIMITIVES, MAX_HIZ_MIPS, supports_compute,
+    };
+    #[cfg(feature = "dust-motes")]
+    pub use relic_render::{
+        DEFAULT_DUST_MOTE_COUNT, DEFAULT_DUST_MOTE_TINT_HEX, DUST_MOTE_TRIANGLES,
+        DUST_MOTE_VERTICES, DustMotesConfig, DustMotesPass, DustMotesUniforms, MAX_DUST_MOTE_SIZE,
+        MAX_DUST_MOTE_SPOTS, MAX_DUST_MOTES, MIN_DUST_MOTE_SIZE,
     };
     #[cfg(feature = "pbr-sss")]
     pub use relic_render::{

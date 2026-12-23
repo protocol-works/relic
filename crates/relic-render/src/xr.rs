@@ -741,6 +741,25 @@ impl StereoComposer {
         self.right.set_config(config);
     }
 
+    /// Sets the internal render scale (`0.25..=1.0`) on both eye composers (applied when either
+    /// temporal or single-pass `SGSR + RCAS` spatial upscaling is enabled).
+    pub fn set_render_scale(&mut self, scale: f32) {
+        self.left.set_render_scale(scale);
+        self.right.set_render_scale(scale);
+    }
+
+    /// Active internal render scale of the left eye composer (`1.0` by default).
+    #[inline]
+    pub fn render_scale(&self) -> f32 {
+        self.left.render_scale()
+    }
+
+    /// Whether either eye composer renders below its output resolution and upscales.
+    #[inline]
+    pub fn upscaling(&self) -> bool {
+        self.left.upscaling() || self.right.upscaling()
+    }
+
     /// Ensures both eye composers match `(width, height)`.
     pub fn ensure_output_size(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         self.left.ensure_output_size(device, width, height);

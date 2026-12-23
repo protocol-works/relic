@@ -53,6 +53,7 @@ mod radiance_cascades;
 mod rain;
 #[cfg(feature = "weather-rain")]
 mod rain_wgsl;
+pub(crate) mod sgsr_wgsl;
 mod shaders;
 mod shafts;
 mod shafts_config;
@@ -77,6 +78,7 @@ mod taa_watch;
 mod taa_wgsl;
 mod taa_wgsl_f16;
 mod upscale;
+mod upscale_pass;
 mod vbgi;
 mod warm;
 
@@ -120,6 +122,7 @@ pub use ssr_surface::SsrSurfacePipeline;
 pub(crate) use taa::is_camera_cut;
 pub use taa::{MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES, TAA_REACTIVE_MASK_FORMAT, TaaConfig};
 pub(crate) use taa_velocity::TaaPrevInstance;
+pub use upscale::{DEFAULT_UPSCALE_SHARPNESS, SpatialUpscalePass, UpscaleConfig, UpscaleFilter};
 pub(crate) use upscale::{sanitize_render_scale, scaled_extent};
 
 use bloom::{BloomAttachments, BloomPassUniforms};
@@ -426,15 +429,16 @@ impl EffectComposer {
         });
         let multisampled = hdr_target.samples() > 1;
         let initial_comp_key = CompositeKey::predicted(&config, false, false);
+        let warm_ldr = config.fxaa_active() || config.smaa_active() || config.upscale.active();
         let (composite_1x, composite_msaa) = if multisampled {
             let mut comp = CompositePipelines::new(device, true);
-            if config.fxaa_active() || config.smaa_active() {
+            if warm_ldr {
                 let _ = comp.pipeline_for(device, FXAA_INTERMEDIATE_FORMAT, initial_comp_key);
             }
             (None, Some(comp))
         } else {
             let mut comp = CompositePipelines::new(device, false);
-            if config.fxaa_active() || config.smaa_active() {
+            if warm_ldr {
                 let _ = comp.pipeline_for(device, FXAA_INTERMEDIATE_FORMAT, initial_comp_key);
             }
             (Some(comp), None)
@@ -613,11 +617,16 @@ impl EffectComposer {
         })
     }
 
-    fn ensure_fxaa_attachments(&mut self, device: &wgpu::Device) {
-        if self.attachments.fxaa.is_some() {
-            return;
+    fn ensure_fxaa_attachments(&mut self, device: &wgpu::Device) -> bool {
+        let (w, h) = self.scene_color_size();
+        if self
+            .attachments
+            .fxaa
+            .as_ref()
+            .is_some_and(|f| (f.width, f.height) == (w, h))
+        {
+            return false;
         }
-        let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
         let (fxaa_ldr_tex, fxaa_ldr_view) =
             create_2d_attachment(device, "relic-fxaa-ldr", w, h, FXAA_INTERMEDIATE_FORMAT);
         let fxaa_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -645,6 +654,7 @@ impl EffectComposer {
             fxaa_ldr_view,
             fxaa_bg,
         });
+        true
     }
 
     fn active_composite_pipelines_mut(&mut self, device: &wgpu::Device) -> &mut CompositePipelines {
@@ -839,9 +849,12 @@ impl EffectComposer {
             self.attachments.composite_bg_dirty = true;
         }
         #[cfg(feature = "postfx-cinematic")]
-        let keep_ldr = config.fxaa_active() || config.smaa_active() || config.cinematic_active();
+        let keep_ldr = config.fxaa_active()
+            || config.smaa_active()
+            || config.cinematic_active()
+            || config.upscale.active();
         #[cfg(not(feature = "postfx-cinematic"))]
-        let keep_ldr = config.fxaa_active() || config.smaa_active();
+        let keep_ldr = config.fxaa_active() || config.smaa_active() || config.upscale.active();
         if !keep_ldr {
             self.attachments.fxaa = None;
         }
@@ -1068,8 +1081,7 @@ impl EffectComposer {
         let run_cinematic = self.config.cinematic_active();
         #[cfg(not(feature = "postfx-cinematic"))]
         let run_cinematic = false;
-        // FXAA, SMAA, and Cinematic all read a tone-mapped LDR intermediate.
-        let run_ldr = run_fxaa || run_smaa || run_cinematic;
+        // FXAA, SMAA, Cinematic, and Spatial Upscale/RCAS all read a tone-mapped LDR intermediate.
         let run_outline = self.config.outline.enabled
             && self.config.outline.thickness_px > 0.0
             && self.attachments.outline.is_some();
@@ -1093,19 +1105,24 @@ impl EffectComposer {
         } else if self.attachments.bloom.take().is_some() {
             self.attachments.composite_bg_dirty = true;
         }
-        let ldr_replaced = self.attachments.fxaa.is_none();
-        if run_ldr {
-            self.ensure_fxaa_attachments(device);
+        let run_spatial_upscale = self.spatial_upscale_active();
+        let run_ldr = run_fxaa || run_smaa || run_cinematic || run_spatial_upscale;
+        let write_aa_luma = run_fxaa || run_smaa;
+        let ldr_replaced = if run_ldr {
+            self.ensure_fxaa_attachments(device)
         } else {
             self.attachments.fxaa = None;
-        }
-        let aa_dst_format = if run_cinematic {
+            false
+        };
+        let aa_dst_format = if run_cinematic || run_spatial_upscale {
             FXAA_INTERMEDIATE_FORMAT
         } else {
             dst_format
         };
         #[cfg(feature = "postfx-cinematic")]
         self.prepare_cinematic(device, run_fxaa || run_smaa);
+        let upscale_needs_intermediate = run_fxaa || run_smaa || run_cinematic;
+        self.prepare_spatial_upscale(device, run_spatial_upscale, upscale_needs_intermediate);
         self.prepare_smaa(device, aa_dst_format, ldr_replaced);
         if !(self.config.outline.enabled && self.config.outline.thickness_px > 0.0) {
             self.attachments.outline = None;
@@ -1228,7 +1245,8 @@ impl EffectComposer {
                     .is_some_and(|b| b.bloom_mips.len() >= 2));
         let apply_ao = run_ssao && !self.lazy.ao_folded;
         let bilateral_ao = apply_ao && self.config.ssao.is_downsampled();
-        let mut comp_u = CompositeUniforms::new(&self.config, apply_ao, composite_bloom, run_ldr);
+        let mut comp_u =
+            CompositeUniforms::new(&self.config, apply_ao, composite_bloom, write_aa_luma);
         if run_bloom {
             comp_u = comp_u.with_bloom_gain(bloom_gain);
         } else {
@@ -1253,7 +1271,7 @@ impl EffectComposer {
             bytemuck::bytes_of(&comp_u),
         );
 
-        let comp_key = CompositeKey::new(&self.config, apply_ao, composite_bloom, run_ldr);
+        let comp_key = CompositeKey::new(&self.config, apply_ao, composite_bloom, write_aa_luma);
         let _ = self.active_composite_pipelines_mut(device).pipeline_for(
             device,
             composite_dst_format,
@@ -1296,11 +1314,13 @@ impl EffectComposer {
         }
 
         // Stage 4: FXAA 3.11 perceptual-luma anti-aliasing pass into `dst_view` (or the cinematic
-        // intermediate when cinematic post-FX follows).
+        // / spatial-upscale intermediate when a downstream LDR pass follows).
+        let (ldr_w_u32, ldr_h_u32) = self.scene_color_size();
+        let (ldr_w, ldr_h) = (ldr_w_u32.max(1) as f32, ldr_h_u32.max(1) as f32);
         if run_fxaa {
             self.ensure_fxaa_pipeline(device, aa_dst_format);
             let fxaa_u = FxaaUniforms {
-                texel_size: [1.0 / hdr_w, 1.0 / hdr_h, hdr_w, hdr_h],
+                texel_size: [1.0 / ldr_w, 1.0 / ldr_h, ldr_w, ldr_h],
             };
             crate::upload::write_buffer_maybe_belt(
                 queue,
@@ -1316,13 +1336,19 @@ impl EffectComposer {
             {
                 if run_cinematic {
                     self.cinematic_aa_target_view().unwrap_or(dst_view)
+                } else if run_spatial_upscale {
+                    self.spatial_upscale_intermediate_view().unwrap_or(dst_view)
                 } else {
                     dst_view
                 }
             }
             #[cfg(not(feature = "postfx-cinematic"))]
             {
-                dst_view
+                if run_spatial_upscale {
+                    self.spatial_upscale_intermediate_view().unwrap_or(dst_view)
+                } else {
+                    dst_view
+                }
             }
         };
         if run_fxaa
@@ -1364,6 +1390,15 @@ impl EffectComposer {
 
         #[cfg(feature = "postfx-cinematic")]
         if run_cinematic {
+            let (cin_dst_view, cin_dst_format) = if run_spatial_upscale {
+                let v = self
+                    .spatial_upscale_intermediate_view()
+                    .cloned()
+                    .unwrap_or_else(|| dst_view.clone());
+                (v, FXAA_INTERMEDIATE_FORMAT)
+            } else {
+                (dst_view.clone(), dst_format)
+            };
             self.encode_cinematic(
                 device,
                 queue,
@@ -1371,6 +1406,18 @@ impl EffectComposer {
                 belt.as_deref_mut(),
                 camera,
                 run_fxaa || run_smaa,
+                &cin_dst_view,
+                cin_dst_format,
+            );
+        }
+
+        if run_spatial_upscale {
+            self.encode_spatial_upscale(
+                device,
+                queue,
+                encoder,
+                belt.as_deref_mut(),
+                upscale_needs_intermediate,
                 dst_view,
                 dst_format,
             );

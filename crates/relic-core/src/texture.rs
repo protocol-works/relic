@@ -103,7 +103,7 @@ pub const fn mip_extent(width: u32, height: u32, level: u32) -> (u32, u32) {
     (if w == 0 { 1 } else { w }, if h == 0 { 1 } else { h })
 }
 
-fn srgb_decode_table() -> &'static [f32; 256] {
+pub(crate) fn srgb_decode_table() -> &'static [f32; 256] {
     static TABLE: OnceLock<[f32; 256]> = OnceLock::new();
     TABLE.get_or_init(|| std::array::from_fn(|i| srgb_channel_to_linear(i as f32 / 255.0)))
 }

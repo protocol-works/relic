@@ -145,6 +145,16 @@ impl MeshData {
         self.bvh_cache.take();
     }
 
+    /// Computes the Average Cache Miss Ratio (ACMR) of [`Self::indices`] against a FIFO
+    /// post-transform vertex cache of `cache_size` entries.
+    ///
+    /// Lower is better (`3.0` is worst-case with zero reuse; well-optimized closed meshes approach
+    /// `~0.6–0.8`). Returns `0.0` for empty meshes or `cache_size == 0`.
+    #[inline]
+    pub fn vertex_cache_acmr(&self, cache_size: usize) -> f32 {
+        crate::mesh_opt::compute_acmr(&self.indices, cache_size)
+    }
+
     /// The UV a lightmap is read at for vertex `index`: its [`Self::lightmap_uvs`] entry, or
     /// [`Vertex::uv`] when the mesh has no second set (`[0.0, 0.0]` past the last vertex).
     #[inline]

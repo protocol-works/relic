@@ -37,6 +37,7 @@ use super::ssr_surface::SsrSurfacePipeline;
 use super::sss::SssStage;
 use super::stage::StageCx;
 use super::taa_stage::TaaStage;
+use super::upscale::SpatialUpscaleStage;
 #[cfg(feature = "aerial-perspective")]
 use crate::atmosphere_lut::{AerialPerspectiveSources, AerialPerspectiveStage};
 
@@ -90,6 +91,7 @@ pub(super) struct LazyStages {
     #[cfg(feature = "weather-rain")]
     pub(super) rain: Option<Box<RainStage>>,
     pub(super) taa: Option<Box<TaaStage>>,
+    pub(super) upscale: Option<Box<SpatialUpscaleStage>>,
     /// World-space unit direction toward the key light for contact shadows.
     light_dir: Option<Vec3>,
     /// Active scene IBL cubemaps and ambient terms for GTSO + bent-normal IBL steering.
@@ -173,6 +175,9 @@ impl LazyStages {
         if let Some(stage) = &mut self.taa {
             stage.release();
         }
+        if let Some(stage) = &mut self.upscale {
+            stage.release();
+        }
         self.tail = None;
         self.mask = 0;
         self.ao_folded = false;
@@ -182,7 +187,8 @@ impl LazyStages {
     /// Estimated GPU bytes of every allocated lazy target.
     pub(super) fn bytes(&self) -> u64 {
         let base = self.occlusion.as_ref().map_or(0, |s| s.bytes())
-            + self.taa.as_ref().map_or(0, |s| s.bytes());
+            + self.taa.as_ref().map_or(0, |s| s.bytes())
+            + self.upscale.as_ref().map_or(0, |s| s.bytes());
         #[cfg(feature = "postfx-extended")]
         let extended = self.ssr.as_ref().map_or(0, |s| s.bytes())
             + self.shafts.as_ref().map_or(0, |s| s.bytes())
@@ -504,7 +510,8 @@ impl EffectComposer {
     /// bokeh, SMAA, TAA) has been created and compiled its pipelines. A composer whose config
     /// never enabled one returns `false`.
     pub fn has_lazy_stage_pipelines(&self) -> bool {
-        let base = self.lazy.occlusion.is_some() || self.lazy.taa.is_some();
+        let base =
+            self.lazy.occlusion.is_some() || self.lazy.taa.is_some() || self.lazy.upscale.is_some();
         #[cfg(feature = "postfx-extended")]
         let extended = self.lazy.ssr.is_some()
             || self.lazy.shafts.is_some()
@@ -668,6 +675,11 @@ impl EffectComposer {
             && let Some(stage) = &mut self.lazy.taa
         {
             chain_freed |= stage.has_attachments();
+            stage.release();
+        }
+        if !cfg.upscale.active()
+            && let Some(stage) = &mut self.lazy.upscale
+        {
             stage.release();
         }
         // The stage may be re-enabled before the next frame and allocate a new output while the
@@ -1259,7 +1271,7 @@ impl EffectComposer {
             }
             return;
         }
-        let (w, h) = self.output_size;
+        let (w, h) = self.scene_color_size();
         self.lazy
             .cinematic
             .get_or_insert_with(|| Box::new(CinematicStage::new(device)))
@@ -1310,7 +1322,7 @@ impl EffectComposer {
             .taa
             .as_ref()
             .and_then(|t| t.velocity_view().cloned());
-        let (width, height) = self.output_size;
+        let (width, height) = self.scene_color_size();
         let depth_msaa = self.hdr_target.samples() > 1;
         let cfg = self.config.cinematic;
         let sampler = self.linear_sampler.clone();
@@ -1331,6 +1343,76 @@ impl EffectComposer {
                 timer,
             };
             stage.encode(device, queue, encoder, belt, &args);
+        }
+    }
+
+    /// Prepares the single-pass spatial upscaling + `RCAS` sharpening stage, allocating an
+    /// internal-resolution LDR intermediate only when an earlier LDR pass (`FXAA`, `SMAA`, or
+    /// `Cinematic`) writes between tone mapping and spatial upscaling.
+    pub(super) fn prepare_spatial_upscale(
+        &mut self,
+        device: &wgpu::Device,
+        active: bool,
+        needs_intermediate: bool,
+    ) {
+        if !active {
+            if let Some(stage) = &mut self.lazy.upscale {
+                stage.release();
+            }
+            return;
+        }
+        let (w, h) = self.scene_color_size();
+        self.lazy
+            .upscale
+            .get_or_insert_with(|| Box::new(SpatialUpscaleStage::new(device)))
+            .prepare_intermediate(device, needs_intermediate, w, h);
+    }
+
+    /// Internal-resolution LDR intermediate written by `FXAA`, `SMAA`, or `Cinematic` when
+    /// [`SpatialUpscaleStage`] follows them.
+    pub(super) fn spatial_upscale_intermediate_view(&self) -> Option<&wgpu::TextureView> {
+        self.lazy
+            .upscale
+            .as_ref()
+            .and_then(|s| s.intermediate_view())
+    }
+
+    /// Records the single-pass 12-tap `SGSR 1` + `FSR RCAS` spatial upscaling / sharpening pass
+    /// into `dst_view`.
+    pub(super) fn encode_spatial_upscale(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        belt: Option<&mut wgpu::util::StagingBelt>,
+        from_intermediate: bool,
+        dst_view: &wgpu::TextureView,
+        dst_format: wgpu::TextureFormat,
+    ) {
+        let src_view = if from_intermediate {
+            self.spatial_upscale_intermediate_view().cloned()
+        } else {
+            self.attachments
+                .fxaa
+                .as_ref()
+                .map(|f| f.fxaa_ldr_view.clone())
+        };
+        let Some(src_view) = src_view else {
+            return;
+        };
+        let src_extent = self.scene_color_size();
+        let dst_extent = self.output_size;
+        let cfg = self.config.upscale;
+        let timestamps = crate::timing::sub_pass_writes(
+            self.pass_timer.as_ref(),
+            "spatial upscale",
+            "upscale:sgsr-rcas",
+        );
+        if let Some(stage) = &mut self.lazy.upscale {
+            stage.pass.encode_slot_timed(
+                0, device, queue, encoder, belt, &src_view, src_extent, cfg, dst_view, dst_format,
+                dst_extent, false, timestamps,
+            );
         }
     }
 }

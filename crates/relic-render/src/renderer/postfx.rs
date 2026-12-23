@@ -126,7 +126,7 @@ impl Renderer {
         let prev_hdr = self.hdr_output;
         self.hdr_output = true;
         self.lit_frame.texture_lod_bias = composer.texture_lod_bias();
-        self.lit_frame.upscaled_output = composer.taa_upscaling().then(|| {
+        self.lit_frame.upscaled_output = composer.upscaling().then(|| {
             let (w, h) = composer.output_size();
             [w as f32, h as f32]
         });

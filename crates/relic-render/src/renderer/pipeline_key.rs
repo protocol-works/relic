@@ -74,6 +74,10 @@ pub(super) fn is_unlit_material(material: &StandardMaterial) -> bool {
 /// qualifying for [`MeshShadingProfile::LeanTranslucent`].
 #[inline]
 pub(super) fn is_lean_translucent_material(material: &StandardMaterial) -> bool {
+    #[cfg(feature = "pbr-strand")]
+    if material.has_strand() {
+        return false;
+    }
     !material.has_surface_detail()
         && !material.shadow_catcher
         && (material.is_translucent() || material.translucency > 0.0)
@@ -98,6 +102,10 @@ pub(super) fn is_lean_transmissive_material(material: &StandardMaterial) -> bool
     if material.has_dispersion() {
         return false;
     }
+    #[cfg(feature = "pbr-strand")]
+    if material.has_strand() {
+        return false;
+    }
     !material.has_surface_detail()
         && !material.shadow_catcher
         && !material.is_translucent()
@@ -115,6 +123,10 @@ pub(super) fn is_lean_transmissive_material(material: &StandardMaterial) -> bool
 /// lobes, shadow-catcher compositing, or `@group(2)` surface detail.
 #[inline]
 pub(super) fn is_lean_standard_material(material: &StandardMaterial) -> bool {
+    #[cfg(feature = "pbr-strand")]
+    if material.has_strand() {
+        return false;
+    }
     !material.has_surface_detail()
         && !material.shadow_catcher
         && !material.is_translucent()
@@ -135,6 +147,10 @@ pub(super) fn is_lean_standard_material(material: &StandardMaterial) -> bool {
 /// `anisotropy`, thin-film `iridescence`, or `shadow_catcher` compositing.
 #[inline]
 pub(super) fn is_coated_surface_material(material: &StandardMaterial) -> bool {
+    #[cfg(feature = "pbr-strand")]
+    if material.has_strand() {
+        return false;
+    }
     !material.shadow_catcher
         && !material.is_translucent()
         && material.translucency <= 0.0
@@ -324,6 +340,16 @@ mod tests {
             catcher,
         ] {
             assert_eq!(check(&full), MeshShadingProfile::FullPhysical);
+        }
+
+        #[cfg(feature = "pbr-strand")]
+        {
+            let velvet = StandardMaterial::dielectric_hex(0x8a1020, 0.6)
+                .with_strand(relic_core::StrandParams::velvet(1.1));
+            assert_eq!(check(&velvet), MeshShadingProfile::FullPhysical);
+            let hair = StandardMaterial::dielectric_hex(0xc89a40, 0.35)
+                .with_strand(relic_core::StrandParams::hair(-0.15, 0.8, 0xffd070));
+            assert_eq!(check(&hair), MeshShadingProfile::FullPhysical);
         }
 
         assert!(

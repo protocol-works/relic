@@ -56,6 +56,8 @@ impl QualityPreset {
                 msaa: false,
                 aa: Some(AntiAliasing::Fxaa),
                 taa_upscaling: false,
+                spatial_upscale: None,
+                upscale_sharpness: None,
                 hdr_compact: true,
                 postfx: true,
                 bloom: false,
@@ -71,6 +73,8 @@ impl QualityPreset {
                 msaa: false,
                 aa: None,
                 taa_upscaling: false,
+                spatial_upscale: None,
+                upscale_sharpness: None,
                 hdr_compact: false,
                 postfx: true,
                 bloom: true,
@@ -89,6 +93,8 @@ impl QualityPreset {
                 msaa: !cfg!(target_arch = "wasm32"),
                 aa: None,
                 taa_upscaling: false,
+                spatial_upscale: None,
+                upscale_sharpness: None,
                 hdr_compact: false,
                 postfx: true,
                 bloom: true,
@@ -104,6 +110,8 @@ impl QualityPreset {
                 msaa: true,
                 aa: Some(AntiAliasing::Taa),
                 taa_upscaling: false,
+                spatial_upscale: None,
+                upscale_sharpness: None,
                 hdr_compact: false,
                 postfx: true,
                 bloom: true,
@@ -206,6 +214,12 @@ pub(crate) struct QualitySettings {
     pub(crate) aa: Option<AntiAliasing>,
     /// Reconstruct full viewport size from the render scale when TAA is active.
     pub(crate) taa_upscaling: bool,
+    /// Single-pass 12-tap `SGSR 1` edge-aware spatial upscaling + `FSR RCAS` sharpening override
+    /// (`None` = scene default).
+    pub(crate) spatial_upscale: Option<bool>,
+    /// Anti-ringing `FSR RCAS` sharpening strength override in `0.0..=1.0` (`None` = default
+    /// [`DEFAULT_UPSCALE_SHARPNESS`] when spatial upscaling is enabled).
+    pub(crate) upscale_sharpness: Option<f32>,
     /// 32-bit packed `Rg11b10Ufloat` HDR color/bloom/post-FX attachments.
     pub(crate) hdr_compact: bool,
     /// HDR post-processing as a whole (tone mapping included).
@@ -330,6 +344,20 @@ impl QualitySettings {
             }
         } else if self.taa_upscaling && cfg.taa.enabled {
             cfg.taa = cfg.taa.with_upscaling(true);
+        }
+        if let Some(sgsr) = self.spatial_upscale {
+            cfg.upscale = if sgsr {
+                let sharpness = self.upscale_sharpness.unwrap_or(if cfg.upscale.sharpens() {
+                    cfg.upscale.sanitized_sharpness()
+                } else {
+                    DEFAULT_UPSCALE_SHARPNESS
+                });
+                UpscaleConfig::spatial_edge(sharpness)
+            } else {
+                UpscaleConfig::disabled()
+            };
+        } else if let Some(sharpness) = self.upscale_sharpness {
+            cfg.upscale = cfg.upscale.with_sharpness(sharpness);
         }
         Some(cfg)
     }
@@ -873,6 +901,14 @@ mod tests {
         quality.edit(|q| q.aa = Some(AntiAliasing::Off));
         let off = quality.postfx(Some(scene)).expect("on");
         assert!(!off.fxaa && !off.smaa.enabled && !off.taa.enabled);
+
+        quality.edit(|q| {
+            q.spatial_upscale = Some(true);
+            q.upscale_sharpness = Some(0.6);
+        });
+        let sgsr = quality.postfx(Some(PostProcessConfig::new())).expect("on");
+        assert_eq!(sgsr.upscale.filter, UpscaleFilter::SpatialEdge);
+        assert!((sgsr.upscale.sharpness - 0.6).abs() < 1e-6);
 
         quality.reset_defaults();
         assert_eq!(quality.settings().preset(), Some(QualityPreset::High));

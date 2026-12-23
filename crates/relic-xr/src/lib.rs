@@ -59,8 +59,10 @@ pub use relic_core::{
     XrFov, XrHand, XrPose, XrStereoViews, XrView,
 };
 pub use relic_render::{
-    EyeTarget, PostProcessConfig, RenderStats, Renderer, StereoComposer, StereoCompositePass,
-    StereoDisplayMode, StereoOffscreenTargets, StereoSwapchainAttachments, StereoTarget, wgpu,
+    DEFAULT_UPSCALE_SHARPNESS, EyeTarget, PostProcessConfig, RenderStats, Renderer,
+    SpatialUpscalePass, StereoComposer, StereoCompositePass, StereoDisplayMode,
+    StereoOffscreenTargets, StereoSwapchainAttachments, StereoTarget, UpscaleConfig, UpscaleFilter,
+    wgpu,
 };
 
 use relic_core::Scene;

@@ -104,6 +104,17 @@ pbr-sss = ["relic-core/pbr-sss"]
 # Opt-in single-pass HDR weather rain streaks and world-space dynamic wetness ripples
 # (`RainConfig`). Default OFF so slim default/WASM builds pay zero code size when unused.
 weather-rain = ["relic-core/weather-rain"]
+# Opt-in real-time 1-bounce flashlight & spotlight virtual point light GI (`DynamicBounceConfig`,
+# `DynamicBounceSolver`, `BounceLightSample`). Default OFF so slim default/WASM builds pay zero
+# code size when unused.
+dynamic-bounce = ["relic-core/dynamic-bounce"]
+# Opt-in GPU-instanced illuminated volumetric dust motes (`DustMotesPass`, `DustMotesConfig`).
+# Default OFF so slim default/WASM builds pay zero code size when unused.
+dust-motes = ["relic-core/dust-motes"]
+# Opt-in dual-lobe Kajiya-Kay / Marschner anisotropic strand & Charlie microfiber velvet shading
+# (`StrandParams`) in the `FullPhysical` PBR shader. Default OFF so slim default/WASM builds pay
+# zero code size when unused.
+pbr-strand = ["relic-core/pbr-strand"]
 
 [dependencies]
 bytemuck.workspace = true

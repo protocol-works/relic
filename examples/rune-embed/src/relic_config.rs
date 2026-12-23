@@ -8,7 +8,7 @@ use relic_example_scenes::SceneKind;
 use relic_rune::prelude::*;
 
 use super::compute_gpu::Tier4ComputeGpu;
-use super::feature_host::FeatureSplats;
+use super::feature_host::{FeatureDynamicBounceHost, FeatureSplats};
 use super::quality::{self, DeviceProfile};
 use super::{AppState, RELIC_SLOT, snapshot_from_gpu_stats};
 
@@ -18,6 +18,7 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
     let compute_release = Rc::clone(&compute);
     let splats = Rc::new(RefCell::new(FeatureSplats::default()));
     let splats_release = Rc::clone(&splats);
+    let bounce_host = Rc::new(RefCell::new(FeatureDynamicBounceHost::default()));
     // The scene last drawn, so switching scenes drops the TAA history.
     let drawn_scene = Cell::new(None);
 
@@ -112,6 +113,9 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
             let slot = frame.pool_mut().viewport_mut(device, RELIC_SLOT);
             slot.renderer_mut()
                 .set_gpu_timings(queue, state.show_perf_overlay);
+            bounce_host
+                .borrow_mut()
+                .sync(state, slot.renderer_mut(), dt);
 
             // Particles and cloth take the scene's jittered camera, so they land where the scene
             // does while TAA (and upscaling) is on.

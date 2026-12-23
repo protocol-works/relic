@@ -334,6 +334,10 @@ pub(super) const COATED_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u
                 let spot_shadow = light.spot_shadow;
                 var shadow = 1.0;
                 if (receive_shadow && (spot_shadow.z >= -0.25)) {
+                    if (dot(geom_n, l) <= 0.0) {
+                        shadow_mask = 0.0;
+                        continue;
+                    }
                     let base_slot = u32(spot_shadow.z + 0.5);
                     let cascades = clamp(u32(spot_shadow.x + 0.5), 1u, 4u);
                     if (cascades > 1u) {
@@ -374,6 +378,10 @@ pub(super) const COATED_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u
                 let spot_shadow = light.spot_shadow;
                 var shadow = 1.0;
                 if (receive_shadow && (spot_shadow.z >= -0.25)) {
+                    if (dot(geom_n, l) <= 0.0) {
+                        shadow_mask = 0.0;
+                        continue;
+                    }
                     shadow = sample_point_shadow_pcf(
                         u32(spot_shadow.z + 0.5), pos_kind.xyz, in.world_pos, geom_n, l,
                         spot_shadow.w, in.clip_pos.xy,
@@ -419,6 +427,10 @@ pub(super) const COATED_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u
                 }
                 var shadow = 1.0;
                 if (receive_shadow && (spot_shadow.z >= -0.25)) {
+                    if (dot(geom_n, l) <= 0.0) {
+                        shadow_mask = 0.0;
+                        continue;
+                    }
                     shadow = sample_shadow_pcf(
                         u32(spot_shadow.z + 0.5), in.world_pos, geom_n, l,
                         spot_shadow.w, in.clip_pos.xy,

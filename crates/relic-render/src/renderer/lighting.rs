@@ -46,6 +46,9 @@ pub(super) struct LitFrameState {
     pub(super) froxel_lights: FroxelFogLights,
     /// Active projected spotlight gobo texture or multi-gobo atlas for volumetric beams.
     pub(super) gobo_binding: Option<SpotGoboBinding>,
+    /// Optional renderer-managed dynamic 1-bounce VPL point lights (`--features dynamic-bounce`).
+    #[cfg(feature = "dynamic-bounce")]
+    pub(super) dynamic_bounce_lights: Vec<relic_core::PointLight>,
 }
 
 /// A shadow slot assignment collected while building lights.
@@ -72,6 +75,53 @@ impl Renderer {
     /// Whether clustered light culling is enabled (see [`Self::set_light_culling`]).
     pub fn light_culling(&self) -> bool {
         self.light_culling
+    }
+
+    /// Replaces the renderer-managed dynamic 1-bounce virtual point lights from `samples` in
+    /// place, reusing internal buffer capacity with zero per-frame allocations once warm.
+    #[cfg(feature = "dynamic-bounce")]
+    pub fn set_dynamic_bounce_samples(&mut self, samples: &[relic_core::BounceLightSample]) {
+        let dst = &mut self.lit_frame.dynamic_bounce_lights;
+        if dst.capacity() < samples.len() {
+            dst.reserve(
+                samples
+                    .len()
+                    .max(relic_core::MAX_DYNAMIC_BOUNCE_LIGHTS)
+                    .saturating_sub(dst.len()),
+            );
+        }
+        dst.clear();
+        for sample in samples {
+            if sample.intensity > 0.0 {
+                dst.push(sample.to_point_light());
+            }
+        }
+    }
+
+    /// Clears all renderer-managed dynamic 1-bounce virtual point lights (preserving capacity).
+    #[cfg(feature = "dynamic-bounce")]
+    pub fn clear_dynamic_bounce_lights(&mut self) {
+        self.lit_frame.dynamic_bounce_lights.clear();
+    }
+
+    /// Current renderer-managed dynamic 1-bounce virtual point lights.
+    #[cfg(feature = "dynamic-bounce")]
+    pub fn dynamic_bounce_lights(&self) -> &[relic_core::PointLight] {
+        &self.lit_frame.dynamic_bounce_lights
+    }
+
+    /// Steps `solver` against an immutable `scene` by `dt` seconds and updates this renderer's
+    /// internal dynamic 1-bounce virtual point light slice with zero per-frame allocations.
+    #[cfg(feature = "dynamic-bounce")]
+    pub fn step_dynamic_bounce<'a>(
+        &mut self,
+        solver: &'a mut relic_core::DynamicBounceSolver,
+        scene: &Scene,
+        dt: f32,
+    ) -> &'a [relic_core::BounceLightSample] {
+        let samples = solver.step(scene, dt);
+        self.set_dynamic_bounce_samples(samples);
+        samples
     }
 
     /// Builds [`SceneLighting`] for `scene`, assigning shadow-atlas slots (and uploading their
@@ -357,7 +407,15 @@ impl Renderer {
                 }
             }
             let unshadowed_start = lighting.lights.len();
-            for light in scene.point_lights() {
+            #[cfg(feature = "dynamic-bounce")]
+            let point_lights = scene
+                .point_lights()
+                .iter()
+                .chain(scene.dynamic_bounce_lights())
+                .chain(self.lit_frame.dynamic_bounce_lights.iter());
+            #[cfg(not(feature = "dynamic-bounce"))]
+            let point_lights = scene.point_lights().iter();
+            for light in point_lights {
                 if light.cast_shadow != want_shadow || light.intensity <= 0.0 {
                     continue;
                 }

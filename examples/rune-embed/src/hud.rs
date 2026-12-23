@@ -1622,7 +1622,11 @@ mod tests {
                 .is_some_and(|c| !c.fxaa && !c.smaa.enabled && !c.taa.enabled)
         );
 
-        // Tone mapper, SSAO resolution, VBGI, SSR, Contact Shadows, Compact HDR persist across scenes.
+        // Tone mapper, SGSR+RCAS, SSAO resolution, VBGI, SSR, Contact Shadows, Compact HDR persist across scenes.
+        click(&mut rt, "quality-sgsr");
+        assert!(rt.state.active_postfx().is_some_and(|c| c.upscale.filter
+            == UpscaleFilter::SpatialEdge
+            && c.upscale.sharpens()));
         click(&mut rt, "settings-tm-agx");
         click(&mut rt, "quality-ssao-half");
         click(&mut rt, "quality-vbgi");
@@ -1632,6 +1636,7 @@ mod tests {
         show(&mut rt, SceneKind::Materials);
         let cfg = rt.state.active_postfx().expect("postfx on");
         assert_eq!(cfg.tone_mapping, ToneMapping::AgX);
+        assert_eq!(cfg.upscale.filter, UpscaleFilter::SpatialEdge);
         assert!(cfg.ssao.enabled && cfg.ssao.half_res && cfg.ssao.vbgi);
         assert!(cfg.ssr.enabled && cfg.contact_shadows.enabled && cfg.hdr_compact);
 
@@ -1639,6 +1644,7 @@ mod tests {
         click(&mut rt, "btn-settings-reset");
         let reset = rt.state.active_postfx().expect("postfx on");
         assert_eq!(reset.tone_mapping, ToneMapping::Aces);
+        assert_eq!(reset.upscale.filter, UpscaleFilter::None);
         assert!(!reset.ssao.vbgi && !reset.ssr.enabled && !reset.contact_shadows.enabled);
         assert!(!reset.hdr_compact);
     }

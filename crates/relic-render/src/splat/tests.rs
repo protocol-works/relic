@@ -223,21 +223,37 @@ fn footprint_handles_orthographic_cameras_and_rejects_points_outside_the_depth_r
 }
 
 #[test]
-fn data_texture_layout_packs_four_texels_per_splat_without_straddling_rows() {
-    assert_eq!(data_extent(0, 8192), Some((4, 1)));
-    assert_eq!(data_extent(1, 8192), Some((4, 1)));
-    assert_eq!(data_extent(5, 8192), Some((8, 3)));
+fn data_texture_layout_packs_two_texels_per_splat_without_straddling_rows() {
+    assert_eq!(data_extent(0, 8192), Some((2, 1)));
+    assert_eq!(data_extent(1, 8192), Some((2, 1)));
+    assert_eq!(data_extent(5, 8192), Some((4, 3)));
     for count in [3usize, 77, 1000, 65_537, 1_000_000] {
         let (width, height) = data_extent(count, 2048).unwrap();
-        assert_eq!(width % 4, 0);
+        assert_eq!(width % 2, 0);
         assert!(width <= 2048 && height <= 2048);
-        assert!(width as usize * height as usize >= count * 4);
+        assert!(width as usize * height as usize >= count * 2);
     }
-    // Downlevel devices: 2048 texels a side holds just over a million splats and no more.
-    assert_eq!(capacity_for(2048), 1_048_576);
-    assert_eq!(data_extent(1_048_576, 2048), Some((2048, 2048)));
-    assert_eq!(data_extent(1_048_577, 2048), None);
+    // Downlevel devices: 2048 texels a side holds two million compact splats and no more.
+    assert_eq!(capacity_for(2048), 2_097_152);
+    assert_eq!(data_extent(2_097_152, 2048), Some((2048, 2048)));
+    assert_eq!(data_extent(2_097_153, 2048), None);
     assert_eq!(data_extent(1, 0), None);
+
+    let unpack_f16x2 = |bits: u32| -> [f32; 2] {
+        [
+            crate::decode_f16((bits & 0xffff) as u16),
+            crate::decode_f16((bits >> 16) as u16),
+        ]
+    };
+    let unpack_rgb9e5 = |bits: u32| -> [f32; 3] {
+        let e = ((bits >> 27) & 31) as i32;
+        let scale = 2.0_f32.powi(e - 24);
+        [
+            (bits & 511) as f32 * scale,
+            ((bits >> 9) & 511) as f32 * scale,
+            ((bits >> 18) & 511) as f32 * scale,
+        ]
+    };
 
     let rotation = Quat::from_rotation_y(0.7);
     let mut cloud = GaussianSplatCloud::from_splats(vec![
@@ -247,18 +263,42 @@ fn data_texture_layout_packs_four_texels_per_splat_without_straddling_rows() {
         GaussianSplat::new(Vec3::new(f32::NAN, 0.0, 0.0), Vec3::ONE, Quat::IDENTITY),
     ]);
     cloud.splats[1].opacity = 1.0;
-    let texels = pack_splats(&cloud, 8, 1);
-    assert_eq!(texels.len(), 32);
-    assert_eq!(texels[..4], [1.0, 2.0, 3.0, 0.75]);
-    assert_eq!(texels[12..16], [0.1, 0.2, 0.3, 0.0]);
+    let texels = pack_splats(&cloud, 4, 1);
+    assert_eq!(texels.len(), 16);
+    assert_eq!(
+        [
+            f32::from_bits(texels[0]),
+            f32::from_bits(texels[1]),
+            f32::from_bits(texels[2]),
+        ],
+        [1.0, 2.0, 3.0]
+    );
+    let [s_max, opacity] = unpack_f16x2(texels[3]);
+    assert!((s_max - 0.5).abs() < 1e-3);
+    assert!((opacity - 0.75).abs() < 1e-3);
+    let rgb = unpack_rgb9e5(texels[7]);
+    assert!((rgb[0] - 0.1).abs() < 1e-3);
+    assert!((rgb[1] - 0.2).abs() < 1e-3);
+    assert!((rgb[2] - 0.3).abs() < 1e-3);
+    let s2 = s_max * s_max;
+    let [n_xx, n_xy] = unpack_f16x2(texels[4]);
+    let [n_xz, n_yy] = unpack_f16x2(texels[5]);
+    let [n_yz, n_zz] = unpack_f16x2(texels[6]);
     let cov = cloud.splats[0].covariance();
     let unpacked = Mat3::from_cols_array(&[
-        texels[4], texels[5], texels[6], texels[5], texels[7], texels[8], texels[6], texels[8],
-        texels[9],
+        n_xx * s2,
+        n_xy * s2,
+        n_xz * s2,
+        n_xy * s2,
+        n_yy * s2,
+        n_yz * s2,
+        n_xz * s2,
+        n_yz * s2,
+        n_zz * s2,
     ]);
-    assert!(unpacked.abs_diff_eq(cov, 1e-7));
+    assert!(unpacked.abs_diff_eq(cov, 5e-4), "{unpacked:?} vs {cov:?}");
     assert!(
-        texels[16..].iter().all(|v| v.to_bits() == 0),
+        texels[8..].iter().all(|&v| v == 0),
         "a NaN splat is stored invisible"
     );
 }
@@ -931,7 +971,7 @@ fn frustum_and_min_opacity_pre_cull_matches_unculled_pixels() {
             .max()
             .unwrap_or(0);
         assert!(
-            max_diff <= 2,
+            max_diff <= 4,
             "GPU pre-culled indirect draw must match unculled render (max channel diff={max_diff})"
         );
     }

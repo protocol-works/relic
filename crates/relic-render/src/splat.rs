@@ -65,8 +65,8 @@ use wgpu::util::DeviceExt;
 
 use crate::context::{RenderError, TargetFormats, color_target, uniform_entry};
 
-/// Texels of the data texture one splat occupies.
-const TEXELS_PER_SPLAT: u32 = 4;
+/// Texels of the compact `Rgba32Uint` data texture one splat occupies (32 bytes/splat).
+const TEXELS_PER_SPLAT: u32 = 2;
 /// Widest data texture used; clouds that need more texels grow in height instead.
 const MAX_DATA_WIDTH: u32 = 4096;
 /// Blur added to every projected covariance, in square pixels, so a splat never shrinks below a
@@ -268,36 +268,77 @@ fn capacity_for(max_dimension: u32) -> usize {
     (u64::from(width) * u64::from(max_dimension) / u64::from(TEXELS_PER_SPLAT)) as usize
 }
 
-/// Packs `cloud` into `width × height` RGBA32F texels, four per splat:
-/// `(center, opacity)`, `(Σxx, Σxy, Σxz, Σyy)`, `(Σyz, Σzz, radius_3sigma, 0)`, `(r, g, b, 0)`.
+/// Packs two `f32` values into one `u32` as IEEE-754 `f16` (low 16 bits = `a`, high 16 bits = `b`),
+/// matching WGSL `unpack2x16float`.
+#[inline]
+fn pack_f16x2(a: f32, b: f32) -> u32 {
+    let lo = u32::from(crate::encode_f16(a));
+    let hi = u32::from(crate::encode_f16(b));
+    lo | (hi << 16)
+}
+
+/// Packs a non-negative HDR RGB color into unsigned shared-exponent `RGB9E5` (9-bit mantissa per
+/// channel, 5-bit shared exponent, range `[0, 65408]`).
+#[inline]
+fn pack_rgb9e5(rgb: [f32; 3]) -> u32 {
+    const MAX_RGB9E5: f32 = 65_408.0;
+    let r = rgb[0].clamp(0.0, MAX_RGB9E5);
+    let g = rgb[1].clamp(0.0, MAX_RGB9E5);
+    let b = rgb[2].clamp(0.0, MAX_RGB9E5);
+    let max_c = r.max(g).max(b);
+    if max_c < 1.525_878_9e-5 {
+        return 0;
+    }
+    let mut exp_shared = ((max_c.log2().floor() as i32) + 16).clamp(0, 31);
+    let mut denom = 2.0_f32.powi(exp_shared - 24);
+    if (max_c / denom).round() >= 512.0 && exp_shared < 31 {
+        exp_shared += 1;
+        denom *= 2.0;
+    }
+    let inv_denom = 1.0 / denom;
+    let rm = ((r * inv_denom).round() as u32).min(511);
+    let gm = ((g * inv_denom).round() as u32).min(511);
+    let bm = ((b * inv_denom).round() as u32).min(511);
+    rm | (gm << 9) | (bm << 18) | ((exp_shared as u32) << 27)
+}
+
+/// Packs `cloud` into `width × height` `Rgba32Uint` texels, two per splat (32 bytes/splat):
+/// - Texel 0: `(bitcast<u32>(x), bitcast<u32>(y), bitcast<u32>(z), f16x2(max_scale, opacity))`
+/// - Texel 1: `(f16x2(n_xx, n_xy), f16x2(n_xz, n_yy), f16x2(n_yz, n_zz), rgb9e5(r, g, b))`
 ///
-/// Splats with non-finite values are stored fully transparent so they are never drawn.
-fn pack_splats(cloud: &GaussianSplatCloud, width: u32, height: u32) -> Vec<f32> {
-    let mut texels = vec![0.0f32; width as usize * height as usize * 4];
-    for (splat, out) in cloud.splats.iter().zip(texels.as_chunks_mut::<16>().0) {
+/// Covariance entries are normalized by `max_scale^2` (using the quantized `f16` `max_scale`) so
+/// every entry lies in `[-1, 1]` with full `f16` mantissa precision across 10+ orders of magnitude.
+/// Splats with non-finite values are stored as all-zero texels so they are never drawn.
+fn pack_splats(cloud: &GaussianSplatCloud, width: u32, height: u32) -> Vec<u32> {
+    let mut texels = vec![0u32; width as usize * height as usize * 4];
+    for (splat, out) in cloud.splats.iter().zip(texels.as_chunks_mut::<8>().0) {
         let cov = splat.covariance();
-        let radius_3sigma = 3.0 * splat.scale.abs().max_element();
-        let packed = [
-            splat.position.x,
-            splat.position.y,
-            splat.position.z,
-            splat.opacity.clamp(0.0, 1.0),
-            cov.x_axis.x,
-            cov.y_axis.x,
-            cov.z_axis.x,
-            cov.y_axis.y,
-            cov.z_axis.y,
-            cov.z_axis.z,
-            radius_3sigma,
-            0.0,
-            splat.color[0],
-            splat.color[1],
-            splat.color[2],
-            0.0,
-        ];
-        if packed.iter().all(|v| v.is_finite()) {
-            *out = packed;
+        let raw_scale = splat.scale.abs().max_element();
+        let opacity = splat.opacity.clamp(0.0, 1.0);
+        let finite = splat.position.is_finite()
+            && raw_scale.is_finite()
+            && splat.opacity.is_finite()
+            && cov.is_finite()
+            && splat.color.iter().all(|v| v.is_finite());
+        if !finite {
+            continue;
         }
+        let s_quant = crate::decode_f16(crate::encode_f16(raw_scale.min(65_504.0)));
+        let inv_s2 = if s_quant > 0.0 {
+            1.0 / (s_quant * s_quant)
+        } else {
+            0.0
+        };
+        *out = [
+            splat.position.x.to_bits(),
+            splat.position.y.to_bits(),
+            splat.position.z.to_bits(),
+            pack_f16x2(s_quant, opacity),
+            pack_f16x2(cov.x_axis.x * inv_s2, cov.y_axis.x * inv_s2),
+            pack_f16x2(cov.z_axis.x * inv_s2, cov.y_axis.y * inv_s2),
+            pack_f16x2(cov.z_axis.y * inv_s2, cov.z_axis.z * inv_s2),
+            pack_rgb9e5(splat.color),
+        ];
     }
     texels
 }
@@ -605,7 +646,7 @@ impl SplatPass {
                     binding: 1,
                     visibility: wgpu::ShaderStages::VERTEX,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Uint,
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -678,8 +719,8 @@ impl SplatPass {
     }
 
     /// Most splats a single [`SplatMesh`] can hold on this device. It grows with the texture
-    /// size limit: 1,048,576 with downlevel limits (2048 texels), 8,388,608 at 8192 texels,
-    /// 16,777,216 at 16384.
+    /// size limit: 2,097,152 with downlevel limits (2048 texels), 16,777,216 at 8192 texels,
+    /// 33,554,432 at 16384.
     pub fn capacity(&self) -> usize {
         capacity_for(self.max_texture_dimension)
     }
@@ -733,7 +774,7 @@ impl SplatPass {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba32Float,
+            format: wgpu::TextureFormat::Rgba32Uint,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });

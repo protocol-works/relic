@@ -692,6 +692,11 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                 let spot_shadow = light.spot_shadow;
                 var shadow = 1.0;
                 if receive_shadow && spot_shadow.z >= -0.25 {
+                    let s_n = lit_side_normal(geom_n, l, transl_on);
+                    if dot(s_n, l) <= 0.0 {
+                        shadow_mask = 0.0;
+                        continue;
+                    }
                     let base_slot = u32(spot_shadow.z + 0.5);
                     let cascades = clamp(u32(spot_shadow.x + 0.5), 1u, 4u);
                     if cascades > 1u {
@@ -699,7 +704,7 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                             base_slot,
                             cascades,
                             in.world_pos,
-                            lit_side_normal(geom_n, l, transl_on),
+                            s_n,
                             l,
                             spot_shadow.w,
                             in.clip_pos.xy,
@@ -708,7 +713,7 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                         shadow = sample_shadow_pcf(
                             base_slot,
                             in.world_pos,
-                            lit_side_normal(geom_n, l, transl_on),
+                            s_n,
                             l,
                             spot_shadow.w,
                             in.clip_pos.xy,
@@ -743,11 +748,16 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                 let spot_shadow = light.spot_shadow;
                 var shadow = 1.0;
                 if receive_shadow && spot_shadow.z >= -0.25 {
+                    let s_n = lit_side_normal(geom_n, l, transl_on);
+                    if dot(s_n, l) <= 0.0 {
+                        shadow_mask = 0.0;
+                        continue;
+                    }
                     shadow = sample_point_shadow_pcf(
                         u32(spot_shadow.z + 0.5),
                         pos_kind.xyz,
                         in.world_pos,
-                        lit_side_normal(geom_n, l, transl_on),
+                        s_n,
                         l,
                         spot_shadow.w,
                         in.clip_pos.xy,
@@ -789,10 +799,15 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                 }
                 var shadow = 1.0;
                 if receive_shadow && spot_shadow.z >= -0.25 {
+                    let s_n = lit_side_normal(geom_n, l, transl_on);
+                    if dot(s_n, l) <= 0.0 {
+                        shadow_mask = 0.0;
+                        continue;
+                    }
                     shadow = sample_shadow_pcf(
                         u32(spot_shadow.z + 0.5),
                         in.world_pos,
-                        lit_side_normal(geom_n, l, transl_on),
+                        s_n,
                         l,
                         spot_shadow.w,
                         in.clip_pos.xy,
@@ -1111,6 +1126,8 @@ pub(crate) fn mesh_fragment_wgsl_mode_with(
     };
     #[cfg(feature = "pbr-dispersion")]
     let wgsl = super::dispersion_wgsl::apply_dispersion_wgsl(wgsl);
+    #[cfg(feature = "pbr-strand")]
+    let wgsl = super::strand_wgsl::apply_strand_wgsl(wgsl);
     wgsl
 }
 
