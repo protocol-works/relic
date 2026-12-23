@@ -108,6 +108,9 @@ weather-rain = ["relic-core/weather-rain"]
 # `DynamicBounceSolver`, `BounceLightSample`). Default OFF so slim default/WASM builds pay zero
 # code size when unused.
 dynamic-bounce = ["relic-core/dynamic-bounce"]
+# Opt-in GPU-instanced illuminated volumetric dust motes (`DustMotesPass`, `DustMotesConfig`).
+# Default OFF so slim default/WASM builds pay zero code size when unused.
+dust-motes = ["relic-core/dust-motes"]
 
 [dependencies]
 bytemuck.workspace = true

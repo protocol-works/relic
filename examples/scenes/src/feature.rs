@@ -13,6 +13,7 @@ mod baked_light;
 mod batching;
 mod camera_rigs;
 mod dispersion_decals;
+mod dust_motes;
 mod dynamic_bounce;
 mod fine_detail;
 mod geometry;
@@ -51,6 +52,7 @@ pub use baked_light::BakedLight;
 pub use batching::Batching;
 pub use camera_rigs::{CameraRigs, RigKind};
 pub use dispersion_decals::DispersionDecals;
+pub use dust_motes::DustMotesAtrium;
 pub use dynamic_bounce::DynamicBounce;
 pub use fine_detail::FineDetail;
 pub use geometry::ProceduralGeometry;
@@ -215,6 +217,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: DynamicBounce::INFO,
         build: || Box::new(DynamicBounce::new()),
+    },
+    FeatureEntry {
+        info: DustMotesAtrium::INFO,
+        build: || Box::new(DustMotesAtrium::new()),
     },
 ];
 

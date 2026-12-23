@@ -436,6 +436,12 @@ pub mod prelude {
         GpuParticleParams, GpuParticleSystem, GpuSimParticle, GpuSpringCloth, HIZ_FORMAT,
         HiZPyramid, MAX_GPU_COLLIDER_PRIMITIVES, MAX_HIZ_MIPS, supports_compute,
     };
+    #[cfg(feature = "dust-motes")]
+    pub use relic_render::{
+        DEFAULT_DUST_MOTE_COUNT, DEFAULT_DUST_MOTE_TINT_HEX, DUST_MOTE_TRIANGLES,
+        DUST_MOTE_VERTICES, DustMotesConfig, DustMotesPass, DustMotesUniforms, MAX_DUST_MOTE_SIZE,
+        MAX_DUST_MOTE_SPOTS, MAX_DUST_MOTES, MIN_DUST_MOTE_SIZE,
+    };
     #[cfg(feature = "pbr-sss")]
     pub use relic_render::{
         DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig,

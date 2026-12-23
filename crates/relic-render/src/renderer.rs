@@ -320,6 +320,8 @@ pub struct Renderer {
     terrain: Option<crate::terrain::TerrainPass>,
     #[cfg(feature = "grass-blades")]
     grass: Option<crate::grass::GrassPass>,
+    #[cfg(feature = "dust-motes")]
+    dust_motes: Option<crate::dust_motes::DustMotesPass>,
     points_draws: Vec<PrimDraw>,
     line_verts: Vec<LineVertex>,
     sprite_instances: Vec<SpriteInstance>,
@@ -463,6 +465,8 @@ impl Renderer {
             terrain: None,
             #[cfg(feature = "grass-blades")]
             grass: None,
+            #[cfg(feature = "dust-motes")]
+            dust_motes: None,
             points_draws: Vec::new(),
             line_verts: Vec::new(),
             sprite_instances: Vec::new(),
@@ -641,6 +645,10 @@ impl Renderer {
         #[cfg(feature = "grass-blades")]
         if let Some(grass) = &mut self.grass {
             grass.ensure_formats(device, formats);
+        }
+        #[cfg(feature = "dust-motes")]
+        if let Some(dust_motes) = &mut self.dust_motes {
+            dust_motes.ensure_formats(device, formats);
         }
         if self.points.take().is_some() {
             self.points_bgs.clear();
@@ -1673,6 +1681,18 @@ impl Renderer {
         self.prepare_terrain(device, queue, scene, camera, &lighting);
         #[cfg(feature = "grass-blades")]
         self.prepare_grass(device, queue, scene, camera, &lighting);
+        #[cfg(feature = "dust-motes")]
+        self.prepare_dust_motes(
+            device,
+            queue,
+            scene,
+            camera,
+            &lighting,
+            target_size.unwrap_or([
+                self.viewport[0].max(1.0) as u32,
+                self.viewport[1].max(1.0) as u32,
+            ]),
+        );
         let upload_us = t_upload.elapsed_us();
         self.finalize_stats(
             &lighting,
@@ -1722,6 +1742,10 @@ impl Renderer {
         #[cfg(feature = "grass-blades")]
         if let Some(grass) = &mut self.grass {
             grass.clear_frame();
+        }
+        #[cfg(feature = "dust-motes")]
+        if let Some(dust_motes) = &mut self.dust_motes {
+            dust_motes.clear_frame();
         }
         self.points_draws.clear();
         self.line_verts.clear();
@@ -2099,7 +2123,19 @@ impl Renderer {
         let keep_depth = store_depth(self);
         let prepass_ran =
             self.encode_cull_and_depth_prepass(device, queue, encoder, camera, target);
-        if self.scene_capture.any() || self.decals.has_draws() {
+        let has_dust_motes = {
+            #[cfg(feature = "dust-motes")]
+            {
+                self.dust_motes
+                    .as_ref()
+                    .is_some_and(crate::dust_motes::DustMotesPass::has_draws)
+            }
+            #[cfg(not(feature = "dust-motes"))]
+            {
+                false
+            }
+        };
+        if self.scene_capture.any() || self.decals.has_draws() || has_dust_motes {
             {
                 let ts = self.pass_timestamps("scene opaque");
                 let mut pass = if prepass_ran {
@@ -2123,6 +2159,10 @@ impl Renderer {
             }
             self.offscreen.water.capture_depth(device, encoder, target);
             self.decals.capture_depth(device, encoder, target);
+            #[cfg(feature = "dust-motes")]
+            if let Some(dust_motes) = &mut self.dust_motes {
+                dust_motes.capture_depth(device, encoder, target);
+            }
             {
                 let ts = self.pass_timestamps("scene transparent");
                 let mut pass = target.begin_load_pass(encoder, keep_depth, ts);

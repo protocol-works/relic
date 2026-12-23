@@ -151,6 +151,46 @@ impl Renderer {
         self.grass.is_some()
     }
 
+    /// Whether an illuminated volumetric [`crate::DustMotesPass`] has been lazily allocated on this
+    /// renderer (remains `false` with zero VRAM / zero pipelines while dust motes are disabled).
+    #[cfg(feature = "dust-motes")]
+    #[inline]
+    pub fn has_dust_motes_pass(&self) -> bool {
+        self.dust_motes.is_some()
+    }
+
+    #[cfg(feature = "dust-motes")]
+    pub(super) fn prepare_dust_motes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        camera: &relic_core::Camera,
+        lighting: &crate::mesh::SceneLighting,
+        target_size: [u32; 2],
+    ) {
+        if let Some(motes_cfg) = scene.dust_motes.as_ref().filter(|m| m.active()) {
+            let light_info = crate::dust_motes::DustMotesLightInfo::from_lighting(lighting);
+            let pass = self
+                .dust_motes
+                .get_or_insert_with(|| crate::dust_motes::DustMotesPass::new(device, self.formats));
+            pass.prepare(
+                device,
+                queue,
+                scene,
+                motes_cfg,
+                camera,
+                self.formats,
+                target_size,
+                &self.shadow_atlas,
+                light_info,
+                self.hdr_output,
+            );
+        } else if let Some(pass) = &mut self.dust_motes {
+            pass.clear_frame();
+        }
+    }
+
     #[cfg(feature = "grass-blades")]
     pub(super) fn prepare_grass(
         &mut self,
@@ -670,6 +710,10 @@ impl Renderer {
             && let Some(ribbons) = &self.ribbons
         {
             ribbons.draw(pass, &self.camera_binding);
+        }
+        #[cfg(feature = "dust-motes")]
+        if let Some(dust_motes) = &self.dust_motes {
+            dust_motes.draw(pass);
         }
     }
 

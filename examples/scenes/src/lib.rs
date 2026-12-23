@@ -44,7 +44,7 @@ pub mod tier4_arena;
 pub use catalog::{SceneGroup, SceneShortcut};
 pub use feature::{
     AerialGtso, AntiAliasing, AreaLights, AudioPulse, CameraRigs, Control, ControlInput,
-    ControlKind, Detail, DynamicBounce, FEATURES, FeatureCinematic, FeatureDeck,
+    ControlKind, Detail, DustMotesAtrium, DynamicBounce, FEATURES, FeatureCinematic, FeatureDeck,
     FeatureDynamicBounce, FeatureEntry, FeatureFroxelFog, FeatureId, FeatureInfo, FeatureLensFlare,
     FeatureRain, FeatureScene, FeatureSsao, FeatureSsr, FeatureStereo, FeatureStereoMode,
     FeatureSubsurface, FeatureToneMapping, FeatureVbgi, FileExport, FineDetail, GaussianSplats,

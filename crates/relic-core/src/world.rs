@@ -14,6 +14,8 @@ use crate::camera::{Camera, Ray};
 #[cfg(feature = "volumetric-clouds")]
 use crate::clouds::VolumetricCloudConfig;
 use crate::color::{hex_rgb, srgb_to_linear};
+#[cfg(feature = "dust-motes")]
+use crate::dust_motes::DustMotesConfig;
 use crate::environment::EnvironmentConfig;
 #[cfg(feature = "grass-blades")]
 use crate::grass::GrassFieldConfig;
@@ -152,6 +154,9 @@ pub struct Scene {
     /// Optional GPU instanced analytical Cubic-Bezier grass blades (`--features grass-blades`).
     #[cfg(feature = "grass-blades")]
     pub grass: Option<GrassFieldConfig>,
+    /// Optional GPU instanced illuminated volumetric dust motes (`--features dust-motes`).
+    #[cfg(feature = "dust-motes")]
+    pub dust_motes: Option<DustMotesConfig>,
 }
 
 impl Default for Scene {
@@ -215,6 +220,8 @@ impl Scene {
             terrain: None,
             #[cfg(feature = "grass-blades")]
             grass: None,
+            #[cfg(feature = "dust-motes")]
+            dust_motes: None,
         }
     }
 

@@ -70,6 +70,8 @@ pub mod cull;
 pub mod curve;
 pub mod decal;
 mod draws_like;
+#[cfg(feature = "dust-motes")]
+pub mod dust_motes;
 #[cfg(feature = "dynamic-bounce")]
 pub mod dynamic_bounce;
 pub mod environment;
@@ -163,6 +165,11 @@ pub use curve::{
 pub use decal::{
     DEFAULT_DECAL_NORMAL_OFFSET, Decal, DecalEntry, DecalGeometry, DecalMode, DecalProjector,
     decal_mesh,
+};
+#[cfg(feature = "dust-motes")]
+pub use dust_motes::{
+    DEFAULT_DUST_MOTE_COUNT, DEFAULT_DUST_MOTE_TINT_HEX, DustMotesConfig, MAX_DUST_MOTE_SIZE,
+    MAX_DUST_MOTES, MIN_DUST_MOTE_SIZE,
 };
 #[cfg(feature = "dynamic-bounce")]
 pub use dynamic_bounce::{

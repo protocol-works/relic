@@ -80,6 +80,8 @@ pbr-sss = ["relic-core/pbr-sss", "relic-render/pbr-sss"]
 weather-rain = ["relic-core/weather-rain", "relic-render/weather-rain"]
 # Opt-in dynamic 1-bounce flashlight & spotlight virtual point light GI (`DynamicBounceConfig`, `DynamicBounceSolver`).
 dynamic-bounce = ["relic-core/dynamic-bounce", "relic-render/dynamic-bounce"]
+# Opt-in GPU-instanced illuminated volumetric dust motes (`DustMotesConfig`, `DustMotesPass`).
+dust-motes = ["relic-core/dust-motes", "relic-render/dust-motes"]
 # PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
 image = ["dep:relic-image"]
 # KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.

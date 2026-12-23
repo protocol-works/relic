@@ -44,6 +44,8 @@ pbr-sss = []
 weather-rain = []
 # Opt-in dynamic 1-bounce flashlight & spotlight virtual point light GI (`DynamicBounceConfig`, `DynamicBounceSolver`).
 dynamic-bounce = []
+# Opt-in illuminated volumetric dust motes (`DustMotesConfig` on `Scene`).
+dust-motes = []
 
 [dependencies]
 glam.workspace = true

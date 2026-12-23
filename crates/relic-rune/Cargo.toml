@@ -31,6 +31,7 @@ pbr-dispersion = ["relic/pbr-dispersion"]
 pbr-sss = ["relic/pbr-sss"]
 weather-rain = ["relic/weather-rain"]
 dynamic-bounce = ["relic/dynamic-bounce"]
+dust-motes = ["relic/dust-motes"]
 tooling = ["rune/tooling"]
 
 [dependencies]
