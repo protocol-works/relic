@@ -177,6 +177,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `SceneFootprint` and `FootprintLedger`: the bytes scenes hold in main memory by kind,
   counting once what they share. The ledger borrows the scenes it has counted.
 
+### Fixed — Memory of Instance Indices
+
+- `SceneFootprint::instance_bvhs` counts the sort buffer that an index over instances keeps for its
+  next build.
+
 ### Changed
 
 - `InstancedMesh::set_geometry` takes over the given handle even when the geometry is equal, so

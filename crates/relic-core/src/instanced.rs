@@ -565,7 +565,8 @@ impl InstanceBvh {
     fn heap_bytes(&self) -> usize {
         (self.raw_bounds.capacity() + self.slot_bounds.capacity() + self.boxes.capacity())
             * size_of::<Aabb>()
-            + (self.keys.capacity() + self.chunk_versions.capacity()) * size_of::<u64>()
+            + (self.keys.capacity() + self.keys_scratch.capacity() + self.chunk_versions.capacity())
+                * size_of::<u64>()
             + (self.order.capacity() + self.slot_of.capacity() + self.level_starts.capacity())
                 * size_of::<u32>()
     }
