@@ -134,7 +134,13 @@ mod tests {
         let mut outlines = Vec::new();
         for (instance, stream) in [0, 7, 9].into_iter().enumerate() {
             let carrier = grid.with_lightmap_uvs(stream);
-            super::super::push_outline_vat_draw(&mut outlines, 0, carrier, instance as u32);
+            super::super::push_outline_vat_draw(
+                &mut outlines,
+                0,
+                carrier,
+                crate::vat::VatEvalMode::Bicubic,
+                instance as u32,
+            );
         }
         // An outline reads no lightmap, so the stream must not split the run of instances.
         assert_eq!(outlines.len(), 1);

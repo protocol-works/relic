@@ -473,6 +473,16 @@ impl SplatDepthSorter {
         self.sort_by_depth(positions.iter().map(|p| depth_row.dot(p.extend(1.0))))
     }
 
+    /// Sorts a pre-filtered subset of `(index, depth)` pairs in ascending `depth` order (farthest
+    /// first, `NaN` first), preserving input order for ties.
+    pub fn sort_indexed(&mut self, items: impl Iterator<Item = (u32, f32)>) -> &[u32] {
+        self.entries.clear();
+        self.entries.extend(
+            items.map(|(index, depth)| (u64::from(sortable_bits(depth)) << 32) | u64::from(index)),
+        );
+        self.radix_sort_entries()
+    }
+
     /// Indices of `depths` in ascending order, with `NaN` first.
     fn sort_by_depth(&mut self, depths: impl Iterator<Item = f32>) -> &[u32] {
         self.entries.clear();
@@ -482,6 +492,14 @@ impl SplatDepthSorter {
                 .zip(0u64..)
                 .map(|(depth, index)| (u64::from(sortable_bits(depth)) << 32) | index),
         );
+        self.radix_sort_entries()
+    }
+
+    fn radix_sort_entries(&mut self) -> &[u32] {
+        if self.entries.is_empty() {
+            self.order.clear();
+            return &self.order;
+        }
         // Every entry is overwritten by the first pass that runs, so stale contents are fine and
         // an unchanged length needs no refill.
         if self.scratch.len() != self.entries.len() {

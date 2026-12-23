@@ -294,6 +294,8 @@ pub struct Renderer {
     vat_lightmap_uvs: vat_encode::VatLightmapUvs,
     #[cfg(feature = "vat")]
     vat_state: VatFrameState,
+    #[cfg(feature = "vat")]
+    vat_bilinear_angular_threshold: f32,
     shader_pass: Option<ShaderPass>,
     sprites: Option<SpritePass>,
     lines: Option<LinePass>,
@@ -435,6 +437,8 @@ impl Renderer {
             vat_lightmap_uvs: vat_encode::VatLightmapUvs::default(),
             #[cfg(feature = "vat")]
             vat_state: VatFrameState::default(),
+            #[cfg(feature = "vat")]
+            vat_bilinear_angular_threshold: vat_encode::DEFAULT_VAT_BILINEAR_ANGULAR_THRESHOLD,
             shader_pass: None,
             sprites: None,
             lines: None,
@@ -1037,6 +1041,7 @@ impl Renderer {
                             &mut self.vat_state.outline_draws,
                             vat.source_slot,
                             vat.carrier,
+                            vat.eval_mode,
                             start,
                         );
                     }
@@ -1046,6 +1051,7 @@ impl Renderer {
                         range: start..start + 1,
                         pipeline: vat.pipeline,
                         tex: vat.tex,
+                        eval_mode: vat.eval_mode,
                     };
                     match self.transmissive_draws.last_mut() {
                         Some(TransmissiveDraw::Vat(last))
@@ -1053,6 +1059,7 @@ impl Renderer {
                                 && last.carrier == draw.carrier
                                 && last.pipeline == draw.pipeline
                                 && last.tex == draw.tex
+                                && last.eval_mode == draw.eval_mode
                                 && last.range.end == start =>
                         {
                             last.range.end = start + 1;
@@ -1138,6 +1145,7 @@ impl Renderer {
                             &mut self.vat_state.outline_draws,
                             vat.source_slot,
                             vat.carrier,
+                            vat.eval_mode,
                             start,
                         );
                     }
@@ -1147,6 +1155,7 @@ impl Renderer {
                         range: start..start + 1,
                         pipeline: vat.pipeline,
                         tex: vat.tex,
+                        eval_mode: vat.eval_mode,
                     };
                     match self.sorted_draws.last_mut() {
                         Some(SortedDraw::Vat(last))
@@ -1154,6 +1163,7 @@ impl Renderer {
                                 && last.carrier == draw.carrier
                                 && last.pipeline == draw.pipeline
                                 && last.tex == draw.tex
+                                && last.eval_mode == draw.eval_mode
                                 && last.range.end == start =>
                         {
                             last.range.end = start + 1;

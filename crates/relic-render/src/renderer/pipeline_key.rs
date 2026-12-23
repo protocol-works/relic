@@ -87,6 +87,26 @@ pub(super) fn is_lean_translucent_material(material: &StandardMaterial) -> bool 
         && material.glint_strength <= 0.0
 }
 
+/// Whether `material` uses standard metallic-roughness PBR plus refractive `transmission`
+/// (custom dielectric IOR + optional Beer–Lambert volume attenuation) without extended coating or
+/// micro-surface lobes (`clearcoat`, `sheen`, `translucency`, `anisotropy`, `iridescence`,
+/// `wetness`, `glints`, `shadow_catcher`, or `surface_detail`), qualifying for
+/// [`MeshShadingProfile::LeanTransmissive`].
+#[inline]
+pub(super) fn is_lean_transmissive_material(material: &StandardMaterial) -> bool {
+    !material.has_surface_detail()
+        && !material.shadow_catcher
+        && !material.is_translucent()
+        && material.translucency <= 0.0
+        && material.transmission > 0.0
+        && material.clearcoat <= 0.0
+        && material.sheen <= 0.0
+        && material.anisotropy <= 0.0
+        && material.iridescence <= 0.0
+        && material.wetness <= 0.0
+        && material.glint_strength <= 0.0
+}
+
 /// Whether `material` uses pure standard metallic-roughness PBR shading without extended physical
 /// lobes, shadow-catcher compositing, or `@group(2)` surface detail.
 #[inline]
@@ -140,6 +160,8 @@ pub(super) fn mesh_shading_profile(
         }
     } else if is_lean_translucent_material(material) {
         MeshShadingProfile::LeanTranslucent
+    } else if is_lean_transmissive_material(material) {
+        MeshShadingProfile::LeanTransmissive
     } else if is_coated_surface_material(material) {
         MeshShadingProfile::CoatedSurface
     } else {
@@ -161,8 +183,9 @@ pub(super) const fn pipeline_bucket(
         MeshShadingProfile::LeanUntextured => 1_u16,
         MeshShadingProfile::LeanTextured => 2_u16,
         MeshShadingProfile::LeanTranslucent => 3_u16,
-        MeshShadingProfile::CoatedSurface => 4_u16,
-        MeshShadingProfile::FullPhysical => 5_u16,
+        MeshShadingProfile::LeanTransmissive => 4_u16,
+        MeshShadingProfile::CoatedSurface => 5_u16,
+        MeshShadingProfile::FullPhysical => 6_u16,
     };
     let coverage = if key.covers(samples) { 1_u16 } else { 0_u16 };
     let detail = if key.surface_detail { 1_u16 } else { 0_u16 };
@@ -267,8 +290,23 @@ mod tests {
             MeshShadingProfile::LeanTranslucent
         );
 
-        // FullPhysical materials: transmission, anisotropy, iridescence, shadow_catcher, or
-        // translucency combined with coatings.
+        // LeanTransmissive materials: refractive glass without extended coatings (clearcoat == 0).
+        assert_eq!(
+            check(&StandardMaterial::dielectric_hex(0xcceeff, 0.06).with_transmission(0.96, 1.52)),
+            MeshShadingProfile::LeanTransmissive
+        );
+        assert_eq!(
+            check(
+                &StandardMaterial::dielectric_hex(0x66ccaa, 0.08)
+                    .with_transmission(0.9, 1.45)
+                    .with_thickness(0.5)
+                    .with_attenuation(0x66ccaa, 1.0)
+            ),
+            MeshShadingProfile::LeanTransmissive
+        );
+
+        // FullPhysical materials: coated refractive glass, anisotropy, iridescence,
+        // shadow_catcher, or translucency combined with coatings.
         let catcher = StandardMaterial {
             shadow_catcher: true,
             ..StandardMaterial::default()

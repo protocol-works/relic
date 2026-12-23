@@ -15,7 +15,8 @@ use super::atmosphere::{AtmosphereIblBaker, AtmosphereSkyPass, AtmosphereState};
 use super::geo_key::{GeoKey, base_mesh};
 use super::pipeline_key::{
     is_coated_surface_material, is_lean_standard_material, is_lean_translucent_material,
-    is_solid_opaque, is_unlit_material, mesh_pipeline_key, shader_pipeline_key,
+    is_lean_transmissive_material, is_solid_opaque, is_unlit_material, mesh_pipeline_key,
+    shader_pipeline_key,
 };
 use super::{Cached, GeoBatch, Renderer};
 use crate::mesh::{
@@ -1233,6 +1234,8 @@ impl Renderer {
             }
         } else if is_lean_translucent_material(material) {
             MeshShadingProfile::LeanTranslucent
+        } else if is_lean_transmissive_material(material) {
+            MeshShadingProfile::LeanTransmissive
         } else if is_coated_surface_material(material) {
             MeshShadingProfile::CoatedSurface
         } else {

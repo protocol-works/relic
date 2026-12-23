@@ -528,3 +528,96 @@ fn the_shadow_of_a_geometry_video_moves_with_it() {
     let frames = [&start, &middle, &end, &start];
     assert_each_frame_casts_its_own_shadow("geometry video", &frames);
 }
+
+#[test]
+fn dirty_aabb_invalidation_refreshes_only_overlapping_tiles_and_respects_cadence_override() {
+    let Ok(gpu) = GpuContext::headless() else {
+        return;
+    };
+    let (w, h) = (96, 96);
+    let formats = TargetFormats {
+        samples: 1,
+        ..TargetFormats::default()
+    };
+    let target = OffscreenTarget::new(&gpu.device, w, h, formats);
+    let camera = PerspectiveCamera::new(45.0_f32.to_radians(), 1.0, 0.1, 80.0)
+        .look_at(Vec3::new(0.0, 8.0, 11.0), Vec3::new(0.0, 0.5, 0.0))
+        .into_camera();
+
+    // Two disjoint spot lights at x = -12 and x = +12 (plus directional shadow).
+    let mut scene = build_shadow_scene(0.0, -12.0);
+    scene.add_spot_light(
+        SpotLight::new(
+            Vec3::new(12.0, 5.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            0xfff5e4,
+            6.0,
+            10.0,
+            0.45,
+        )
+        .with_cast_shadow(true),
+    );
+
+    let mut renderer = Renderer::new(&gpu.device, formats);
+    let _ = render_frame(&gpu, &mut renderer, &scene, &camera, &target);
+    assert_eq!(renderer.stats().shadow_tiles, 3);
+    assert_eq!(renderer.stats().cached_shadow_tiles, 0);
+
+    // Frame 2: all 3 tiles hit cache.
+    let _ = render_frame(&gpu, &mut renderer, &scene, &camera, &target);
+    assert_eq!(renderer.stats().cached_shadow_tiles, 3);
+
+    // Dirty AABB far away from all lights invalidates 0 tiles.
+    let far_invalidated = renderer.invalidate_shadow_region(Aabb::new(
+        Vec3::new(500.0, 0.0, 500.0),
+        Vec3::new(502.0, 2.0, 502.0),
+    ));
+    assert_eq!(far_invalidated, 0);
+    let _ = render_frame(&gpu, &mut renderer, &scene, &camera, &target);
+    assert_eq!(renderer.stats().cached_shadow_tiles, 3);
+
+    // Dirty AABB under the right spot light (x = 12) invalidates only overlapping tiles (< 3).
+    let right_invalidated = renderer.invalidate_shadow_region(Aabb::new(
+        Vec3::new(11.5, 0.0, -0.5),
+        Vec3::new(12.5, 2.0, 0.5),
+    ));
+    assert!(
+        (1..=2).contains(&right_invalidated),
+        "expected surgical invalidation of 1..=2 tiles, got {right_invalidated}"
+    );
+    let _ = render_frame(&gpu, &mut renderer, &scene, &camera, &target);
+    assert_eq!(
+        renderer.stats().cached_shadow_tiles,
+        (3 - right_invalidated) as u32,
+        "unaffected static tiles must remain cached after dirty-AABB invalidation"
+    );
+
+    // Renderer-level CSM far-cascade cadence override works even when light.csm_far_cadence == 1.
+    let mut csm_scene = Scene::new().with_directional_light(
+        DirectionalLight::new(Vec3::new(0.45, 0.9, 0.35), 1.3).with_csm(4, 60.0),
+    );
+    csm_scene.add_mesh(Mesh::new(
+        PlaneGeometry::new(120.0, 120.0),
+        StandardMaterial::new([0.7, 0.7, 0.7], 0.0, 0.85),
+    ));
+    let mut r_override = Renderer::new(&gpu.device, formats);
+    r_override.set_csm_far_cascade_cadence(Some(4));
+    assert_eq!(r_override.csm_far_cascade_cadence(), Some(4));
+    let mut saw_hit = false;
+    for step in 0..5 {
+        let cam = PerspectiveCamera::new(45.0_f32.to_radians(), 1.0, 0.2, 100.0)
+            .look_at(
+                Vec3::new(step as f32 * 0.2, 6.0, 14.0),
+                Vec3::new(step as f32 * 0.2, 1.0, -10.0),
+            )
+            .into_camera();
+        let _ = render_frame(&gpu, &mut r_override, &csm_scene, &cam, &target);
+        if step > 0 && r_override.stats().cached_shadow_tiles >= 2 {
+            saw_hit = true;
+        }
+    }
+    assert!(
+        saw_hit,
+        "renderer-level CSM far-cascade cadence override must amortize far cascades"
+    );
+}

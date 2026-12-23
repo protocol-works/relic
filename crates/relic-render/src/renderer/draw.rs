@@ -382,6 +382,7 @@ impl Renderer {
                                 d.carrier,
                                 d.source_slot,
                                 d.range.clone(),
+                                d.eval_mode,
                             );
                         }
                     }
@@ -441,13 +442,14 @@ impl Renderer {
             #[cfg(feature = "vat")]
             if let Some(vat_pass) = &self.vat_pass {
                 for d in &self.vat_state.shadow_draws[slot] {
-                    vat_pass.draw_shadow(
+                    vat_pass.draw_shadow_mode(
                         &mut pass,
                         slot,
                         d.double_sided,
                         d.carrier,
                         d.source_slot,
                         d.range.clone(),
+                        d.eval_mode,
                     );
                 }
             }

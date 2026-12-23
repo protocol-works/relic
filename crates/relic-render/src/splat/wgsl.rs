@@ -46,9 +46,10 @@ fn vs_main(@location(0) corner: vec2<f32>, @location(1) index: u32) -> VertOut {
     out.view_depth = 1.0;
 
     let center_opacity = fetch(index, 0u);
-    let cov_a = fetch(index, 1u);
-    let cov_b = fetch(index, 2u);
-    let rgb = fetch(index, 3u).rgb;
+    let min_opacity = max(u.viewport.z, 0.00392);
+    if center_opacity.w < min_opacity {
+        return out;
+    }
 
     let view_pos = u.view_model * vec4<f32>(center_opacity.xyz, 1.0);
     let clip = u.proj * view_pos;
@@ -56,10 +57,14 @@ fn vs_main(@location(0) corner: vec2<f32>, @location(1) index: u32) -> VertOut {
         return out;
     }
 
+    let cov_a = fetch(index, 1u);
+    let cov_b = fetch(index, 2u);
+
     // Jacobian of pixel position with respect to view position, taken from the projection matrix
     // so perspective and orthographic cameras share one path. Far off-axis splats are evaluated
     // at the edge of a slightly enlarged frustum to keep the linearization stable.
-    let ndc = clamp(clip.xy / clip.w, vec2<f32>(-1.3), vec2<f32>(1.3));
+    let ndc_raw = clip.xy / clip.w;
+    let ndc = clamp(ndc_raw, vec2<f32>(-1.3), vec2<f32>(1.3));
     let half_viewport = u.viewport.xy * 0.5;
     let row_x = vec3<f32>(u.proj[0][0], u.proj[1][0], u.proj[2][0]);
     let row_y = vec3<f32>(u.proj[0][1], u.proj[1][1], u.proj[2][1]);
@@ -88,20 +93,33 @@ fn vs_main(@location(0) corner: vec2<f32>, @location(1) index: u32) -> VertOut {
         axis = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), a >= c);
     }
     axis = normalize(axis);
-    let full_axes = EXTENT_SIGMA * sqrt(vec2<f32>(lambda_major, lambda_minor));
+    // Exact sigma at which opacity * exp(-0.5 * s^2) hits the fragment discard threshold.
+    let extent_sigma = min(
+        EXTENT_SIGMA,
+        sqrt(max(2.0 * log(center_opacity.w * (1.0 / 0.00392)), 0.0)),
+    );
+    let full_axes = extent_sigma * sqrt(vec2<f32>(lambda_major, lambda_minor));
     // A half-axis longer than the distance from the center to the farthest corner of the
     // viewport is cut there: the rest could not reach a pixel. `kept` is the fraction left.
-    let reach = length((abs(clip.xy / clip.w) + vec2<f32>(1.0)) * half_viewport);
-    let kept = min(vec2<f32>(1.0), vec2<f32>(reach) / full_axes);
+    let reach = length((abs(ndc_raw) + vec2<f32>(1.0)) * half_viewport);
+    let kept = min(vec2<f32>(1.0), vec2<f32>(reach) / max(full_axes, vec2<f32>(1e-5)));
     let half_axes = full_axes * kept;
     let major = axis * half_axes.x;
     let minor = vec2<f32>(-axis.y, axis.x) * half_axes.y;
 
+    // Screen-space AABB frustum cull: skip rasterization when the whole quad is off-screen.
+    let extent_px = abs(major) + abs(minor);
+    let extent_ndc = extent_px / half_viewport;
+    if abs(ndc_raw.x) - extent_ndc.x > 1.0 || abs(ndc_raw.y) - extent_ndc.y > 1.0 {
+        return out;
+    }
+
+    let rgb = fetch(index, 3u).rgb;
     let offset_px = corner.x * major + corner.y * minor;
     let offset_clip = offset_px / half_viewport * clip.w;
     out.clip_pos = vec4<f32>(clip.xy + offset_clip, clip.z, clip.w);
-    // In standard deviations; less than EXTENT_SIGMA at the corners of a cut quad.
-    out.local = corner * EXTENT_SIGMA * kept;
+    // In standard deviations; less than extent_sigma at the corners of a cut quad.
+    out.local = corner * extent_sigma * kept;
     out.color = vec4<f32>(rgb, center_opacity.w);
     out.view_depth = max(-view_pos.z, 1e-4);
     return out;
@@ -194,12 +212,22 @@ struct SortUniforms {
     // x = nearest distance keyed, y = key coordinate of the farthest distance, z = keys per
     // unit of key coordinate, w = 1 when the coordinate is logarithmic.
     range: vec4<f32>,
-    // x = data texture width in texels, y = splat count, z = transparency mode (0=Sorted, 1=WeightedOit, 2=Hybrid).
+    // x = data texture width in texels, y = splat count, z = frustum_cull (0/1), w = 0.
     dims: vec4<u32>,
+    // x = min_opacity threshold, yzw = unused.
+    cull_params: vec4<f32>,
+    // Model -> clip matrix (proj * view_model) for near/far & fast center-in-frustum test.
+    clip_from_model: mat4x4<f32>,
+    // Four normalized model-space side frustum planes (left, right, bottom, top), padded by
+    // the sub-pixel low-pass filter width.
+    side_planes: array<vec4<f32>, 4>,
 };
 
 const BUCKETS: u32 = 65536u;
 const BLOCK: u32 = 256u;
+const CULLED_KEY: u32 = 0xffffffffu;
+// Tail of `block_sums` holds the 4-u32 DrawIndirectArgs: [vertex_count, instance_count, 0, 0].
+const INDIRECT_BASE: u32 = 256u;
 
 @group(0) @binding(0) var<uniform> s: SortUniforms;
 @group(0) @binding(1) var splat_data: texture_2d<f32>;
@@ -216,7 +244,31 @@ fn count_keys(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let texel = index * 4u;
     let width = s.dims.x;
-    let center = textureLoad(splat_data, vec2<u32>(texel % width, texel / width), 0).xyz;
+    let center_opacity = textureLoad(splat_data, vec2<u32>(texel % width, texel / width), 0);
+    if center_opacity.w < s.cull_params.x {
+        keys[index] = CULLED_KEY;
+        return;
+    }
+    let center = center_opacity.xyz;
+    if s.dims.z != 0u {
+        let clip = s.clip_from_model * vec4<f32>(center, 1.0);
+        if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w {
+            keys[index] = CULLED_KEY;
+            return;
+        }
+        // Fast path: center inside NDC box cannot be outside any side plane.
+        if abs(clip.x) > clip.w || abs(clip.y) > clip.w {
+            let t2 = texel + 2u;
+            let radius = textureLoad(splat_data, vec2<u32>(t2 % width, t2 / width), 0).z;
+            for (var p = 0u; p < 4u; p += 1u) {
+                let plane = s.side_planes[p];
+                if dot(plane.xyz, center) + plane.w < -radius {
+                    keys[index] = CULLED_KEY;
+                    return;
+                }
+            }
+        }
+    }
     // Distance in front of the camera, mapped so that the farthest keyed distance is key 0.
     let distance = max(-dot(s.depth_row, vec4<f32>(center, 1.0)), s.range.x);
     var coordinate = distance - s.range.x;
@@ -252,6 +304,12 @@ fn prefix_sum(@builtin(global_invocation_id) id: vec3<u32>) {
         atomicStore(&buckets[first + k], offset);
         offset += count;
     }
+    if id.x == 255u {
+        block_sums[INDIRECT_BASE + 0u] = 4u;
+        block_sums[INDIRECT_BASE + 1u] = offset;
+        block_sums[INDIRECT_BASE + 2u] = 0u;
+        block_sums[INDIRECT_BASE + 3u] = 0u;
+    }
 }
 
 @compute @workgroup_size(256)
@@ -260,7 +318,11 @@ fn scatter(@builtin(global_invocation_id) id: vec3<u32>) {
     if index >= s.dims.y {
         return;
     }
-    let slot = atomicAdd(&buckets[keys[index]], 1u);
+    let key = keys[index];
+    if key == CULLED_KEY {
+        return;
+    }
+    let slot = atomicAdd(&buckets[key], 1u);
     order[slot] = index;
 }
 "#;

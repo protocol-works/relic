@@ -289,11 +289,12 @@ impl Renderer {
         #[cfg(feature = "vat")]
         if let Some(vat_pass) = &self.vat_pass {
             for d in &self.vat_state.outline_draws {
-                vat_pass.draw_outline_mask(
+                vat_pass.draw_outline_mask_mode(
                     &mut mask_pass,
                     d.carrier,
                     d.source_slot,
                     d.range.clone(),
+                    d.eval_mode,
                 );
             }
         }

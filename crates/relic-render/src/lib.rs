@@ -191,8 +191,8 @@ pub use skinned::{
 };
 #[cfg(feature = "splats")]
 pub use splat::{
-    SplatFootprint, SplatMesh, SplatOitTargets, SplatPass, SplatSort, SplatSortMode,
-    SplatTransparencyMode, SplatUniforms,
+    DEFAULT_SPLAT_MIN_OPACITY, SplatFootprint, SplatMesh, SplatOitTargets, SplatPass, SplatSort,
+    SplatSortMode, SplatTransparencyMode, SplatUniforms,
 };
 pub use sprite::{SpriteInstance, SpritePass, SpriteUniforms};
 pub use target::OffscreenTarget;
@@ -209,7 +209,7 @@ pub use timing::{
 };
 pub use upload::DEFAULT_STAGING_BELT_CHUNK_SIZE;
 #[cfg(feature = "vat")]
-pub use vat::{GpuVatCarrierVertex, VatCarrierKey, VatMeshPass, VatUniforms};
+pub use vat::{GpuVatCarrierVertex, VatCarrierKey, VatEvalMode, VatMeshPass, VatUniforms};
 #[cfg(feature = "water")]
 pub use water::MAX_WATER_REFLECTIONS;
 /// Most water surfaces that reflect the scene itself in one frame; further ones reflect the

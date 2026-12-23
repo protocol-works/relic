@@ -26,8 +26,10 @@ const BUCKETS: u32 = 1 << 16;
 const WORKGROUP_SIZE: u32 = 256;
 /// Buckets per prefix-sum block; one workgroup covers all `BUCKETS / BLOCK` blocks.
 const BLOCK: u32 = 256;
+/// Byte offset of the 4-`u32` `DrawIndirectArgs` stored at the tail of `block_sums_buf`.
+pub(super) const INDIRECT_ARGS_OFFSET: u64 = (BUCKETS / BLOCK) as u64 * 4;
 
-/// Uniform block for the sort shader (48 bytes, 16-byte aligned).
+/// Uniform block for the sort + pre-cull shader (192 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 struct SortUniforms {
@@ -36,14 +38,29 @@ struct SortUniforms {
     /// `x` = nearest distance keyed, `y` = key coordinate of the farthest distance, `z` = keys
     /// per unit of key coordinate, `w` = 1 when the coordinate is logarithmic.
     range: [f32; 4],
-    /// `x` = data texture width in texels, `y` = splat count.
+    /// `x` = data texture width in texels, `y` = splat count, `z` = frustum_cull (0/1), `w` = 0.
     dims: [u32; 4],
+    /// `x` = min_opacity threshold, `yzw` = unused.
+    cull_params: [f32; 4],
+    /// Model -> clip matrix (`proj * view_model`).
+    clip_from_model: [[f32; 4]; 4],
+    /// Normalized model-space side frustum planes (left, right, bottom, top).
+    side_planes: [[f32; 4]; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<SortUniforms>() == 48);
+const _: () = assert!(std::mem::size_of::<SortUniforms>() == 192);
 
 impl SortUniforms {
-    fn new(depth_row: Vec4, proj: &Mat4, bounds: Aabb, dims: [u32; 2]) -> Self {
+    fn new(
+        depth_row: Vec4,
+        proj: &Mat4,
+        clip_from_model: &Mat4,
+        side_planes: [Vec4; 4],
+        bounds: Aabb,
+        dims: [u32; 2],
+        frustum_cull: bool,
+        min_opacity: f32,
+    ) -> Self {
         // The eight corners bound every center's distance, so no GPU reduction is needed.
         let (mut near, mut far) = (f32::INFINITY, f32::NEG_INFINITY);
         for corner in 0..8u32 {
@@ -78,7 +95,10 @@ impl SortUniforms {
         Self {
             depth_row: depth_row.to_array(),
             range,
-            dims: [dims[0], dims[1], 0, 0],
+            dims: [dims[0], dims[1], u32::from(frustum_cull), 0],
+            cull_params: [min_opacity, 0.0, 0.0, 0.0],
+            clip_from_model: clip_from_model.to_cols_array_2d(),
+            side_planes: side_planes.map(|p| p.to_array()),
         }
     }
 }
@@ -106,7 +126,16 @@ fn visible_distances(proj: &Mat4) -> Option<(f32, f32)> {
 pub(super) struct MeshSort {
     uniform_buf: wgpu::Buffer,
     buckets_buf: wgpu::Buffer,
+    block_sums_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+}
+
+impl MeshSort {
+    /// Indirect draw buffer (`DrawIndirectArgs` at [`INDIRECT_ARGS_OFFSET`]).
+    #[inline]
+    pub(super) fn indirect_buffer(&self) -> &wgpu::Buffer {
+        &self.block_sums_buf
+    }
 }
 
 /// The four compute pipelines, shared by every mesh.
@@ -219,11 +248,16 @@ impl SortPipelines {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let block_sums_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let mut block_sums_init = vec![0u32; (BUCKETS / BLOCK) as usize + 4];
+        let base = (BUCKETS / BLOCK) as usize;
+        block_sums_init[base] = 4;
+        block_sums_init[base + 1] = count;
+        let block_sums_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-splat-sort-block-sums"),
-            size: u64::from(BUCKETS / BLOCK) * 4,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
+            contents: bytemuck::cast_slice(&block_sums_init),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST,
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-splat-sort-bg"),
@@ -258,12 +292,17 @@ impl SortPipelines {
         Some(MeshSort {
             uniform_buf,
             buckets_buf,
+            block_sums_buf,
             bind_group,
         })
     }
 
-    /// Records a sort of `mesh` along `depth_row` into `encoder`, keyed over the depth range
-    /// `proj` shows. `dims` is the data texture width and the splat count.
+    /// Records a pre-culled sort of `mesh` along `depth_row` into `encoder`, keyed over the depth
+    /// range `proj` shows, and populates the indirect draw arguments for surviving splats.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPU sort dispatch receives command/queue handles, matrices, planes, bounds, dims, and pre-cull config"
+    )]
     pub(super) fn encode(
         &self,
         queue: &wgpu::Queue,
@@ -271,10 +310,23 @@ impl SortPipelines {
         mesh: &MeshSort,
         depth_row: Vec4,
         proj: &Mat4,
+        clip_from_model: &Mat4,
+        side_planes: [Vec4; 4],
         bounds: Aabb,
         dims: [u32; 2],
+        frustum_cull: bool,
+        min_opacity: f32,
     ) {
-        let uniforms = SortUniforms::new(depth_row, proj, bounds, dims);
+        let uniforms = SortUniforms::new(
+            depth_row,
+            proj,
+            clip_from_model,
+            side_planes,
+            bounds,
+            dims,
+            frustum_cull,
+            min_opacity,
+        );
         queue.write_buffer(&mesh.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         encoder.clear_buffer(&mesh.buckets_buf, 0, None);
 

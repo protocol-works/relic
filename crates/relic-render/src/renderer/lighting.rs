@@ -183,6 +183,9 @@ impl Renderer {
                     let main_view = self.offscreen.pass.is_none();
                     for (cascade_idx, fresh_vp) in matrices.into_iter().enumerate() {
                         let slot = assignment_count;
+                        let cadence = self
+                            .shadow_cache
+                            .effective_csm_far_cadence(light.csm_far_cadence);
                         let vp = if main_view {
                             self.shadow_cache.resolve_csm_cascade(
                                 slot,
@@ -192,7 +195,7 @@ impl Renderer {
                                 light.direction,
                                 shadow_camera.eye,
                                 light.csm_max_distance,
-                                light.csm_far_cadence,
+                                cadence,
                                 fresh_vp,
                             )
                         } else {

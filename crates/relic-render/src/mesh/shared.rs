@@ -37,6 +37,9 @@ use super::lean_wgsl::coated::{
 use super::lean_wgsl::translucent::{
     LEAN_TRANSLUCENT_INSTANCE_ATTRS, build_lean_translucent_mesh_wgsl_with,
 };
+use super::lean_wgsl::transmissive::{
+    LEAN_TRANSMISSIVE_INSTANCE_ATTRS, build_lean_transmissive_mesh_wgsl_with,
+};
 use super::lean_wgsl::unlit::build_unlit_mesh_wgsl;
 use super::lean_wgsl::{
     LEAN_TEXTURED_INSTANCE_ATTRS, LEAN_UNTEXTURED_INSTANCE_ATTRS, MeshShadingProfile,
@@ -70,7 +73,8 @@ pub(crate) const fn lit_layout_kind(
         MeshShadingProfile::LeanUntextured => LitPipelineLayoutKind::LeanUntextured,
         MeshShadingProfile::Unlit
         | MeshShadingProfile::LeanTextured
-        | MeshShadingProfile::LeanTranslucent => LitPipelineLayoutKind::Standard,
+        | MeshShadingProfile::LeanTranslucent
+        | MeshShadingProfile::LeanTransmissive => LitPipelineLayoutKind::Standard,
         MeshShadingProfile::CoatedSurface | MeshShadingProfile::FullPhysical => {
             if key.surface_detail {
                 LitPipelineLayoutKind::Detail
@@ -123,13 +127,15 @@ pub(crate) struct SharedMeshResources {
     lean_textured_shaders: [OnceLock<wgpu::ShaderModule>; 3],
     /// Lean translucent `StandardMaterial` shaders indexed by `if solid { 2 } else { coverage as usize }`.
     lean_translucent_shaders: [OnceLock<wgpu::ShaderModule>; 3],
+    /// Lean refractive-transmission shaders indexed by `if solid { 2 } else { coverage as usize }`.
+    lean_transmissive_shaders: [OnceLock<wgpu::ShaderModule>; 3],
     /// Minimal unlit shaders indexed by `if solid { 2 } else { coverage as usize }`.
     unlit_shaders: [OnceLock<wgpu::ShaderModule>; 3],
-    /// Patched `VK_KHR_multiview` lit shader variants across all 6 [`MeshShadingProfile`]s
-    /// (`6 + 6 + 2 + 3 + 3 + 3 = 23` slots), compiled at most once per process and shared across
-    /// pipeline permutations and runtime MSAA sample-count switches.
+    /// Patched `VK_KHR_multiview` lit shader variants across all 7 [`MeshShadingProfile`]s
+    /// (`6 + 6 + 2 + 3 + 3 + 3 + 3 = 26` slots), compiled at most once per process and shared
+    /// across pipeline permutations and runtime MSAA sample-count switches.
     #[cfg(feature = "xr")]
-    multiview_shaders: [OnceLock<wgpu::ShaderModule>; 23],
+    multiview_shaders: [OnceLock<wgpu::ShaderModule>; 26],
 }
 
 /// Position of the lit shader variant with `solid` (no `discard`), `coverage` edges and `detail`
@@ -156,7 +162,8 @@ const fn multiview_shader_slot(
         MeshShadingProfile::LeanUntextured => 12 + (solid as usize),
         MeshShadingProfile::LeanTextured => 14 + tri_slot,
         MeshShadingProfile::LeanTranslucent => 17 + tri_slot,
-        MeshShadingProfile::Unlit => 20 + tri_slot,
+        MeshShadingProfile::LeanTransmissive => 20 + tri_slot,
+        MeshShadingProfile::Unlit => 23 + tri_slot,
     }
 }
 
@@ -291,6 +298,7 @@ impl SharedMeshResources {
             lean_untextured_shaders: std::array::from_fn(|_| OnceLock::new()),
             lean_textured_shaders: std::array::from_fn(|_| OnceLock::new()),
             lean_translucent_shaders: std::array::from_fn(|_| OnceLock::new()),
+            lean_transmissive_shaders: std::array::from_fn(|_| OnceLock::new()),
             unlit_shaders: std::array::from_fn(|_| OnceLock::new()),
             #[cfg(feature = "xr")]
             multiview_shaders: std::array::from_fn(|_| OnceLock::new()),
@@ -465,6 +473,9 @@ impl SharedMeshResources {
                 MeshShadingProfile::LeanTranslucent => {
                     build_lean_translucent_mesh_wgsl_with(solid, coverage, caps)
                 }
+                MeshShadingProfile::LeanTransmissive => {
+                    build_lean_transmissive_mesh_wgsl_with(solid, coverage, caps)
+                }
                 MeshShadingProfile::LeanUntextured => {
                     build_lean_untextured_mesh_wgsl_with(solid, caps)
                 }
@@ -486,6 +497,7 @@ impl SharedMeshResources {
             MeshShadingProfile::CoatedSurface => self.coated_shader(solid, coverage, detail),
             MeshShadingProfile::LeanTextured => self.lean_textured_shader(solid, coverage),
             MeshShadingProfile::LeanTranslucent => self.lean_translucent_shader(solid, coverage),
+            MeshShadingProfile::LeanTransmissive => self.lean_transmissive_shader(solid, coverage),
             MeshShadingProfile::LeanUntextured => self.lean_untextured_shader(solid),
             MeshShadingProfile::Unlit => self.unlit_shader(solid, coverage),
         }
@@ -580,6 +592,18 @@ impl SharedMeshResources {
         })
     }
 
+    fn lean_transmissive_shader(&self, solid: bool, coverage: bool) -> &wgpu::ShaderModule {
+        let idx = if solid { 2 } else { usize::from(coverage) };
+        self.lean_transmissive_shaders[idx].get_or_init(|| {
+            let src = build_lean_transmissive_mesh_wgsl_with(solid, coverage, self.shader_caps());
+            self.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("relic-mesh-lean-transmissive-shader"),
+                    source: wgpu::ShaderSource::Wgsl(src.into()),
+                })
+        })
+    }
+
     fn unlit_shader(&self, solid: bool, coverage: bool) -> &wgpu::ShaderModule {
         let idx = if solid { 2 } else { usize::from(coverage) };
         self.unlit_shaders[idx].get_or_init(|| {
@@ -646,7 +670,8 @@ const LEAN_SET_SLOTS: usize = LEAN_TEXTURED_PIPELINE_SLOTS + LEAN_SOLID_PIPELINE
 const LEAN_TEXTURED_BASE_SLOT: usize =
     COATED_BASE_SLOT + STANDARD_PIPELINE_SLOTS + SOLID_PIPELINE_SLOTS;
 const LEAN_TRANSLUCENT_BASE_SLOT: usize = LEAN_TEXTURED_BASE_SLOT + LEAN_SET_SLOTS;
-const UNLIT_BASE_SLOT: usize = LEAN_TRANSLUCENT_BASE_SLOT + LEAN_SET_SLOTS;
+const LEAN_TRANSMISSIVE_BASE_SLOT: usize = LEAN_TRANSLUCENT_BASE_SLOT + LEAN_SET_SLOTS;
+const UNLIT_BASE_SLOT: usize = LEAN_TRANSMISSIVE_BASE_SLOT + LEAN_SET_SLOTS;
 const LEAN_UNTEXTURED_PIPELINE_SLOTS: usize = MeshPipelineKey::KEY_COUNT;
 const LEAN_UNTEXTURED_BASE_SLOT: usize = UNLIT_BASE_SLOT + LEAN_SET_SLOTS;
 const TOTAL_LIT_PIPELINE_SLOTS: usize =
@@ -725,6 +750,8 @@ pub(crate) struct SharedMeshPipelines {
     lean_textured: LeanPipelineSet,
     /// Lean translucent `StandardMaterial` pipelines (`coverage` × `KEY_COUNT` + solid).
     lean_translucent: LeanPipelineSet,
+    /// Lean refractive-transmission pipelines (`coverage` × `KEY_COUNT` + solid).
+    lean_transmissive: LeanPipelineSet,
     /// Minimal unlit pipelines (`coverage` × `KEY_COUNT` + solid).
     unlit: LeanPipelineSet,
     /// Lean untextured `StandardMaterial` non-solid pipelines (`KEY_COUNT`).
@@ -763,6 +790,7 @@ impl SharedMeshPipelines {
             coated_solid_pipelines: std::array::from_fn(|_| OnceLock::new()),
             lean_textured: LeanPipelineSet::new(),
             lean_translucent: LeanPipelineSet::new(),
+            lean_transmissive: LeanPipelineSet::new(),
             unlit: LeanPipelineSet::new(),
             lean_untextured_pipelines: std::array::from_fn(|_| OnceLock::new()),
             lean_untextured_solid_pipelines: std::array::from_fn(|_| OnceLock::new()),
@@ -786,6 +814,7 @@ impl SharedMeshPipelines {
             + count(&self.coated_solid_pipelines)
             + self.lean_textured.compiled_count()
             + self.lean_translucent.compiled_count()
+            + self.lean_transmissive.compiled_count()
             + self.unlit.compiled_count()
             + count(&self.lean_untextured_pipelines)
             + count(&self.lean_untextured_solid_pipelines)
@@ -841,6 +870,9 @@ impl SharedMeshPipelines {
             }
             MeshShadingProfile::LeanTranslucent => {
                 LeanPipelineSet::slot(LEAN_TRANSLUCENT_BASE_SLOT, key, mode.opaque, coverage)
+            }
+            MeshShadingProfile::LeanTransmissive => {
+                LeanPipelineSet::slot(LEAN_TRANSMISSIVE_BASE_SLOT, key, mode.opaque, coverage)
             }
             MeshShadingProfile::Unlit => {
                 LeanPipelineSet::slot(UNLIT_BASE_SLOT, key, mode.opaque, coverage)
@@ -903,6 +935,9 @@ impl SharedMeshPipelines {
             MeshShadingProfile::LeanTextured => self.lean_textured.has(key, mode.opaque, coverage),
             MeshShadingProfile::LeanTranslucent => {
                 self.lean_translucent.has(key, mode.opaque, coverage)
+            }
+            MeshShadingProfile::LeanTransmissive => {
+                self.lean_transmissive.has(key, mode.opaque, coverage)
             }
             MeshShadingProfile::Unlit => self.unlit.has(key, mode.opaque, coverage),
             MeshShadingProfile::LeanUntextured => match mode.opaque {
@@ -1095,6 +1130,7 @@ impl SharedMeshPipelines {
             },
             MeshShadingProfile::LeanTextured
             | MeshShadingProfile::LeanTranslucent
+            | MeshShadingProfile::LeanTransmissive
             | MeshShadingProfile::Unlit => {
                 let (set, label, solid_label, prepass_label) = match mode.profile {
                     MeshShadingProfile::LeanTextured => (
@@ -1108,6 +1144,12 @@ impl SharedMeshPipelines {
                         "relic-mesh-lean-translucent-pipeline",
                         "relic-mesh-lean-translucent-solid-pipeline",
                         "relic-mesh-lean-translucent-solid-prepass-pipeline",
+                    ),
+                    MeshShadingProfile::LeanTransmissive => (
+                        &self.lean_transmissive,
+                        "relic-mesh-lean-transmissive-pipeline",
+                        "relic-mesh-lean-transmissive-solid-pipeline",
+                        "relic-mesh-lean-transmissive-solid-prepass-pipeline",
                     ),
                     _ => (
                         &self.unlit,
@@ -1257,6 +1299,23 @@ impl SharedMeshPipelines {
                 attributes: &LIGHTMAP_UV_ATTRS,
             }),
         ];
+        let lean_transmissive_buffers = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GpuVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &VERTEX_ATTRS,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<InstanceData>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &LEAN_TRANSMISSIVE_INSTANCE_ATTRS,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: LIGHTMAP_UV_STRIDE,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &LIGHTMAP_UV_ATTRS,
+            }),
+        ];
         let coated_buffers = [
             Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<GpuVertex>() as u64,
@@ -1307,6 +1366,9 @@ impl SharedMeshPipelines {
             MeshShadingProfile::LeanTextured => (&self.resources.layout, &lean_textured_buffers),
             MeshShadingProfile::LeanTranslucent => {
                 (&self.resources.layout, &lean_translucent_buffers)
+            }
+            MeshShadingProfile::LeanTransmissive => {
+                (&self.resources.layout, &lean_transmissive_buffers)
             }
             MeshShadingProfile::CoatedSurface => (detail_or_std, &coated_buffers),
             MeshShadingProfile::FullPhysical => (detail_or_std, &full_buffers),

@@ -66,7 +66,7 @@ struct VatSurfaceSample {
     normal: vec3<f32>,
 };
 
-fn vat_eval_bicubic(tex: texture_2d<f32>, u_vat: VatUniforms, uv: vec2<f32>) -> VatSurfaceSample {
+fn vat_eval_surface(tex: texture_2d<f32>, u_vat: VatUniforms, uv: vec2<f32>) -> VatSurfaceSample {
     let cols = max(i32(u_vat.bounds_min_cols.w + 0.5), 2);
     let rows = max(i32(u_vat.bounds_ext_rows.w + 0.5), 2);
     let gx = clamp(uv.x, 0.0, 1.0) * f32(cols - 1);
@@ -84,13 +84,25 @@ fn vat_eval_bicubic(tex: texture_2d<f32>, u_vat: VatUniforms, uv: vec2<f32>) -> 
     var local_pos = vec3<f32>(0.0);
     var dp_du = vec3<f32>(0.0);
     var dp_dv = vec3<f32>(0.0);
+    let interior = ix >= 1 && ix <= cols - 3 && iy >= 1 && iy <= rows - 3;
 
     for (var j: i32 = 0; j < 4; j = j + 1) {
         let r_idx = iy - 1 + j;
-        let p0 = vat_load_knot(tex, u_vat, ix - 1, r_idx, cols, rows);
-        let p1 = vat_load_knot(tex, u_vat, ix,     r_idx, cols, rows);
-        let p2 = vat_load_knot(tex, u_vat, ix + 1, r_idx, cols, rows);
-        let p3 = vat_load_knot(tex, u_vat, ix + 2, r_idx, cols, rows);
+        var p0: vec3<f32>;
+        var p1: vec3<f32>;
+        var p2: vec3<f32>;
+        var p3: vec3<f32>;
+        if interior {
+            p0 = vat_load_valid_knot(tex, u_vat, ix - 1, r_idx, cols);
+            p1 = vat_load_valid_knot(tex, u_vat, ix,     r_idx, cols);
+            p2 = vat_load_valid_knot(tex, u_vat, ix + 1, r_idx, cols);
+            p3 = vat_load_valid_knot(tex, u_vat, ix + 2, r_idx, cols);
+        } else {
+            p0 = vat_load_knot(tex, u_vat, ix - 1, r_idx, cols, rows);
+            p1 = vat_load_knot(tex, u_vat, ix,     r_idx, cols, rows);
+            p2 = vat_load_knot(tex, u_vat, ix + 1, r_idx, cols, rows);
+            p3 = vat_load_knot(tex, u_vat, ix + 2, r_idx, cols, rows);
+        }
 
         let row_p = wx[0] * p0 + wx[1] * p1 + wx[2] * p2 + wx[3] * p3;
         let row_du = dwx[0] * p0 + dwx[1] * p1 + dwx[2] * p2 + dwx[3] * p3;
@@ -115,7 +127,7 @@ fn vat_eval_bicubic(tex: texture_2d<f32>, u_vat: VatUniforms, uv: vec2<f32>) -> 
     return out;
 }
 
-fn vat_eval_bicubic_pos(tex: texture_2d<f32>, u_vat: VatUniforms, uv: vec2<f32>) -> vec3<f32> {
+fn vat_eval_pos(tex: texture_2d<f32>, u_vat: VatUniforms, uv: vec2<f32>) -> vec3<f32> {
     let cols = max(i32(u_vat.bounds_min_cols.w + 0.5), 2);
     let rows = max(i32(u_vat.bounds_ext_rows.w + 0.5), 2);
     let gx = clamp(uv.x, 0.0, 1.0) * f32(cols - 1);
@@ -127,18 +139,99 @@ fn vat_eval_bicubic_pos(tex: texture_2d<f32>, u_vat: VatUniforms, uv: vec2<f32>)
 
     let wx = catmull_rom_weights(tx);
     let wy = catmull_rom_weights(ty);
+    let interior = ix >= 1 && ix <= cols - 3 && iy >= 1 && iy <= rows - 3;
 
     var local_pos = vec3<f32>(0.0);
     for (var j: i32 = 0; j < 4; j = j + 1) {
         let r_idx = iy - 1 + j;
-        let p0 = vat_load_knot(tex, u_vat, ix - 1, r_idx, cols, rows);
-        let p1 = vat_load_knot(tex, u_vat, ix,     r_idx, cols, rows);
-        let p2 = vat_load_knot(tex, u_vat, ix + 1, r_idx, cols, rows);
-        let p3 = vat_load_knot(tex, u_vat, ix + 2, r_idx, cols, rows);
+        var p0: vec3<f32>;
+        var p1: vec3<f32>;
+        var p2: vec3<f32>;
+        var p3: vec3<f32>;
+        if interior {
+            p0 = vat_load_valid_knot(tex, u_vat, ix - 1, r_idx, cols);
+            p1 = vat_load_valid_knot(tex, u_vat, ix,     r_idx, cols);
+            p2 = vat_load_valid_knot(tex, u_vat, ix + 1, r_idx, cols);
+            p3 = vat_load_valid_knot(tex, u_vat, ix + 2, r_idx, cols);
+        } else {
+            p0 = vat_load_knot(tex, u_vat, ix - 1, r_idx, cols, rows);
+            p1 = vat_load_knot(tex, u_vat, ix,     r_idx, cols, rows);
+            p2 = vat_load_knot(tex, u_vat, ix + 1, r_idx, cols, rows);
+            p3 = vat_load_knot(tex, u_vat, ix + 2, r_idx, cols, rows);
+        }
         let row_p = wx[0] * p0 + wx[1] * p1 + wx[2] * p2 + wx[3] * p3;
         local_pos += wy[j] * row_p;
     }
     return local_pos;
+}
+"#;
+
+const VAT_BILINEAR_CORE_WGSL: &str = r#"
+struct VatUniforms {
+    bounds_min_cols: vec4<f32>,
+    bounds_ext_rows: vec4<f32>,
+};
+
+struct VatSurfaceSample {
+    pos: vec3<f32>,
+    normal: vec3<f32>,
+};
+
+fn vat_load_valid_knot(tex: texture_2d<f32>, u_vat: VatUniforms, c: i32, r: i32, cols: i32) -> vec3<f32> {
+    let hi = textureLoad(tex, vec2<i32>(c, r), 0).xyz;
+    let lo = textureLoad(tex, vec2<i32>(c + cols, r), 0).xyz;
+    let norm = (hi * 65280.0 + lo * 255.0) * (1.0 / 65535.0);
+    return u_vat.bounds_min_cols.xyz + norm * u_vat.bounds_ext_rows.xyz;
+}
+
+fn vat_eval_surface(tex: texture_2d<f32>, u_vat: VatUniforms, uv: vec2<f32>) -> VatSurfaceSample {
+    let cols = max(i32(u_vat.bounds_min_cols.w + 0.5), 2);
+    let rows = max(i32(u_vat.bounds_ext_rows.w + 0.5), 2);
+    let gx = clamp(uv.x, 0.0, 1.0) * f32(cols - 1);
+    let gy = clamp(uv.y, 0.0, 1.0) * f32(rows - 1);
+    let ix = min(i32(floor(gx)), cols - 2);
+    let iy = min(i32(floor(gy)), rows - 2);
+    let tx = clamp(gx - f32(ix), 0.0, 1.0);
+    let ty = clamp(gy - f32(iy), 0.0, 1.0);
+
+    let p00 = vat_load_valid_knot(tex, u_vat, ix,     iy,     cols);
+    let p10 = vat_load_valid_knot(tex, u_vat, ix + 1, iy,     cols);
+    let p01 = vat_load_valid_knot(tex, u_vat, ix,     iy + 1, cols);
+    let p11 = vat_load_valid_knot(tex, u_vat, ix + 1, iy + 1, cols);
+
+    let top = mix(p00, p10, tx);
+    let bot = mix(p01, p11, tx);
+    let dp_du = mix(p10 - p00, p11 - p01, ty);
+    let dp_dv = bot - top;
+
+    let raw_n = cross(dp_dv, dp_du);
+    let n_len2 = dot(raw_n, raw_n);
+    let local_n = select(
+        vec3<f32>(0.0, 0.0, 1.0),
+        raw_n * inverseSqrt(max(n_len2, 1e-12)),
+        n_len2 > 1e-12,
+    );
+    var out: VatSurfaceSample;
+    out.pos = mix(top, bot, ty);
+    out.normal = local_n;
+    return out;
+}
+
+fn vat_eval_pos(tex: texture_2d<f32>, u_vat: VatUniforms, uv: vec2<f32>) -> vec3<f32> {
+    let cols = max(i32(u_vat.bounds_min_cols.w + 0.5), 2);
+    let rows = max(i32(u_vat.bounds_ext_rows.w + 0.5), 2);
+    let gx = clamp(uv.x, 0.0, 1.0) * f32(cols - 1);
+    let gy = clamp(uv.y, 0.0, 1.0) * f32(rows - 1);
+    let ix = min(i32(floor(gx)), cols - 2);
+    let iy = min(i32(floor(gy)), rows - 2);
+    let tx = clamp(gx - f32(ix), 0.0, 1.0);
+    let ty = clamp(gy - f32(iy), 0.0, 1.0);
+
+    let p00 = vat_load_valid_knot(tex, u_vat, ix,     iy,     cols);
+    let p10 = vat_load_valid_knot(tex, u_vat, ix + 1, iy,     cols);
+    let p01 = vat_load_valid_knot(tex, u_vat, ix,     iy + 1, cols);
+    let p11 = vat_load_valid_knot(tex, u_vat, ix + 1, iy + 1, cols);
+    return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
 }
 "#;
 
@@ -165,7 +258,7 @@ struct VatVertIn {
 
 @vertex
 fn vs_main(v: VatVertIn) -> VertOut {
-    let surf = vat_eval_bicubic(vat_tex, vat_u, v.uv);
+    let surf = vat_eval_surface(vat_tex, vat_u, v.uv);
     let scaled = surf.pos * v.inst_scale_fog.xyz;
     let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);
     let safe_scale = max(abs(v.inst_scale_fog.xyz), vec3<f32>(1e-5));
@@ -217,7 +310,7 @@ fn quat_rotate_aux(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
 
 @vertex
 fn vs_aux(v: VatAuxVertIn) -> @builtin(position) vec4<f32> {
-    let local_pos = vat_eval_bicubic_pos(vat_tex, vat_u, v.uv);
+    let local_pos = vat_eval_pos(vat_tex, vat_u, v.uv);
     let scaled = local_pos * v.inst_scale_fog.xyz;
     let world_pos = v.inst_pos_emissive.xyz + quat_rotate_aux(v.inst_rot, scaled);
     return proj_u.view_proj * vec4<f32>(world_pos, 1.0);
@@ -229,15 +322,24 @@ fn fs_outline_mask() -> @location(0) vec4<f32> {
 }
 "#;
 
-pub(super) fn build_vat_pbr_wgsl(coverage: bool) -> String {
+fn vat_core_wgsl(bilinear: bool) -> &'static str {
+    if bilinear {
+        VAT_BILINEAR_CORE_WGSL
+    } else {
+        VAT_BICUBIC_CORE_WGSL
+    }
+}
+
+pub(super) fn build_vat_pbr_wgsl(coverage: bool, bilinear: bool) -> String {
     format!(
-        "{MESH_COMMON_HEADER_WGSL}\n{VAT_BICUBIC_CORE_WGSL}\n{VAT_MAIN_VERTEX_WGSL}\n{}",
+        "{MESH_COMMON_HEADER_WGSL}\n{}\n{VAT_MAIN_VERTEX_WGSL}\n{}",
+        vat_core_wgsl(bilinear),
         mesh_fragment_wgsl(coverage)
     )
 }
 
-pub(super) fn build_vat_aux_wgsl() -> String {
-    format!("{VAT_BICUBIC_CORE_WGSL}\n{VAT_AUX_STAGE_WGSL}")
+pub(super) fn build_vat_aux_wgsl(bilinear: bool) -> String {
+    format!("{}\n{VAT_AUX_STAGE_WGSL}", vat_core_wgsl(bilinear))
 }
 
 const VAT_OCTA_STAGE_WGSL: &str = r#"
@@ -269,7 +371,7 @@ fn quat_rotate_aux(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
 
 @vertex
 fn vs_octa(v: VatAuxVertIn) -> OctaVertOut {
-    let local_pos = vat_eval_bicubic_pos(vat_tex, vat_u, v.uv);
+    let local_pos = vat_eval_pos(vat_tex, vat_u, v.uv);
     let scaled = local_pos * v.inst_scale_fog.xyz;
     let world_pos = v.inst_pos_emissive.xyz + quat_rotate_aux(v.inst_rot, scaled);
     let rel = world_pos - light.light_pos_inv_far.xyz;
@@ -292,6 +394,6 @@ fn fs_octa(in: OctaVertOut) -> @builtin(frag_depth) f32 {
 }
 "#;
 
-pub(super) fn build_vat_octa_wgsl() -> String {
-    format!("{VAT_BICUBIC_CORE_WGSL}\n{VAT_OCTA_STAGE_WGSL}")
+pub(super) fn build_vat_octa_wgsl(bilinear: bool) -> String {
+    format!("{}\n{VAT_OCTA_STAGE_WGSL}", vat_core_wgsl(bilinear))
 }
