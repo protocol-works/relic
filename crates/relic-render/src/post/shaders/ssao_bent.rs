@@ -376,6 +376,19 @@ fn fs_ssao_blur_h_bent(in: FsOut) -> @location(0) vec4<f32> {
     let base_depth_sigma = max(u.params.x * 0.15, 0.025);
     let inv_depth_sigma = 1.0 / max(base_depth_sigma, 0.025 * abs(z_c));
 
+    // Estimate local horizontal depth slope from the closer of left/right neighbors so steeply
+    // grazing flat walls stay fully blurred (no un-blurred IGN diagonal hatching) while depth
+    // discontinuities at silhouettes remain sharp.
+    let l_px = vec2<i32>(max(ao_px.x - 1, 0), ao_px.y);
+    let r_px = vec2<i32>(min(ao_px.x + 1, max_ao_px.x), ao_px.y);
+    let d_l = unpack_depth(textureLoad(ao_depth_tex, l_px, 0));
+    let d_r = unpack_depth(textureLoad(ao_depth_tex, r_px, 0));
+    let dz_l = select(1e6, z_c - view_z_blur(l_px, inv_ao_dims, d_l, oblique), d_l < 0.99999);
+    let dz_r = select(1e6, view_z_blur(r_px, inv_ao_dims, d_r, oblique) - z_c, d_r < 0.99999);
+    let raw_slope = select(dz_l, dz_r, abs(dz_r) < abs(dz_l));
+    let max_slope = max(0.35 * abs(z_c), 0.25);
+    let slope_x = select(0.0, clamp(raw_slope, -max_slope, max_slope), abs(raw_slope) < 1e5);
+
     var sum_ao = c_packed.r;
     var sum_bent = oct_decode_unorm(textureLoad(bent_raw_tex, ao_px, 0).rg);
     var sum_w = 1.0;
@@ -387,7 +400,8 @@ fn fs_ssao_blur_h_bent(in: FsOut) -> @location(0) vec4<f32> {
             let tap_d = unpack_depth(tap_packed);
             if tap_d < 0.99999 {
                 let tap_z = view_z_blur(tap_px, inv_ao_dims, tap_d, oblique);
-                let w = SPATIAL_1D[abs(delta)] * exp(-abs(tap_z - z_c) * inv_depth_sigma);
+                let plane_dz = abs(tap_z - (z_c + f32(delta) * slope_x));
+                let w = SPATIAL_1D[abs(delta)] * exp(-plane_dz * inv_depth_sigma);
                 sum_ao += tap_packed.r * w;
                 sum_bent += oct_decode_unorm(textureLoad(bent_raw_tex, tap_px, 0).rg) * w;
                 sum_w += w;
@@ -419,6 +433,17 @@ fn fs_ssao_blur_v_bent(in: FsOut) -> @location(0) vec4<f32> {
     let base_depth_sigma = max(u.params.x * 0.15, 0.025);
     let inv_depth_sigma = 1.0 / max(base_depth_sigma, 0.025 * abs(z_c));
 
+    // Estimate local vertical depth slope so grazing floors and ramps stay smoothly blurred.
+    let u_px = vec2<i32>(ao_px.x, max(ao_px.y - 1, 0));
+    let d_px = vec2<i32>(ao_px.x, min(ao_px.y + 1, max_ao_px.y));
+    let d_u = unpack_depth(textureLoad(ao_depth_tex, u_px, 0));
+    let d_d = unpack_depth(textureLoad(ao_depth_tex, d_px, 0));
+    let dz_u = select(1e6, z_c - view_z_blur(u_px, inv_ao_dims, d_u, oblique), d_u < 0.99999);
+    let dz_d = select(1e6, view_z_blur(d_px, inv_ao_dims, d_d, oblique) - z_c, d_d < 0.99999);
+    let raw_slope = select(dz_u, dz_d, abs(dz_d) < abs(dz_u));
+    let max_slope = max(0.35 * abs(z_c), 0.25);
+    let slope_y = select(0.0, clamp(raw_slope, -max_slope, max_slope), abs(raw_slope) < 1e5);
+
     let c_src = textureLoad(ao_src_tex, ao_px, 0);
     var sum_ao = c_src.r;
     var sum_bent = oct_decode_unorm(c_src.gb);
@@ -431,7 +456,8 @@ fn fs_ssao_blur_v_bent(in: FsOut) -> @location(0) vec4<f32> {
             let tap_d = unpack_depth(tap_packed);
             if tap_d < 0.99999 {
                 let tap_z = view_z_blur(tap_px, inv_ao_dims, tap_d, oblique);
-                let w = SPATIAL_1D[abs(delta)] * exp(-abs(tap_z - z_c) * inv_depth_sigma);
+                let plane_dz = abs(tap_z - (z_c + f32(delta) * slope_y));
+                let w = SPATIAL_1D[abs(delta)] * exp(-plane_dz * inv_depth_sigma);
                 let tap_src = textureLoad(ao_src_tex, tap_px, 0);
                 sum_ao += tap_src.r * w;
                 sum_bent += oct_decode_unorm(tap_src.gb) * w;
@@ -767,12 +793,16 @@ fn apply_gtso_and_bent_ibl(
     if ibl_intensity > 0.0 {
         let cy = u.ibl_params.y;
         let sy = u.ibl_params.z;
-        let bent_mip = mix(est_rough, min(est_rough + 0.25 * (1.0 - ao), 1.0), gtso_strength) * 5.0;
+        // Sample a broad prefilter mip (`>= 0.60`) for post-process reflection steering so flat
+        // depth-reconstructed triangle normals on smooth curved chrome meshes never punch dark
+        // facet cutouts where a sharp sun disc shifts across polygon edges.
+        let steer_mip = 0.62 * 5.0;
+        let bent_mip = mix(0.62, min(0.62 + 0.25 * (1.0 - ao), 1.0), gtso_strength) * 5.0;
         irr_n = textureSampleLevel(ibl_irr_tex, lin_sampler, rotate_ibl_y_occ(n_w, cy, sy), 0.0).rgb
             * ibl_intensity + u.ambient_env.rgb;
         irr_b = textureSampleLevel(ibl_irr_tex, lin_sampler, rotate_ibl_y_occ(b_w, cy, sy), 0.0).rgb
             * ibl_intensity + u.ambient_env.rgb;
-        pref_n = textureSampleLevel(ibl_pref_tex, lin_sampler, rotate_ibl_y_occ(r_unbent, cy, sy), est_rough * 5.0).rgb
+        pref_n = textureSampleLevel(ibl_pref_tex, lin_sampler, rotate_ibl_y_occ(r_unbent, cy, sy), steer_mip).rgb
             * ibl_intensity;
         pref_b = textureSampleLevel(ibl_pref_tex, lin_sampler, rotate_ibl_y_occ(r_bent, cy, sy), bent_mip).rgb
             * ibl_intensity;
