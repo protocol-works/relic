@@ -954,17 +954,40 @@ impl Renderer {
         //    batch_order, solid, alpha_to_coverage) first so identical static meshes automatically
         //    collapse into one contiguous hardware-instanced draw call, ordering instances within
         //    each batch by shadow-caster flag and quantized front-to-back depth for early-Z.
-        scratch.opaque.sort_unstable_by_key(|item| {
-            (
-                item.pipeline_bucket,
-                item.tex,
-                item.batch_order,
-                item.solid,
-                item.pipeline.alpha_to_coverage,
-                !item.cast_shadow,
-                item.depth_bucket,
-            )
-        });
+        //    Sort compact index keys instead of moving large `MeshItem` structs in place.
+        let pack_tail = |item: &scratch::MeshItem| -> u64 {
+            ((item.batch_order as u64 & 0x1fff_ffff) << 19)
+                | (u64::from(item.solid) << 18)
+                | (u64::from(item.pipeline.alpha_to_coverage) << 17)
+                | (u64::from(!item.cast_shadow) << 16)
+                | u64::from(item.depth_bucket)
+        };
+        let all_untextured = scratch
+            .opaque
+            .iter()
+            .all(|item| item.tex == material_cache::NO_TEXTURES);
+        if all_untextured {
+            scratch.opaque_order_fast.clear();
+            scratch
+                .opaque_order_fast
+                .extend(scratch.opaque.iter().enumerate().map(|(i, item)| {
+                    let key = (u64::from(item.pipeline_bucket) << 48) | pack_tail(item);
+                    (key, i as u32)
+                }));
+            scratch.opaque_order_fast.sort_unstable_by_key(|&(k, _)| k);
+        } else {
+            scratch.opaque_order_tex.clear();
+            scratch.opaque_order_tex.extend(
+                scratch
+                    .opaque
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| (item.pipeline_bucket, item.tex, pack_tail(item), i as u32)),
+            );
+            scratch
+                .opaque_order_tex
+                .sort_unstable_by_key(|&(b, t, tail, _)| (b, t, tail));
+        }
 
         {
             let batches = &mut self.batches;
@@ -973,7 +996,18 @@ impl Renderer {
             let opaque_draws = &mut self.opaque_draws;
             let mut active_key: Option<GeoKey> = None;
             let mut active_batch: Option<&mut GeoBatch> = None;
-            for item in &scratch.opaque {
+            let count = if all_untextured {
+                scratch.opaque_order_fast.len()
+            } else {
+                scratch.opaque_order_tex.len()
+            };
+            for ord in 0..count {
+                let idx = if all_untextured {
+                    scratch.opaque_order_fast[ord].1 as usize
+                } else {
+                    scratch.opaque_order_tex[ord].3 as usize
+                };
+                let item = &scratch.opaque[idx];
                 if active_key != Some(item.key) {
                     active_key = Some(item.key);
                     active_batch = batches.get_mut(&item.key);
@@ -997,18 +1031,31 @@ impl Renderer {
                         world_aabb: item.world_aabb,
                     });
                 }
-                let draw = MeshDraw {
-                    key: item.key,
-                    range: start..start + 1,
-                    pipeline: item.pipeline,
-                    profile: item.profile,
-                    pipeline_bucket: item.pipeline_bucket,
-                    tex: item.tex,
-                    depth_bucket: item.depth_bucket,
-                    solid: item.solid,
-                    gpu_indirect: false,
-                };
-                Self::push_mesh_draw(opaque_draws, draw);
+                match opaque_draws.last_mut() {
+                    Some(last)
+                        if !last.gpu_indirect
+                            && last.range.end == start
+                            && last.key == item.key
+                            && last.pipeline == item.pipeline
+                            && last.profile == item.profile
+                            && last.tex == item.tex
+                            && last.solid == item.solid =>
+                    {
+                        last.range.end = start + 1;
+                        last.depth_bucket = last.depth_bucket.min(item.depth_bucket);
+                    }
+                    _ => opaque_draws.push(MeshDraw {
+                        key: item.key,
+                        range: start..start + 1,
+                        pipeline: item.pipeline,
+                        profile: item.profile,
+                        pipeline_bucket: item.pipeline_bucket,
+                        tex: item.tex,
+                        depth_bucket: item.depth_bucket,
+                        solid: item.solid,
+                        gpu_indirect: false,
+                    }),
+                }
             }
         }
         self.opaque_draws.sort_unstable_by_key(|draw| {

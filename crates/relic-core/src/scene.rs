@@ -156,7 +156,9 @@ pub struct SceneGraph {
     live_count: usize,
     base_generation: u32,
     max_generation: u32,
+    version: u64,
     cached_worlds: OnceLock<Vec<Mat4>>,
+    cached_visible: OnceLock<Vec<bool>>,
 }
 
 impl SceneGraph {
@@ -184,8 +186,15 @@ impl SceneGraph {
     }
 
     #[inline]
+    pub(crate) fn version(&self) -> u64 {
+        self.version
+    }
+
+    #[inline]
     fn invalidate_worlds(&mut self) {
+        self.version = self.version.wrapping_add(1);
         let _ = self.cached_worlds.take();
+        let _ = self.cached_visible.take();
     }
 
     /// Removes every node, invalidating all [`NodeId`]s (including future reuse of slot `0`).
@@ -427,7 +436,10 @@ impl SceneGraph {
             return false;
         }
         if let Some(Some(node)) = self.slots.get_mut(id.index()) {
-            node.transform.visible = visible;
+            if node.transform.visible != visible {
+                node.transform.visible = visible;
+                let _ = self.cached_visible.take();
+            }
             true
         } else {
             false
@@ -504,6 +516,15 @@ impl SceneGraph {
             .as_slice()
     }
 
+    /// Cached world-visibility flags for every arena slot, indexed by [`NodeId::index`], computed
+    /// lazily in one `O(n)` forward sweep (`false` for vacant slots or nodes with a hidden
+    /// ancestor).
+    pub fn world_visibility_slice(&self) -> &[bool] {
+        self.cached_visible
+            .get_or_init(|| self.compute_world_visibility())
+            .as_slice()
+    }
+
     /// Returns whether the cached world-matrix table is currently populated and up to date.
     #[inline]
     pub fn has_cached_world_matrices(&self) -> bool {
@@ -517,6 +538,19 @@ impl SceneGraph {
                 Some(node) => {
                     let local = node.transform.local_matrix();
                     match node.parent.and_then(|p| out.get(p.index())) {
+                        Some(parent) if *parent == Mat4::IDENTITY => local,
+                        Some(parent)
+                            if parent.x_axis == glam::Vec4::X
+                                && parent.y_axis == glam::Vec4::Y
+                                && parent.z_axis == glam::Vec4::Z
+                                && parent.w_axis.w.to_bits() == 1.0_f32.to_bits() =>
+                        {
+                            let mut m = local;
+                            m.w_axis.x += parent.w_axis.x;
+                            m.w_axis.y += parent.w_axis.y;
+                            m.w_axis.z += parent.w_axis.z;
+                            m
+                        }
                         Some(parent) => *parent * local,
                         None => local,
                     }
@@ -524,6 +558,24 @@ impl SceneGraph {
                 None => Mat4::IDENTITY,
             };
             out.push(world);
+        }
+        out
+    }
+
+    fn compute_world_visibility(&self) -> Vec<bool> {
+        let mut out: Vec<bool> = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            let vis = match slot {
+                Some(node) => {
+                    let parent_vis = node
+                        .parent
+                        .and_then(|p| out.get(p.index()).copied())
+                        .unwrap_or(true);
+                    node.transform.visible && parent_vis
+                }
+                None => false,
+            };
+            out.push(vis);
         }
         out
     }
