@@ -49,6 +49,7 @@ struct InstancesKey {
     geometry: GeometryIdentity,
     material: StandardMaterial,
     flags: [bool; 5],
+    render_order: i32,
 }
 
 impl InstancesKey {
@@ -57,6 +58,7 @@ impl InstancesKey {
             geometry,
             material,
             flags,
+            render_order,
             version,
         } = draw;
         Self {
@@ -65,6 +67,7 @@ impl InstancesKey {
             geometry: identity(geometry),
             material,
             flags,
+            render_order,
         }
     }
 }

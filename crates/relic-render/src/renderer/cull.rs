@@ -416,6 +416,7 @@ impl Renderer {
                         });
                     } else {
                         scratch.sorted.push(SortedItem {
+                            rank: 0,
                             depth,
                             order: scratch.sorted.len(),
                             kind: SortedKind::Mesh(item),

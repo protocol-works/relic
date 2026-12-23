@@ -58,6 +58,10 @@ pub(super) struct InstancedCache {
     casters: Vec<InstancedCaster>,
     /// Persistent per-tier instance buckets reused across multi-LOD `InstancedMesh` nodes.
     pub(super) lod_buckets: Vec<Vec<InstanceData>>,
+    /// How far away every translucent instance in those is, squared, and its place in them.
+    pub(super) lod_depths: Vec<Vec<(f32, u32)>>,
+    /// The bucket that is being put in order.
+    pub(super) lod_sorted: Vec<InstanceData>,
     /// Persistent per-tier `base_scale` cache reused across multi-LOD `InstancedMesh` nodes.
     pub(super) lod_tier_scales: Vec<Vec3>,
     /// Last authored geometry key uploaded for each [`GeoKey::InstancedLod`] batch.
@@ -185,6 +189,7 @@ pub(super) struct Part<'a> {
     pub(super) receive_shadow: bool,
     pub(super) frustum_culled: bool,
     reflect_in_mirrors: bool,
+    pub(super) render_order: i32,
 }
 
 /// The parts of every instanced and batched node of `scene`.
@@ -200,6 +205,7 @@ fn parts(scene: &Scene) -> impl Iterator<Item = Part<'_>> {
         receive_shadow: entry.mesh.receive_shadow,
         frustum_culled: entry.mesh.frustum_culled,
         reflect_in_mirrors: entry.mesh.reflect_in_mirrors,
+        render_order: entry.mesh.render_order,
     });
     let batched = scene.batched_meshes().iter().flat_map(move |entry| {
         let batch = &entry.mesh;
@@ -214,6 +220,7 @@ fn parts(scene: &Scene) -> impl Iterator<Item = Part<'_>> {
                 receive_shadow: batch.receive_shadow,
                 frustum_culled: batch.frustum_culled,
                 reflect_in_mirrors: batch.reflect_in_mirrors,
+                render_order: 0,
             })
         })
     });
@@ -725,6 +732,7 @@ impl Renderer {
                         });
                     } else if material.is_transparent() {
                         sorted.push(SortedItem {
+                            rank: part.render_order,
                             depth,
                             order: sorted.len(),
                             kind: SortedKind::Batch(draw),
@@ -763,6 +771,7 @@ impl Renderer {
                     });
                 } else if material.is_transparent() {
                     sorted.push(SortedItem {
+                        rank: part.render_order,
                         depth,
                         order: sorted.len(),
                         kind: SortedKind::Batch(draw),

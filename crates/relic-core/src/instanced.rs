@@ -35,8 +35,10 @@ const ZERO_AABB: Aabb = Aabb {
 ///
 /// The renderer draws instances as position, rotation and scale, like every other mesh: shear
 /// in an instance matrix (or introduced by a non-uniformly scaled, rotated parent) is dropped.
-/// A translucent material is sorted against the rest of the scene as one object; its instances
-/// are not sorted among themselves. [`StandardMaterial::wireframe`] is not drawn, and the
+/// A translucent material is sorted against the rest of the scene as one object, which
+/// [`Self::render_order`] overrides. Among themselves only the instances of a mesh with levels of
+/// detail are sorted: farthest first, or nearest first if [`StandardMaterial::depth_write`] is set,
+/// so that each hides what is behind it and all of them fade as one. [`StandardMaterial::wireframe`] is not drawn, and the
 /// instances are lit by the scene environment, never by a [`crate::CubeCamera`] probe.
 #[derive(Debug)]
 pub struct InstancedMesh {
@@ -55,6 +57,9 @@ pub struct InstancedMesh {
     /// Whether planar [`crate::Reflector`] and [`crate::Water`] mirror passes draw the instances
     /// (default `true`).
     pub reflect_in_mirrors: bool,
+    /// Translucent draws with a lower number are drawn before all with a higher one, however far away
+    /// they are (default `0`, as everything else that is translucent). Opaque materials ignore it.
+    pub render_order: i32,
     geometry: Geometry,
     lod_levels: Vec<LodLevel>,
     geometry_aabb: Aabb,
@@ -80,6 +85,7 @@ impl Clone for InstancedMesh {
             receive_shadow: self.receive_shadow,
             frustum_culled: self.frustum_culled,
             reflect_in_mirrors: self.reflect_in_mirrors,
+            render_order: self.render_order,
             geometry: self.geometry.clone(),
             lod_levels: self.lod_levels.clone(),
             geometry_aabb: self.geometry_aabb,
@@ -110,6 +116,7 @@ impl InstancedMesh {
             receive_shadow: true,
             frustum_culled: true,
             reflect_in_mirrors: true,
+            render_order: 0,
             geometry_aabb: geometry.local_aabb().unwrap_or(ZERO_AABB),
             geometry,
             lod_levels: Vec::new(),
@@ -187,6 +194,13 @@ impl InstancedMesh {
     #[must_use]
     pub fn with_reflect_in_mirrors(mut self, reflect_in_mirrors: bool) -> Self {
         self.reflect_in_mirrors = reflect_in_mirrors;
+        self
+    }
+
+    /// Sets when the instances are drawn among all that is translucent: see [`Self::render_order`].
+    #[must_use]
+    pub fn with_render_order(mut self, render_order: i32) -> Self {
+        self.render_order = render_order;
         self
     }
 
