@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Wave 11: Single-Pass Edge-Aware Spatial Upscaler + RCAS (`SGSR 1` + `FSR RCAS`)
+
+- **Single-Pass Directional Edge-Aware Spatial Upscaling & Contrast-Adaptive Sharpening (`crates/relic-render/src/post/{sgsr_wgsl,upscale,config,chain,warm}.rs`, `xr/composite.rs`):**
+  - Added `UpscaleFilter` (`None`, `Bilinear`, `SpatialEdge`), `UpscaleConfig` (`DEFAULT_UPSCALE_SHARPNESS`, `new`, `spatial_edge`, `bilinear`, `sharpen_only`, `with_filter`, `with_sharpness`), `PostProcessConfig::{with_upscale, with_sharpness, upscales}`, and reusable `SpatialUpscalePass` (`wgpu::Features::empty()`, `Limits::downlevel_defaults()`).
+  - Reconstructs full output resolution from `0.50×–0.75×` internal render scales in a single fragment pass (`12`-tap double-angle structure-tensor directional Lanczos2 + zero-extra-tap fused anti-ringing `FSR RCAS`, strictly clamped to `[min4, max4]` for zero ringing/overshoot, zero history buffers, zero motion vectors, and zero idle temporal settling) while running SSAO/VBGI, HDR post-FX, bloom, tone mapping, and FXAA/SMAA/TAA at the scaled internal resolution with `log2(scale)` material mip bias and output-pixel outlines/points.
+  - Added VR stereo helpers across `SpatialUpscalePass::{encode_stereo_array_layers, encode_multiview_array, encode_stereo_texture}`, `StereoCompositePass::{with_upscale, set_upscale, encode_scaled_to_view}`, and `StereoComposer::set_render_scale`, plus a live `SGSR + RCAS` toggle and `RCAS Sharpness` slider in `rune-embed`'s Render Settings overlay.
+
 ### Performance — Wave 10: Stereo Multiview GPU Hi-Z Occlusion Culling, `scene opaque` ALU/VGPRs & `transmission_grab` DMA/Mip-Skip
 
 - **Multiview Stereo `HiZPyramid` & Dual-Eye Conservative Two-Phase Occlusion Culling (`--features compute`, `crates/relic-render/src/compute/{hiz,cull*}.rs`, `renderer/{gpu_cull*,stereo_multiview,stereo}.rs`):**

@@ -1,16 +1,27 @@
-//! The render scale of [`EffectComposer`] and the sizes temporal upscaling works at.
+//! Render-scale management for [`EffectComposer`], temporal vs single-pass spatial upscaling
+//! (`SGSR 1`-style 12-tap directional edge-aware Lanczos2), and anti-ringing contrast-adaptive
+//! sharpening (`FSR RCAS`: [`UpscaleFilter`], [`UpscaleConfig`], [`SpatialUpscalePass`]).
 //!
-//! While TAA upscales ([`super::TaaConfig::upscale`]) and the render scale is below `1`, the
-//! scene, its depth and every stage before the TAA resolve run at the scaled size of
-//! [`EffectComposer::hdr_target`]; the resolve writes the output size, and tone mapping and the
-//! composite run there. Bloom reads the resolve's output, but its pyramid starts at half the
-//! scaled size (`post/bloom.rs`). Otherwise everything runs at the output size and the render
-//! scale is ignored.
+//! While either TAA upscales ([`super::TaaConfig::upscale`]) or spatial upscaling is enabled
+//! ([`UpscaleConfig::upscales`]) and [`EffectComposer::render_scale`] is below `1.0`:
+//! - **TAA temporal upscaling**: the scene and HDR chain before TAA run at the scaled size of
+//!   [`EffectComposer::hdr_target`], the TAA resolve reconstructs the output size temporally in
+//!   HDR, and tone mapping runs at the output size.
+//! - **Single-pass spatial upscaling (`SGSR 1 + RCAS`)**: the scene, SSAO/VBGI, HDR chain, bloom,
+//!   tone-mapping composite, and FXAA/SMAA/TAA all run at the scaled internal size, and a single
+//!   [`SpatialUpscalePass`] fragment pass reconstructs and sharpens the full output size directly
+//!   into the destination view with zero history buffers, zero motion vectors, and zero ghosting.
 
 use super::EffectComposer;
+pub use super::upscale_pass::SpatialUpscalePass;
+pub(super) use super::upscale_pass::SpatialUpscaleStage;
 
 /// Smallest render scale: a quarter of the output size on each axis.
 pub(crate) const MIN_RENDER_SCALE: f32 = 0.25;
+
+/// Default anti-ringing contrast-adaptive sharpening (`FSR RCAS`) strength (`0.45` in `0.0..=1.0`)
+/// used by [`UpscaleConfig::new`].
+pub const DEFAULT_UPSCALE_SHARPNESS: f32 = 0.45;
 
 /// `scale` clamped to [`MIN_RENDER_SCALE`]`..=1.0`; a scale that is not a finite number means
 /// `1.0`.
@@ -29,15 +40,175 @@ pub(crate) fn scaled_extent(extent: u32, scale: f32) -> u32 {
     ((extent.max(1) as f32 * scale).round() as u32).max(1)
 }
 
+/// Spatial upscaling filter mode for [`UpscaleConfig`], [`EffectComposer`],
+/// [`SpatialUpscalePass`], and `StereoCompositePass`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UpscaleFilter {
+    /// Spatial upscaling disabled (`PostProcessConfig` default). When
+    /// [`UpscaleConfig::sharpness`] is `> 0.0`, native-resolution 5-tap contrast-adaptive
+    /// sharpening (`FSR RCAS`) still runs.
+    #[default]
+    None,
+    /// Exact float32 bilinear upscaling with optional fused anti-ringing `RCAS` sharpening.
+    Bilinear,
+    /// Single-pass 12-tap directional edge-aware spatial upscaling (`SGSR 1`-style
+    /// structure-tensor directional Lanczos2) fused with anti-ringing contrast-adaptive
+    /// sharpening (`FSR RCAS`).
+    ///
+    /// Reconstructs crisp diagonal edges, thin geometry, and high-frequency surface detail from
+    /// `0.50×–0.75×` internal render scales in a single fragment pass with zero history buffers,
+    /// zero motion vectors, and zero ghosting.
+    SpatialEdge,
+}
+
+impl UpscaleFilter {
+    /// Numeric shader mode code (`0` = `None`, `1` = `Bilinear`, `2` = `SpatialEdge`).
+    #[inline]
+    pub(crate) const fn code(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Bilinear => 1,
+            Self::SpatialEdge => 2,
+        }
+    }
+}
+
+/// Single-pass spatial upscaling and anti-ringing contrast-adaptive sharpening (`SGSR 1` +
+/// `FSR RCAS`) settings for [`EffectComposer`], [`SpatialUpscalePass`], and
+/// `StereoCompositePass`.
+///
+/// Disabled by default ([`UpscaleFilter::None`], `sharpness = 0.0`), adding zero GPU passes and
+/// zero allocations until enabled via [`Self::new`], [`Self::spatial_edge`], [`Self::bilinear`],
+/// or [`Self::sharpen_only`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UpscaleConfig {
+    /// Spatial reconstruction filter applied when [`EffectComposer::render_scale`] (or the input
+    /// eye/texture extent) is below the output resolution (default [`UpscaleFilter::None`]).
+    pub filter: UpscaleFilter,
+    /// Anti-ringing contrast-adaptive sharpening (`FSR RCAS`) strength in `0.0..=1.0`
+    /// (`0.0` = no sharpening, `1.0` = maximum safe local-contrast sharpening; default `0.0` when
+    /// disabled, [`DEFAULT_UPSCALE_SHARPNESS`] when constructed with [`Self::new`]).
+    pub sharpness: f32,
+}
+
+impl Default for UpscaleConfig {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl UpscaleConfig {
+    /// Disabled spatial upscaling and sharpening (`UpscaleFilter::None`, `sharpness = 0.0`).
+    #[inline]
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            filter: UpscaleFilter::None,
+            sharpness: 0.0,
+        }
+    }
+
+    /// Enabled single-pass 12-tap edge-aware spatial upscaling ([`UpscaleFilter::SpatialEdge`])
+    /// paired with [`DEFAULT_UPSCALE_SHARPNESS`] (`0.45`) anti-ringing `RCAS` sharpening.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            filter: UpscaleFilter::SpatialEdge,
+            sharpness: DEFAULT_UPSCALE_SHARPNESS,
+        }
+    }
+
+    /// Enabled single-pass 12-tap edge-aware spatial upscaling ([`UpscaleFilter::SpatialEdge`])
+    /// with explicit `sharpness` (`0.0..=1.0`).
+    #[inline]
+    #[must_use]
+    pub const fn spatial_edge(sharpness: f32) -> Self {
+        Self {
+            filter: UpscaleFilter::SpatialEdge,
+            sharpness,
+        }
+    }
+
+    /// Bilinear spatial upscaling ([`UpscaleFilter::Bilinear`]) with `sharpness = 0.0`.
+    #[inline]
+    #[must_use]
+    pub const fn bilinear() -> Self {
+        Self {
+            filter: UpscaleFilter::Bilinear,
+            sharpness: 0.0,
+        }
+    }
+
+    /// Native-resolution anti-ringing `RCAS` sharpening (`UpscaleFilter::None`) without spatial
+    /// upscaling.
+    #[inline]
+    #[must_use]
+    pub const fn sharpen_only(sharpness: f32) -> Self {
+        Self {
+            filter: UpscaleFilter::None,
+            sharpness,
+        }
+    }
+
+    /// Sets the [`UpscaleFilter`].
+    #[inline]
+    #[must_use]
+    pub const fn with_filter(mut self, filter: UpscaleFilter) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    /// Sets the anti-ringing `RCAS` sharpness (`0.0..=1.0`, clamped on upload).
+    #[inline]
+    #[must_use]
+    pub const fn with_sharpness(mut self, sharpness: f32) -> Self {
+        self.sharpness = sharpness;
+        self
+    }
+
+    /// Finite `sharpness` clamped to `0.0..=1.0` (non-finite values sanitize to `0.0`).
+    #[inline]
+    #[must_use]
+    pub fn sanitized_sharpness(&self) -> f32 {
+        if self.sharpness.is_finite() {
+            self.sharpness.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Whether spatial upscaling is enabled (`filter != UpscaleFilter::None`).
+    #[inline]
+    #[must_use]
+    pub const fn upscales(&self) -> bool {
+        !matches!(self.filter, UpscaleFilter::None)
+    }
+
+    /// Whether `RCAS` sharpening is active (`sanitized_sharpness() > 0.0`).
+    #[inline]
+    #[must_use]
+    pub fn sharpens(&self) -> bool {
+        self.sanitized_sharpness() > 0.0
+    }
+
+    /// Whether either spatial upscaling or `RCAS` sharpening is configured.
+    #[inline]
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.upscales() || self.sharpens()
+    }
+}
+
 impl EffectComposer {
     /// Smallest [`Self::render_scale`]: a quarter of the output size on each axis.
     pub const MIN_RENDER_SCALE: f32 = MIN_RENDER_SCALE;
 
-    /// Renders the scene at `scale` times the output size on each axis while TAA upscales
-    /// ([`super::TaaConfig::upscale`]), clamped to [`Self::MIN_RENDER_SCALE`]`..=1.0` (a
-    /// non-finite `scale` means `1.0`). The resolve then reconstructs the output size from the
-    /// jittered frames, and mesh materials (standard, skinned, VAT) sample their textures with a
-    /// mip bias of `log2(scale)` so they stay as sharp as at full resolution.
+    /// Renders the scene at `scale` times the output size on each axis while either TAA upscales
+    /// ([`super::TaaConfig::upscale`]) or single-pass spatial upscaling is enabled
+    /// ([`UpscaleConfig::upscales`]), clamped to [`Self::MIN_RENDER_SCALE`]`..=1.0` (a
+    /// non-finite `scale` means `1.0`). Mesh materials (standard, skinned, VAT) sample their
+    /// textures with a mip bias of `log2(scale)` so they stay as sharp as at full resolution.
     ///
     /// Without upscaling the scene renders at the output size whatever the scale. Takes effect
     /// at the next [`Self::ensure_output_size`] (which [`crate::Renderer::encode_with_composer`]
@@ -54,13 +225,13 @@ impl EffectComposer {
     }
 
     /// Sizes the composer for an output of `(width, height)` (clamped to `>= 1`): the HDR scene
-    /// target is the output size, or the output scaled by [`Self::render_scale`] while TAA
-    /// upscales. Reallocates and invalidates cached attachments only when a size changes, and
-    /// returns `true` if it did.
+    /// target is the output size, or the output scaled by [`Self::render_scale`] while temporal or
+    /// spatial upscaling is enabled ([`super::PostProcessConfig::upscales`]). Reallocates and
+    /// invalidates cached attachments only when a size changes, and returns `true` if it did.
     pub fn ensure_output_size(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
         self.targets_released = false;
         let output = (width.max(1), height.max(1));
-        let (w, h) = if self.config.taa.upscales() {
+        let (w, h) = if self.config.upscales() {
             (
                 scaled_extent(output.0, self.render_scale),
                 scaled_extent(output.1, self.render_scale),
@@ -77,11 +248,19 @@ impl EffectComposer {
     }
 
     /// Size of the image the composer writes: [`Self::hdr_target`]'s size, or the larger
-    /// output it reconstructs while [`Self::taa_upscaling`].
+    /// output it reconstructs while [`Self::upscaling`].
     #[inline]
     #[must_use]
     pub fn output_size(&self) -> (u32, u32) {
         self.output_size
+    }
+
+    /// Whether either temporal ([`Self::taa_upscaling`]) or single-pass spatial
+    /// ([`Self::spatial_upscaling`]) upscaling reconstructs a larger [`Self::output_size`] from a
+    /// scaled [`Self::hdr_target`].
+    #[must_use]
+    pub fn upscaling(&self) -> bool {
+        self.config.upscales() && self.hdr_size() != self.output_size
     }
 
     /// Whether TAA upscales this composer's frames: it is enabled with
@@ -91,16 +270,55 @@ impl EffectComposer {
         self.config.taa.upscales() && self.hdr_size() != self.output_size
     }
 
+    /// Whether single-pass spatial upscaling (`SGSR 1` / `Bilinear`) reconstructs
+    /// [`Self::output_size`] from a smaller [`Self::hdr_target`] (active when
+    /// [`UpscaleConfig::upscales`] is enabled, TAA temporal upscaling is not already upscaling in
+    /// HDR, and the scene renders below the output size).
+    #[must_use]
+    pub fn spatial_upscaling(&self) -> bool {
+        !self.config.taa.upscales()
+            && self.config.upscale.upscales()
+            && self.hdr_size() != self.output_size
+    }
+
+    /// Returns `true` if the spatial upscaler holds an allocated internal LDR ping-pong target.
+    #[must_use]
+    pub fn has_spatial_upscale_attachments(&self) -> bool {
+        self.lazy
+            .upscale
+            .as_ref()
+            .is_some_and(|s| s.has_attachments())
+    }
+
+    /// Whether [`SpatialUpscalePass`] should execute as the final LDR upscaling / `RCAS`
+    /// sharpening pass this frame.
+    pub(super) fn spatial_upscale_active(&self) -> bool {
+        let ldr_size = self.scene_color_size();
+        (ldr_size != self.output_size && self.config.upscale.upscales())
+            || self.config.upscale.sharpens()
+    }
+
     /// Mip bias that mesh materials (standard, skinned, VAT) sample their textures with: `log2`
-    /// of the render scale while TAA upscales, so the textures of the low-resolution frames are
-    /// as sharp as at the output resolution, and `0` otherwise.
+    /// of the render scale while temporal or spatial upscaling is active, so the textures of the
+    /// low-resolution frames stay as sharp as at the output resolution, and `0` otherwise.
     #[must_use]
     pub fn texture_lod_bias(&self) -> f32 {
-        if self.taa_upscaling() {
-            0.5 * self.taa_input_area().log2()
+        if self.upscaling() {
+            0.5 * self.upscale_input_area().log2()
         } else {
             0.0
         }
+    }
+
+    /// Pixel count of the HDR scene target relative to the output while any upscaler is active,
+    /// `1` otherwise.
+    fn upscale_input_area(&self) -> f32 {
+        if !self.upscaling() {
+            return 1.0;
+        }
+        let (w, h) = self.hdr_size();
+        let (ow, oh) = self.output_size;
+        (w as f32 * h as f32) / (ow as f32 * oh as f32)
     }
 
     /// Pixel count of the HDR scene target relative to the output while TAA upscales, `1`
@@ -114,7 +332,7 @@ impl EffectComposer {
         (w as f32 * h as f32) / (ow as f32 * oh as f32)
     }
 
-    /// Size of the TAA resolve's output: the output size while upscaling, the HDR size
+    /// Size of the TAA resolve's output: the output size while TAA upscales, the HDR size
     /// otherwise.
     pub(super) fn taa_output_size(&self) -> (u32, u32) {
         if self.taa_upscaling() {
@@ -148,7 +366,8 @@ mod tests {
         StandardMaterial,
     };
 
-    use super::scaled_extent;
+    use super::super::upscale_pass::SgsrUniforms;
+    use super::{DEFAULT_UPSCALE_SHARPNESS, UpscaleConfig, UpscaleFilter, scaled_extent};
     #[cfg(feature = "postfx-extended")]
     use crate::post::{
         BloomConfig, BokehConfig, ContactShadowConfig, EffectComposer, LightShaftConfig,
@@ -156,6 +375,28 @@ mod tests {
     };
     #[cfg(feature = "postfx-extended")]
     use crate::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
+
+    #[test]
+    fn sgsr_uniforms_are_16_byte_aligned_and_upscale_configs_sanitize() {
+        assert_eq!(std::mem::size_of::<SgsrUniforms>(), 48);
+        assert_eq!(std::mem::size_of::<SgsrUniforms>() % 16, 0);
+
+        let off = UpscaleConfig::default();
+        assert_eq!(off, UpscaleConfig::disabled());
+        assert!(!off.upscales() && !off.sharpens() && !off.active());
+
+        let on = UpscaleConfig::new();
+        assert_eq!(on.filter, UpscaleFilter::SpatialEdge);
+        assert!((on.sharpness - DEFAULT_UPSCALE_SHARPNESS).abs() < 1e-6);
+        assert!(on.upscales() && on.sharpens() && on.active());
+
+        let nan_sharp = UpscaleConfig::sharpen_only(f32::NAN);
+        assert_eq!(nan_sharp.sanitized_sharpness(), 0.0);
+        assert!(!nan_sharp.active());
+
+        let clamped = UpscaleConfig::spatial_edge(2.5);
+        assert_eq!(clamped.sanitized_sharpness(), 1.0);
+    }
 
     #[test]
     fn scaled_extents_round_and_never_vanish() {

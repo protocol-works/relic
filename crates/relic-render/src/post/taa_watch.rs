@@ -52,6 +52,7 @@ impl UpstreamConfig {
             bokeh,
             smaa: _,
             taa,
+            upscale: _,
             film_grain: _,
             vignette: _,
             froxel_fog,

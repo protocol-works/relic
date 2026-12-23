@@ -108,13 +108,13 @@ impl ViewportPool {
         )
     }
 
-    /// Whether `slot` reconstructs its laid-out size with TAA upscaling: its post-processing
-    /// has [`crate::TaaConfig::upscales`] and [`Self::render_scale`] is below `1`.
+    /// Whether `slot` reconstructs its laid-out size via temporal or spatial upscaling: its
+    /// post-processing has [`PostProcessConfig::upscales`] and [`Self::render_scale`] is below `1`.
     pub fn slot_upscales(&self, slot: u32) -> bool {
         self.render_scale < 1.0
             && self
                 .slot_post_processing(slot)
-                .is_some_and(|config| config.taa.upscales())
+                .is_some_and(|config| config.upscales())
     }
 
     /// Switches every slot to `samples` MSAA samples (`4` and above mean 4×, anything lower

@@ -28,7 +28,7 @@ pub struct EmbeddedViewport {
     composer: Option<EffectComposer>,
     pub(super) surface: Option<(OffscreenTarget, BlitSource)>,
     /// [`EffectComposer::set_render_scale`] of the composer.
-    render_scale: f32,
+    pub(super) render_scale: f32,
     #[cfg(feature = "xr")]
     pub(super) stereo_state: Option<super::stereo::StereoViewportState>,
 }
@@ -538,7 +538,7 @@ fn prepared_composer<'c>(
         None => {
             // Created at the size the scene will render at, so an upscaling composer does not
             // first allocate full-size targets it drops at once.
-            let (cw, ch) = if cfg.taa.upscales() {
+            let (cw, ch) = if cfg.upscales() {
                 (
                     scaled_extent(w, render_scale),
                     scaled_extent(h, render_scale),

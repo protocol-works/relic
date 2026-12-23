@@ -194,7 +194,8 @@ fn preset_section(s: &AppState, q: QualitySettings) -> El {
 fn rendering_section(
     q: QualitySettings,
     effective_aa: AntiAliasing,
-    effective_upscaling: bool,
+    effective_taa_upscaling: bool,
+    effective_upscale: UpscaleConfig,
 ) -> El {
     let msaa_row = row()
         .w_full()
@@ -254,26 +255,73 @@ fn rendering_section(
             "quality-upscaling",
             "TAA Upscaling",
             "Rebuilds full resolution from render scale",
-            effective_upscaling,
+            effective_taa_upscaling,
             |s: &mut AppState| {
                 s.edit_quality(|q| {
                     q.aa = Some(AntiAliasing::Taa);
                     q.taa_upscaling = !q.taa_upscaling;
+                    if q.taa_upscaling {
+                        q.spatial_upscale = Some(false);
+                    }
                 });
             },
         )));
     }
 
-    section
+    let sgsr_on = q.postfx && effective_upscale.upscales();
+    let sharpness = q
+        .upscale_sharpness
+        .unwrap_or_else(|| {
+            if effective_upscale.sharpens() {
+                effective_upscale.sanitized_sharpness()
+            } else {
+                DEFAULT_UPSCALE_SHARPNESS
+            }
+        })
+        .clamp(0.0, 1.0);
+
+    section = section
         .child(sub_label("Render Scale"))
         .child(scales)
-        .child(setting_toggle(
-            "quality-hdr-compact",
-            "Compact HDR",
-            "32-bit Rg11b10Ufloat HDR color & bloom",
-            q.postfx && q.hdr_compact,
-            |q| &mut q.hdr_compact,
-        ))
+        .child(postfx_toggle_row(
+            "quality-sgsr",
+            "SGSR + RCAS",
+            "12-tap edge upscaler & RCAS sharpening",
+            sgsr_on,
+            move |s: &mut AppState| {
+                let next = !sgsr_on;
+                s.edit_quality(|q| {
+                    q.spatial_upscale = Some(next);
+                    if next {
+                        q.taa_upscaling = false;
+                    }
+                });
+            },
+        ));
+
+    if sgsr_on {
+        section = section.child(slider_widget(
+            "settings-sharpness",
+            "RCAS Sharpness",
+            format!("{sharpness:.2}"),
+            sharpness,
+            EXPOSURE_TRACK_W,
+            |s: &mut AppState, frac| {
+                s.edit_quality(|q| {
+                    q.spatial_upscale = Some(true);
+                    q.upscale_sharpness = Some(frac.clamp(0.0, 1.0));
+                });
+            },
+        ));
+    }
+
+    section.child(setting_toggle(
+        "quality-hdr-compact",
+        "Compact HDR",
+        "32-bit Rg11b10Ufloat HDR color & bloom",
+        q.postfx && q.hdr_compact,
+        |q| &mut q.hdr_compact,
+    ))
 }
 
 fn color_section(effective_tm: ToneMapping, effective_exposure: f32) -> El {
@@ -527,7 +575,12 @@ pub(crate) fn build_settings_card(s: &AppState, layout: HudLayout) -> El {
         .gap(7.0)
         .child(preset_section(s, q))
         .child(divider())
-        .child(rendering_section(q, effective_aa, effective_upscaling))
+        .child(rendering_section(
+            q,
+            effective_aa,
+            effective_upscaling,
+            eff_cfg.upscale,
+        ))
         .child(divider())
         .child(color_section(eff_cfg.tone_mapping, eff_cfg.exposure))
         .child(divider())

@@ -145,15 +145,16 @@ pub use points::{PointInstance, PointsPass, PointsUniforms};
 #[cfg(feature = "weather-rain")]
 pub use post::RainConfig;
 pub use post::{
-    BOKEH_SENSOR_HEIGHT_M, BloomConfig, BokehConfig, ContactShadowConfig, EffectComposer,
-    FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z, FilmGrainConfig, FroxelFogConfig, FroxelFogLights,
-    FroxelFogSources, LightShaftConfig, LightShaftLights, LightShaftSources, MAX_BLOOM_MIPS,
-    MAX_CONTACT_SHADOW_STEPS, MAX_FROXEL_LIGHTS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS,
-    MAX_RADIANCE_CASCADES, MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS, MAX_TAA_SAMPLES,
-    MAX_TAA_SETTLE_FRAMES, MIN_RADIANCE_CASCADES, OUTLINE_MASK_FORMAT, OcclusionIblSources,
-    OutlineConfig, OutlineMaskPipeline, PostProcessConfig, RadianceCascadesConfig, SmaaConfig,
+    BOKEH_SENSOR_HEIGHT_M, BloomConfig, BokehConfig, ContactShadowConfig,
+    DEFAULT_UPSCALE_SHARPNESS, EffectComposer, FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z,
+    FilmGrainConfig, FroxelFogConfig, FroxelFogLights, FroxelFogSources, LightShaftConfig,
+    LightShaftLights, LightShaftSources, MAX_BLOOM_MIPS, MAX_CONTACT_SHADOW_STEPS,
+    MAX_FROXEL_LIGHTS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS, MAX_RADIANCE_CASCADES,
+    MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS, MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES,
+    MIN_RADIANCE_CASCADES, OUTLINE_MASK_FORMAT, OcclusionIblSources, OutlineConfig,
+    OutlineMaskPipeline, PostProcessConfig, RadianceCascadesConfig, SmaaConfig, SpatialUpscalePass,
     SsaoConfig, SsrConfig, SsrSurfacePipeline, TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping,
-    VignetteConfig, bent_specular_occlusion, specular_occlusion,
+    UpscaleConfig, UpscaleFilter, VignetteConfig, bent_specular_occlusion, specular_occlusion,
 };
 #[cfg(feature = "postfx-cinematic")]
 pub use post::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};

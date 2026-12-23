@@ -408,6 +408,11 @@ impl Renderer {
         self.render_offscreen_views(device, queue, Some(encoder), scene, &center_cam);
 
         // 1. Left Eye into composer.hdr_target() + post-FX into targets.left (builds lighting & shadows ONCE).
+        self.lit_frame.texture_lod_bias = composer.texture_lod_bias();
+        self.lit_frame.upscaled_output = composer.upscaling().then(|| {
+            let (w, h) = composer.output_size();
+            [w as f32, h as f32]
+        });
         let mut shared: Option<(SceneLighting, LitFrameBindings)> = None;
         let left_hdr_size = [
             composer.hdr_target().width(),
@@ -498,6 +503,8 @@ impl Renderer {
         }
 
         self.hdr_output = prev_hdr;
+        self.lit_frame.texture_lod_bias = 0.0;
+        self.lit_frame.upscaled_output = None;
         if saved_taa {
             composer.config_mut().taa.enabled = true;
         }
@@ -575,7 +582,7 @@ impl Renderer {
 
         // 1. Left Eye (shared lighting & shadow pass ONCE).
         self.lit_frame.texture_lod_bias = composers.left.texture_lod_bias();
-        self.lit_frame.upscaled_output = composers.left.taa_upscaling().then(|| {
+        self.lit_frame.upscaled_output = composers.left.upscaling().then(|| {
             let (w, h) = composers.left.output_size();
             [w as f32, h as f32]
         });
@@ -655,7 +662,7 @@ impl Renderer {
             self.ensure_formats(device, composers.right.hdr_target().formats());
             self.set_viewport_size(right_hdr_size[0], right_hdr_size[1]);
             self.lit_frame.texture_lod_bias = composers.right.texture_lod_bias();
-            self.lit_frame.upscaled_output = composers.right.taa_upscaling().then(|| {
+            self.lit_frame.upscaled_output = composers.right.upscaling().then(|| {
                 let (w, h) = composers.right.output_size();
                 [w as f32, h as f32]
             });
@@ -1265,6 +1272,7 @@ impl EmbeddedViewport {
                 StereoComposer::with_config(device, eye_w, eye_h, samples, sanitized)
             });
             composers.set_config(sanitized);
+            composers.set_render_scale(self.render_scale);
             composers.ensure_output_size(device, eye_w, eye_h);
             self.renderer.encode_stereo_with_stereo_composer(
                 composers,

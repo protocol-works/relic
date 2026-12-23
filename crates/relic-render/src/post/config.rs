@@ -10,6 +10,7 @@ use super::shafts::LightShaftConfig;
 use super::smaa::SmaaConfig;
 use super::ssr::SsrConfig;
 use super::taa::TaaConfig;
+use super::upscale::UpscaleConfig;
 #[cfg(feature = "lens-flare")]
 use relic_core::LensFlareConfig;
 #[cfg(feature = "weather-rain")]
@@ -519,6 +520,9 @@ pub struct PostProcessConfig {
     /// Temporal anti-aliasing (`enabled = false` by default; replaces FXAA and SMAA when
     /// enabled).
     pub taa: TaaConfig,
+    /// Single-pass directional edge-aware spatial upscaling (`SGSR 1`) and anti-ringing
+    /// contrast-adaptive sharpening (`FSR RCAS`; disabled by default).
+    pub upscale: UpscaleConfig,
     /// Film grain added after tone mapping (`enabled = false` by default).
     pub film_grain: FilmGrainConfig,
     /// Vignette applied after tone mapping (`enabled = false` by default).
@@ -597,6 +601,7 @@ impl PostProcessConfig {
             bokeh: BokehConfig::disabled(),
             smaa: SmaaConfig::disabled(),
             taa: TaaConfig::disabled(),
+            upscale: UpscaleConfig::disabled(),
             film_grain: FilmGrainConfig::disabled(),
             vignette: VignetteConfig::disabled(),
             froxel_fog: None,
@@ -739,6 +744,30 @@ impl PostProcessConfig {
     pub const fn with_taa(mut self, taa: TaaConfig) -> Self {
         self.taa = taa;
         self
+    }
+
+    /// Replaces the single-pass spatial upscaling and `RCAS` sharpening [`UpscaleConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn with_upscale(mut self, upscale: UpscaleConfig) -> Self {
+        self.upscale = upscale;
+        self
+    }
+
+    /// Sets the anti-ringing `RCAS` sharpening strength (`0.0..=1.0`) on [`Self::upscale`].
+    #[inline]
+    #[must_use]
+    pub const fn with_sharpness(mut self, sharpness: f32) -> Self {
+        self.upscale.sharpness = sharpness;
+        self
+    }
+
+    /// Whether either temporal ([`TaaConfig::upscales`]) or single-pass spatial
+    /// ([`UpscaleConfig::upscales`]) upscaling is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn upscales(&self) -> bool {
+        self.taa.upscales() || self.upscale.upscales()
     }
 
     /// Whether SMAA runs: enabled, and not superseded by TAA.
@@ -918,6 +947,7 @@ impl PostProcessConfig {
             && !self.fxaa_active()
             && !self.smaa_active()
             && !self.taa.enabled
+            && !self.upscale.active()
             && !(self.outline.enabled && self.outline.thickness_px > 0.0)
             && !self.contact_shadows.active()
             && !self.ssr.active()
@@ -1239,5 +1269,9 @@ mod tests {
         assert!(!PostProcessConfig::default().is_noop());
         assert!(!noop.hdr_compact);
         assert!(noop.with_hdr_compact(true).hdr_compact);
+        assert!(!noop.upscales());
+        assert!(!noop.with_upscale(UpscaleConfig::new()).is_noop());
+        assert!(noop.with_upscale(UpscaleConfig::new()).upscales());
+        assert!(!noop.with_sharpness(0.35).is_noop());
     }
 }

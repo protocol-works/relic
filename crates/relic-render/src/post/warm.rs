@@ -29,6 +29,7 @@ use super::ssao_bent::SsaoBentPipelines;
 #[cfg(feature = "postfx-extended")]
 use super::ssr::SsrStage;
 use super::taa_stage::TaaStage;
+use super::upscale::SpatialUpscaleStage;
 use super::vbgi::VbgiPipelines;
 use super::{
     EffectComposer, FXAA_INTERMEDIATE_FORMAT, PostProcessConfig, bloom, create_fullscreen_pipeline,
@@ -80,6 +81,9 @@ enum PostWarmTask {
     #[cfg(feature = "postfx-extended")]
     Bokeh,
     Taa,
+    SpatialUpscale {
+        color_format: wgpu::TextureFormat,
+    },
     #[cfg(feature = "postfx-extended")]
     Smaa,
 }
@@ -117,6 +121,7 @@ enum PostWarmResult {
     #[cfg(feature = "postfx-extended")]
     Bokeh(Box<BokehStage>),
     Taa(Box<TaaStage>),
+    SpatialUpscale(Box<SpatialUpscaleStage>),
     #[cfg(feature = "postfx-extended")]
     Smaa(Box<SmaaStage>),
 }
@@ -200,7 +205,7 @@ impl EffectComposer {
         #[cfg(not(feature = "compute"))]
         let rc_on = false;
         let comp_key = CompositeKey::predicted(cfg, froxel_on, rc_on);
-        let use_aa_intermediate = cfg.smaa.enabled || cfg.fxaa;
+        let use_aa_intermediate = cfg.smaa.enabled || cfg.fxaa || cfg.upscale.active();
         let composite_format = if use_aa_intermediate {
             FXAA_INTERMEDIATE_FORMAT
         } else {
@@ -236,11 +241,16 @@ impl EffectComposer {
             }
         }
 
-        // 2. FXAA pipeline for `color_format`.
-        if cfg.fxaa && !cfg.smaa.enabled && !self.fxaa_pipelines.contains_key(&color_format) {
+        // 2. FXAA pipeline for `fxaa_dst_format`.
+        let fxaa_dst_format = if cfg.upscale.active() {
+            FXAA_INTERMEDIATE_FORMAT
+        } else {
+            color_format
+        };
+        if cfg.fxaa && !cfg.smaa.enabled && !self.fxaa_pipelines.contains_key(&fxaa_dst_format) {
             if compiled < max_pipelines {
                 tasks.push(PostWarmTask::Fxaa {
-                    format: color_format,
+                    format: fxaa_dst_format,
                 });
                 compiled += 1;
             } else {
@@ -422,6 +432,14 @@ impl EffectComposer {
                 remaining += 1;
             }
         }
+        if cfg.upscale.active() && self.lazy.upscale.is_none() {
+            if compiled < max_pipelines {
+                tasks.push(PostWarmTask::SpatialUpscale { color_format });
+                compiled += 1;
+            } else {
+                remaining += 1;
+            }
+        }
         #[cfg(feature = "postfx-extended")]
         if cfg.smaa.enabled && self.lazy.smaa.is_none() {
             if compiled < max_pipelines {
@@ -538,6 +556,11 @@ impl EffectComposer {
                 #[cfg(feature = "postfx-extended")]
                 PostWarmTask::Bokeh => PostWarmResult::Bokeh(Box::new(BokehStage::new(device))),
                 PostWarmTask::Taa => PostWarmResult::Taa(Box::new(TaaStage::new(device))),
+                PostWarmTask::SpatialUpscale { color_format } => {
+                    let mut stage = Box::new(SpatialUpscaleStage::new(device));
+                    stage.pass.prepare_format(device, color_format);
+                    PostWarmResult::SpatialUpscale(stage)
+                }
                 #[cfg(feature = "postfx-extended")]
                 PostWarmTask::Smaa => PostWarmResult::Smaa(Box::new(SmaaStage::new(device))),
             }
@@ -644,6 +667,9 @@ impl EffectComposer {
                 }
                 PostWarmResult::Taa(stage) => {
                     self.lazy.taa = Some(stage);
+                }
+                PostWarmResult::SpatialUpscale(stage) => {
+                    self.lazy.upscale = Some(stage);
                 }
                 #[cfg(feature = "postfx-extended")]
                 PostWarmResult::Smaa(stage) => {
