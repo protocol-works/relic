@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Wave 12: Engine-Wide Algorithmic Complexity & Hot-Loop Audit (`relic-core`, `relic-physics`, `relic-render`, `relic-rune`, `relic-image`)
+
+- **`relic-core` (`world/{pick_tlas,occlusion,bounds,keyed*}.rs`, `scene.rs`, `bvh/*`, `animation.rs`, `skin.rs`, `bake/*`):**
+  - Replaced stale `OnceLock<MeshPickTlas>` with an in-place capacity-reusing `MeshPickTlasSlot` (`3`-pass `O(N)` Morton radix sort + `O(1)` parametric mesh/BVH cache) and wired `Scene::is_anchor_occluded` through `MeshPickTlas::traverse_any` (`10,432×` faster 50k `pick_screen` after `NodeMut::set_xyz`; `~72,150×` faster 50k `project_node_anchor`).
+  - Added sorted intrusive doubly-linked child lists on `SceneGraph` (`children`: `O(N) -> O(degree)`, `remove_node` / `node_world_aabb`: `O(N) -> O(|subtree|)`, `65×–198×` faster), bit-exact idempotent `set_*_if_changed` keyed sync (`1.94×` faster), generational `O(1)` outlined-node membership (`3,575×` faster), single-inverse `InverseWorldRay`, dense reusable `AnimationMixer` blend slots (`1.81×` faster), stack-backed `Skeleton::compute_joint_matrices_stack`, and flat 12-bin SAH `OccluderBvh` + frontier `dilate` in `bake_lightmaps` (`4.89×` faster, bit-exact).
+- **`relic-physics` (`world/body_bvh.rs`, `broadphase.rs`, `solver.rs`, `world.rs`, `collide.rs`, `bvh.rs`):**
+  - Added lazy `Send + Sync` 12-bin SAH `BodyBvh` (`O(N) -> O(log N)` for `raycast`, `sweep_sphere`, and `depenetrate_character_capsule` with reused `TriContactScratch`), adaptive max-variance axis + active/passive partitioned SAP broadphase (`O(0)` passive-passive pairs), 32-byte hot `SolverVel` split + 224-byte `PreparedContactPoint` iterator loops, and zero-waste island-sleep / wake propagation while preserving bit-exact `PhysicsWorld` determinism checksums.
+- **`relic-render` (`renderer/{batch_arena,material_cache,shadow_casters,prims,gpu_cull*}.rs`, `mesh.rs`, `motion.rs`, `taa_signature.rs`):**
+  - Replaced per-draw `GeoKey`/`MatTexKey` `HashMap` lookups with dense `BatchId(u32)` + 32-way `BatchLookupCache` and 4-byte interned `MatTexId(u32)` (`opaque_order_tex` `168 B -> 24 B`), added 64-wide SIMD multi-slot shadow culling (`AssignedCaster` `216 B -> 20 B`) + zero-alloc `O(N + B)` caster distribution + static cached-shadow truncation, differential dirty-span `sync_dynamic_instances` uploads + `O(1)` GPU-cull signatures, and retained GPU `scene.lines()` / `scene.points()` buffers (`64 MB -> 336 B/frame`, `303×–328×` faster prep / `-35.8% to -44.7%` frame time on `1M points + 500k lines`; `-50.2%` frame time on 50k TAA rest; `-14% to -21%` on 50k mesh scenes; `PSNR = inf` exact parity).
+- **`relic-rune` & `relic-image` (`mailbox.rs`, `compositor.rs`, `elements.rs`, `png.rs`, `jpeg.rs`, `webp.rs`, `ktx2.rs`):**
+  - Added `O(1)` `hovered_slot_count` occluder hover clear (`16.7×` faster), zero-churn `pull_slot_frame_into` scratch reuse (`2.23×` faster `step_headless`), 256-entry `LazyLock` sRGB LUT (`11.8×` faster `rune_srgb_color`), single-borrow HUD queries, auto-vectorizable `as_chunks_mut::<4>()` pixel expansion (`2.87×` faster KTX2 RGB8, `2.13×` faster indexed PNG), direct-to-destination BC1/BC3/BC7 block decode with `O(1)` BC1 punch-through check, and safe 8-byte SWAR JPEG `0xff` scanning.
+
 ### Performance — Wave 11: `SGSR 1` + `FSR RCAS` Spatial Upscaler, Backface-Skipped Shadows, Forsyth Vertex-Cache & Compact 32B `f16` `SplatPass`
 
 - **Single-Pass Directional Edge-Aware Spatial Upscaling & Contrast-Adaptive Sharpening (`crates/relic-render/src/post/{sgsr_wgsl,upscale,config,chain,warm}.rs`, `xr/composite.rs`):**
