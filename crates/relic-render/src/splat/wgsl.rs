@@ -16,7 +16,7 @@ struct SplatUniforms {
 };
 
 @group(0) @binding(0) var<uniform> u: SplatUniforms;
-@group(0) @binding(1) var splat_data: texture_2d<f32>;
+@group(0) @binding(1) var splat_data: texture_2d<u32>;
 
 // Quad half-extent in standard deviations, and the low-pass added to the screen covariance in
 // square pixels.
@@ -30,10 +30,20 @@ struct VertOut {
     @location(2) view_depth: f32,
 };
 
-fn fetch(index: u32, slot: u32) -> vec4<f32> {
-    let texel = index * 4u + slot;
+fn fetch(index: u32, slot: u32) -> vec4<u32> {
+    let texel = index * 2u + slot;
     let width = u.dims.x;
     return textureLoad(splat_data, vec2<u32>(texel % width, texel / width), 0);
+}
+
+fn unpack_rgb9e5(bits: u32) -> vec3<f32> {
+    let e = f32((bits >> 27u) & 31u);
+    let scale = exp2(e - 24.0);
+    return vec3<f32>(
+        f32(bits & 511u),
+        f32((bits >> 9u) & 511u),
+        f32((bits >> 18u) & 511u),
+    ) * scale;
 }
 
 @vertex
@@ -45,43 +55,64 @@ fn vs_main(@location(0) corner: vec2<f32>, @location(1) index: u32) -> VertOut {
     out.color = vec4<f32>(0.0);
     out.view_depth = 1.0;
 
-    let center_opacity = fetch(index, 0u);
+    let t0 = fetch(index, 0u);
+    let scale_op = unpack2x16float(t0.w);
+    let opacity = scale_op.y;
     let min_opacity = max(u.viewport.z, 0.00392);
-    if center_opacity.w < min_opacity {
+    if opacity < min_opacity {
         return out;
     }
 
-    let view_pos = u.view_model * vec4<f32>(center_opacity.xyz, 1.0);
+    let center = bitcast<vec3<f32>>(t0.xyz);
+    let view_pos = u.view_model * vec4<f32>(center, 1.0);
     let clip = u.proj * view_pos;
     if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w {
         return out;
     }
 
-    let cov_a = fetch(index, 1u);
-    let cov_b = fetch(index, 2u);
+    let t1 = fetch(index, 1u);
+    let c0 = unpack2x16float(t1.x);
+    let c1 = unpack2x16float(t1.y);
+    let c2 = unpack2x16float(t1.z);
 
     // Jacobian of pixel position with respect to view position, taken from the projection matrix
     // so perspective and orthographic cameras share one path. Far off-axis splats are evaluated
     // at the edge of a slightly enlarged frustum to keep the linearization stable.
+    // Folding `max_scale` into `jx`/`jy` undoes the `1 / max_scale^2` covariance normalization.
     let ndc_raw = clip.xy / clip.w;
     let ndc = clamp(ndc_raw, vec2<f32>(-1.3), vec2<f32>(1.3));
     let half_viewport = u.viewport.xy * 0.5;
     let row_x = vec3<f32>(u.proj[0][0], u.proj[1][0], u.proj[2][0]);
     let row_y = vec3<f32>(u.proj[0][1], u.proj[1][1], u.proj[2][1]);
     let row_w = vec3<f32>(u.proj[0][3], u.proj[1][3], u.proj[2][3]);
-    let jx = (row_x - ndc.x * row_w) * (half_viewport.x / clip.w);
-    let jy = (row_y - ndc.y * row_w) * (half_viewport.y / clip.w);
+    let inv_w_s = scale_op.x / clip.w;
+    let jx = (row_x - ndc.x * row_w) * (half_viewport.x * inv_w_s);
+    let jy = (row_y - ndc.y * row_w) * (half_viewport.y * inv_w_s);
 
     let basis = mat3x3<f32>(u.view_model[0].xyz, u.view_model[1].xyz, u.view_model[2].xyz);
     let cov = mat3x3<f32>(
-        vec3<f32>(cov_a.x, cov_a.y, cov_a.z),
-        vec3<f32>(cov_a.y, cov_a.w, cov_b.x),
-        vec3<f32>(cov_a.z, cov_b.x, cov_b.y),
+        vec3<f32>(c0.x, c0.y, c1.x),
+        vec3<f32>(c0.y, c1.y, c2.x),
+        vec3<f32>(c1.x, c2.x, c2.y),
     );
     let view_cov = basis * cov * transpose(basis);
     let a = dot(jx, view_cov * jx) + LOW_PASS;
     let b = dot(jx, view_cov * jy);
     let c = dot(jy, view_cov * jy) + LOW_PASS;
+
+    // Exact sigma at which opacity * exp(-0.5 * s^2) hits the fragment discard threshold.
+    let extent_sigma = min(
+        EXTENT_SIGMA,
+        sqrt(max(2.0 * log(opacity * (1.0 / 0.00392)), 0.0)),
+    );
+
+    // Exact oriented-ellipse AABB frustum cull: half-extents of x^T Sigma^-1 x <= extent_sigma^2
+    // are extent_sigma * sqrt(a) in X and extent_sigma * sqrt(c) in Y (up to sqrt(2) tighter than
+    // the rotated quad AABB, and skips eigendecomposition for off-screen splats).
+    let ellipse_extent_ndc = (extent_sigma * sqrt(vec2<f32>(a, c))) / half_viewport;
+    if abs(ndc_raw.x) - ellipse_extent_ndc.x > 1.0 || abs(ndc_raw.y) - ellipse_extent_ndc.y > 1.0 {
+        return out;
+    }
 
     // Eigen decomposition of the symmetric 2x2 [[a, b], [b, c]].
     let mid = 0.5 * (a + c);
@@ -93,11 +124,6 @@ fn vs_main(@location(0) corner: vec2<f32>, @location(1) index: u32) -> VertOut {
         axis = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), a >= c);
     }
     axis = normalize(axis);
-    // Exact sigma at which opacity * exp(-0.5 * s^2) hits the fragment discard threshold.
-    let extent_sigma = min(
-        EXTENT_SIGMA,
-        sqrt(max(2.0 * log(center_opacity.w * (1.0 / 0.00392)), 0.0)),
-    );
     let full_axes = extent_sigma * sqrt(vec2<f32>(lambda_major, lambda_minor));
     // A half-axis longer than the distance from the center to the farthest corner of the
     // viewport is cut there: the rest could not reach a pixel. `kept` is the fraction left.
@@ -107,27 +133,24 @@ fn vs_main(@location(0) corner: vec2<f32>, @location(1) index: u32) -> VertOut {
     let major = axis * half_axes.x;
     let minor = vec2<f32>(-axis.y, axis.x) * half_axes.y;
 
-    // Screen-space AABB frustum cull: skip rasterization when the whole quad is off-screen.
-    let extent_px = abs(major) + abs(minor);
-    let extent_ndc = extent_px / half_viewport;
-    if abs(ndc_raw.x) - extent_ndc.x > 1.0 || abs(ndc_raw.y) - extent_ndc.y > 1.0 {
-        return out;
-    }
-
-    let rgb = fetch(index, 3u).rgb;
+    let rgb = unpack_rgb9e5(t1.w);
     let offset_px = corner.x * major + corner.y * minor;
     let offset_clip = offset_px / half_viewport * clip.w;
     out.clip_pos = vec4<f32>(clip.xy + offset_clip, clip.z, clip.w);
     // In standard deviations; less than extent_sigma at the corners of a cut quad.
     out.local = corner * extent_sigma * kept;
-    out.color = vec4<f32>(rgb, center_opacity.w);
+    out.color = vec4<f32>(rgb, opacity);
     out.view_depth = max(-view_pos.z, 1e-4);
     return out;
 }
 
 @fragment
 fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
-    let alpha = in.color.a * exp(-0.5 * dot(in.local, in.local));
+    let d2 = dot(in.local, in.local);
+    if d2 > 9.0 {
+        discard;
+    }
+    let alpha = in.color.a * exp(-0.5 * d2);
     if alpha < 0.00392 {
         discard;
     }
@@ -142,7 +165,11 @@ struct OitOut {
 
 @fragment
 fn fs_oit(in: VertOut) -> OitOut {
-    let alpha = in.color.a * exp(-0.5 * dot(in.local, in.local));
+    let d2 = dot(in.local, in.local);
+    if d2 > 9.0 {
+        discard;
+    }
+    let alpha = in.color.a * exp(-0.5 * d2);
     if alpha < 0.00392 {
         discard;
     }
@@ -230,7 +257,7 @@ const CULLED_KEY: u32 = 0xffffffffu;
 const INDIRECT_BASE: u32 = 256u;
 
 @group(0) @binding(0) var<uniform> s: SortUniforms;
-@group(0) @binding(1) var splat_data: texture_2d<f32>;
+@group(0) @binding(1) var splat_data: texture_2d<u32>;
 @group(0) @binding(2) var<storage, read_write> keys: array<u32>;
 @group(0) @binding(3) var<storage, read_write> buckets: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read_write> order: array<u32>;
@@ -242,14 +269,15 @@ fn count_keys(@builtin(global_invocation_id) id: vec3<u32>) {
     if index >= s.dims.y {
         return;
     }
-    let texel = index * 4u;
+    let texel = index * 2u;
     let width = s.dims.x;
-    let center_opacity = textureLoad(splat_data, vec2<u32>(texel % width, texel / width), 0);
-    if center_opacity.w < s.cull_params.x {
+    let t0 = textureLoad(splat_data, vec2<u32>(texel % width, texel / width), 0);
+    let scale_op = unpack2x16float(t0.w);
+    if scale_op.y < s.cull_params.x {
         keys[index] = CULLED_KEY;
         return;
     }
-    let center = center_opacity.xyz;
+    let center = bitcast<vec3<f32>>(t0.xyz);
     if s.dims.z != 0u {
         let clip = s.clip_from_model * vec4<f32>(center, 1.0);
         if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w {
@@ -258,8 +286,7 @@ fn count_keys(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         // Fast path: center inside NDC box cannot be outside any side plane.
         if abs(clip.x) > clip.w || abs(clip.y) > clip.w {
-            let t2 = texel + 2u;
-            let radius = textureLoad(splat_data, vec2<u32>(t2 % width, t2 / width), 0).z;
+            let radius = 3.0 * scale_op.x;
             for (var p = 0u; p < 4u; p += 1u) {
                 let plane = s.side_planes[p];
                 if dot(plane.xyz, center) + plane.w < -radius {

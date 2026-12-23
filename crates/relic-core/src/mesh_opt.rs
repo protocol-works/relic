@@ -330,6 +330,7 @@ mod tests {
 
         let after_tris = triangle_multiset(&mesh.indices);
         let acmr_after = compute_acmr(&mesh.indices, 16);
+        println!("ACMR grid(32x32): {acmr_before:.3} -> {acmr_after:.3}");
 
         assert_eq!(
             before_tris, after_tris,
@@ -349,17 +350,152 @@ mod tests {
     fn forsyth_improves_acmr_on_sphere_mesh() {
         let mut sphere = MeshData::unit_sphere(24, 32);
         let before_tris = triangle_multiset(&sphere.indices);
-        let acmr_before = compute_acmr(&sphere.indices, 16);
+        let acmr_before = sphere.vertex_cache_acmr(16);
 
         sphere.optimize_vertex_cache();
 
         let after_tris = triangle_multiset(&sphere.indices);
-        let acmr_after = compute_acmr(&sphere.indices, 16);
+        let acmr_after = sphere.vertex_cache_acmr(16);
+        println!("ACMR sphere(24x32): {acmr_before:.3} -> {acmr_after:.3}");
 
         assert_eq!(before_tris, after_tris);
         assert!(
             acmr_after < acmr_before,
             "expected strictly improved ACMR on sphere: before={acmr_before:.3}, after={acmr_after:.3}"
+        );
+    }
+
+    /// Builds a subdivided icosphere with scrambled triangle order.
+    fn scrambled_icosphere(subdivisions: u32) -> MeshData {
+        use glam::Vec3;
+        use std::collections::HashMap;
+
+        let phi = (1.0 + 5.0_f32.sqrt()) * 0.5;
+        let mut verts = vec![
+            Vec3::new(-1.0, phi, 0.0).normalize(),
+            Vec3::new(1.0, phi, 0.0).normalize(),
+            Vec3::new(-1.0, -phi, 0.0).normalize(),
+            Vec3::new(1.0, -phi, 0.0).normalize(),
+            Vec3::new(0.0, -1.0, phi).normalize(),
+            Vec3::new(0.0, 1.0, phi).normalize(),
+            Vec3::new(0.0, -1.0, -phi).normalize(),
+            Vec3::new(0.0, 1.0, -phi).normalize(),
+            Vec3::new(phi, 0.0, -1.0).normalize(),
+            Vec3::new(phi, 0.0, 1.0).normalize(),
+            Vec3::new(-phi, 0.0, -1.0).normalize(),
+            Vec3::new(-phi, 0.0, 1.0).normalize(),
+        ];
+        let mut tris: Vec<[u16; 3]> = vec![
+            [0, 11, 5],
+            [0, 5, 1],
+            [0, 1, 7],
+            [0, 7, 10],
+            [0, 10, 11],
+            [1, 5, 9],
+            [5, 11, 4],
+            [11, 10, 2],
+            [10, 7, 6],
+            [7, 1, 8],
+            [3, 9, 4],
+            [3, 4, 2],
+            [3, 2, 6],
+            [3, 6, 8],
+            [3, 8, 9],
+            [4, 9, 5],
+            [2, 4, 11],
+            [6, 2, 10],
+            [8, 6, 7],
+            [9, 8, 1],
+        ];
+        for _ in 0..subdivisions {
+            let mut midpoints: HashMap<(u16, u16), u16> = HashMap::new();
+            let mut next_tris = Vec::with_capacity(tris.len() * 4);
+            let mut midpoint = |a: u16, b: u16, verts: &mut Vec<Vec3>| -> u16 {
+                let key = if a < b { (a, b) } else { (b, a) };
+                *midpoints.entry(key).or_insert_with(|| {
+                    let m = (verts[usize::from(a)] + verts[usize::from(b)]).normalize();
+                    let idx = verts.len() as u16;
+                    verts.push(m);
+                    idx
+                })
+            };
+            for [a, b, c] in tris {
+                let ab = midpoint(a, b, &mut verts);
+                let bc = midpoint(b, c, &mut verts);
+                let ca = midpoint(c, a, &mut verts);
+                next_tris.push([a, ab, ca]);
+                next_tris.push([b, bc, ab]);
+                next_tris.push([c, ca, bc]);
+                next_tris.push([ab, bc, ca]);
+            }
+            tris = next_tris;
+        }
+        let vertices = verts
+            .into_iter()
+            .map(|p| Vertex::new(p.to_array(), p.to_array(), [0.0, 0.0]))
+            .collect();
+        let count = tris.len();
+        let mut indices = Vec::with_capacity(count * 3);
+        let mut idx = 0_usize;
+        let step = 41_usize;
+        for _ in 0..count {
+            indices.extend_from_slice(&tris[idx]);
+            idx = (idx + step) % count;
+        }
+        MeshData::new(vertices, indices)
+    }
+
+    #[test]
+    fn forsyth_improves_acmr_on_icosphere_and_cylinder_and_is_deterministic() {
+        let mut ico = scrambled_icosphere(3);
+        let ico_tris_before = triangle_multiset(&ico.indices);
+        let ico_acmr_before = ico.vertex_cache_acmr(16);
+        let mut ico_clone = ico.clone();
+        ico.optimize_vertex_cache();
+        ico_clone.optimize_vertex_cache();
+        let ico_acmr_after = ico.vertex_cache_acmr(16);
+        println!("ACMR icosphere(subdiv=3): {ico_acmr_before:.3} -> {ico_acmr_after:.3}");
+        assert_eq!(ico_tris_before, triangle_multiset(&ico.indices));
+        assert_eq!(ico.indices, ico_clone.indices, "must be deterministic");
+        assert!(
+            ico_acmr_after < ico_acmr_before * 0.5,
+            "expected large ACMR reduction on icosphere: before={ico_acmr_before:.3}, after={ico_acmr_after:.3}"
+        );
+        assert!(
+            ico_acmr_after < 0.85,
+            "expected optimized icosphere ACMR < 0.85, got {ico_acmr_after:.3}"
+        );
+
+        let mut cyl = crate::geometry::cylinder_mesh(0.5, 0.5, 2.0, 48, false);
+        let cyl_tris_before = triangle_multiset(&cyl.indices);
+        let cyl_acmr_before = cyl.vertex_cache_acmr(16);
+        cyl.optimize_vertex_cache();
+        let cyl_acmr_after = cyl.vertex_cache_acmr(16);
+        assert_eq!(cyl_tris_before, triangle_multiset(&cyl.indices));
+        assert!(
+            cyl_acmr_after <= cyl_acmr_before,
+            "expected non-regressing ACMR on cylinder: before={cyl_acmr_before:.3}, after={cyl_acmr_after:.3}"
+        );
+
+        // Scrambled cylinder indices should see a large ACMR reduction.
+        let mut cyl_tris: Vec<[u16; 3]> = cyl.indices.as_chunks::<3>().0.to_vec();
+        let n = cyl_tris.len();
+        let mut scrambled = Vec::with_capacity(n * 3);
+        let mut cur = 0_usize;
+        for _ in 0..n {
+            scrambled.extend_from_slice(&cyl_tris[cur]);
+            cur = (cur + 29) % n;
+        }
+        cyl_tris.sort_unstable();
+        cyl.indices = scrambled;
+        let cyl_scram_before = cyl.vertex_cache_acmr(16);
+        cyl.optimize_vertex_cache();
+        let cyl_scram_after = cyl.vertex_cache_acmr(16);
+        println!("ACMR cylinder(48, scrambled): {cyl_scram_before:.3} -> {cyl_scram_after:.3}");
+        assert_eq!(cyl_tris, triangle_multiset(&cyl.indices));
+        assert!(
+            cyl_scram_after < cyl_scram_before * 0.65,
+            "expected large ACMR reduction on scrambled cylinder: before={cyl_scram_before:.3}, after={cyl_scram_after:.3}"
         );
     }
 

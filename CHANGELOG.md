@@ -7,12 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Performance — Wave 11: Single-Pass Edge-Aware Spatial Upscaler + RCAS (`SGSR 1` + `FSR RCAS`)
+### Performance — Wave 11: `SGSR 1` + `FSR RCAS` Spatial Upscaler, Backface-Skipped Shadows, Forsyth Vertex-Cache & Compact 32B `f16` `SplatPass`
 
 - **Single-Pass Directional Edge-Aware Spatial Upscaling & Contrast-Adaptive Sharpening (`crates/relic-render/src/post/{sgsr_wgsl,upscale,config,chain,warm}.rs`, `xr/composite.rs`):**
   - Added `UpscaleFilter` (`None`, `Bilinear`, `SpatialEdge`), `UpscaleConfig` (`DEFAULT_UPSCALE_SHARPNESS`, `new`, `spatial_edge`, `bilinear`, `sharpen_only`, `with_filter`, `with_sharpness`), `PostProcessConfig::{with_upscale, with_sharpness, upscales}`, and reusable `SpatialUpscalePass` (`wgpu::Features::empty()`, `Limits::downlevel_defaults()`).
   - Reconstructs full output resolution from `0.50×–0.75×` internal render scales in a single fragment pass (`12`-tap double-angle structure-tensor directional Lanczos2 + zero-extra-tap fused anti-ringing `FSR RCAS`, strictly clamped to `[min4, max4]` for zero ringing/overshoot, zero history buffers, zero motion vectors, and zero idle temporal settling) while running SSAO/VBGI, HDR post-FX, bloom, tone mapping, and FXAA/SMAA/TAA at the scaled internal resolution with `log2(scale)` material mip bias and output-pixel outlines/points.
   - Added VR stereo helpers across `SpatialUpscalePass::{encode_stereo_array_layers, encode_multiview_array, encode_stereo_texture}`, `StereoCompositePass::{with_upscale, set_upscale, encode_scaled_to_view}`, and `StereoComposer::set_render_scale`, plus a live `SGSR + RCAS` toggle and `RCAS Sharpness` slider in `rune-embed`'s Render Settings overlay.
+- **Backface-Skipped Shadow Lookups (`crates/relic-render/src/mesh/{shadow_wgsl,lean_brdf_wgsl,coated_f16_wgsl,coated_wgsl,wgsl_f16,wgsl}.rs`):**
+  - Guarded directional CSM, single-slot spot/directional, and octahedral point shadow map lookups behind `dot(geom_n, light_dir) > 0.0` (respecting `lit_side_normal` for thin-surface translucency) both inside `shadow_wgsl.rs` and at all PBR shader call sites, skipping cascade projections and 4–9 PCF taps on geometrically back-facing surfaces (`> 55 dB` PSNR parity, `-9.6%` `scene opaque` at `2560×1440` on Apple M5 Metal).
+- **Forsyth Post-Transform Vertex-Cache Optimizer (`crates/relic-core/src/{mesh_opt,geometry}.rs`):**
+  - Added `MeshData::vertex_cache_acmr(cache_size: usize) -> f32` alongside `MeshData::optimize_vertex_cache(&mut self)` (linear-speed Forsyth 2006 index reordering, `#![forbid(unsafe_code)]`, deterministic) with regression tests verifying exact triangle multiset, winding preservation, determinism, and ACMR reduction across grid, sphere, icosphere, and cylinder meshes.
+- **Compact 32-Byte `f16`/`RGB9E5` `SplatPass` & Tighter Oriented-Ellipse Culling (`crates/relic-render/src/splat.rs`, `splat/{wgsl,gpu_sort,tests}.rs`):**
+  - Packed `SplatPass` GPU attributes into two `Rgba32Uint` texels per splat (`32 B` vs `64 B`, `50%` memory/bandwidth reduction, `2×` device capacity, `wgpu::Features::empty()` compatible via core `unpack2x16float` + `RGB9E5` HDR color and `max_scale^2`-normalized `f16` covariance), enabling single-`textureLoad` `count_keys` GPU radix sort (`-15.1%` GPU sort time on 1M splats), and added exact oriented-ellipse AABB frustum culling (`extent_sigma * sqrt(a, c)`) ahead of eigendecomposition plus `d2 > 9.0` fragment early-discard.
 
 ### Performance — Wave 10: Stereo Multiview GPU Hi-Z Occlusion Culling, `scene opaque` ALU/VGPRs & `transmission_grab` DMA/Mip-Skip
 

@@ -286,6 +286,9 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                 let spot_shadow = light.spot_shadow;
                 var shadow = 1.0;
                 if receive_shadow && spot_shadow.z >= -0.25 {
+                    if dot(geom_n, l) <= 0.0 {
+                        continue;
+                    }
                     let base_slot = u32(spot_shadow.z + 0.5);
                     let cascades = clamp(u32(spot_shadow.x + 0.5), 1u, 4u);
                     if cascades > 1u {
@@ -329,6 +332,9 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                 let spot_shadow = light.spot_shadow;
                 var shadow = 1.0;
                 if receive_shadow && spot_shadow.z >= -0.25 {
+                    if dot(geom_n, l) <= 0.0 {
+                        continue;
+                    }
                     shadow = sample_point_shadow_pcf(
                         u32(spot_shadow.z + 0.5),
                         pos_kind.xyz,
@@ -373,6 +379,9 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                 }
                 var shadow = 1.0;
                 if receive_shadow && spot_shadow.z >= -0.25 {
+                    if dot(geom_n, l) <= 0.0 {
+                        continue;
+                    }
                     shadow = sample_shadow_pcf(
                         u32(spot_shadow.z + 0.5),
                         in.world_pos,
@@ -564,6 +573,9 @@ pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.l
                 let spot_shadow = light.spot_shadow;
                 var shadow = 1.0;
                 if (receive_shadow && (spot_shadow.z >= -0.25)) {
+                    if (dot(geom_n, l) <= 0.0) {
+                        continue;
+                    }
                     let base_slot = u32(spot_shadow.z + 0.5);
                     let cascades = clamp(u32(spot_shadow.x + 0.5), 1u, 4u);
                     if (cascades > 1u) {
@@ -611,6 +623,9 @@ pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.l
                 let spot_shadow = light.spot_shadow;
                 var shadow = 1.0;
                 if (receive_shadow && (spot_shadow.z >= -0.25)) {
+                    if (dot(geom_n, l) <= 0.0) {
+                        continue;
+                    }
                     shadow = sample_point_shadow_pcf(
                         u32(spot_shadow.z + 0.5),
                         pos_kind.xyz,
@@ -659,6 +674,9 @@ pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.l
                 }
                 var shadow = 1.0;
                 if (receive_shadow && (spot_shadow.z >= -0.25)) {
+                    if (dot(geom_n, l) <= 0.0) {
+                        continue;
+                    }
                     shadow = sample_shadow_pcf(
                         u32(spot_shadow.z + 0.5),
                         in.world_pos,

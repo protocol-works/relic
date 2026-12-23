@@ -208,7 +208,11 @@ fn sample_shadow_pcf(
     normal_offset: f32,
     frag_xy: vec2<f32>,
 ) -> f32 {
-    let ndotl = clamp(dot(geom_n, light_dir), 0.0, 1.0);
+    let raw_ndotl = dot(geom_n, light_dir);
+    if raw_ndotl <= 0.0 {
+        return 0.0;
+    }
+    let ndotl = min(raw_ndotl, 1.0);
     let offset_pos = world_pos + geom_n * (normal_offset * (1.0 - 0.5 * ndotl));
     return sample_shadow_slot_at(slot_idx, offset_pos, ndotl, frag_xy);
 }
@@ -222,8 +226,12 @@ fn sample_csm_shadow_pcf(
     normal_offset: f32,
     frag_xy: vec2<f32>,
 ) -> f32 {
+    let raw_ndotl = dot(geom_n, light_dir);
+    if raw_ndotl <= 0.0 {
+        return 0.0;
+    }
     let shadow_count = u32(u.counts.y);
-    let ndotl = clamp(dot(geom_n, light_dir), 0.0, 1.0);
+    let ndotl = min(raw_ndotl, 1.0);
     let base_bias = geom_n * (normal_offset * (1.0 - 0.5 * ndotl));
     let ndc_xy_max = 1.0 - 2.0 * CSM_EDGE_MIN;
     // The first cascade that holds the receiver decides (cross-fading into the next cascade near
@@ -336,6 +344,10 @@ fn sample_point_shadow_pcf(
     normal_offset: f32,
     frag_xy: vec2<f32>,
 ) -> f32 {
+    let raw_ndotl = dot(geom_n, light_dir);
+    if raw_ndotl <= 0.0 {
+        return 0.0;
+    }
     let shadow_count = u32(u.counts.y);
     if slot_idx >= shadow_count {
         return 1.0;
@@ -346,7 +358,7 @@ fn sample_point_shadow_pcf(
     if tile_size <= 0.0 || inv_far <= 0.0 {
         return 1.0;
     }
-    let ndotl = clamp(dot(geom_n, light_dir), 0.0, 1.0);
+    let ndotl = min(raw_ndotl, 1.0);
     let offset_pos = world_pos + geom_n * (normal_offset * (1.0 - 0.5 * ndotl));
     let rel = offset_pos - light_pos;
     let dist = length(rel);
