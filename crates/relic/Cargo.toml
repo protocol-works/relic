@@ -76,6 +76,8 @@ aerial-perspective = ["relic-core/aerial-perspective", "relic-render/aerial-pers
 pbr-dispersion = ["relic-core/pbr-dispersion", "relic-render/pbr-dispersion"]
 # Opt-in separable screen-space subsurface scattering (`SubsurfaceConfig`).
 pbr-sss = ["relic-core/pbr-sss", "relic-render/pbr-sss"]
+# Opt-in weather rain streaks and world-space dynamic wetness ripples (`RainConfig`).
+weather-rain = ["relic-core/weather-rain", "relic-render/weather-rain"]
 # PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
 image = ["dep:relic-image"]
 # KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.

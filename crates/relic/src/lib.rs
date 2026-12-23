@@ -382,6 +382,8 @@ pub mod prelude {
         TriMeshBvh, WheelSuspensionSample, arcball_point, closest_point_on_triangle,
         closest_points_segment_segment, collide_bodies, collide_shapes,
     };
+    #[cfg(feature = "weather-rain")]
+    pub use relic_render::RainConfig;
     pub use relic_render::wgpu;
     #[cfg(feature = "aerial-perspective")]
     pub use relic_render::{

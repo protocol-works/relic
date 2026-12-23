@@ -14,6 +14,8 @@ use super::taa::TaaConfig;
 use relic_core::LensFlareConfig;
 #[cfg(feature = "pbr-sss")]
 use relic_core::SubsurfaceConfig;
+#[cfg(feature = "weather-rain")]
+use relic_core::RainConfig;
 
 /// Default Relic selection-outline gold in linear RGB (`srgb_to_linear([0.96, 0.78, 0.36])`).
 const RELIC_GOLD_LINEAR: [f32; 3] = [0.911_407_6, 0.570_481_9, 0.106_539_24];
@@ -545,6 +547,10 @@ pub struct PostProcessConfig {
     /// (`enabled = false` by default).
     #[cfg(feature = "pbr-sss")]
     pub subsurface: SubsurfaceConfig,
+    /// Opt-in single-pass HDR weather rain streaks and world-space dynamic wetness ripples
+    /// (`enabled = false` by default).
+    #[cfg(feature = "weather-rain")]
+    pub rain: RainConfig,
 }
 
 impl Default for PostProcessConfig {
@@ -602,6 +608,8 @@ impl PostProcessConfig {
             lens_flare: LensFlareConfig::disabled(),
             #[cfg(feature = "pbr-sss")]
             subsurface: SubsurfaceConfig::disabled(),
+            #[cfg(feature = "weather-rain")]
+            rain: RainConfig::disabled(),
         }
     }
 
@@ -863,6 +871,24 @@ impl PostProcessConfig {
         self.subsurface.active()
     }
 
+    /// Replaces the [`RainConfig`] (single-pass HDR weather rain streaks and world-space dynamic
+    /// wetness ripples).
+    #[cfg(feature = "weather-rain")]
+    #[inline]
+    #[must_use]
+    pub const fn with_rain(mut self, rain: RainConfig) -> Self {
+        self.rain = rain;
+        self
+    }
+
+    /// Whether the opt-in single-pass HDR weather rain & wetness stage is active.
+    #[cfg(feature = "weather-rain")]
+    #[inline]
+    #[must_use]
+    pub fn rain_active(&self) -> bool {
+        self.rain.active()
+    }
+
     /// Returns `true` when every post-processing stage is disabled, [`Self::tone_mapping`] is
     /// [`ToneMapping::None`], and [`Self::exposure`] is identity (`1.0`), so rendering directly
     /// into an LDR target produces the same result with zero HDR or fullscreen composite overhead.
@@ -881,6 +907,10 @@ impl PostProcessConfig {
         let subsurface_off = !self.subsurface_active();
         #[cfg(not(feature = "pbr-sss"))]
         let subsurface_off = true;
+        #[cfg(feature = "weather-rain")]
+        let rain_off = !self.rain_active();
+        #[cfg(not(feature = "weather-rain"))]
+        let rain_off = true;
         !self.ssao.active()
             && !(self.bloom.enabled && self.bloom.intensity > 0.0)
             && self.tone_mapping == ToneMapping::None
@@ -900,6 +930,7 @@ impl PostProcessConfig {
             && cinematic_off
             && lens_flare_off
             && subsurface_off
+            && rain_off
     }
 }
 

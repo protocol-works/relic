@@ -40,6 +40,8 @@ aerial-perspective = []
 pbr-dispersion = []
 # Opt-in separable screen-space subsurface scattering configuration (`SubsurfaceConfig`).
 pbr-sss = []
+# Opt-in weather rain streaks and world-space dynamic wetness ripples (`RainConfig`).
+weather-rain = []
 
 [dependencies]
 glam.workspace = true

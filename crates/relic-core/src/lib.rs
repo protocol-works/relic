@@ -97,6 +97,8 @@ pub(crate) mod mesh_tests;
 pub mod offscreen;
 pub mod ply;
 pub mod png;
+#[cfg(feature = "weather-rain")]
+pub mod rain;
 pub mod raycast;
 pub mod scene;
 pub mod shape;
@@ -213,6 +215,8 @@ pub use ply::{
     parse_ply_with_options,
 };
 pub use png::{MAX_PNG_PIXELS, decode_png, encode_png};
+#[cfg(feature = "weather-rain")]
+pub use rain::RainConfig;
 pub use raycast::{
     Aabb, AabbHit, Collider, ColliderShape, RayHit, Raycaster, TriangleHit, raycast_aabb,
     raycast_sphere, raycast_triangle,

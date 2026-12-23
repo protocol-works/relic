@@ -63,6 +63,8 @@ impl UpstreamConfig {
                 lens_flare: _,
             #[cfg(feature = "pbr-sss")]
             subsurface,
+            #[cfg(feature = "weather-rain")]
+                rain: _,
         } = *config;
         Self {
             ssao,

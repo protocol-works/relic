@@ -45,11 +45,12 @@ pub use catalog::{SceneGroup, SceneShortcut};
 pub use feature::{
     AerialGtso, AntiAliasing, AreaLights, AudioPulse, CameraRigs, Control, ControlInput,
     ControlKind, Detail, FEATURES, FeatureCinematic, FeatureDeck, FeatureEntry, FeatureFroxelFog,
-    FeatureId, FeatureInfo, FeatureLensFlare, FeatureScene, FeatureSsao, FeatureSsr, FeatureStereo,
-    FeatureStereoMode, FeatureSubsurface, FeatureToneMapping, FeatureVbgi, FileExport, FineDetail,
-    GaussianSplats, Gesture, GltfRoundTrip, GrassMeadow, HostSetup, LightShaftHall, LightShafts,
-    LivingWater, NeonCrt, PbrPapers, Primitives, ProceduralGeometry, Readout, RigKind, SkyClouds,
-    SplatLayer, StereoXr, SubsurfaceSss, SurfaceDetail, SynthPattern, TerrainCdlod, Typography,
+    FeatureId, FeatureInfo, FeatureLensFlare, FeatureRain, FeatureScene, FeatureSsao, FeatureSsr,
+    FeatureStereo, FeatureStereoMode, FeatureSubsurface, FeatureToneMapping, FeatureVbgi,
+    FileExport, FineDetail, GaussianSplats, Gesture, GltfRoundTrip, GrassMeadow, HostSetup,
+    LightShaftHall, LightShafts, LivingWater, NeonCrt, PbrPapers, Primitives, ProceduralGeometry,
+    RainStorm, Readout, RigKind, SkyClouds, SplatLayer, StereoXr, SubsurfaceSss, SurfaceDetail,
+    SynthPattern, TerrainCdlod, Typography,
     VbgiAtmosphere, WetReflections, find_system_font,
 };
 pub use materials::{

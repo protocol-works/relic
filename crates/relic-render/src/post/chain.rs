@@ -23,6 +23,8 @@ use super::froxel::{FroxelStage, supports_froxel_compute};
 use super::lens_flare::LensFlareStage;
 #[cfg(feature = "compute")]
 use super::radiance_cascades::{RadianceCascadesStage, supports_radiance_cascades_compute};
+#[cfg(feature = "weather-rain")]
+use super::rain::RainStage;
 use super::shafts::LightShaftSources;
 #[cfg(feature = "postfx-extended")]
 use super::shafts::ShaftStage;
@@ -56,6 +58,8 @@ const CLOUDS_BIT: u16 = 1 << 7;
 const AERIAL_BIT: u16 = 1 << 8;
 #[cfg(feature = "pbr-sss")]
 const SSS_BIT: u16 = 1 << 9;
+#[cfg(feature = "weather-rain")]
+const RAIN_BIT: u16 = 1 << 10;
 
 /// Lazily created stage state owned by [`EffectComposer`].
 #[derive(Debug, Default)]
@@ -83,6 +87,8 @@ pub(super) struct LazyStages {
     pub(super) clouds: Option<Box<CloudStage>>,
     #[cfg(feature = "lens-flare")]
     pub(super) lens_flare: Option<Box<LensFlareStage>>,
+    #[cfg(feature = "weather-rain")]
+    pub(super) rain: Option<Box<RainStage>>,
     pub(super) taa: Option<Box<TaaStage>>,
     /// World-space unit direction toward the key light for contact shadows.
     light_dir: Option<Vec3>,
@@ -160,6 +166,10 @@ impl LazyStages {
         if let Some(stage) = &mut self.lens_flare {
             stage.release();
         }
+        #[cfg(feature = "weather-rain")]
+        if let Some(stage) = &mut self.rain {
+            stage.release();
+        }
         if let Some(stage) = &mut self.taa {
             stage.release();
         }
@@ -208,7 +218,11 @@ impl LazyStages {
         let sss = self.sss.as_ref().map_or(0, |s| s.bytes());
         #[cfg(not(feature = "pbr-sss"))]
         let sss = 0;
-        base + extended + froxel + rc + cinematic + clouds + lens_flare + aerial + sss
+        #[cfg(feature = "weather-rain")]
+        let rain = self.rain.as_ref().map_or(0, |s| s.bytes());
+        #[cfg(not(feature = "weather-rain"))]
+        let rain = 0;
+        base + extended + froxel + rc + cinematic + clouds + lens_flare + aerial + sss + rain
     }
 }
 
@@ -316,6 +330,10 @@ impl EffectComposer {
         let sss_depth = self.config.subsurface_active();
         #[cfg(not(feature = "pbr-sss"))]
         let sss_depth = false;
+        #[cfg(feature = "weather-rain")]
+        let rain_depth = self.config.rain_active();
+        #[cfg(not(feature = "weather-rain"))]
+        let rain_depth = false;
         (self.config.contact_shadows.active() && self.lazy.light_dir.is_some())
             || self.config.ssao.bent_normals_active()
             || self.radiance_cascades_active()
@@ -328,6 +346,7 @@ impl EffectComposer {
             || clouds_depth
             || aerial_depth
             || sss_depth
+            || rain_depth
     }
 
     /// Lazily allocates the screen-space reflection surface prepass targets and compiles
@@ -521,7 +540,11 @@ impl EffectComposer {
         let sss = self.lazy.sss.is_some();
         #[cfg(not(feature = "pbr-sss"))]
         let sss = false;
-        base || extended || froxel || rc || cinematic || clouds || lens_flare || aerial || sss
+        #[cfg(feature = "weather-rain")]
+        let rain = self.lazy.rain.is_some();
+        #[cfg(not(feature = "weather-rain"))]
+        let rain = false;
+        base || extended || froxel || rc || cinematic || clouds || lens_flare || aerial || sss || rain
     }
 
     /// Frees the targets of every lazy stage the current config disables.
@@ -543,6 +566,10 @@ impl EffectComposer {
         let sss_active = cfg.subsurface_active();
         #[cfg(not(feature = "pbr-sss"))]
         let sss_active = false;
+        #[cfg(feature = "weather-rain")]
+        let rain_active = cfg.rain_active();
+        #[cfg(not(feature = "weather-rain"))]
+        let rain_active = false;
         let hdr_reader = rc_active
             || cfg.ssr.active()
             || cfg.light_shafts.active()
@@ -551,7 +578,8 @@ impl EffectComposer {
             || cfg.taa.enabled
             || clouds_active
             || aerial_active
-            || sss_active;
+            || sss_active
+            || rain_active;
         let mut chain_freed = false;
         if !(cfg.contact_shadows.active() || bent_gtso || (ssao && hdr_reader))
             && let Some(stage) = &mut self.lazy.occlusion
@@ -623,6 +651,11 @@ impl EffectComposer {
         {
             stage.release();
         }
+        #[cfg(feature = "weather-rain")]
+        if !rain_active && let Some(stage) = &mut self.lazy.rain {
+            chain_freed |= stage.has_attachments();
+            stage.release();
+        }
         if !cfg.taa.enabled
             && let Some(stage) = &mut self.lazy.taa
         {
@@ -684,13 +717,17 @@ impl EffectComposer {
         let sss = cfg.subsurface_active();
         #[cfg(not(feature = "pbr-sss"))]
         let sss = false;
+        #[cfg(feature = "weather-rain")]
+        let rain = cfg.rain_active();
+        #[cfg(not(feature = "weather-rain"))]
+        let rain = false;
         let bent_gtso = run_ssao && cfg.ssao.bent_normals_active();
         // Ambient occlusion (or GTSO + bent-normal IBL steering) is folded into the HDR color
         // before subsurface scattering, aerial perspective, and any stage that reads HDR color.
         let occlusion = contact
             || bent_gtso
             || (run_ssao
-                && (sss || aerial || clouds || rc || ssr || shafts || froxel || bokeh || taa));
+                && (sss || aerial || clouds || rc || ssr || shafts || froxel || rain || bokeh || taa));
         #[cfg(feature = "compute")]
         let froxel_bit = u16::from(froxel) * FROXEL_BIT;
         #[cfg(not(feature = "compute"))]
@@ -711,6 +748,10 @@ impl EffectComposer {
         let sss_bit = u16::from(sss) * SSS_BIT;
         #[cfg(not(feature = "pbr-sss"))]
         let sss_bit = 0;
+        #[cfg(feature = "weather-rain")]
+        let rain_bit = u16::from(rain) * RAIN_BIT;
+        #[cfg(not(feature = "weather-rain"))]
+        let rain_bit = 0;
         #[cfg(feature = "postfx-extended")]
         let extended_bits = (u16::from(ssr) * SSR_BIT)
             | (u16::from(shafts) * SHAFT_BIT)
@@ -724,6 +765,7 @@ impl EffectComposer {
             | rc_bit
             | extended_bits
             | froxel_bit
+            | rain_bit
             | (u16::from(taa) * TAA_BIT);
 
         if !occlusion && let Some(stage) = &mut self.lazy.occlusion {
@@ -755,6 +797,10 @@ impl EffectComposer {
         }
         #[cfg(feature = "compute")]
         if !froxel && let Some(stage) = &mut self.lazy.froxel {
+            stage.release();
+        }
+        #[cfg(feature = "weather-rain")]
+        if !rain && let Some(stage) = &mut self.lazy.rain {
             stage.release();
         }
         #[cfg(feature = "postfx-extended")]
@@ -886,6 +932,14 @@ impl EffectComposer {
                 .froxel
                 .get_or_insert_with(|| Box::new(FroxelStage::new(device)))
                 .prepare(&cx, &color, froxel_sources);
+        }
+        #[cfg(feature = "weather-rain")]
+        if rain {
+            color = self
+                .lazy
+                .rain
+                .get_or_insert_with(|| Box::new(RainStage::new(device)))
+                .prepare(&cx, &color);
         }
         #[cfg(feature = "postfx-extended")]
         if bokeh {
@@ -1040,6 +1094,12 @@ impl EffectComposer {
                 froxel_sources.as_ref(),
             );
         }
+        #[cfg(feature = "weather-rain")]
+        if mask & RAIN_BIT != 0
+            && let Some(stage) = &self.lazy.rain
+        {
+            stage.encode(&cx, encoder, belt.as_deref_mut(), &self.config.rain);
+        }
         #[cfg(feature = "postfx-extended")]
         if mask & BOKEH_BIT != 0
             && let Some(stage) = &self.lazy.bokeh
@@ -1163,6 +1223,13 @@ impl EffectComposer {
     #[cfg(feature = "pbr-sss")]
     pub fn has_subsurface_attachments(&self) -> bool {
         self.lazy.sss.as_ref().is_some_and(|s| s.has_attachments())
+    }
+
+    /// Returns `true` if the opt-in single-pass HDR rain & wetness stage has an allocated HDR
+    /// target (`--features weather-rain`).
+    #[cfg(feature = "weather-rain")]
+    pub fn has_rain_attachments(&self) -> bool {
+        self.lazy.rain.as_ref().is_some_and(|s| s.has_attachments())
     }
 
     /// Prepares the opt-in cinematic stage, allocating an AA intermediate target only when both
