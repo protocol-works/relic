@@ -17,6 +17,7 @@ use relic_core::{
 
 use super::draw::is_node_outlined;
 use super::instanced::{InstancedCaster, Part};
+use super::opaque::{GpuIndirectKind, classify_opaque_tbdr_tier, coarse_opaque_depth_bucket};
 use super::{
     Bounds, GeoBatch, GeoKey, MeshDraw, Renderer, SortedItem, SortedKind, TransmissiveItem,
     TransmissiveKind, base_mesh, base_scale, is_solid_opaque, mesh_pipeline_key,
@@ -281,8 +282,15 @@ impl Renderer {
         let center = world_aabb.map_or_else(|| world.w_axis.truncate(), |b| b.center());
         let depth = (center - camera.eye).dot(camera.forward());
         let depth_bucket = quantized_front_to_back_depth(depth);
+        let coarse_depth_bucket = coarse_opaque_depth_bucket(depth_bucket);
 
         let solid = is_solid_opaque(material, pipeline, 0.0);
+        let tbdr_tier = classify_opaque_tbdr_tier(solid, pipeline, self.formats.samples);
+        let draw_bounds = if part.frustum_culled {
+            world_aabb
+        } else {
+            None
+        };
         for (tier, bucket) in lod_buckets.iter().enumerate().take(tier_count) {
             if bucket.is_empty() {
                 continue;
@@ -301,9 +309,12 @@ impl Renderer {
                 profile,
                 pipeline_bucket: pipe_bucket,
                 tex,
+                tbdr_tier,
+                coarse_depth_bucket,
                 depth_bucket,
                 solid,
-                gpu_indirect: false,
+                world_aabb: draw_bounds,
+                gpu_indirect: GpuIndirectKind::Direct,
             };
             if material.is_transmissive() {
                 transmissive.push(TransmissiveItem {

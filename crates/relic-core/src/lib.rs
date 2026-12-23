@@ -129,6 +129,8 @@ pub use assets::{
     load_obj_from_path, parse_glb, parse_glb_with_options, parse_gltf, parse_gltf_with_options,
     parse_gltf_with_resolver, parse_mtl, parse_obj, parse_obj_with_mtl, write_obj,
 };
+#[cfg(feature = "aerial-perspective")]
+pub use atmosphere::{AERIAL_PERSPECTIVE_LUT_SIZE, AerialPerspectiveConfig};
 pub use atmosphere::{
     ATMOSPHERE_MIE_PER_TURBIDITY, ATMOSPHERE_MIE_ZENITH_LENGTH, ATMOSPHERE_RADIANCE_SCALE,
     ATMOSPHERE_RAYLEIGH_ZENITH_LENGTH, ATMOSPHERE_TOTAL_RAYLEIGH, AtmosphereConfig,
@@ -153,7 +155,8 @@ pub use curve::{
     LineCurve2, LineCurve3, QuadraticBezierCurve, QuadraticBezierCurve2, QuadraticBezierCurve3,
 };
 pub use decal::{
-    DEFAULT_DECAL_NORMAL_OFFSET, Decal, DecalEntry, DecalGeometry, DecalProjector, decal_mesh,
+    DEFAULT_DECAL_NORMAL_OFFSET, Decal, DecalEntry, DecalGeometry, DecalMode, DecalProjector,
+    decal_mesh,
 };
 pub use environment::{
     EnvPreset, EnvironmentConfig, EnvironmentMap, cubemap_face_direction, load_hdr_from_path,

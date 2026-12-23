@@ -70,6 +70,14 @@ pub struct SsaoConfig {
     /// cubic multi-bounce polynomial so corners retain surface chroma instead of turning grey
     /// (default `true`).
     pub multi_bounce: bool,
+    /// Computes a compact octahedral view-space bent normal (average unoccluded hemisphere
+    /// direction) alongside ambient occlusion and applies Jiménez 2016 Ground-Truth Specular
+    /// Occlusion (`specular_occlusion(NdotV, ao, roughness)`) with bent-normal IBL steering to
+    /// eliminate glowing glossy crevices and interior IBL light leaks (default `false`).
+    pub bent_normals: bool,
+    /// Strength (`0.0..=1.0`, default `1.0`) of Jiménez Ground-Truth Specular Occlusion and
+    /// bent-normal IBL steering applied when [`Self::bent_normals`] is enabled.
+    pub specular_occlusion: f32,
     /// Upgrades SSAO to Visibility-Bitmask Screen-Space Indirect Lighting (Therrien et al. 2023),
     /// computing thin-geometry-accurate 32-bit sector ambient occlusion, bent normals, and
     /// 1-bounce colored diffuse global illumination (default `false` = classic SSAO unchanged).
@@ -94,6 +102,8 @@ impl Default for SsaoConfig {
             quarter_res: false,
             temporal: false,
             multi_bounce: true,
+            bent_normals: false,
+            specular_occlusion: 1.0,
             vbgi: false,
             gi_intensity: 1.0,
             gi_thickness: 0.35,
@@ -115,6 +125,8 @@ impl SsaoConfig {
             quarter_res: false,
             temporal: false,
             multi_bounce: true,
+            bent_normals: false,
+            specular_occlusion: 1.0,
             vbgi: false,
             gi_intensity: 1.0,
             gi_thickness: 0.35,
@@ -191,6 +203,24 @@ impl SsaoConfig {
         self
     }
 
+    /// Enables or disables compact octahedral view-space bent-normal output, Jiménez 2016
+    /// Ground-Truth Specular Occlusion (`GTSO`), and bent-normal IBL steering.
+    #[inline]
+    #[must_use]
+    pub const fn with_bent_normals(mut self, bent_normals: bool) -> Self {
+        self.bent_normals = bent_normals;
+        self
+    }
+
+    /// Sets the strength (`0.0..=1.0`, clamped on upload) of Jiménez Ground-Truth Specular
+    /// Occlusion and bent-normal IBL steering when [`Self::bent_normals`] is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn with_specular_occlusion(mut self, specular_occlusion: f32) -> Self {
+        self.specular_occlusion = specular_occlusion;
+        self
+    }
+
     /// Enables or disables Visibility-Bitmask Screen-Space Indirect Lighting (VBGI: 32-bit
     /// sector bitmask AO + bent normals + 1-bounce colored diffuse GI).
     #[inline]
@@ -241,6 +271,13 @@ impl SsaoConfig {
     #[inline]
     pub(crate) const fn ssao_only_active(&self) -> bool {
         self.enabled && !self.vbgi && self.intensity > 0.0
+    }
+
+    /// Whether compact octahedral bent normals, Jiménez GTSO, and bent-normal IBL steering execute
+    /// this frame.
+    #[inline]
+    pub(crate) const fn bent_normals_active(&self) -> bool {
+        self.ssao_only_active() && self.bent_normals
     }
 
     /// Whether the Visibility-Bitmask SSGI (VBGI) stage should execute this frame.
@@ -528,6 +565,8 @@ impl PostProcessConfig {
                 vbgi: false,
                 gi_intensity: 1.0,
                 gi_thickness: 0.35,
+                bent_normals: false,
+                specular_occlusion: 1.0,
             },
             bloom: BloomConfig {
                 enabled: true,

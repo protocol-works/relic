@@ -10,7 +10,7 @@
 use std::hash::{Hash, Hasher};
 
 use glam::{Mat4, Vec3};
-use relic_core::{Camera, Frustum, Scene};
+use relic_core::{Aabb, Camera, Frustum, Scene};
 
 use super::Renderer;
 use super::cull::decompose_world;
@@ -187,14 +187,17 @@ struct CachedCascade {
 #[derive(Debug)]
 pub(super) struct ShadowAtlasCache {
     enabled: bool,
+    csm_far_cadence_override: Option<u8>,
     atlas_generation: u64,
     committed_count: usize,
     committed_signatures: [Option<u64>; MAX_SHADOW_MAPS],
     committed_cascades: [Option<CachedCascade>; MAX_SHADOW_MAPS],
+    committed_frustums: [Option<Frustum>; MAX_SHADOW_MAPS],
     pending_atlas_generation: u64,
     pending_count: usize,
     pending_signatures: [u64; MAX_SHADOW_MAPS],
     pending_cascades: [Option<CachedCascade>; MAX_SHADOW_MAPS],
+    pending_frustums: [Option<Frustum>; MAX_SHADOW_MAPS],
     slot_view_projs: [Mat4; MAX_SHADOW_MAPS],
     dirty_slots: [bool; MAX_SHADOW_MAPS],
     dirty_count: usize,
@@ -205,14 +208,17 @@ impl Default for ShadowAtlasCache {
     fn default() -> Self {
         Self {
             enabled: true,
+            csm_far_cadence_override: None,
             atlas_generation: 0,
             committed_count: 0,
             committed_signatures: [None; MAX_SHADOW_MAPS],
             committed_cascades: [None; MAX_SHADOW_MAPS],
+            committed_frustums: [None; MAX_SHADOW_MAPS],
             pending_atlas_generation: 0,
             pending_count: 0,
             pending_signatures: [0; MAX_SHADOW_MAPS],
             pending_cascades: [None; MAX_SHADOW_MAPS],
+            pending_frustums: [None; MAX_SHADOW_MAPS],
             slot_view_projs: [Mat4::IDENTITY; MAX_SHADOW_MAPS],
             dirty_slots: [true; MAX_SHADOW_MAPS],
             dirty_count: 0,
@@ -235,17 +241,61 @@ impl ShadowAtlasCache {
         }
     }
 
+    #[inline]
+    pub(super) fn set_csm_far_cadence_override(&mut self, frames: Option<u8>) {
+        self.csm_far_cadence_override = frames.map(|f| f.clamp(1, 16));
+    }
+
+    #[inline]
+    pub(super) fn csm_far_cadence_override(&self) -> Option<u8> {
+        self.csm_far_cadence_override
+    }
+
+    #[inline]
+    pub(super) fn effective_csm_far_cadence(&self, light_cadence: u8) -> u8 {
+        self.csm_far_cadence_override
+            .unwrap_or(light_cadence)
+            .clamp(1, 16)
+    }
+
     /// Drops all cached tile signatures and amortized cascade history so the next shadow pass
     /// redraws every active tile.
     pub(super) fn invalidate(&mut self) {
         self.committed_signatures = [None; MAX_SHADOW_MAPS];
         self.committed_cascades = [None; MAX_SHADOW_MAPS];
+        self.committed_frustums = [None; MAX_SHADOW_MAPS];
         self.committed_count = 0;
+    }
+
+    /// Invalidates a single shadow-atlas tile `slot` so it re-renders on the next frame while
+    /// keeping all other cached tiles intact.
+    pub(super) fn invalidate_slot(&mut self, slot: usize) {
+        if slot < MAX_SHADOW_MAPS {
+            self.committed_signatures[slot] = None;
+            self.committed_cascades[slot] = None;
+        }
+    }
+
+    /// Invalidates every cached shadow-atlas tile whose frustum intersects `world_aabb`, leaving
+    /// non-overlapping tiles cached. Returns the number of tiles invalidated.
+    pub(super) fn invalidate_aabb(&mut self, world_aabb: Aabb) -> usize {
+        let mut invalidated = 0usize;
+        for slot in 0..self.committed_count.min(MAX_SHADOW_MAPS) {
+            let intersects = self.committed_frustums[slot]
+                .is_none_or(|frustum| frustum.intersects_aabb(&world_aabb));
+            if intersects && self.committed_signatures[slot].is_some() {
+                self.committed_signatures[slot] = None;
+                self.committed_cascades[slot] = None;
+                invalidated += 1;
+            }
+        }
+        invalidated
     }
 
     pub(super) fn reset_pending(&mut self) {
         self.pending_count = 0;
         self.pending_cascades = [None; MAX_SHADOW_MAPS];
+        self.pending_frustums = [None; MAX_SHADOW_MAPS];
         self.dirty_slots = [false; MAX_SHADOW_MAPS];
         self.dirty_count = 0;
         self.cached_count = 0;
@@ -341,11 +391,13 @@ impl ShadowAtlasCache {
             if self.dirty_slots[slot] {
                 self.committed_signatures[slot] = Some(self.pending_signatures[slot]);
                 self.committed_cascades[slot] = self.pending_cascades[slot];
+                self.committed_frustums[slot] = self.pending_frustums[slot];
             }
         }
         for slot in count..MAX_SHADOW_MAPS {
             self.committed_signatures[slot] = None;
             self.committed_cascades[slot] = None;
+            self.committed_frustums[slot] = None;
         }
     }
 }
@@ -366,9 +418,35 @@ impl Renderer {
         self.shadow_cache.enabled()
     }
 
+    /// Sets an optional renderer-wide override for distant CSM cascade (`cascade >= 2`) update
+    /// cadence (`Some(frames)` clamped to `1..=16`, or `None` to defer to each
+    /// [`relic_core::DirectionalLight::csm_far_cadence`]).
+    pub fn set_csm_far_cascade_cadence(&mut self, frames: Option<u8>) {
+        self.shadow_cache.set_csm_far_cadence_override(frames);
+    }
+
+    /// Active renderer-wide distant CSM cascade cadence override, if set.
+    #[inline]
+    pub fn csm_far_cascade_cadence(&self) -> Option<u8> {
+        self.shadow_cache.csm_far_cadence_override()
+    }
+
     /// Forces every active shadow-atlas tile to re-render on the next frame.
     pub fn invalidate_shadow_cache(&mut self) {
         self.shadow_cache.invalidate();
+    }
+
+    /// Invalidates a single shadow-atlas tile `slot` so it re-renders on the next frame while
+    /// keeping all other cached tiles intact.
+    pub fn invalidate_shadow_slot(&mut self, slot: usize) {
+        self.shadow_cache.invalidate_slot(slot);
+    }
+
+    /// Invalidates every cached shadow-atlas tile whose light frustum intersects `world_aabb`,
+    /// forcing an immediate refresh (including amortized far CSM cascades) for affected tiles
+    /// while preserving unaffected static tiles. Returns the number of tiles invalidated.
+    pub fn invalidate_shadow_region(&mut self, world_aabb: Aabb) -> usize {
+        self.shadow_cache.invalidate_aabb(world_aabb)
     }
 
     /// Assigns camera-visible and off-camera shadow casters to each active shadow-atlas slot and
@@ -583,6 +661,7 @@ impl Renderer {
             shadow_frustums,
         );
         self.evaluate_shadow_cache(
+            shadow_frustums,
             #[cfg(feature = "skinned")]
             &scratch.skinned_items,
         );
@@ -592,6 +671,7 @@ impl Renderer {
     /// active tile clean or dirty against the atlas's committed state.
     pub(super) fn evaluate_shadow_cache(
         &mut self,
+        shadow_frustums: &[Frustum; MAX_SHADOW_MAPS],
         #[cfg(feature = "skinned")] skinned_items: &[SkinnedItem],
     ) {
         let count = self.shadow_count.min(MAX_SHADOW_MAPS);
@@ -604,9 +684,18 @@ impl Renderer {
         if count == 0 {
             return;
         }
+        for (slot, &frustum) in shadow_frustums.iter().enumerate().take(count) {
+            self.shadow_cache.pending_frustums[slot] = Some(frustum);
+        }
+        if !self.shadow_cache.enabled {
+            for slot in 0..count {
+                self.shadow_cache.dirty_slots[slot] = true;
+            }
+            self.shadow_cache.dirty_count = count;
+            return;
+        }
 
-        let layout_matches = self.shadow_cache.enabled
-            && self.shadow_cache.atlas_generation == atlas_gen
+        let layout_matches = self.shadow_cache.atlas_generation == atlas_gen
             && self.shadow_cache.committed_count == count;
 
         for slot in 0..count {
@@ -685,6 +774,7 @@ impl Renderer {
                     h.mix_u64(u64::from(d.carrier.sub_cols));
                     h.mix_u64(u64::from(d.carrier.sub_rows));
                     h.write_bool(d.double_sided);
+                    h.write_bool(d.eval_mode.is_bilinear());
                     h.mix_u64(u64::from(d.range.start));
                     h.mix_u64(u64::from(d.range.end));
                     let start = (d.range.start as usize).min(self.vat_state.instances.len());

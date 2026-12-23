@@ -8,6 +8,7 @@ mod froxel;
 #[cfg(feature = "compute")]
 mod radiance_cascades;
 mod ssao;
+mod ssao_bent;
 mod ssao_f16;
 mod vbgi;
 mod vbgi_f16;
@@ -29,6 +30,10 @@ pub(super) use ssao::{
     AO_RAW_FORMAT, MULTI_BOUNCE_AO_WGSL, SSAO_BLUR_BODY_WGSL, SSAO_BODY_WGSL, SSAO_DEPTH_1X_DECL,
     SSAO_DEPTH_DOWN_BODY_WGSL, SSAO_DEPTH_MIP0_BODY_WGSL, SSAO_DEPTH_MSAA_DECL,
     SSAO_DEPTH_PYR_FORMAT, SSAO_TEMPORAL_BODY_WGSL,
+};
+pub(super) use ssao_bent::{
+    AO_BENT_BLUR_FORMAT, BENT_RAW_FORMAT, GTSO_BENT_IBL_WGSL, SSAO_BENT_BLUR_BODY_WGSL,
+    SSAO_BENT_BODY_WGSL, SSAO_BENT_TEMPORAL_BODY_WGSL,
 };
 pub(super) use ssao_f16::{
     SSAO_BLUR_BODY_F16_WGSL, SSAO_BODY_F16_WGSL, SSAO_TEMPORAL_BODY_F16_WGSL,

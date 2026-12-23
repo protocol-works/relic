@@ -16,7 +16,28 @@ use super::stage::{
     sampler_bind, sampler_entry, uniform_buffer, view_entry,
 };
 use crate::context::uniform_entry;
+use crate::ibl::sampled_cube_entry;
 use crate::texture::sampled_texture_entry;
+
+/// Active scene IBL cubemaps and fallback ambient parameters supplied to `OcclusionStage` for
+/// Jiménez 2016 Ground-Truth Specular Occlusion and bent-normal IBL steering.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OcclusionIblSources {
+    /// Diffuse irradiance cubemap view (`TextureViewDimension::Cube`), or `None` for analytic
+    /// hemisphere fallback.
+    pub irradiance_view: Option<wgpu::TextureView>,
+    /// GGX prefiltered specular cubemap view (`TextureViewDimension::Cube`), or `None` for analytic
+    /// fallback.
+    pub prefiltered_view: Option<wgpu::TextureView>,
+    /// Active cubemap IBL intensity (`0.0` selects analytic fallback).
+    pub ibl_intensity: f32,
+    /// World-space `+Y` rotation (radians) applied to IBL lookups.
+    pub rotation_yaw: f32,
+    /// Linear RGB ambient fill (`ambient_color * ambient_intensity`).
+    pub ambient_rgb: [f32; 3],
+    /// Analytic environment reflection scale.
+    pub environment_intensity: f32,
+}
 
 /// Maximum raymarch steps of the contact-shadow pass.
 pub const MAX_CONTACT_SHADOW_STEPS: u32 = 64;
@@ -122,6 +143,7 @@ impl ContactShadowConfig {
 pub(super) struct OcclusionUniforms {
     proj: [[f32; 4]; 4],
     inv_proj: [[f32; 4]; 4],
+    inv_view: [[f32; 4]; 4],
     /// `[width, height, 1.0 / width, 1.0 / height]`.
     viewport: [f32; 4],
     /// `xyz` = view-space unit direction toward the light, `w` = contact shadows enabled.
@@ -132,6 +154,10 @@ pub(super) struct OcclusionUniforms {
     params2: [f32; 4],
     /// `[vbgi_half_res, inv_depth_sigma, ao_w, ao_h]`.
     params3: [f32; 4],
+    /// `[ibl_intensity, cos_yaw, sin_yaw, gtso_strength]`.
+    ibl_params: [f32; 4],
+    /// `[ambient_r, ambient_g, ambient_b, env_scale]`.
+    ambient_env: [f32; 4],
 }
 
 #[derive(Debug)]
@@ -153,6 +179,8 @@ impl OcclusionPipeline {
                 sampled_texture_entry(3),
                 sampler_entry(4),
                 sampled_texture_entry(5),
+                sampled_cube_entry(6),
+                sampled_cube_entry(7),
             ],
         });
         Self {
@@ -188,15 +216,43 @@ impl OcclusionPipeline {
 #[derive(Debug)]
 pub(super) struct OcclusionStage {
     ubo: wgpu::Buffer,
+    _dummy_cube_tex: wgpu::Texture,
+    dummy_cube_view: wgpu::TextureView,
     pipeline: Option<OcclusionPipeline>,
     out: Option<Attachment>,
-    bind_group: Option<wgpu::BindGroup>,
+    bind_group: Option<(
+        Option<wgpu::TextureView>,
+        Option<wgpu::TextureView>,
+        wgpu::BindGroup,
+    )>,
 }
 
 impl OcclusionStage {
     pub(super) fn new(device: &wgpu::Device) -> Self {
+        let dummy_cube_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("relic-occlusion-dummy-cube"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let dummy_cube_view = dummy_cube_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("relic-occlusion-dummy-cube-view"),
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            array_layer_count: Some(6),
+            ..Default::default()
+        });
         Self {
             ubo: uniform_buffer::<OcclusionUniforms>(device, "relic-occlusion-ub"),
+            _dummy_cube_tex: dummy_cube_tex,
+            dummy_cube_view,
             pipeline: None,
             out: None,
             bind_group: None,
@@ -210,6 +266,7 @@ impl OcclusionStage {
         color: &wgpu::TextureView,
         ao: &wgpu::TextureView,
         ao_norm: &wgpu::TextureView,
+        ibl: Option<&OcclusionIblSources>,
         contact: bool,
         ao_enabled: bool,
         ssao: &SsaoConfig,
@@ -224,14 +281,18 @@ impl OcclusionStage {
         }
         if let Some(pipe) = &mut self.pipeline {
             pipe.ensure_variant(cx.device, OcclusionKey::new(contact, ao_enabled, ssao));
-            if !contact {
-                // Also warm the AO-only variant when `contact` dynamically drops to `None` in `encode`
-                // (e.g. light direction antiparallel or zeroed in view space).
-            } else {
+            if contact {
                 pipe.ensure_variant(cx.device, OcclusionKey::new(false, ao_enabled, ssao));
             }
         }
-        if cx.rebuild {
+        let irr_opt = ibl.and_then(|s| s.irradiance_view.clone());
+        let pref_opt = ibl.and_then(|s| s.prefiltered_view.clone());
+        if cx.rebuild
+            || self
+                .bind_group
+                .as_ref()
+                .is_some_and(|(k_irr, k_pref, _)| *k_irr != irr_opt || *k_pref != pref_opt)
+        {
             self.bind_group = None;
         }
         let out = self.out.get_or_insert_with(|| {
@@ -246,7 +307,9 @@ impl OcclusionStage {
         if self.bind_group.is_none()
             && let Some(pipe) = &self.pipeline
         {
-            self.bind_group = Some(cx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let irr_view = irr_opt.as_ref().unwrap_or(&self.dummy_cube_view);
+            let pref_view = pref_opt.as_ref().unwrap_or(&self.dummy_cube_view);
+            let bg = cx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-occlusion-bg"),
                 layout: &pipe.bgl,
                 entries: &[
@@ -256,14 +319,17 @@ impl OcclusionStage {
                     view_entry(3, ao),
                     sampler_bind(4, cx.sampler),
                     view_entry(5, ao_norm),
+                    view_entry(6, irr_view),
+                    view_entry(7, pref_view),
                 ],
-            }));
+            });
+            self.bind_group = Some((irr_opt, pref_opt, bg));
         }
         out.view.clone()
     }
 
     /// Records the occlusion pass. `light_dir_world` is the unit direction toward the key light;
-    /// `None` disables the contact raymarch while still folding ambient occlusion / VBGI.
+    /// `None` disables the contact raymarch while still folding ambient occlusion / GTSO / VBGI.
     pub(super) fn encode(
         &self,
         cx: &StageCx<'_>,
@@ -271,22 +337,19 @@ impl OcclusionStage {
         belt: Option<&mut wgpu::util::StagingBelt>,
         cfg: &ContactShadowConfig,
         light_dir_world: Option<Vec3>,
+        ibl: Option<&OcclusionIblSources>,
         ao_enabled: bool,
         ssao: &SsaoConfig,
     ) {
-        let (Some(pipe), Some(out), Some(bind_group)) =
+        let (Some(pipe), Some(out), Some((_, _, bind_group))) =
             (&self.pipeline, &self.out, &self.bind_group)
         else {
             return;
         };
         let proj = cx.camera.proj_matrix();
+        let view = cx.camera.view_matrix();
         let light_view = light_dir_world
-            .map(|d| {
-                cx.camera
-                    .view_matrix()
-                    .transform_vector3(d)
-                    .normalize_or_zero()
-            })
+            .map(|d| view.transform_vector3(d).normalize_or_zero())
             .filter(|d| cfg.active() && *d != Vec3::ZERO);
         let dir = light_view.unwrap_or(Vec3::Y);
         let vbgi_on = ao_enabled && ssao.vbgi;
@@ -298,9 +361,32 @@ impl OcclusionStage {
         let Some(variant_pipeline) = pipe.variants.get(&key) else {
             return;
         };
+        let gtso_strength = if ssao.specular_occlusion.is_finite() {
+            ssao.specular_occlusion.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let (ibl_intensity, cos_yaw, sin_yaw, ambient_rgb, env_scale) = if let Some(src) = ibl {
+            let has_cube = src.irradiance_view.is_some() && src.prefiltered_view.is_some();
+            let active_i = if has_cube {
+                src.ibl_intensity.max(0.0)
+            } else {
+                0.0
+            };
+            (
+                active_i,
+                src.rotation_yaw.cos(),
+                src.rotation_yaw.sin(),
+                src.ambient_rgb.map(|c| c.max(0.0)),
+                src.environment_intensity.max(0.0),
+            )
+        } else {
+            (0.0, 1.0, 0.0, [0.15, 0.15, 0.15], 1.0)
+        };
         let uniforms = OcclusionUniforms {
             proj: proj.to_cols_array_2d(),
             inv_proj: proj.inverse().to_cols_array_2d(),
+            inv_view: view.inverse().to_cols_array_2d(),
             viewport: cx.viewport(),
             light_dir: [
                 dir.x,
@@ -338,6 +424,8 @@ impl OcclusionStage {
                 ao_w,
                 ao_h,
             ],
+            ibl_params: [ibl_intensity, cos_yaw, sin_yaw, gtso_strength],
+            ambient_env: [ambient_rgb[0], ambient_rgb[1], ambient_rgb[2], env_scale],
         };
         crate::upload::write_buffer_maybe_belt(
             cx.queue,
@@ -378,7 +466,7 @@ mod tests {
 
     #[test]
     fn occlusion_uniforms_are_16_byte_aligned() {
-        assert_eq!(std::mem::size_of::<OcclusionUniforms>(), 208);
+        assert_eq!(std::mem::size_of::<OcclusionUniforms>(), 304);
         assert_eq!(std::mem::size_of::<OcclusionUniforms>() % 16, 0);
     }
 

@@ -15,7 +15,7 @@ use super::bokeh::BokehStage;
 use super::cinematic::{CinematicEncodeArgs, CinematicStage};
 #[cfg(feature = "volumetric-clouds")]
 use super::clouds::{CloudStage, VolumetricCloudSources};
-use super::contact::OcclusionStage;
+use super::contact::{OcclusionIblSources, OcclusionStage};
 use super::froxel::FroxelFogSources;
 #[cfg(feature = "compute")]
 use super::froxel::{FroxelStage, supports_froxel_compute};
@@ -33,26 +33,32 @@ use super::ssr::SsrStage;
 use super::ssr_surface::SsrSurfacePipeline;
 use super::stage::StageCx;
 use super::taa_stage::TaaStage;
+#[cfg(feature = "aerial-perspective")]
+use crate::atmosphere_lut::{AerialPerspectiveSources, AerialPerspectiveStage};
 
-const OCCLUSION_BIT: u8 = 1;
+const OCCLUSION_BIT: u16 = 1;
 #[cfg(feature = "postfx-extended")]
-const SSR_BIT: u8 = 1 << 1;
+const SSR_BIT: u16 = 1 << 1;
 #[cfg(feature = "postfx-extended")]
-const BOKEH_BIT: u8 = 1 << 2;
+const BOKEH_BIT: u16 = 1 << 2;
 #[cfg(feature = "postfx-extended")]
-const SHAFT_BIT: u8 = 1 << 3;
-const TAA_BIT: u8 = 1 << 4;
+const SHAFT_BIT: u16 = 1 << 3;
+const TAA_BIT: u16 = 1 << 4;
 #[cfg(feature = "compute")]
-const FROXEL_BIT: u8 = 1 << 5;
+const FROXEL_BIT: u16 = 1 << 5;
 #[cfg(feature = "compute")]
-const RADIANCE_CASCADES_BIT: u8 = 1 << 6;
+const RADIANCE_CASCADES_BIT: u16 = 1 << 6;
 #[cfg(feature = "volumetric-clouds")]
-const CLOUDS_BIT: u8 = 1 << 7;
+const CLOUDS_BIT: u16 = 1 << 7;
+#[cfg(feature = "aerial-perspective")]
+const AERIAL_BIT: u16 = 1 << 8;
 
 /// Lazily created stage state owned by [`EffectComposer`].
 #[derive(Debug, Default)]
 pub(super) struct LazyStages {
     pub(super) occlusion: Option<Box<OcclusionStage>>,
+    #[cfg(feature = "aerial-perspective")]
+    pub(super) aerial: Option<Box<AerialPerspectiveStage>>,
     #[cfg(feature = "compute")]
     pub(super) radiance_cascades: Option<Box<RadianceCascadesStage>>,
     #[cfg(feature = "postfx-extended")]
@@ -74,6 +80,11 @@ pub(super) struct LazyStages {
     pub(super) taa: Option<Box<TaaStage>>,
     /// World-space unit direction toward the key light for contact shadows.
     light_dir: Option<Vec3>,
+    /// Active scene IBL cubemaps and ambient terms for GTSO + bent-normal IBL steering.
+    occlusion_ibl: Option<OcclusionIblSources>,
+    /// Cached `32 × 32 × 32` `Rgba16Float` Hillaire 2020 Aerial Perspective Volume LUT.
+    #[cfg(feature = "aerial-perspective")]
+    aerial_sources: Option<AerialPerspectiveSources>,
     /// Shadow maps and lights that form light shafts.
     shaft_sources: Option<LightShaftSources>,
     /// Shadow atlas and scene lights for froxel volumetric fog.
@@ -84,9 +95,9 @@ pub(super) struct LazyStages {
     /// Whether the SSR surface prepass was prepared since the last [`EffectComposer::encode_post`].
     ssr_surface_stamped: bool,
     /// HDR chain stages that ran last frame.
-    mask: u8,
+    mask: u16,
     /// Set when an upstream view was reallocated and chain bind groups must be rebuilt.
-    dirty: bool,
+    pub(super) dirty: bool,
     /// Output of the last HDR chain stage, read by bloom and the tone-mapping composite.
     pub(super) tail: Option<wgpu::TextureView>,
     /// Whether the occlusion stage already multiplied ambient occlusion into the HDR color.
@@ -97,6 +108,10 @@ impl LazyStages {
     /// Frees every screen-sized lazy target after the HDR scene target was reallocated.
     pub(super) fn invalidate(&mut self) {
         if let Some(stage) = &mut self.occlusion {
+            stage.release();
+        }
+        #[cfg(feature = "aerial-perspective")]
+        if let Some(stage) = &mut self.aerial {
             stage.release();
         }
         #[cfg(feature = "compute")]
@@ -175,7 +190,11 @@ impl LazyStages {
         let lens_flare = self.lens_flare.as_ref().map_or(0, |s| s.bytes());
         #[cfg(not(feature = "lens-flare"))]
         let lens_flare = 0;
-        base + extended + froxel + rc + cinematic + clouds + lens_flare
+        #[cfg(feature = "aerial-perspective")]
+        let aerial = self.aerial.as_ref().map_or(0, |s| s.bytes());
+        #[cfg(not(feature = "aerial-perspective"))]
+        let aerial = 0;
+        base + extended + froxel + rc + cinematic + clouds + lens_flare + aerial
     }
 }
 
@@ -188,6 +207,23 @@ impl EffectComposer {
         self.lazy.light_dir = direction_to_light
             .map(Vec3::normalize_or_zero)
             .filter(|d| *d != Vec3::ZERO);
+    }
+
+    /// Sets the active scene IBL cubemap views and ambient fallback terms consumed by
+    /// [`super::SsaoConfig::bent_normals`] for Jiménez GTSO and bent-normal IBL steering.
+    ///
+    /// [`crate::Renderer`] populates this automatically each frame.
+    pub fn set_occlusion_ibl_sources(&mut self, sources: Option<OcclusionIblSources>) {
+        self.lazy.occlusion_ibl = sources;
+    }
+
+    /// Sets the `32 × 32 × 32` `Rgba16Float` Hillaire 2020 Aerial Perspective Volume LUT for this
+    /// frame (`--features aerial-perspective`), or `None` to disable aerial perspective.
+    ///
+    /// [`crate::Renderer`] populates this automatically from [`relic_core::Scene::atmosphere`].
+    #[cfg(feature = "aerial-perspective")]
+    pub fn set_aerial_perspective(&mut self, sources: Option<AerialPerspectiveSources>) {
+        self.lazy.aerial_sources = sources;
     }
 
     /// Sets the shadow maps and shadow-casting lights that light shafts
@@ -258,7 +294,12 @@ impl EffectComposer {
         let clouds_depth = self.lazy.cloud_sources.is_some();
         #[cfg(not(feature = "volumetric-clouds"))]
         let clouds_depth = false;
+        #[cfg(feature = "aerial-perspective")]
+        let aerial_depth = self.lazy.aerial_sources.is_some();
+        #[cfg(not(feature = "aerial-perspective"))]
+        let aerial_depth = false;
         (self.config.contact_shadows.active() && self.lazy.light_dir.is_some())
+            || self.config.ssao.bent_normals_active()
             || self.radiance_cascades_active()
             || self.config.ssr.active()
             || self.config.light_shafts.active()
@@ -267,6 +308,7 @@ impl EffectComposer {
             || self.config.taa.enabled
             || cin_depth
             || clouds_depth
+            || aerial_depth
     }
 
     /// Lazily allocates the screen-space reflection surface prepass targets and compiles
@@ -452,30 +494,45 @@ impl EffectComposer {
         let lens_flare = self.lazy.lens_flare.is_some();
         #[cfg(not(feature = "lens-flare"))]
         let lens_flare = false;
-        base || extended || froxel || rc || cinematic || clouds || lens_flare
+        #[cfg(feature = "aerial-perspective")]
+        let aerial = self.lazy.aerial.is_some();
+        #[cfg(not(feature = "aerial-perspective"))]
+        let aerial = false;
+        base || extended || froxel || rc || cinematic || clouds || lens_flare || aerial
     }
 
     /// Frees the targets of every lazy stage the current config disables.
     pub(super) fn release_disabled_lazy_stages(&mut self) {
         let cfg = self.config;
         let ssao = cfg.ssao.active();
+        let bent_gtso = cfg.ssao.bent_normals_active();
         let froxel_active = self.froxel_fog_active();
         let rc_active = self.radiance_cascades_active();
         #[cfg(feature = "volumetric-clouds")]
         let clouds_active = self.lazy.cloud_sources.is_some();
         #[cfg(not(feature = "volumetric-clouds"))]
         let clouds_active = false;
+        #[cfg(feature = "aerial-perspective")]
+        let aerial_active = self.lazy.aerial_sources.is_some();
+        #[cfg(not(feature = "aerial-perspective"))]
+        let aerial_active = false;
         let hdr_reader = rc_active
             || cfg.ssr.active()
             || cfg.light_shafts.active()
             || froxel_active
             || cfg.bokeh.active()
             || cfg.taa.enabled
-            || clouds_active;
+            || clouds_active
+            || aerial_active;
         let mut chain_freed = false;
-        if !(cfg.contact_shadows.active() || (ssao && hdr_reader))
+        if !(cfg.contact_shadows.active() || bent_gtso || (ssao && hdr_reader))
             && let Some(stage) = &mut self.lazy.occlusion
         {
+            chain_freed |= stage.has_attachments();
+            stage.release();
+        }
+        #[cfg(feature = "aerial-perspective")]
+        if !aerial_active && let Some(stage) = &mut self.lazy.aerial {
             chain_freed |= stage.has_attachments();
             stage.release();
         }
@@ -586,36 +643,51 @@ impl EffectComposer {
         let clouds = self.lazy.cloud_sources.is_some();
         #[cfg(not(feature = "volumetric-clouds"))]
         let clouds = false;
-        // Ambient occlusion is folded into the HDR color before a stage that reads it, so it is
-        // bounced, reflected, defocused and accumulated together with the surfaces it darkens.
-        let occlusion =
-            contact || (run_ssao && (clouds || rc || ssr || shafts || froxel || bokeh || taa));
+        #[cfg(feature = "aerial-perspective")]
+        let aerial = self.lazy.aerial_sources.is_some();
+        #[cfg(not(feature = "aerial-perspective"))]
+        let aerial = false;
+        let bent_gtso = run_ssao && cfg.ssao.bent_normals_active();
+        // Ambient occlusion (or GTSO + bent-normal IBL steering) is folded into the HDR color
+        // before aerial perspective and any stage that reads HDR color.
+        let occlusion = contact
+            || bent_gtso
+            || (run_ssao && (aerial || clouds || rc || ssr || shafts || froxel || bokeh || taa));
         #[cfg(feature = "compute")]
-        let froxel_bit = u8::from(froxel) * FROXEL_BIT;
+        let froxel_bit = u16::from(froxel) * FROXEL_BIT;
         #[cfg(not(feature = "compute"))]
         let froxel_bit = 0;
         #[cfg(feature = "compute")]
-        let rc_bit = u8::from(rc) * RADIANCE_CASCADES_BIT;
+        let rc_bit = u16::from(rc) * RADIANCE_CASCADES_BIT;
         #[cfg(not(feature = "compute"))]
         let rc_bit = 0;
         #[cfg(feature = "volumetric-clouds")]
-        let clouds_bit = u8::from(clouds) * CLOUDS_BIT;
+        let clouds_bit = u16::from(clouds) * CLOUDS_BIT;
         #[cfg(not(feature = "volumetric-clouds"))]
         let clouds_bit = 0;
+        #[cfg(feature = "aerial-perspective")]
+        let aerial_bit = u16::from(aerial) * AERIAL_BIT;
+        #[cfg(not(feature = "aerial-perspective"))]
+        let aerial_bit = 0;
         #[cfg(feature = "postfx-extended")]
-        let extended_bits = (u8::from(ssr) * SSR_BIT)
-            | (u8::from(shafts) * SHAFT_BIT)
-            | (u8::from(bokeh) * BOKEH_BIT);
+        let extended_bits = (u16::from(ssr) * SSR_BIT)
+            | (u16::from(shafts) * SHAFT_BIT)
+            | (u16::from(bokeh) * BOKEH_BIT);
         #[cfg(not(feature = "postfx-extended"))]
         let extended_bits = 0;
-        let mask = (u8::from(occlusion) * OCCLUSION_BIT)
+        let mask = (u16::from(occlusion) * OCCLUSION_BIT)
+            | aerial_bit
             | clouds_bit
             | rc_bit
             | extended_bits
             | froxel_bit
-            | (u8::from(taa) * TAA_BIT);
+            | (u16::from(taa) * TAA_BIT);
 
         if !occlusion && let Some(stage) = &mut self.lazy.occlusion {
+            stage.release();
+        }
+        #[cfg(feature = "aerial-perspective")]
+        if !aerial && let Some(stage) = &mut self.lazy.aerial {
             stage.release();
         }
         #[cfg(feature = "volumetric-clouds")]
@@ -694,7 +766,24 @@ impl EffectComposer {
                 .lazy
                 .occlusion
                 .get_or_insert_with(|| Box::new(OcclusionStage::new(device)))
-                .prepare(&cx, &color, ao, ao_norm, contact, run_ssao, &cfg.ssao);
+                .prepare(
+                    &cx,
+                    &color,
+                    ao,
+                    ao_norm,
+                    self.lazy.occlusion_ibl.as_ref(),
+                    contact,
+                    run_ssao,
+                    &cfg.ssao,
+                );
+        }
+        #[cfg(feature = "aerial-perspective")]
+        if let Some(sources) = &self.lazy.aerial_sources {
+            color = self
+                .lazy
+                .aerial
+                .get_or_insert_with(|| Box::new(AerialPerspectiveStage::new(device)))
+                .prepare(&cx, &color, sources);
         }
         #[cfg(feature = "volumetric-clouds")]
         if clouds {
@@ -793,6 +882,9 @@ impl EffectComposer {
         let _ = froxel_sources;
         #[cfg(feature = "volumetric-clouds")]
         let cloud_sources = self.lazy.cloud_sources.take();
+        #[cfg(feature = "aerial-perspective")]
+        let aerial_sources = self.lazy.aerial_sources.take();
+        let occlusion_ibl = self.lazy.occlusion_ibl.take();
         let Some(depth) = self.hdr_target.depth_view().filter(|_| mask != 0) else {
             return;
         };
@@ -819,9 +911,16 @@ impl EffectComposer {
                 belt.as_deref_mut(),
                 &self.config.contact_shadows,
                 self.lazy.light_dir,
+                occlusion_ibl.as_ref(),
                 self.lazy.ao_folded,
                 &self.config.ssao,
             );
+        }
+        #[cfg(feature = "aerial-perspective")]
+        if mask & AERIAL_BIT != 0
+            && let (Some(stage), Some(sources)) = (&self.lazy.aerial, &aerial_sources)
+        {
+            stage.encode(&cx, encoder, belt.as_deref_mut(), sources);
         }
         #[cfg(feature = "volumetric-clouds")]
         if mask & CLOUDS_BIT != 0
@@ -977,6 +1076,16 @@ impl EffectComposer {
     pub fn has_volumetric_cloud_attachments(&self) -> bool {
         self.lazy
             .clouds
+            .as_ref()
+            .is_some_and(|s| s.has_attachments())
+    }
+
+    /// Returns `true` if the opt-in `32 × 32 × 32` aerial-perspective apply stage has an
+    /// allocated HDR target (`--features aerial-perspective`).
+    #[cfg(feature = "aerial-perspective")]
+    pub fn has_aerial_perspective_attachments(&self) -> bool {
+        self.lazy
+            .aerial
             .as_ref()
             .is_some_and(|s| s.has_attachments())
     }

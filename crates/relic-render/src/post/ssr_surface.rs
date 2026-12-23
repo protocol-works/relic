@@ -361,6 +361,73 @@ impl SsrSurfacePipeline {
         // Indirect draw replaced slot-1 vertex buffer; force next direct draw to rebind it.
         state.batch_ptr = 0;
     }
+
+    /// Stamps whole-draw GPU-culled indirect instances (`mesh_pass.instance_buffer()[instance_range]`)
+    /// into an active SSR surface prepass.
+    #[cfg(feature = "compute")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "render pass + mesh batch + material/detail bind groups + cull flag + slice + indirect offsets + tracked state"
+    )]
+    pub(crate) fn draw_instanced_detailed_indirect_slice(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        mesh_pass: &InstancedMeshPass,
+        material_bg: Option<&wgpu::BindGroup>,
+        detail_bg: Option<&wgpu::BindGroup>,
+        double_sided: bool,
+        instance_range: Range<u32>,
+        indirect_args: &wgpu::Buffer,
+        early_offset: wgpu::BufferAddress,
+        late_offset: Option<wgpu::BufferAddress>,
+        state: &mut ActiveSurfaceDrawState,
+    ) {
+        let start = instance_range.start.min(mesh_pass.count());
+        let end = instance_range.end.min(mesh_pass.count());
+        if start >= end || mesh_pass.index_count() == 0 {
+            return;
+        }
+        let key = (detail_bg.is_some(), double_sided);
+        if state.pipeline_key != Some(key) {
+            let had_cam = state.pipeline_key.is_some();
+            pass.set_pipeline(self.pipeline_for(key.0, key.1));
+            if !had_cam {
+                pass.set_bind_group(0, &self.camera_bg, &[]);
+            }
+            state.pipeline_key = Some(key);
+            state.detail_ptr = 0;
+        }
+        let mat = material_bg.unwrap_or(&self.defaults.default_bind_group);
+        let mat_ptr = std::ptr::from_ref(mat) as usize;
+        if state.material_ptr != mat_ptr {
+            pass.set_bind_group(1, mat, &[]);
+            state.material_ptr = mat_ptr;
+        }
+        if let Some(detail) = detail_bg {
+            let det_ptr = std::ptr::from_ref(detail) as usize;
+            if state.detail_ptr != det_ptr {
+                pass.set_bind_group(2, detail, &[]);
+                state.detail_ptr = det_ptr;
+            }
+        }
+        let stride = std::mem::size_of::<InstanceData>() as u64;
+        pass.set_vertex_buffer(0, mesh_pass.vertex_buffer().slice(..));
+        pass.set_index_buffer(
+            mesh_pass.index_buffer().slice(..),
+            wgpu::IndexFormat::Uint16,
+        );
+        pass.set_vertex_buffer(
+            1,
+            mesh_pass
+                .instance_buffer()
+                .slice(u64::from(start) * stride..u64::from(end) * stride),
+        );
+        pass.draw_indexed_indirect(indirect_args, early_offset);
+        if let Some(late_off) = late_offset {
+            pass.draw_indexed_indirect(indirect_args, late_off);
+        }
+        state.batch_ptr = 0;
+    }
 }
 
 #[cfg(test)]

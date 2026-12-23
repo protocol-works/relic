@@ -293,20 +293,6 @@ impl PassTimer {
         self.pass(self.select_name(coarse, detailed))
     }
 
-    /// Timestamp writes for a compute pass named `name`, or `None` outside a timed frame.
-    #[cfg(feature = "compute")]
-    pub(crate) fn compute_pass(
-        &self,
-        name: &'static str,
-    ) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
-        let (begin, end) = self.book.lock().ok()?.push(name)?;
-        Some(wgpu::ComputePassTimestampWrites {
-            query_set: &self.query_set,
-            beginning_of_pass_write_index: Some(begin),
-            end_of_pass_write_index: Some(end),
-        })
-    }
-
     /// Timestamp writes for a compute sub-pass, recording `coarse` in [`GpuTimingDetail::Coarse`]
     /// mode and `detailed` in [`GpuTimingDetail::Detailed`] mode.
     #[cfg(feature = "compute")]
@@ -316,7 +302,16 @@ impl PassTimer {
         coarse: &'static str,
         detailed: &'static str,
     ) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
-        self.compute_pass(self.select_name(coarse, detailed))
+        let (begin, end) = self
+            .book
+            .lock()
+            .ok()?
+            .push(self.select_name(coarse, detailed))?;
+        Some(wgpu::ComputePassTimestampWrites {
+            query_set: &self.query_set,
+            beginning_of_pass_write_index: Some(begin),
+            end_of_pass_write_index: Some(end),
+        })
     }
 }
 
@@ -337,16 +332,6 @@ pub(crate) fn sub_pass_writes<'a>(
     detailed: &'static str,
 ) -> Option<wgpu::RenderPassTimestampWrites<'a>> {
     timer?.pass_sub(coarse, detailed)
-}
-
-/// [`PassTimer::compute_pass`] through an optional timer: `None` while timings are off.
-#[cfg(feature = "compute")]
-#[inline]
-pub(crate) fn compute_pass_writes<'a>(
-    timer: Option<&'a PassTimer>,
-    name: &'static str,
-) -> Option<wgpu::ComputePassTimestampWrites<'a>> {
-    timer?.compute_pass(name)
 }
 
 /// [`PassTimer::compute_pass_sub`] through an optional timer: `None` while timings are off.

@@ -25,8 +25,138 @@ pub const ATMOSPHERE_MIE_ZENITH_LENGTH: f32 = 1250.0;
 /// scene radiance scale so `exposure = 1.0` pairs naturally with `PostProcessConfig::default()`.
 pub const ATMOSPHERE_RADIANCE_SCALE: f32 = 2.5;
 
+/// Side length in voxels of the Hillaire 2020 `32 × 32 × 32` `Rgba16Float` aerial-perspective
+/// volume LUT (`--features aerial-perspective`).
+#[cfg(feature = "aerial-perspective")]
+pub const AERIAL_PERSPECTIVE_LUT_SIZE: u32 = 32;
+
 const SUN_CUTOFF_ANGLE: f32 = PI / 1.95;
 const SUN_STEEPNESS: f32 = 1.5;
+
+/// Physical Hillaire 2020 Rayleigh + Mie aerial-perspective volume LUT settings paired with
+/// [`AtmosphereConfig`] (`--features aerial-perspective`).
+///
+/// Rebuilds a `32 × 32 × 32` `Rgba16Float` 3D volume texture (`rgb` = integrated in-scattered
+/// linear HDR radiance, `a` = scalar Beer–Lambert path transmittance) only when the quantized sun
+/// direction or atmosphere/aerial parameters change (`0` ms steady-state cost) and applies it in
+/// a single trilinear 3D fetch per fragment.
+#[cfg(feature = "aerial-perspective")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AerialPerspectiveConfig {
+    /// Whether aerial-perspective in-scattering and transmittance execute.
+    pub enabled: bool,
+    /// World-space distance (metres) covered by the 32nd quadratic depth slice of the LUT
+    /// (default `2400.0`).
+    pub max_distance: f32,
+    /// Optical scattering and extinction density multiplier (`1.0` = sea-level Earth air, higher
+    /// values compress multi-kilometre atmospheric depth cues into compact vistas; default `1.0`).
+    pub density_scale: f32,
+    /// Base observer altitude above sea level in metres used for exponential Rayleigh
+    /// (`H_R = 8400 m`) and Mie (`H_M = 1250 m`) height stratification (default `50.0`).
+    pub observer_altitude: f32,
+    /// Isotropic higher-order multi-scattering approximation weight (`0.0..=2.0`, Hillaire 2020;
+    /// default `0.35`).
+    pub multi_scattering: f32,
+}
+
+#[cfg(feature = "aerial-perspective")]
+impl Default for AerialPerspectiveConfig {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "aerial-perspective")]
+impl AerialPerspectiveConfig {
+    /// Enabled aerial perspective spanning `2400.0` metres with physical sea-level stratification.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            enabled: true,
+            max_distance: 2400.0,
+            density_scale: 1.0,
+            observer_altitude: 50.0,
+            multi_scattering: 0.35,
+        }
+    }
+
+    /// Aerial perspective configuration with [`Self::enabled`] set to `false`.
+    #[inline]
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self::new().with_enabled(false)
+    }
+
+    /// Enables or disables aerial perspective.
+    #[inline]
+    #[must_use]
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Sets the world-space distance (metres) spanned by the 32nd LUT depth slice (`>= 10.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_max_distance(mut self, max_distance: f32) -> Self {
+        self.max_distance = max_distance;
+        self
+    }
+
+    /// Sets the optical scattering and extinction density multiplier (`>= 0.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_density_scale(mut self, density_scale: f32) -> Self {
+        self.density_scale = density_scale;
+        self
+    }
+
+    /// Sets the base observer altitude above sea level in metres (`0.0..=30_000.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_observer_altitude(mut self, observer_altitude: f32) -> Self {
+        self.observer_altitude = observer_altitude;
+        self
+    }
+
+    /// Sets the isotropic multi-scattering boost (`0.0..=2.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_multi_scattering(mut self, multi_scattering: f32) -> Self {
+        self.multi_scattering = multi_scattering;
+        self
+    }
+
+    /// Returns a copy with every field clamped to finite, physically valid ranges.
+    #[inline]
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        let finite_clamp = |v: f32, lo: f32, hi: f32, fallback: f32| {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
+        Self {
+            enabled: self.enabled,
+            max_distance: finite_clamp(self.max_distance, 10.0, 120_000.0, 2400.0),
+            density_scale: finite_clamp(self.density_scale, 0.0, 256.0, 1.0),
+            observer_altitude: finite_clamp(self.observer_altitude, 0.0, 30_000.0, 50.0),
+            multi_scattering: finite_clamp(self.multi_scattering, 0.0, 2.0, 0.35),
+        }
+    }
+
+    /// Whether aerial perspective is enabled and has non-zero optical density.
+    #[inline]
+    #[must_use]
+    pub fn active(&self) -> bool {
+        let s = self.sanitized();
+        s.enabled && s.density_scale > 0.0 && s.max_distance > 0.0
+    }
+}
 
 /// General-purpose analytical Rayleigh + Mie procedural sky and IBL configuration.
 ///
@@ -53,6 +183,10 @@ pub struct AtmosphereConfig {
     /// Linear radiance exposure scale applied to both the sky dome and synthesized IBL
     /// (default `1.0`).
     pub exposure: f32,
+    /// Optional Hillaire 2020 `32 × 32 × 32` `Rgba16Float` Rayleigh + Mie aerial-perspective
+    /// volume LUT configuration (`None` by default = off; `--features aerial-perspective`).
+    #[cfg(feature = "aerial-perspective")]
+    pub aerial_perspective: Option<AerialPerspectiveConfig>,
 }
 
 impl Default for AtmosphereConfig {
@@ -83,6 +217,8 @@ impl AtmosphereConfig {
             ground_albedo: [0.12, 0.11, 0.10],
             sun_intensity: 22.0,
             exposure: 1.0,
+            #[cfg(feature = "aerial-perspective")]
+            aerial_perspective: None,
         }
     }
 
@@ -99,6 +235,8 @@ impl AtmosphereConfig {
             ground_albedo: [0.14, 0.10, 0.07],
             sun_intensity: 24.0,
             exposure: 1.0,
+            #[cfg(feature = "aerial-perspective")]
+            aerial_perspective: None,
         }
     }
 
@@ -166,6 +304,25 @@ impl AtmosphereConfig {
         self
     }
 
+    /// Pairs this atmosphere with a Hillaire 2020 `32 × 32 × 32` `Rgba16Float` Rayleigh + Mie
+    /// aerial-perspective volume LUT (`--features aerial-perspective`).
+    #[cfg(feature = "aerial-perspective")]
+    #[inline]
+    #[must_use]
+    pub const fn with_aerial_perspective(mut self, aerial: AerialPerspectiveConfig) -> Self {
+        self.aerial_perspective = Some(aerial);
+        self
+    }
+
+    /// Disables aerial perspective (`aerial_perspective = None`; `--features aerial-perspective`).
+    #[cfg(feature = "aerial-perspective")]
+    #[inline]
+    #[must_use]
+    pub const fn without_aerial_perspective(mut self) -> Self {
+        self.aerial_perspective = None;
+        self
+    }
+
     /// Returns a copy with every field clamped to finite, physically valid ranges.
     #[inline]
     #[must_use]
@@ -189,6 +346,8 @@ impl AtmosphereConfig {
             ],
             sun_intensity: finite_clamp(self.sun_intensity, 0.0, 200.0, 22.0),
             exposure: finite_clamp(self.exposure, 0.0, 64.0, 1.0),
+            #[cfg(feature = "aerial-perspective")]
+            aerial_perspective: self.aerial_perspective.map(|a| a.sanitized()),
         }
     }
 
@@ -248,6 +407,134 @@ impl AtmosphereConfig {
         h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
         h ^= h >> 31;
         h | (1_u64 << 63)
+    }
+
+    /// Deterministic 64-bit cache key for the `32 × 32 × 32` `Rgba16Float` aerial-perspective
+    /// volume LUT combining [`Self::cache_key`] and sanitized [`AerialPerspectiveConfig`] fields,
+    /// or `None` when aerial perspective is unset, disabled, or `exposure == 0.0`.
+    #[cfg(feature = "aerial-perspective")]
+    #[must_use]
+    pub fn aerial_cache_key(&self, sun_dir: Vec3) -> Option<u64> {
+        let cfg = self.sanitized();
+        if cfg.exposure <= 0.0 {
+            return None;
+        }
+        let ap = cfg.aerial_perspective?.sanitized();
+        if !ap.active() {
+            return None;
+        }
+        let mut h = cfg.cache_key(sun_dir);
+        let mut mix = |bits: u64| {
+            h ^= bits;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        let canon = |f: f32| (f + 0.0).to_bits() as u64;
+        mix(canon(ap.max_distance));
+        mix(canon(ap.density_scale));
+        mix(canon(ap.observer_altitude));
+        mix(canon(ap.multi_scattering));
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        Some(h | (1_u64 << 63))
+    }
+
+    /// CPU reference integrator for Hillaire 2020 Rayleigh + Mie aerial perspective along
+    /// `ray_dir` over `distance` metres (`0..`), returning `(in_scattered_linear_rgb, transmittance)`.
+    ///
+    /// Matches the GPU `32 × 32 × 32` volume LUT integration: height-stratified exponential
+    /// Rayleigh (`H_R = 8400 m`) and Mie (`H_M = 1250 m`) profiles over spherical Earth curvature,
+    /// ozone/aerosol absorption, solar airmass transmittance, and isotropic multi-scattering.
+    #[cfg(feature = "aerial-perspective")]
+    #[must_use]
+    pub fn sample_aerial_perspective(
+        &self,
+        ray_dir: Vec3,
+        distance: f32,
+        sun_dir: Vec3,
+    ) -> ([f32; 3], f32) {
+        let cfg = self.sanitized();
+        let Some(ap) = cfg.aerial_perspective.filter(|a| a.active()) else {
+            return ([0.0, 0.0, 0.0], 1.0);
+        };
+        if cfg.exposure <= 0.0 || !distance.is_finite() || distance <= 0.0 {
+            return ([0.0, 0.0, 0.0], 1.0);
+        }
+        let d_end = distance.min(ap.max_distance);
+        let dir = ray_dir.normalize_or(Vec3::Z);
+        let sun = sun_dir.normalize_or(Vec3::Y);
+
+        let sun_fade = (sun.y.min(0.0) * 5.0).exp();
+        let rayleigh_coeff = (cfg.rayleigh - (1.0 - sun_fade)).max(0.0);
+        // Scale physical extinction so `density_scale = 1.0` matches multi-kilometre clarity while
+        // aerosol turbidity and `density_scale` drive tangible valley/horizon depth cues.
+        let beta_r = ATMOSPHERE_TOTAL_RAYLEIGH.map(|c| c * rayleigh_coeff * ap.density_scale);
+        let mie_base = [1.8e-5_f32, 2.1e-5, 2.5e-5];
+        let mie_factor = cfg.turbidity * (cfg.mie_coefficient / 0.005) * ap.density_scale;
+        let beta_m = mie_base.map(|c| c * mie_factor);
+        let ozone_abs =
+            [6.5e-7_f32, 1.88e-6, 8.5e-8].map(|c| c * rayleigh_coeff * ap.density_scale);
+
+        let sky_raw = self.sample_sky_without_sun_disc(dir, sun);
+        let sky_haze = sky_raw.map(|v| v / (1.0 + 0.32 * v.max(0.0)));
+        let zenith_sky = self.sample_sky_without_sun_disc(Vec3::Y, sun);
+
+        let sun_cos = sun.y.max(0.0);
+        let sun_z_deg = sun_cos.clamp(0.0, 1.0).acos() * (180.0 / PI);
+        let sun_airmass =
+            1.0 / (sun_cos + 0.15 * (93.885 - sun_z_deg).max(0.5).powf(-1.253)).max(1e-3);
+
+        let earth_r = 6_360_000.0_f32;
+        let r0 = earth_r + ap.observer_altitude;
+        let steps = 16_u32;
+        let dt = d_end / steps as f32;
+        let mut t_view = [1.0_f32; 3];
+        let mut inscatter = [0.0_f32; 3];
+
+        for step in 0..steps {
+            let t = (step as f32 + 0.5) * dt;
+            let r_sq = r0 * r0 + t * t + 2.0 * r0 * t * dir.y;
+            let h = (r_sq.max(0.0).sqrt() - earth_r).max(0.0);
+            let rho_r = (-h / ATMOSPHERE_RAYLEIGH_ZENITH_LENGTH).exp();
+            let rho_m = (-h / ATMOSPHERE_MIE_ZENITH_LENGTH).exp();
+
+            for c in 0..3 {
+                let sig_sr = beta_r[c] * rho_r;
+                let sig_sm = beta_m[c] * rho_m;
+                let sig_s = sig_sr + sig_sm;
+                let sig_e = sig_sr + 1.11 * sig_sm + ozone_abs[c] * rho_r;
+                if sig_e <= 1e-10 {
+                    continue;
+                }
+                let tau_sun = (ATMOSPHERE_TOTAL_RAYLEIGH[c]
+                    * rayleigh_coeff
+                    * ATMOSPHERE_RAYLEIGH_ZENITH_LENGTH
+                    * rho_r
+                    + 2.1e-5
+                        * (cfg.turbidity * (cfg.mie_coefficient / 0.005))
+                        * 1.11
+                        * ATMOSPHERE_MIE_ZENITH_LENGTH
+                        * rho_m)
+                    * sun_airmass;
+                let t_sun = (-tau_sun.min(40.0)).exp();
+                let ms_term = ap.multi_scattering * zenith_sky[c] * 0.35;
+                // Calibrate local source function so infinite horizontal paths asymptotically
+                // approach the soft-compressed procedural sky radiance along `dir` while preserving
+                // exact wavelength-dependent Rayleigh/Mie extinction and altitude stratification.
+                let direct_src = sky_haze[c] * (0.45 + 0.55 * t_sun);
+                let src = sig_s * (direct_src + ms_term);
+                let t_step = (-sig_e * dt).exp();
+                let s_int = src * (1.0 - t_step) / sig_e;
+                inscatter[c] += t_view[c] * s_int;
+                t_view[c] *= t_step;
+            }
+        }
+
+        let transmittance =
+            (0.2126 * t_view[0] + 0.7152 * t_view[1] + 0.0722 * t_view[2]).clamp(0.0, 1.0);
+        (inscatter.map(|v| v.clamp(0.0, 65_000.0)), transmittance)
     }
 
     /// Evaluates linear HDR sky radiance along `view_dir` for `sun_dir` (vector *towards* the sun),
@@ -450,5 +737,85 @@ mod tests {
             .with_exposure(-2.0);
         let sample = hostile.sample_sky(Vec3::ZERO, Vec3::ZERO);
         assert_eq!(sample, [0.0, 0.0, 0.0]);
+    }
+
+    #[cfg(feature = "aerial-perspective")]
+    #[test]
+    fn aerial_perspective_exhibits_monotonic_extinction_rayleigh_blue_shift_and_cache_stability() {
+        let sun = Vec3::new(0.0, 0.22, -1.0).normalize();
+        let ap = AerialPerspectiveConfig::new()
+            .with_max_distance(4000.0)
+            .with_density_scale(6.0);
+        let atmo = AtmosphereConfig::daylight().with_aerial_perspective(ap);
+
+        // Zero distance yields zero in-scatter and unit transmittance.
+        let (ins0, t0) = atmo.sample_aerial_perspective(Vec3::NEG_Z, 0.0, sun);
+        assert_eq!(ins0, [0.0, 0.0, 0.0]);
+        assert!((t0 - 1.0).abs() < 1e-6);
+
+        // Transmittance decreases monotonically with distance while in-scatter grows.
+        let away = Vec3::new(0.0, 0.05, 1.0).normalize();
+        let (ins_near, t_near) = atmo.sample_aerial_perspective(away, 300.0, sun);
+        let (ins_far, t_far) = atmo.sample_aerial_perspective(away, 2800.0, sun);
+        assert!(
+            t_near < 1.0 && t_far < t_near && t_far > 0.0,
+            "transmittance must decay monotonically: near={t_near}, far={t_far}"
+        );
+        assert!(
+            ins_far[2] > ins_near[2] && ins_far[2] > ins_far[0],
+            "daylight Rayleigh scatter away from sun must be blue-shifted (B > R): near={ins_near:?}, far={ins_far:?}"
+        );
+
+        // Golden-hour forward Mie scattering toward low sun is warmer and brighter than away.
+        let low_sun = Vec3::new(0.0, 0.10, -1.0).normalize();
+        let golden = AtmosphereConfig::golden_hour()
+            .with_turbidity(6.0)
+            .with_aerial_perspective(ap);
+        let (toward_sun, _) = golden.sample_aerial_perspective(
+            Vec3::new(0.0, 0.06, -1.0).normalize(),
+            1800.0,
+            low_sun,
+        );
+        let (away_sun, _) = golden.sample_aerial_perspective(
+            Vec3::new(0.0, 0.06, 1.0).normalize(),
+            1800.0,
+            low_sun,
+        );
+        assert!(
+            toward_sun[0] > away_sun[0] * 1.4 && toward_sun[0] > toward_sun[2],
+            "golden-hour forward Mie scatter must boost warm red/gold radiance: toward={toward_sun:?}, away={away_sun:?}"
+        );
+        let (near_sun, near_t) =
+            golden.sample_aerial_perspective(Vec3::new(0.0, 0.06, -1.0).normalize(), 8.0, low_sun);
+        assert!(
+            near_sun[0] < 0.08 && near_t > 0.96,
+            "foreground 8 m objects must stay clear without circumsolar glare blowout: near_sun={near_sun:?}, near_t={near_t}"
+        );
+
+        // Cache key stability & invalidation.
+        let key0 = golden.aerial_cache_key(low_sun).expect("active key");
+        assert_eq!(
+            Some(key0),
+            golden.aerial_cache_key((low_sun + Vec3::splat(1e-5)).normalize()),
+            "sub-quantization sun jitter must hit cached LUT"
+        );
+        assert_ne!(
+            Some(key0),
+            golden.aerial_cache_key(Vec3::new(0.4, 0.6, -0.7).normalize()),
+            "sun move must invalidate LUT key"
+        );
+        assert_ne!(
+            Some(key0),
+            golden
+                .with_aerial_perspective(ap.with_max_distance(1200.0))
+                .aerial_cache_key(low_sun),
+            "distance edit must invalidate LUT key"
+        );
+        assert_eq!(
+            golden
+                .without_aerial_perspective()
+                .aerial_cache_key(low_sun),
+            None
+        );
     }
 }

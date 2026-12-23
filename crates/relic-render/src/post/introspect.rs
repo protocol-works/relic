@@ -39,7 +39,11 @@ impl EffectComposer {
     /// compiled.
     #[inline]
     pub fn has_ssao_pipelines(&self) -> bool {
-        self.ssao_1x.get().is_some() || self.ssao_msaa.get().is_some() || self.has_vbgi_pipelines()
+        self.ssao_1x.get().is_some()
+            || self.ssao_msaa.get().is_some()
+            || self.ssao_bent_1x.get().is_some()
+            || self.ssao_bent_msaa.get().is_some()
+            || self.has_vbgi_pipelines()
     }
 
     /// Returns `true` if either `1×` or `4×` MSAA Visibility-Bitmask SSGI (VBGI) render pipelines
@@ -63,12 +67,21 @@ impl EffectComposer {
     pub fn estimated_post_attachment_bytes(&self) -> u64 {
         let mut total = 0_u64;
         if let Some(s) = &self.attachments.ssao {
-            let bpt = super::ssao::SSAO_BYTES_PER_TEXEL
-                + if s.temporal.is_some() {
-                    super::ssao::SSAO_TEMPORAL_EXTRA_BYTES_PER_TEXEL
-                } else {
-                    0
-                };
+            let bpt = if s.bent_normals {
+                super::ssao_bent::SSAO_BENT_BYTES_PER_TEXEL
+                    + if s.temporal.is_some() {
+                        super::ssao_bent::SSAO_BENT_TEMPORAL_EXTRA_BYTES_PER_TEXEL
+                    } else {
+                        0
+                    }
+            } else {
+                super::ssao::SSAO_BYTES_PER_TEXEL
+                    + if s.temporal.is_some() {
+                        super::ssao::SSAO_TEMPORAL_EXTRA_BYTES_PER_TEXEL
+                    } else {
+                        0
+                    }
+            };
             total += u64::from(s.width) * u64::from(s.height) * bpt
                 + super::ssao::ssao_depth_pyramid_bytes(s.width, s.height);
         }

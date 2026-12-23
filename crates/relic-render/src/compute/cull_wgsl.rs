@@ -233,11 +233,13 @@ struct CullUniforms {
 @group(0) @binding(0) var<uniform> u: CullUniforms;
 @group(0) @binding(1) var<storage, read> world_spheres: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> vis_and_flags: array<u32>;
-@group(0) @binding(3) var<storage, read_write> indirect_args: array<atomic<u32>, 16>;
+@group(0) @binding(3) var<storage, read_write> indirect_args: array<atomic<u32>, 32>;
 @group(0) @binding(4) var hiz_tex: texture_2d<f32>;
 
 var<workgroup> wg_surviving: atomic<u32>;
 var<workgroup> wg_base_offset: u32;
+var<workgroup> wg_candidates: atomic<u32>;
+var<workgroup> wg_cand_base: u32;
 
 fn sphere_in_frustum(center: vec3<f32>, radius: f32) -> bool {
     let neg_r = -max(radius, 0.0);
@@ -390,44 +392,42 @@ fn cs_cull(
 ) {
     if lidx == 0u {
         atomicStore(&wg_surviving, 0u);
+        atomicStore(&wg_candidates, 0u);
     }
     workgroupBarrier();
 
     let count = u.counts.x;
     let cap = u.counts.y;
     let mode = u.counts.z;
-    let slot = gid.x;
-    let flag_base = cap * 2u;
+    let cand_base = cap * 2u;
 
     var survives = false;
-    if slot < count {
-        if mode == 3u {
-            // Phase 2 (Late disocclusion confirmation): test only Phase-1 occluded candidates.
-            if vis_and_flags[flag_base + slot] != 0u {
-                let s = world_spheres[slot];
-                if s.w >= 0.0 && sphere_visible_in_hiz(s.xyz, s.w) {
-                    survives = true;
-                }
-            }
-        } else {
+    var is_candidate = false;
+    var out_slot = gid.x;
+
+    if mode == 3u {
+        // Phase 2 (Late disocclusion confirmation): test ONLY densely queued Phase-1 occluded slots.
+        let cand_count = min(atomicLoad(&indirect_args[5]), cap);
+        if gid.x < cand_count {
+            let slot = vis_and_flags[cand_base + gid.x];
             let s = world_spheres[slot];
-            let valid = s.w >= 0.0;
-            if mode == 0u {
-                survives = valid;
-                vis_and_flags[flag_base + slot] = 0u;
-            } else if valid && sphere_in_frustum(s.xyz, s.w) {
-                if sphere_visible_in_hiz(s.xyz, s.w) {
-                    survives = true;
-                    vis_and_flags[flag_base + slot] = 0u;
-                } else if mode == 2u {
-                    // Occluded by prior-frame Hi-Z: queue for Phase 2 confirmation against cur_hiz.
-                    vis_and_flags[flag_base + slot] = 1u;
-                    atomicAdd(&indirect_args[5], 1u);
-                } else {
-                    vis_and_flags[flag_base + slot] = 0u;
-                }
-            } else {
-                vis_and_flags[flag_base + slot] = 0u;
+            if s.w >= 0.0 && sphere_visible_in_hiz(s.xyz, s.w) {
+                survives = true;
+                out_slot = slot;
+            }
+        }
+    } else if gid.x < count {
+        let slot = gid.x;
+        let s = world_spheres[slot];
+        let valid = s.w >= 0.0;
+        if mode == 0u {
+            survives = valid;
+        } else if valid && sphere_in_frustum(s.xyz, s.w) {
+            if sphere_visible_in_hiz(s.xyz, s.w) {
+                survives = true;
+            } else if mode == 2u {
+                // Occluded by prior-frame Hi-Z: append densely to Phase-2 candidate queue.
+                is_candidate = true;
             }
         }
     }
@@ -436,20 +436,46 @@ fn cs_cull(
     if survives {
         local_rank = atomicAdd(&wg_surviving, 1u);
     }
+    var cand_rank: u32 = 0u;
+    if is_candidate {
+        cand_rank = atomicAdd(&wg_candidates, 1u);
+    }
     workgroupBarrier();
 
     if lidx == 0u {
         let wg_total = atomicLoad(&wg_surviving);
         if wg_total > 0u {
             if mode == 3u {
-                wg_base_offset = atomicAdd(&indirect_args[9], wg_total);
+                let old_l = atomicAdd(&indirect_args[9], wg_total);
                 atomicAdd(&indirect_args[13], wg_total);
+                let late_wg = ((old_l + wg_total + 63u) >> 6u) - ((old_l + 63u) >> 6u);
+                if late_wg > 0u {
+                    atomicAdd(&indirect_args[24], late_wg);
+                }
+                wg_base_offset = old_l;
             } else {
-                wg_base_offset = atomicAdd(&indirect_args[1], wg_total);
+                let old_e = atomicAdd(&indirect_args[1], wg_total);
                 atomicAdd(&indirect_args[13], wg_total);
+                let early_wg = ((old_e + wg_total + 63u) >> 6u) - ((old_e + 63u) >> 6u);
+                if early_wg > 0u {
+                    atomicAdd(&indirect_args[16], early_wg);
+                }
+                wg_base_offset = old_e;
             }
         } else {
             wg_base_offset = 0u;
+        }
+
+        let wg_cand = atomicLoad(&wg_candidates);
+        if wg_cand > 0u {
+            let old_c = atomicAdd(&indirect_args[5], wg_cand);
+            let cand_wg = ((old_c + wg_cand + 63u) >> 6u) - ((old_c + 63u) >> 6u);
+            if cand_wg > 0u {
+                atomicAdd(&indirect_args[20], cand_wg);
+            }
+            wg_cand_base = old_c;
+        } else {
+            wg_cand_base = 0u;
         }
     }
     workgroupBarrier();
@@ -458,7 +484,13 @@ fn cs_cull(
         let vis_base = select(0u, cap, mode == 3u);
         let dst_idx = wg_base_offset + local_rank;
         if dst_idx < cap {
-            vis_and_flags[vis_base + dst_idx] = slot;
+            vis_and_flags[vis_base + dst_idx] = out_slot;
+        }
+    }
+    if is_candidate {
+        let dst_cand = wg_cand_base + cand_rank;
+        if dst_cand < cap {
+            vis_and_flags[cand_base + dst_cand] = out_slot;
         }
     }
 }
@@ -490,7 +522,7 @@ struct CompactUniforms {
 @group(0) @binding(0) var<uniform> u: CompactUniforms;
 @group(0) @binding(1) var<storage, read> retained_instances: array<GpuInstanceData>;
 @group(0) @binding(2) var<storage, read> vis_and_flags: array<u32>;
-@group(0) @binding(3) var<storage, read> indirect_args: array<u32, 16>;
+@group(0) @binding(3) var<storage, read> indirect_args: array<u32, 32>;
 @group(0) @binding(4) var<storage, read_write> out_instances: array<GpuInstanceData>;
 
 @compute @workgroup_size(64, 1, 1)

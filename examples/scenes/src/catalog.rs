@@ -179,13 +179,16 @@ mod tests {
             "the registry has scenes past the number keys"
         );
         for (i, &scene) in scenes.iter().enumerate().skip(9) {
-            let letter = SceneShortcut::LETTERS[i - 9];
-            assert_eq!(scene.shortcut(), Some(SceneShortcut::Letter(letter)));
-            assert_eq!(SceneKind::from_letter(letter), Some(scene));
-            assert_eq!(
-                SceneKind::from_letter(letter.to_ascii_lowercase()),
-                Some(scene)
-            );
+            if let Some(&letter) = SceneShortcut::LETTERS.get(i - 9) {
+                assert_eq!(scene.shortcut(), Some(SceneShortcut::Letter(letter)));
+                assert_eq!(SceneKind::from_letter(letter), Some(scene));
+                assert_eq!(
+                    SceneKind::from_letter(letter.to_ascii_lowercase()),
+                    Some(scene)
+                );
+            } else {
+                assert_eq!(scene.shortcut(), None);
+            }
         }
         assert_eq!(
             scenes[9].shortcut().map(|s| s.label(true)).as_deref(),
@@ -199,8 +202,8 @@ mod tests {
             scenes[6].shortcut().map(|s| s.label(true)).as_deref(),
             Some("7")
         );
-        // The scenes may use every letter of the list, and no scene goes without a shortcut.
-        assert!(scenes.len() <= 9 + SceneShortcut::LETTERS.len());
+        // Once all 9 digits + 22 modifier letters are assigned, additional scenes remain
+        // selectable from the scene picker and `--scene <name>` without a keyboard shortcut.
         assert_eq!(SceneShortcut::at(9 + SceneShortcut::LETTERS.len()), None);
         // Letters with no scene behind them, and the ones left to the system.
         for unused in SceneShortcut::LETTERS.iter().skip(scenes.len() - 9) {

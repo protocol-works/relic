@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 
 use relic_example_scenes::{
     AntiAliasing, ControlInput, ControlKind, Detail, FeatureCinematic, FeatureDeck,
-    FeatureFroxelFog, FeatureId, FeatureLensFlare, FeatureScene, FeatureSsr, FeatureStereoMode,
-    FeatureToneMapping, FeatureVbgi, Gesture, HostSetup, LightShafts, SceneKind,
+    FeatureFroxelFog, FeatureId, FeatureLensFlare, FeatureScene, FeatureSsao, FeatureSsr,
+    FeatureStereoMode, FeatureToneMapping, FeatureVbgi, Gesture, HostSetup, LightShafts, SceneKind,
 };
 use relic_rune::prelude::*;
 
@@ -71,6 +71,24 @@ fn with_vbgi(config: PostProcessConfig, vbgi: Option<FeatureVbgi>) -> PostProces
         .with_vbgi(vbgi.enabled)
         .with_gi_intensity(vbgi.gi_intensity)
         .with_radius(vbgi.radius);
+    config.with_ssao(ssao)
+}
+
+/// `config` with the SSAO, octahedral bent-normal, and Jiménez GTSO settings a feature scene asks
+/// for.
+fn with_ssao(config: PostProcessConfig, ssao_req: Option<FeatureSsao>) -> PostProcessConfig {
+    let Some(req) = ssao_req else {
+        return config;
+    };
+    let ssao = config
+        .ssao
+        .with_enabled(req.enabled)
+        .with_half_res(true)
+        .with_vbgi(false)
+        .with_radius(req.radius)
+        .with_intensity(req.intensity)
+        .with_bent_normals(req.bent_normals)
+        .with_specular_occlusion(req.specular_occlusion);
     config.with_ssao(ssao)
 }
 
@@ -373,6 +391,7 @@ impl AppState {
                 let config = with_anti_aliasing(config, scene.anti_aliasing());
                 let config = with_tone_mapping(config, scene.tone_mapping());
                 let config = with_vbgi(config, scene.vbgi());
+                let config = with_ssao(config, scene.ssao());
                 let config = with_froxel_fog(config, scene.froxel_fog());
                 let config = with_cinematic(config, scene.cinematic());
                 let config = with_lens_flare(config, scene.lens_flare());

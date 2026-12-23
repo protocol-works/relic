@@ -20,7 +20,11 @@ use super::{
 use crate::mesh::{InstanceData, MeshPipelineKey};
 use crate::shadow::MAX_SHADOW_MAPS;
 use crate::texture::{GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode};
-use crate::vat::{VatCarrierKey, VatMeshPass, VatUniforms};
+use crate::vat::{VatCarrierKey, VatEvalMode, VatMeshPass, VatUniforms};
+
+/// Default projected control-cell angular size (in radians, ~`0.7°`) below which a distant VAT
+/// mesh automatically drops from 16-tap Catmull-Rom bicubic to 4-tap bilinear vertex evaluation.
+pub(super) const DEFAULT_VAT_BILINEAR_ANGULAR_THRESHOLD: f32 = 0.012;
 
 pub(super) use lightmap::VatLightmapUvs;
 
@@ -167,6 +171,7 @@ pub(super) struct VatDraw {
     pub(super) range: Range<u32>,
     pub(super) pipeline: MeshPipelineKey,
     pub(super) tex: MatTexKey,
+    pub(super) eval_mode: VatEvalMode,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -175,6 +180,7 @@ pub(super) struct VatShadowDraw {
     pub(super) carrier: VatCarrierKey,
     pub(super) double_sided: bool,
     pub(super) range: Range<u32>,
+    pub(super) eval_mode: VatEvalMode,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -182,6 +188,7 @@ pub(super) struct VatOutlineDraw {
     pub(super) source_slot: usize,
     pub(super) carrier: VatCarrierKey,
     pub(super) range: Range<u32>,
+    pub(super) eval_mode: VatEvalMode,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -196,6 +203,7 @@ pub(super) struct VatItem {
     pub(super) frustum_culled: bool,
     pub(super) world_aabb: Option<Aabb>,
     pub(super) outlined: bool,
+    pub(super) eval_mode: VatEvalMode,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -206,6 +214,7 @@ pub(super) struct AssignedVatCaster {
     pub(super) inst_idx: u32,
     pub(super) frustum_culled: bool,
     pub(super) world_aabb: Option<Aabb>,
+    pub(super) eval_mode: VatEvalMode,
 }
 
 #[derive(Debug)]
@@ -261,6 +270,7 @@ pub(super) fn push_vat_draw(list: &mut Vec<VatDraw>, draw: VatDraw) {
                 && last.carrier == draw.carrier
                 && last.pipeline == draw.pipeline
                 && last.tex == draw.tex
+                && last.eval_mode == draw.eval_mode
                 && last.range.end == draw.range.start =>
         {
             last.range.end = draw.range.end;
@@ -273,6 +283,7 @@ pub(super) fn push_outline_vat_draw(
     list: &mut Vec<VatOutlineDraw>,
     source_slot: usize,
     carrier: VatCarrierKey,
+    eval_mode: VatEvalMode,
     inst_idx: u32,
 ) {
     // An outline reads no lightmap, so sheets that differ only in their UV stream share a draw.
@@ -281,6 +292,7 @@ pub(super) fn push_outline_vat_draw(
         Some(last)
             if last.source_slot == source_slot
                 && last.carrier == carrier
+                && last.eval_mode == eval_mode
                 && last.range.end == inst_idx =>
         {
             last.range.end = inst_idx + 1;
@@ -289,7 +301,42 @@ pub(super) fn push_outline_vat_draw(
             source_slot,
             carrier,
             range: inst_idx..inst_idx + 1,
+            eval_mode,
         }),
+    }
+}
+
+/// Chooses [`VatEvalMode::Bilinear`] when the VAT mesh's control-grid cell projects to a smaller
+/// angular size than `threshold_rad`, otherwise [`VatEvalMode::Bicubic`].
+#[inline]
+fn select_vat_eval_mode(
+    world_aabb: Option<Aabb>,
+    world_pos: glam::Vec3,
+    eye: glam::Vec3,
+    cols: u32,
+    rows: u32,
+    threshold_rad: f32,
+) -> VatEvalMode {
+    if threshold_rad <= 0.0 {
+        return VatEvalMode::Bicubic;
+    }
+    if !threshold_rad.is_finite() {
+        return VatEvalMode::Bilinear;
+    }
+    let Some(wb) = world_aabb else {
+        return VatEvalMode::Bicubic;
+    };
+    let center = (wb.min + wb.max) * 0.5;
+    let dist = (center - eye).length().max(0.05);
+    let ext = wb.size();
+    let max_span = ext.x.max(ext.y).max(ext.z);
+    let cells = cols.max(rows).saturating_sub(1).max(1) as f32;
+    let cell_world = max_span / cells;
+    let _ = world_pos;
+    if cell_world / dist < threshold_rad {
+        VatEvalMode::Bilinear
+    } else {
+        VatEvalMode::Bicubic
     }
 }
 
@@ -298,6 +345,27 @@ impl Renderer {
     #[inline]
     pub fn cached_video_vat_count(&self) -> usize {
         self.video_vat_cache.len()
+    }
+
+    /// Sets the projected control-cell angular threshold (in radians, default `0.012`) below
+    /// which distant VAT meshes automatically drop from 16-tap Catmull-Rom bicubic to 4-tap
+    /// bilinear vertex evaluation.
+    ///
+    /// Pass `0.0` to force 16-tap bicubic evaluation at all distances, or `f32::INFINITY` to
+    /// force 4-tap bilinear evaluation everywhere.
+    pub fn set_vat_bilinear_angular_threshold(&mut self, radians: f32) {
+        self.vat_bilinear_angular_threshold = if radians.is_nan() {
+            DEFAULT_VAT_BILINEAR_ANGULAR_THRESHOLD
+        } else {
+            radians.max(0.0)
+        };
+    }
+
+    /// Active projected control-cell angular threshold (in radians) for distance-adaptive VAT
+    /// bilinear LOD.
+    #[inline]
+    pub fn vat_bilinear_angular_threshold(&self) -> f32 {
+        self.vat_bilinear_angular_threshold
     }
 
     fn resolve_vat_source_slot(
@@ -416,7 +484,21 @@ impl Renderer {
                     else {
                         continue;
                     };
-                    let carrier = VatCarrierKey::new(cols, rows, entry.subdivision);
+                    let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
+                    let eval_mode = select_vat_eval_mode(
+                        world_aabb,
+                        world_pos,
+                        eye,
+                        cols,
+                        rows,
+                        self.vat_bilinear_angular_threshold,
+                    );
+                    let effective_subdiv = if eval_mode.is_bilinear() {
+                        1
+                    } else {
+                        entry.subdivision
+                    };
+                    let carrier = VatCarrierKey::new(cols, rows, effective_subdiv);
                     let formats = self.formats;
                     let shared = Arc::clone(self.mesh_shared.resources());
                     self.vat_pass
@@ -427,7 +509,6 @@ impl Renderer {
                     if let Some(wb) = world_aabb {
                         caster_bounds.add_aabb(wb);
                     }
-                    let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
                     let instance = InstanceData::for_material(
                         &entry.material,
                         entry.receive_shadow,
@@ -449,6 +530,7 @@ impl Renderer {
                         frustum_culled: entry.frustum_culled,
                         world_aabb,
                         outlined: false,
+                        eval_mode,
                     });
                 }
                 continue;
@@ -469,7 +551,21 @@ impl Renderer {
             let (material, lightmap) = (&entry.material, entry.lightmap);
             let tex = self.resolve_mesh_textures(device, queue, scene, material, lightmap, frame);
             let lightmap = lightmap.filter(|_| tex.is_lightmapped());
-            let mut carrier = VatCarrierKey::new(cols, rows, entry.subdivision);
+            let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
+            let eval_mode = select_vat_eval_mode(
+                world_aabb,
+                world_pos,
+                eye,
+                cols,
+                rows,
+                self.vat_bilinear_angular_threshold,
+            );
+            let effective_subdiv = if eval_mode.is_bilinear() && lightmap.is_none() {
+                1
+            } else {
+                entry.subdivision
+            };
+            let mut carrier = VatCarrierKey::new(cols, rows, effective_subdiv);
             if lightmap.is_some() {
                 carrier = self.vat_lightmap_uvs.carrier(entry, carrier, frame);
             }
@@ -484,7 +580,6 @@ impl Renderer {
             pass.ensure_carrier_stamped(device, carrier, frame);
 
             self.stats.instances += 1;
-            let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
             let mut instance = InstanceData::for_material(
                 &entry.material,
                 entry.receive_shadow,
@@ -511,6 +606,7 @@ impl Renderer {
                 frustum_culled: entry.frustum_culled,
                 world_aabb,
                 outlined,
+                eval_mode,
             };
 
             if entry.material.is_transmissive() {
@@ -547,6 +643,7 @@ impl Renderer {
                 item.carrier.sub_cols,
                 item.carrier.sub_rows,
                 item.carrier.lightmap_uvs,
+                item.eval_mode,
                 !item.cast_shadow,
                 item.pipeline.index(),
                 item.tex,
@@ -560,6 +657,7 @@ impl Renderer {
                     &mut self.vat_state.outline_draws,
                     item.source_slot,
                     item.carrier.grid(),
+                    item.eval_mode,
                     start,
                 );
             }
@@ -571,6 +669,7 @@ impl Renderer {
                     inst_idx: start,
                     frustum_culled: item.frustum_culled,
                     world_aabb: item.world_aabb,
+                    eval_mode: item.eval_mode,
                 });
             }
             push_vat_draw(
@@ -581,6 +680,7 @@ impl Renderer {
                     range: start..start + 1,
                     pipeline: item.pipeline,
                     tex: item.tex,
+                    eval_mode: item.eval_mode,
                 },
             );
         }
@@ -600,6 +700,7 @@ impl Renderer {
                 c.source_slot,
                 c.carrier.sub_cols,
                 c.carrier.sub_rows,
+                c.eval_mode,
                 c.double_sided,
             )
         });
@@ -622,6 +723,7 @@ impl Renderer {
                 inst_idx,
                 frustum_culled: off.frustum_culled,
                 world_aabb: off.world_aabb,
+                eval_mode: off.eval_mode,
             });
         }
 
@@ -630,6 +732,7 @@ impl Renderer {
                 c.source_slot,
                 c.carrier.sub_cols,
                 c.carrier.sub_rows,
+                c.eval_mode,
                 c.double_sided,
                 c.inst_idx,
             )
@@ -649,6 +752,7 @@ impl Renderer {
                         if last.source_slot == caster.source_slot
                             && last.carrier == caster.carrier
                             && last.double_sided == caster.double_sided
+                            && last.eval_mode == caster.eval_mode
                             && last.range.end == caster.inst_idx =>
                     {
                         last.range.end = caster.inst_idx + 1;
@@ -658,6 +762,7 @@ impl Renderer {
                         carrier: caster.carrier,
                         double_sided: caster.double_sided,
                         range: caster.inst_idx..caster.inst_idx + 1,
+                        eval_mode: caster.eval_mode,
                     }),
                 }
             }
@@ -706,13 +811,14 @@ impl Renderer {
             return;
         };
         let material_bg = self.material_bgs.get(&draw.tex).map(|c| &c.value);
-        vat_pass.draw_styled(
+        vat_pass.draw_styled_mode(
             pass,
             draw.carrier,
             draw.source_slot,
             draw.pipeline,
             material_bg,
             draw.range.clone(),
+            draw.eval_mode,
         );
     }
 }

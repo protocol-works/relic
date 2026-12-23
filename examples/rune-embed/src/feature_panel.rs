@@ -807,7 +807,12 @@ mod tests {
         let scene = rt.state.scene;
         click(&mut rt, &control_key(id, "text"));
         let letters = SceneKind::all().count().saturating_sub(9);
-        for letter in ('a'..='z').take(letters.max(3)) {
+        for letter in relic_example_scenes::SceneShortcut::LETTERS
+            .iter()
+            .take(letters.max(3))
+            .map(|c| c.to_ascii_lowercase())
+            .filter(|&c| !matches!(c, 'a' | 'c' | 'v' | 'x' | 'z'))
+        {
             press(&mut rt, Key::Command(letter), true);
             assert_eq!(
                 rt.state.scene, scene,

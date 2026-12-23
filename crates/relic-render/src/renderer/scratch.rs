@@ -98,6 +98,10 @@ pub(super) struct ShaderItem {
     pub(super) tex: ShaderTexKey,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "MeshDraw stays unboxed to avoid per-frame heap allocations on transmissive batches"
+)]
 #[derive(Clone, Debug)]
 pub(super) enum TransmissiveKind {
     Mesh(Box<MeshItem>),

@@ -17,6 +17,15 @@ pub(crate) const EARLY_INDIRECT_OFFSET: u64 = 0;
 /// `indirect_args_buf`.
 pub(crate) const LATE_INDIRECT_OFFSET: u64 = 32;
 
+/// Byte offset of the Phase-1 `cs_compact` `DispatchIndirectArgs` (`[early_wg_x, 1, 1]`).
+pub(crate) const EARLY_COMPACT_DISPATCH_OFFSET: u64 = 64;
+
+/// Byte offset of the Phase-2 candidate `cs_cull` `DispatchIndirectArgs` (`[cand_wg_x, 1, 1]`).
+pub(crate) const PHASE2_CULL_DISPATCH_OFFSET: u64 = 80;
+
+/// Byte offset of the Phase-2 `cs_compact` `DispatchIndirectArgs` (`[late_wg_x, 1, 1]`).
+pub(crate) const LATE_COMPACT_DISPATCH_OFFSET: u64 = 96;
+
 /// Packed 64-byte local instance transform and linear RGB tint stored persistently in VRAM.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -158,6 +167,7 @@ pub(crate) struct GpuCulledBatch {
     pub(super) world_spheres_buf: wgpu::Buffer,
     pub(super) vis_and_flags_buf: wgpu::Buffer,
     pub(crate) indirect_args_buf: wgpu::Buffer,
+    pub(super) phase2_dispatch_buf: wgpu::Buffer,
     pub(crate) early_instance_buf: wgpu::Buffer,
     pub(crate) late_instance_buf: Option<wgpu::Buffer>,
     pub(super) sync_bg: Option<wgpu::BindGroup>,
@@ -203,9 +213,15 @@ impl GpuCulledBatch {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let mut init_words = [0_u32; 16];
+        let mut init_words = [0_u32; 32];
         init_words[0] = index_count;
         init_words[8] = index_count;
+        init_words[17] = 1;
+        init_words[18] = 1;
+        init_words[21] = 1;
+        init_words[22] = 1;
+        init_words[25] = 1;
+        init_words[26] = 1;
         let indirect_args_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-cull-indirect-args"),
             contents: bytemuck::cast_slice(&init_words),
@@ -213,6 +229,11 @@ impl GpuCulledBatch {
                 | wgpu::BufferUsages::INDIRECT
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
+        });
+        let phase2_dispatch_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-cull-phase2-dispatch"),
+            contents: bytemuck::cast_slice(&[0_u32, 1, 1, 0]),
+            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
         });
         let early_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-cull-early-instances"),
@@ -232,6 +253,7 @@ impl GpuCulledBatch {
             world_spheres_buf,
             vis_and_flags_buf,
             indirect_args_buf,
+            phase2_dispatch_buf,
             early_instance_buf,
             late_instance_buf: None,
             sync_bg: None,

@@ -135,6 +135,47 @@ pub(crate) fn unpack_rim_and_wind(packed: f32) -> (f32, f32) {
     let sway = ((bits >> 10) & 4095) as f32 * (8.0 / 4095.0);
     (rim, sway)
 }
+
+/// Packs `transmission` (`0.0..=1.0`) and `dispersion` (`0.0..=10.0`, `KHR_materials_dispersion`)
+/// into a single `f32` for [`InstanceData::physical_params`]`[2]`.
+///
+/// When `dispersion <= 0.0` or `transmission <= 0.0`, returns `transmission` unchanged (`>= 0.0`)
+/// so non-dispersive materials pay zero overhead and stay bit-compatible. When both are positive,
+/// encodes a 22-bit exact integer `(disp_q << 10) | trans_q` as a negative `f32`, matching
+/// `unpack_transmission_dispersion` in WGSL.
+#[cfg(feature = "pbr-dispersion")]
+pub(crate) fn pack_transmission_and_dispersion(transmission: f32, dispersion: f32) -> f32 {
+    let t = if transmission.is_finite() {
+        transmission.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let d = if dispersion.is_finite() {
+        dispersion.clamp(0.0, 10.0)
+    } else {
+        0.0
+    };
+    if t <= 0.0 || d <= 0.0 {
+        return t;
+    }
+    let t_q = (t * 1023.0).round().clamp(1.0, 1023.0) as u32;
+    let d_q = ((d / 10.0) * 4095.0).round().clamp(1.0, 4095.0) as u32;
+    let bits = (d_q << 10) | t_q;
+    -(bits as f32)
+}
+
+/// Unpacks `(transmission, dispersion)` encoded by [`pack_transmission_and_dispersion`], mirroring
+/// `unpack_transmission_dispersion` in WGSL.
+#[cfg(feature = "pbr-dispersion")]
+pub(crate) fn unpack_transmission_and_dispersion(packed: f32) -> (f32, f32) {
+    if packed >= 0.0 {
+        return (packed.clamp(0.0, 1.0), 0.0);
+    }
+    let bits = (-packed + 0.5).floor() as u32;
+    let transmission = (bits & 1023) as f32 * (1.0 / 1023.0);
+    let dispersion = ((bits >> 10) & 4095) as f32 * (10.0 / 4095.0);
+    (transmission, dispersion)
+}
 /// Per-channel Beer–Lambert coefficients as the shaders expect them: finite and non-negative.
 pub(crate) fn pack_absorption(absorption: [f32; 3]) -> [f32; 3] {
     absorption.map(|sigma| {
@@ -259,6 +300,8 @@ impl InstanceData {
             .with_wetness(m.wetness);
         #[cfg(feature = "foliage-wind")]
         let instance = instance.with_wind_sway(m.wind_sway);
+        #[cfg(feature = "pbr-dispersion")]
+        let instance = instance.with_dispersion(m.dispersion);
         let instance = if m.emissive < 0.0 {
             instance.emissive()
         } else {
@@ -328,6 +371,17 @@ impl InstanceData {
             (bits & 1023) as f32 * (2.0 / 1023.0)
         };
         self.material_params[1] = pack_rim_and_wind(rim, wind_sway);
+        self
+    }
+
+    /// Sets the spectral glass dispersion strength (`KHR_materials_dispersion`: `20 / V_d` in
+    /// `0.0..=10.0`, default `0.0`) alongside the instance's existing `transmission` factor.
+    #[cfg(feature = "pbr-dispersion")]
+    #[inline]
+    #[must_use]
+    pub fn with_dispersion(mut self, dispersion: f32) -> Self {
+        let (transmission, _) = unpack_transmission_and_dispersion(self.physical_params[2]);
+        self.physical_params[2] = pack_transmission_and_dispersion(transmission, dispersion);
         self
     }
 
@@ -625,6 +679,24 @@ mod tests {
                 let (got_r, got_s) = unpack_rim_and_wind(packed);
                 assert!((got_r - rim).abs() < 3e-3, "rim {rim} -> {got_r}");
                 assert!((got_s - sway).abs() < 3e-3, "sway {sway} -> {got_s}");
+            }
+        }
+    }
+
+    #[cfg(feature = "pbr-dispersion")]
+    #[test]
+    fn transmission_and_dispersion_pack_losslessly_and_preserve_plain_transmission() {
+        assert_eq!(pack_transmission_and_dispersion(0.95, 0.0), 0.95);
+        assert_eq!(unpack_transmission_and_dispersion(0.95), (0.95, 0.0));
+        assert_eq!(pack_transmission_and_dispersion(0.0, 1.5), 0.0);
+
+        for trans in [0.1_f32, 0.5, 0.96, 1.0] {
+            for disp in [0.1_f32, 0.33, 0.55, 1.5, 4.0, 10.0] {
+                let packed = pack_transmission_and_dispersion(trans, disp);
+                assert!(packed < 0.0, "packed={packed}");
+                let (got_t, got_d) = unpack_transmission_and_dispersion(packed);
+                assert!((got_t - trans).abs() < 2e-3, "trans {trans} -> {got_t}");
+                assert!((got_d - disp).abs() < 3e-3, "disp {disp} -> {got_d}");
             }
         }
     }

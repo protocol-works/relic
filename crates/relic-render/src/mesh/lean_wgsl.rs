@@ -15,6 +15,8 @@ pub(crate) mod brdf;
 pub(crate) mod coated;
 #[path = "lean_translucent_wgsl.rs"]
 pub(crate) mod translucent;
+#[path = "lean_transmissive_wgsl.rs"]
+pub(crate) mod transmissive;
 #[path = "unlit_wgsl.rs"]
 pub(crate) mod unlit;
 
@@ -54,6 +56,11 @@ pub(crate) enum MeshShadingProfile {
     /// translucency (`leaves`, `paper`, `cloth`) using the `17`-float `LeanBrdfSurface` instead
     /// of promoting foliage to the `34`-float `FullPhysical` uber-shader.
     LeanTranslucent,
+    /// Lean refractive-transmission PBR shader (`refractive_glass`, `tinted_glass`, `diamond`)
+    /// using the `17`-float `LeanBrdfSurface`, custom dielectric IOR, screen-space
+    /// `transmission_grab` refraction, and Beer–Lambert volume attenuation without clearcoat,
+    /// sheen, translucency, anisotropy, iridescence, wetness, glints, or surface detail.
+    LeanTransmissive,
     /// Lean `StandardMaterial` metallic-roughness PBR shader reading `@group(1)` material
     /// textures and lightmaps (`8` varyings instead of `12`, `17`-float isotropic
     /// `LeanBrdfSurface`, zero extended physical lobes).
