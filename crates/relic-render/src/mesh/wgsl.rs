@@ -648,17 +648,17 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         // Evaluate lightmap, emissive, and Fresnel rim before the 128-light loop so
         // `lightmap_sample` (7 floats) and `emissive_sample` (3 floats) do not occupy live
         // registers across dynamic light evaluation.
-        var pre_hdr = baked_diffuse(
+        var lo = vec3<f32>(0.0);
+        lo = baked_diffuse(
             lightmap_sample, kd_env * (1.0 - diffuse_loss) * albedo * ao * cc_atten,
             in.world_pos, n, geom_n,
         ) + in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
         let rim_factor = rim_strength * rim_global * studio_fill;
         if rim_factor > 0.0 {
-            pre_hdr += pow(1.0 - ndotv, 3.5) * rim_factor
+            lo += pow(1.0 - ndotv, 3.5) * rim_factor
                 * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75) * ao;
         }
 
-        var lo = vec3<f32>(0.0);
         var hemi_extra = vec3<f32>(0.0);
         var hemi_back = vec3<f32>(0.0);
         var primary_key_dir = normalize(vec3<f32>(-0.45, 0.78, 0.72));
@@ -841,57 +841,46 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
 /// unshadowed point-light loop body reading only scalar/vec3 locals so extended `BrdfSurface`
 /// fields do not occupy live registers across the clustered point-light loop.
 pub(crate) const MESH_PLAIN_POINT_BODY_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
-                            let range = u.lights[i].dir_range.w;
+                            let dr = u.lights[i].dir_range;
                             let dist2 = dot(to_light, to_light);
                             let n_dot_tl = dot(p_n, to_light);
-                            if (((range > 0.0) && (dist2 >= range * range)) || (n_dot_tl <= 0.0)) {
-                                continue;
-                            }
-                            let color_int = u.lights[i].color_intensity;
-                            let l_intensity = color_int.w;
-                            if (l_intensity <= 0.0) {
+                            if ((dist2 >= dr.x) || (n_dot_tl <= 0.0)) {
                                 continue;
                             }
                             let inv_dist = inverseSqrt(max(dist2, 1e-8));
-                            let atten = point_attenuation_inv(dist2, inv_dist, range);
-                            if (atten <= 0.0) {
-                                continue;
-                            }
+                            let r2 = dist2 * dr.y;
+                            let win = 1.0 - r2 * r2;
+                            let atten = min(inv_dist * inv_dist, 25.0) * (win * win);
                             let l = to_light * inv_dist;
                             let ndotl = min(n_dot_tl * inv_dist, 1.0);
                             let h = normalize(p_v + l);
                             let ndoth = max(dot(p_n, h), 0.0);
                             let vdoth = max(dot(p_v, h), 0.0);
                             let d = d_ggx_a2(ndoth, p_a2);
-                            let gl = ndotl / max(ndotl * (1.0 - p_k) + p_k, 1e-5);
-                            let f = f_schlick(vdoth, p_f0);
-                            let spec = (d * (p_gv * gl) / max(p_4nv * ndotl, 1e-4)) * f * p_ms;
-                            let rad = color_int.rgb * (l_intensity * 2.35 * atten * ndotl);
-                            lo += ((vec3<f32>(1.0) - f) * p_diff + spec) * rad;
+                            let gl = ndotl / max(ndotl * p_omk + p_k, 1e-5);
+                            let x5 = pow5(clamp(1.0 - vdoth, 0.0, 1.0));
+                            let spec_f = p_spec0 + (p_ms - p_spec0) * x5;
+                            let spec = (d * (p_gv * gl) / max(p_4nv * ndotl, 1e-4)) * spec_f;
+                            let rad = u.lights[i].color_intensity.rgb * (dr.z * atten * ndotl);
+                            lo += (p_diff_k * (1.0 - x5) + spec) * rad;
 "#;
 
 /// Specialized shading body for the trailing unshadowed point-light slice `pt_start..light_count`
 /// when clearcoat, sheen, anisotropy, or translucency is active.
 pub(crate) const MESH_UNSHADOWED_POINT_BODY_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
-            let range = u.lights[i].dir_range.w;
+            let dr = u.lights[i].dir_range;
             let dist2 = dot(to_light, to_light);
-            if (((range > 0.0) && (dist2 >= range * range))
+            if ((dist2 >= dr.x)
                 || ((dot(surf.n, to_light) <= 0.0) && (!transl_on))) {
                 continue;
             }
-            let color_int = u.lights[i].color_intensity;
-            let l_intensity = color_int.w;
-            if l_intensity <= 0.0 {
-                continue;
-            }
             let inv_dist = inverseSqrt(max(dist2, 1e-8));
-            let atten = point_attenuation_inv(dist2, inv_dist, range);
-            if atten <= 0.0 {
-                continue;
-            }
+            let r2 = dist2 * dr.y;
+            let win = 1.0 - r2 * r2;
+            let atten = min(inv_dist * inv_dist, 25.0) * (win * win);
             let l = to_light * inv_dist;
             let ndotl = dot(surf.n, l);
-            let rad = color_int.rgb * (l_intensity * 2.35 * atten);
+            let rad = u.lights[i].color_intensity.rgb * (dr.z * atten);
             lo += eval_direct_light(surf, l, ndotl, rad, transl_diff, transl_on);
 "#;
 
@@ -962,7 +951,6 @@ const MESH_FRAGMENT_MID_WGSL: &str = r#"
             }
         }
 
-        ambient_diff += pre_hdr;
 /*TRANSLUCENT_AMBIENT*/
 
         var transmitted = vec3<f32>(0.0);
@@ -998,13 +986,13 @@ const MESH_FRAGMENT_MID_WGSL: &str = r#"
             let b = (1.0 - smoothstep(0.0, 0.07, edge)) * bevel_strength * (0.35 + 0.65 * ndl);
             bevel = mix(albedo, vec3<f32>(1.0, 0.97, 0.9), 0.45) * b;
         }
-        let non_point_hdr = ambient_diff + env_spec + transmitted + bevel + post_direct;
+        lo += ambient_diff + env_spec + transmitted + bevel + post_direct;
 
 "#;
 
 /// Fragment stage after the trailing unshadowed point-light loop.
 const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
-        let hdr = non_point_hdr + lo;
+        let hdr = lo;
         if u.fog_color.w >= 0.5 {
             shaded = hdr;
         } else {

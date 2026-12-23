@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
-use relic_core::{Aabb, Camera, Projection};
+use relic_core::{Aabb, Camera, Frustum, Projection};
 
-use super::cull::HIZ_DEPTH_EPSILON;
+use super::cull::{CullCameras, HIZ_DEPTH_EPSILON, HiZCameras};
 pub(crate) use super::cull_auto_batch::GpuAutoBatchPool;
 use super::cull_auto_batch::dyn_uniform_entry_bind;
 use super::cull_batch::GpuCullMode;
@@ -49,15 +49,25 @@ impl GpuWholeDrawRecord {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub(crate) struct WholeDrawCullUniforms {
+pub(crate) struct WholeDrawEyeUniforms {
+    pub(crate) frustum_planes: [[f32; 4]; 6],
     pub(crate) hiz_view: [[f32; 4]; 4],
     pub(crate) hiz_view_proj: [[f32; 4]; 4],
     pub(crate) hiz_clip: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<WholeDrawEyeUniforms>() == 240);
+const _: () = assert!(std::mem::size_of::<WholeDrawEyeUniforms>().is_multiple_of(16));
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct WholeDrawCullUniforms {
+    pub(crate) eyes: [WholeDrawEyeUniforms; 2],
     pub(crate) hiz_info: [u32; 4],
     pub(crate) counts: [u32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<WholeDrawCullUniforms>() == 176);
+const _: () = assert!(std::mem::size_of::<WholeDrawCullUniforms>() == 512);
 const _: () = assert!(std::mem::size_of::<WholeDrawCullUniforms>().is_multiple_of(16));
 
 /// Batched GPU whole-draw 8-corner world-AABB occlusion culler writing `instance_count = 0 | N`
@@ -107,7 +117,7 @@ impl GpuWholeDrawCuller {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -308,6 +318,10 @@ impl GpuWholeDrawCuller {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "prepares whole-draw indirect culling uniforms across monocular or dual-eye stereo frustums and Hi-Z cameras"
+    )]
     pub(crate) fn prepare_for_pass(
         &mut self,
         device: &wgpu::Device,
@@ -315,7 +329,8 @@ impl GpuWholeDrawCuller {
         encoder: &mut wgpu::CommandEncoder,
         hiz_view: &wgpu::TextureView,
         (src_w, src_h, hiz_mips): (u32, u32, u32),
-        hiz_camera: Option<(&Camera, bool)>,
+        cameras: CullCameras<'_>,
+        hiz_cameras: Option<HiZCameras<'_>>,
         mode: GpuCullMode,
         filter_solid: Option<bool>,
     ) -> Option<(u32, u32)> {
@@ -330,35 +345,62 @@ impl GpuWholeDrawCuller {
         if mode == GpuCullMode::TwoPhaseLate && !self.two_phase_solid_this_frame {
             return None;
         }
-        let use_hiz = hiz_camera.is_some() && hiz_mips > 0;
+        let use_hiz = hiz_cameras.is_some() && hiz_mips > 0;
         if mode != GpuCullMode::TwoPhaseLate && filter_solid != Some(false) {
             self.two_phase_solid_this_frame = mode == GpuCullMode::TwoPhaseEarly && use_hiz;
         }
         self.ensure_uploaded_and_bound(device, queue, encoder, hiz_view);
 
-        let (hiz_view_mat, hiz_vp_mat, hiz_clip) = match hiz_camera {
-            Some((hcam, require_inside)) if use_hiz => {
-                let near = match hcam.projection {
-                    Projection::Perspective { near, .. }
-                    | Projection::AsymmetricPerspective { near, .. } => near.max(1e-4),
-                    Projection::Orthographic { near, .. } => near,
-                };
-                (
-                    hcam.view_matrix().to_cols_array_2d(),
-                    hcam.view_proj().to_cols_array_2d(),
-                    [
-                        near,
-                        HIZ_DEPTH_EPSILON,
-                        if require_inside { 1.0 } else { 0.0 },
-                        0.0,
-                    ],
-                )
+        let pack_eye = |frustum_cam: &Camera, hiz_cam: Option<(&Camera, bool)>| {
+            let frustum_planes = Frustum::from_camera(frustum_cam)
+                .planes
+                .map(|p| [p.normal.x, p.normal.y, p.normal.z, p.d]);
+            let (hiz_view, hiz_view_proj, hiz_clip) = match hiz_cam {
+                Some((hcam, require_inside)) if use_hiz => {
+                    let near = match hcam.projection {
+                        Projection::Perspective { near, .. }
+                        | Projection::AsymmetricPerspective { near, .. } => near.max(1e-4),
+                        Projection::Orthographic { near, .. } => near,
+                    };
+                    (
+                        hcam.view_matrix().to_cols_array_2d(),
+                        hcam.view_proj().to_cols_array_2d(),
+                        [
+                            near,
+                            HIZ_DEPTH_EPSILON,
+                            if require_inside { 1.0 } else { 0.0 },
+                            0.0,
+                        ],
+                    )
+                }
+                _ => (
+                    Mat4::IDENTITY.to_cols_array_2d(),
+                    Mat4::IDENTITY.to_cols_array_2d(),
+                    [0.1, HIZ_DEPTH_EPSILON, 0.0, 0.0],
+                ),
+            };
+            WholeDrawEyeUniforms {
+                frustum_planes,
+                hiz_view,
+                hiz_view_proj,
+                hiz_clip,
             }
-            _ => (
-                Mat4::IDENTITY.to_cols_array_2d(),
-                Mat4::IDENTITY.to_cols_array_2d(),
-                [0.1, HIZ_DEPTH_EPSILON, 0.0, 0.0],
+        };
+
+        let eye0 = pack_eye(
+            cameras.primary,
+            hiz_cameras.map(|hc| (hc.primary, hc.require_inside_screen)),
+        );
+        let (eye1, eye_count) = match cameras.secondary {
+            Some(right_cam) => (
+                pack_eye(
+                    right_cam,
+                    hiz_cameras
+                        .map(|hc| (hc.secondary.unwrap_or(hc.primary), hc.require_inside_screen)),
+                ),
+                2_u32,
             ),
+            None => (WholeDrawEyeUniforms::zeroed(), 1_u32),
         };
         let eff_mode = if mode == GpuCullMode::TwoPhaseEarly && !use_hiz {
             GpuCullMode::SinglePhase
@@ -366,11 +408,9 @@ impl GpuWholeDrawCuller {
             mode
         };
         let uniforms = WholeDrawCullUniforms {
-            hiz_view: hiz_view_mat,
-            hiz_view_proj: hiz_vp_mat,
-            hiz_clip,
+            eyes: [eye0, eye1],
             hiz_info: [src_w, src_h, u32::from(use_hiz), hiz_mips],
-            counts: [draw_count, eff_mode as u32, first_slot, 0],
+            counts: [draw_count, eff_mode as u32, first_slot, eye_count],
         };
         let slot = self.uniform_cursor.fetch_add(1, Ordering::Relaxed) % DRAW_RING_SLOTS;
         let dyn_offset = slot * (self.uniform_stride as u32);

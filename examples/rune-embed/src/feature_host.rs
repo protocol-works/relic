@@ -7,8 +7,9 @@ use std::sync::OnceLock;
 
 use relic_example_scenes::{
     AntiAliasing, ControlInput, ControlKind, Detail, FeatureCinematic, FeatureDeck,
-    FeatureFroxelFog, FeatureId, FeatureLensFlare, FeatureScene, FeatureSsao, FeatureSsr,
-    FeatureStereoMode, FeatureToneMapping, FeatureVbgi, Gesture, HostSetup, LightShafts, SceneKind,
+    FeatureFroxelFog, FeatureId, FeatureLensFlare, FeatureRain, FeatureScene, FeatureSsao,
+    FeatureSsr, FeatureStereoMode, FeatureSubsurface, FeatureToneMapping, FeatureVbgi, Gesture,
+    HostSetup, LightShafts, SceneKind,
 };
 use relic_rune::prelude::*;
 
@@ -143,6 +144,38 @@ fn with_lens_flare(
             .with_halo_width(flare.halo_width)
             .with_anamorphic_stretch(flare.anamorphic_stretch)
             .with_chromatic_distortion(flare.chromatic_distortion),
+    )
+}
+
+/// `config` with the separable screen-space subsurface scattering a feature scene asks for.
+fn with_subsurface(config: PostProcessConfig, sss: Option<FeatureSubsurface>) -> PostProcessConfig {
+    let Some(sss) = sss else {
+        return config;
+    };
+    config.with_subsurface(
+        SubsurfaceConfig::new()
+            .with_enabled(sss.enabled)
+            .with_strength(sss.strength)
+            .with_radius(sss.radius)
+            .with_falloff(sss.falloff)
+            .with_depth_threshold(sss.depth_threshold),
+    )
+}
+
+/// `config` with the single-pass HDR rain & wetness ripples a feature scene asks for.
+fn with_rain(config: PostProcessConfig, rain: Option<FeatureRain>) -> PostProcessConfig {
+    let Some(rain) = rain else {
+        return config;
+    };
+    config.with_rain(
+        RainConfig::new()
+            .with_enabled(rain.enabled)
+            .with_intensity(rain.intensity)
+            .with_wind_slant(rain.wind_slant)
+            .with_ripple_speed(rain.ripple_speed)
+            .with_wetness(rain.wetness)
+            .with_streak_opacity(rain.streak_opacity)
+            .with_time(rain.time),
     )
 }
 
@@ -395,6 +428,8 @@ impl AppState {
                 let config = with_froxel_fog(config, scene.froxel_fog());
                 let config = with_cinematic(config, scene.cinematic());
                 let config = with_lens_flare(config, scene.lens_flare());
+                let config = with_subsurface(config, scene.subsurface());
+                let config = with_rain(config, scene.rain());
                 with_ssr(config, scene.ssr())
             }
             _ => config,

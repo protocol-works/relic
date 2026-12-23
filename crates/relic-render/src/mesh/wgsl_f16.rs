@@ -309,7 +309,8 @@ fn eval_direct_brdf_h(
     let nxh2 = dot(nxh, nxh);
     let ndoth2 = ndoth * ndoth;
 
-    var k = 0.0h;
+    var kv = 0.0h;
+    var kl = 0.0h;
     if (surf.aniso_strength > 0.0h) {
         let at = f32(surf.aniso_at);
         let ab = f32(surf.aniso_ab);
@@ -320,16 +321,19 @@ fn eval_direct_brdf_h(
             a2 * f32(ndoth),
         );
         let w = a2 / max(dot(af, af), 1e-20);
-        k = f16(min(sqrt(a2) * w * 0.28209479, 250.0));
+        let k = f16(min(sqrt(a2) * w * 0.28209479, 250.0));
+        let vis_l = 1.0h / (ndotl * (1.0h - surf.k_direct) + surf.k_direct);
+        kv = min(k * surf.vis_v, 180.0h);
+        kl = min(k * vis_l, 180.0h);
     } else {
         let alpha = surf.aniso_ab;
         let inv_alpha = 1.0h / alpha;
-        k = 0.2820948h / (nxh2 * inv_alpha + ndoth2 * alpha);
+        let d_root = nxh2 * inv_alpha + ndoth2 * alpha;
+        let g_l = ndotl * (1.0h - surf.k_direct) + surf.k_direct;
+        let kl_raw = 0.2820948h / (d_root * g_l);
+        kv = min(kl_raw * (g_l * surf.vis_v), 180.0h);
+        kl = min(kl_raw, 180.0h);
     }
-
-    let vis_l = 1.0h / (ndotl * (1.0h - surf.k_direct) + surf.k_direct);
-    let kv = min(k * surf.vis_v, 180.0h);
-    let kl = min(k * vis_l, 180.0h);
     let f = f_schlick_h(vdoth, surf.f0);
     let spec = (kv * kl) * f * (vec3<f16>(1.0h) + surf.f0 * surf.ms_k);
     var base = (vec3<f16>(1.0h) - f) * surf.albedo_diff + spec;
@@ -339,10 +343,11 @@ fn eval_direct_brdf_h(
         base += surf.sheen_scaled * sh_term;
     }
     if (surf.clearcoat > 0.0h) {
-        let k_cc = 0.2820948h / (nxh2 * surf.cc_inv_alpha + ndoth2 * surf.cc_alpha);
-        let vis_l_cc = 1.0h / (ndotl * (1.0h - surf.cc_k_direct) + surf.cc_k_direct);
-        let kv_cc = min(k_cc * surf.vis_v_cc, 180.0h);
-        let kl_cc = min(k_cc * vis_l_cc, 180.0h);
+        let d_root_cc = nxh2 * surf.cc_inv_alpha + ndoth2 * surf.cc_alpha;
+        let g_l_cc = ndotl * (1.0h - surf.cc_k_direct) + surf.cc_k_direct;
+        let kl_raw_cc = 0.2820948h / (d_root_cc * g_l_cc);
+        let kv_cc = min(kl_raw_cc * (g_l_cc * surf.vis_v_cc), 180.0h);
+        let kl_cc = min(kl_raw_cc, 180.0h);
         let f_cc = f_schlick_h(vdoth, vec3<f16>(0.04h));
         let spec_cc = (surf.clearcoat * (kv_cc * kl_cc)) * f_cc;
         base = base * (vec3<f16>(1.0h) - surf.clearcoat * f_cc) + spec_cc;
@@ -531,21 +536,21 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         }
         let cc_atten = 1.0 - clearcoat * f_cc_env;
 
-        var pre_hdr = baked_diffuse(
+        var lo = vec3<f32>(0.0);
+        lo = baked_diffuse(
             lightmap_sample, kd_env * (1.0 - diffuse_loss) * albedo * ao * cc_atten,
             in.world_pos, n, geom_n,
         ) + in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
         let rim_factor = rim_strength * rim_global * studio_fill;
         if (rim_factor > 0.0) {
-            pre_hdr += pow(1.0 - ndotv, 3.5) * rim_factor
+            lo += pow(1.0 - ndotv, 3.5) * rim_factor
                 * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75) * ao;
         }
 
-        var lo = vec3<f32>(0.0);
         var hemi_extra = vec3<f32>(0.0);
         var hemi_back = vec3<f32>(0.0);
-        var primary_key_dir = normalize(vec3<f32>(-0.45, 0.78, 0.72));
-        var primary_key_tint = vec3<f32>(1.0);
+        var primary_key_dir = vec3<f16>(-0.3959h, 0.6862h, 0.6334h);
+        var primary_key_tint = vec3<f16>(1.0h);
         var found_dir = false;
 
 "#;
@@ -555,17 +560,16 @@ const FULL_PHYSICAL_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.lig
             let kind = pos_kind.w;
 
             if (kind < 0.5) {
-                let dir_range = light.dir_range;
+                let l = light.dir_range.xyz;
                 let color_int = light.color_intensity;
                 let l_color = color_int.rgb;
                 let l_intensity = color_int.w;
-                let l = normalize(dir_range.xyz);
+                let l_h = vec3<f16>(l);
                 if (!found_dir) {
-                    primary_key_dir = l;
-                    primary_key_tint = l_color;
+                    primary_key_dir = l_h;
+                    primary_key_tint = vec3<f16>(min(l_color, vec3<f32>(65504.0)));
                     found_dir = true;
                 }
-                let l_h = vec3<f16>(l);
                 let ndotl_h = dot(surf.n, l_h);
                 if ((l_intensity <= 0.0) || ((ndotl_h <= 0.0h) && (!transl_on))) {
                     continue;
@@ -597,22 +601,17 @@ const FULL_PHYSICAL_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.lig
                 lo += eval_direct_light_h(surf, l_h, ndotl_h, rad, transl_diff_h, transl_on);
             } else if (kind < 1.5) {
                 let to_light = pos_kind.xyz - in.world_pos;
-                let range = light.dir_range.w;
+                let dr = light.dir_range;
                 let dist2 = dot(to_light, to_light);
-                if (((range > 0.0) && (dist2 >= range * range))
+                if ((dist2 >= dr.x)
                     || ((dot(n, to_light) <= 0.0) && (!transl_on))) {
                     continue;
                 }
-                let color_int = light.color_intensity;
-                let l_intensity = color_int.w;
-                if (l_intensity <= 0.0) {
-                    continue;
-                }
-                let atten = distance_attenuation_sq(dist2, range);
-                if (atten <= 0.0) {
-                    continue;
-                }
-                let l = to_light * inverseSqrt(max(dist2, 1e-8));
+                let inv_dist = inverseSqrt(max(dist2, 1e-8));
+                let r2 = dist2 * dr.y;
+                let win = 1.0 - r2 * r2;
+                let atten = min(inv_dist * inv_dist, 25.0) * (win * win);
+                let l = to_light * inv_dist;
                 let l_h = vec3<f16>(l);
                 let ndotl_h = dot(surf.n, l_h);
                 let spot_shadow = light.spot_shadow;
@@ -628,7 +627,7 @@ const FULL_PHYSICAL_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.lig
                         continue;
                     }
                 }
-                let rad = color_int.rgb * (l_intensity * 2.35 * atten * shadow);
+                let rad = light.color_intensity.rgb * (dr.z * atten * shadow);
                 lo += eval_direct_light_h(surf, l_h, ndotl_h, rad, transl_diff_h, transl_on);
             } else if (kind < 2.5) {
                 let to_light = pos_kind.xyz - in.world_pos;
@@ -640,9 +639,10 @@ const FULL_PHYSICAL_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.lig
                     continue;
                 }
                 let spot_shadow = light.spot_shadow;
-                let l = to_light * inverseSqrt(max(dist2, 1e-8));
+                let inv_dist = inverseSqrt(max(dist2, 1e-8));
+                let l = to_light * inv_dist;
                 let cos_outer = spot_shadow.y;
-                let cos_theta = dot(l, normalize(dir_range.xyz));
+                let cos_theta = dot(l, dir_range.xyz);
                 if (cos_theta <= cos_outer) {
                     continue;
                 }
@@ -653,7 +653,7 @@ const FULL_PHYSICAL_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.lig
                 }
                 let l_h = vec3<f16>(l);
                 let ndotl_h = dot(surf.n, l_h);
-                let atten = distance_attenuation_sq(dist2, range);
+                let atten = point_attenuation_inv(dist2, inv_dist, range);
                 let cos_inner = spot_shadow.x;
                 let cone = smoothstep(cos_outer, max(cos_inner, cos_outer + 1e-4), cos_theta);
                 if (atten * cone <= 0.0) {
@@ -684,8 +684,7 @@ const FULL_PHYSICAL_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.lig
             } else if (kind < 3.5) {
                 let color_int = light.color_intensity;
                 if (color_int.w > 0.0) {
-                    let up = normalize(light.dir_range.xyz);
-                    let hemi_t = dot(n, up) * 0.5 + 0.5;
+                    let hemi_t = dot(n, light.dir_range.xyz) * 0.5 + 0.5;
                     hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
                     if (transl_on) {
                         hemi_back += mix(light.spot_shadow.rgb, color_int.rgb, 1.0 - hemi_t)
@@ -707,26 +706,20 @@ const FULL_PHYSICAL_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.lig
 "#;
 
 const FULL_UNSHADOWED_POINT_BODY_F16_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
-                            let range = u.lights[i].dir_range.w;
+                            let dr = u.lights[i].dir_range;
                             let dist2 = dot(to_light, to_light);
                             let n_dot_tl = dot(vec3<f32>(surf.n), to_light);
-                            if (((range > 0.0) && (dist2 >= range * range))
+                            if ((dist2 >= dr.x)
                                 || ((n_dot_tl <= 0.0) && (!transl_on))) {
                                 continue;
                             }
-                            let color_int = u.lights[i].color_intensity;
-                            let l_intensity = color_int.w;
-                            if (l_intensity <= 0.0) {
-                                continue;
-                            }
                             let inv_dist = inverseSqrt(max(dist2, 1e-8));
-                            let atten = point_attenuation_inv(dist2, inv_dist, range);
-                            if (atten <= 0.0) {
-                                continue;
-                            }
+                            let r2 = dist2 * dr.y;
+                            let win = 1.0 - r2 * r2;
+                            let atten = min(inv_dist * inv_dist, 25.0) * (win * win);
                             let l_h = vec3<f16>(to_light * inv_dist);
                             let ndotl_h = f16(clamp(n_dot_tl * inv_dist, -1.0, 1.0));
-                            let rad = color_int.rgb * (l_intensity * 2.35 * atten);
+                            let rad = u.lights[i].color_intensity.rgb * (dr.z * atten);
                             lo += eval_direct_light_h(surf, l_h, ndotl_h, rad, transl_diff_h, transl_on);
 "#;
 
@@ -745,8 +738,7 @@ const FULL_PHYSICAL_MID_F16_WGSL: &str = r#"
         }
         let ms_comp = vec3<f32>(vec3<f16>(1.0h) + surf.f0 * surf.ms_k);
         if ((rim_global > 0.0) && (env_scale > 0.0) && (studio_fill > 0.0)) {
-            let fill_dir = normalize(vec3<f32>(-primary_key_dir.x * 0.8, 0.35, -primary_key_dir.z * 0.9));
-            let fill_dir_h = vec3<f16>(fill_dir);
+            let fill_dir_h = normalize(vec3<f16>(-primary_key_dir.x * 0.8h, 0.35h, -primary_key_dir.z * 0.9h));
             let fill_ndotl_h = dot(surf.n, fill_dir_h);
             if (fill_ndotl_h > 0.0h) {
                 let fill_rad = vec3<f32>(0.72, 0.82, 1.0) * (rim_global * 1.45 * env_scale * studio_fill);
@@ -787,10 +779,12 @@ const FULL_PHYSICAL_MID_F16_WGSL: &str = r#"
             let hemi = mix(vec3<f32>(0.32, 0.30, 0.28), vec3<f32>(0.88, 0.92, 1.0), n.y * 0.5 + 0.5);
             ambient_diff = kd_env * (1.0 - diffuse_loss) * albedo
                 * (hemi * u.ambient.rgb * u.ambient.w + hemi_extra) * ao * cc_atten;
-            env_spec = studio_env(refl, primary_key_dir, primary_key_tint, roughness)
+            let pk_dir = vec3<f32>(primary_key_dir);
+            let pk_tint = vec3<f32>(primary_key_tint);
+            env_spec = studio_env(refl, pk_dir, pk_tint, roughness)
                 * f_env * ms_comp * env_scale * ao * cc_atten;
             if (surf.clearcoat > 0.0h) {
-                env_spec += studio_env(refl, primary_key_dir, primary_key_tint, cc_rough)
+                env_spec += studio_env(refl, pk_dir, pk_tint, cc_rough)
                     * (clearcoat * f_cc_env * env_scale * ao);
             }
             if (surf.sheen_inv_alpha > 0.0h) {
@@ -800,7 +794,6 @@ const FULL_PHYSICAL_MID_F16_WGSL: &str = r#"
             }
         }
 
-        ambient_diff += pre_hdr;
         if (transl_on) {
             ambient_diff += kd_env * albedo * transl_rgb * (ao * cc_atten)
                 * translucent_ambient(n, in.world_pos, hemi_back);
@@ -835,11 +828,11 @@ const FULL_PHYSICAL_MID_F16_WGSL: &str = r#"
         var bevel = vec3<f32>(0.0);
         if (bevel_strength > 0.0001) {
             let edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
-            let ndl = max(dot(n, primary_key_dir), 0.0);
+            let ndl = max(f32(dot(surf.n, primary_key_dir)), 0.0);
             let b = (1.0 - smoothstep(0.0, 0.07, edge)) * bevel_strength * (0.35 + 0.65 * ndl);
             bevel = mix(albedo, vec3<f32>(1.0, 0.97, 0.9), 0.45) * b;
         }
-        let non_point_hdr = ambient_diff + env_spec + transmitted + bevel + post_direct;
+        lo += ambient_diff + env_spec + transmitted + bevel + post_direct;
 
 "#;
 

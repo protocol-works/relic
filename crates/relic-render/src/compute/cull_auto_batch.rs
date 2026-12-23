@@ -6,14 +6,13 @@ use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use bytemuck::{Pod, Zeroable};
-use glam::Mat4;
-use relic_core::{Aabb, Camera};
+use relic_core::Aabb;
 use wgpu::util::DeviceExt;
 
-use super::cull::{HIZ_DEPTH_EPSILON, pack_hiz_camera_params};
+use super::cull::{CullCameras, HiZCameras, pack_cull_eyes};
 use super::cull_batch::{
-    CompactUniforms, EARLY_COMPACT_DISPATCH_OFFSET, GpuCullMode, LATE_COMPACT_DISPATCH_OFFSET,
-    PHASE2_CULL_DISPATCH_OFFSET,
+    CompactUniforms, CullEyeUniforms, EARLY_COMPACT_DISPATCH_OFFSET, GpuCullMode,
+    LATE_COMPACT_DISPATCH_OFFSET, PHASE2_CULL_DISPATCH_OFFSET,
 };
 use super::cull_draw_wgsl::CULL_DIRECT_INSTANCES_WGSL;
 use super::{dynamic_uniform_entry, read_gpu_pod_slice, storage_entry};
@@ -27,17 +26,15 @@ const DRAW_RING_SLOTS: u32 = 1024;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(crate) struct DirectBatchCullUniforms {
-    pub(crate) hiz_view: [[f32; 4]; 4],
-    pub(crate) hiz_proj: [f32; 4],
-    pub(crate) hiz_proj_ext: [f32; 4],
-    pub(crate) hiz_clip: [f32; 4],
+    pub(crate) eyes: [CullEyeUniforms; 2],
     pub(crate) local_center: [f32; 4],
     pub(crate) local_half: [f32; 4],
     pub(crate) hiz_info: [u32; 4],
     pub(crate) counts: [u32; 4],
+    pub(crate) eye_info: [u32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<DirectBatchCullUniforms>() == 176);
+const _: () = assert!(std::mem::size_of::<DirectBatchCullUniforms>() == 496);
 const _: () = assert!(std::mem::size_of::<DirectBatchCullUniforms>().is_multiple_of(16));
 
 /// Pooled GPU buffers for one large non-retained auto-instanced opaque `MeshDraw` undergoing
@@ -244,7 +241,7 @@ impl GpuAutoBatchPool {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -497,20 +494,13 @@ impl GpuAutoBatchPool {
         compact_stride: u64,
         compact_ring_slots: u32,
         (src_w, src_h, hiz_mips): (u32, u32, u32),
-        hiz_camera: Option<(&Camera, bool)>,
+        cameras: CullCameras<'_>,
+        hiz_cameras: Option<HiZCameras<'_>>,
         mode: GpuCullMode,
         filter_solid: Option<bool>,
     ) {
-        let use_hiz = hiz_camera.is_some() && hiz_mips > 0;
-        let (hiz_view_mat, hiz_proj, hiz_proj_ext, hiz_clip) = match hiz_camera {
-            Some((hcam, require_inside)) if use_hiz => pack_hiz_camera_params(hcam, require_inside),
-            _ => (
-                Mat4::IDENTITY.to_cols_array_2d(),
-                [0.0; 4],
-                [0.0; 4],
-                [0.1, HIZ_DEPTH_EPSILON, 0.0, 0.0],
-            ),
-        };
+        let use_hiz = hiz_cameras.is_some() && hiz_mips > 0;
+        let (eyes, eye_count) = pack_cull_eyes(cameras, hiz_cameras, use_hiz);
         let eff_mode = if mode == GpuCullMode::TwoPhaseEarly && !use_hiz {
             GpuCullMode::SinglePhase
         } else {
@@ -529,10 +519,7 @@ impl GpuAutoBatchPool {
                 continue;
             };
             let uniforms = DirectBatchCullUniforms {
-                hiz_view: hiz_view_mat,
-                hiz_proj,
-                hiz_proj_ext,
-                hiz_clip,
+                eyes,
                 local_center: slot.local_center,
                 local_half: slot.local_half,
                 hiz_info: [src_w, src_h, u32::from(use_hiz), hiz_mips],
@@ -542,6 +529,7 @@ impl GpuAutoBatchPool {
                     slot.capacity as u32,
                     eff_mode as u32,
                 ],
+                eye_info: [eye_count, 0, 0, 0],
             };
             let ring_slot = self.cull_cursor.fetch_add(1, Ordering::Relaxed) % DRAW_RING_SLOTS;
             let offset = ring_slot * (self.cull_stride as u32);

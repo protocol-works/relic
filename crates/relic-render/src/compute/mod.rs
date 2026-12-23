@@ -235,6 +235,7 @@ mod tests {
     use super::cloth::{ClothDrawUniforms, ClothPackUniforms, ClothSimUniforms, GpuClothSimNode};
     use super::colliders::{GpuBvhNode, GpuBvhTri, GpuPrimitiveBank, GpuPrimitiveSlot};
     use super::cull::{CompactUniforms, CullUniforms, GpuLocalInstance, SyncUniforms};
+    use super::cull_batch::CullEyeUniforms;
     use super::particles::{ParticleDrawUniforms, ParticleSimUniforms};
     use super::*;
     use crate::OffscreenTarget;
@@ -280,7 +281,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuLocalInstance>() % 16, 0);
         assert_eq!(std::mem::size_of::<SyncUniforms>(), 304);
         assert_eq!(std::mem::size_of::<SyncUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<CullUniforms>(), 240);
+        assert_eq!(std::mem::size_of::<CullEyeUniforms>(), 208);
+        assert_eq!(std::mem::size_of::<CullEyeUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<CullUniforms>(), 448);
         assert_eq!(std::mem::size_of::<CullUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<CompactUniforms>(), 16);
         assert_eq!(std::mem::size_of::<CompactUniforms>() % 16, 0);

@@ -218,6 +218,7 @@ impl Renderer {
             scratch.transmissive.push(TransmissiveItem {
                 depth,
                 order: scratch.transmissive.len(),
+                needs_mips: super::water::material_needs_transmission_mips(material),
                 kind: TransmissiveKind::Mesh(Box::new(item)),
             });
         } else if material.is_transparent() {

@@ -215,18 +215,22 @@ fn cs_sync_retained(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// - `3`: Two-phase **Phase 2 (Late Disocclusion)** — tests ONLY instances with `candidate == 1`
 ///   against `cur_hiz`: newly disoccluded instances go into late visibility (`[capacity .. 2*capacity)`).
 pub(super) const CULL_PASS_WGSL: &str = r#"
-struct CullUniforms {
+struct CullEyeUniforms {
     frustum_planes: array<vec4<f32>, 6>,
     hiz_view: mat4x4<f32>,
-    /// `[p00, p11, p22, p32]` of the projection that rendered `hiz_tex`.
+    /// `[p00, p11, p22, p32]` of the projection that rendered `hiz_tex[eye]`.
     hiz_proj: vec4<f32>,
     /// `[p23, p33, jitter_x_or_p30, jitter_y_or_p31]`.
     hiz_proj_ext: vec4<f32>,
     /// `[near, depth_epsilon, is_ortho (1.0 or 0.0), require_inside_screen (1.0 for prev_hiz, 0.0 for cur_hiz)]`.
     hiz_clip: vec4<f32>,
+};
+
+struct CullUniforms {
+    eyes: array<CullEyeUniforms, 2>,
     /// `[src_width, src_height, hiz_enabled (0 or 1), hiz_mip_count]`.
     hiz_info: vec4<u32>,
-    /// `[instance_count, capacity, mode (0..=3), 0]`.
+    /// `[instance_count, capacity, mode (0..=3), eye_count (1 = monocular, 2 = stereo)]`.
     counts: vec4<u32>,
 };
 
@@ -234,17 +238,17 @@ struct CullUniforms {
 @group(0) @binding(1) var<storage, read> world_spheres: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> vis_and_flags: array<u32>;
 @group(0) @binding(3) var<storage, read_write> indirect_args: array<atomic<u32>, 32>;
-@group(0) @binding(4) var hiz_tex: texture_2d<f32>;
+@group(0) @binding(4) var hiz_tex: texture_2d_array<f32>;
 
 var<workgroup> wg_surviving: atomic<u32>;
 var<workgroup> wg_base_offset: u32;
 var<workgroup> wg_candidates: atomic<u32>;
 var<workgroup> wg_cand_base: u32;
 
-fn sphere_in_frustum(center: vec3<f32>, radius: f32) -> bool {
+fn sphere_in_frustum_eye(center: vec3<f32>, radius: f32, eye_idx: u32) -> bool {
     let neg_r = -max(radius, 0.0);
     for (var i: u32 = 0u; i < 6u; i = i + 1u) {
-        let p = u.frustum_planes[i];
+        let p = u.eyes[eye_idx].frustum_planes[i];
         let dist = dot(p.xyz, center) + p.w;
         if !(dist >= neg_r) {
             return false;
@@ -253,32 +257,33 @@ fn sphere_in_frustum(center: vec3<f32>, radius: f32) -> bool {
     return true;
 }
 
-// Returns `true` when `(world_center, radius)` is conservatively visible against `hiz_tex`
-// (`false` ONLY when every pixel and MSAA sample in its projected screen AABB has max depth
-// strictly closer than the sphere's nearest clip depth).
-fn sphere_visible_in_hiz(world_center: vec3<f32>, radius: f32) -> bool {
+// Returns `true` when `(world_center, radius)` is conservatively visible against `hiz_tex` layer
+// `eye_idx` (`false` ONLY when every pixel and MSAA sample in its projected screen AABB has max
+// depth strictly closer than the sphere's nearest clip depth).
+fn sphere_visible_in_hiz_eye(world_center: vec3<f32>, radius: f32, eye_idx: u32) -> bool {
     if u.hiz_info.z == 0u || u.hiz_info.w == 0u {
         return true;
     }
+    let eye = u.eyes[eye_idx];
     let r = max(radius, 0.0);
-    let cv = (u.hiz_view * vec4<f32>(world_center, 1.0)).xyz;
+    let cv = (eye.hiz_view * vec4<f32>(world_center, 1.0)).xyz;
     // Camera looks down -Z in view space, so forward distance is `d = -cv.z`.
     let d = -cv.z;
-    let z_near = u.hiz_clip.x;
+    let z_near = eye.hiz_clip.x;
     let d_near = d - r;
     if d_near <= z_near {
         // Intersects or straddles the near plane: never occlude.
         return true;
     }
 
-    let p00 = u.hiz_proj.x;
-    let p11 = u.hiz_proj.y;
-    let p22 = u.hiz_proj.z;
-    let p32 = u.hiz_proj.w;
-    let p23 = u.hiz_proj_ext.x;
-    let p33 = u.hiz_proj_ext.y;
-    let off_x = u.hiz_proj_ext.z;
-    let off_y = u.hiz_proj_ext.w;
+    let p00 = eye.hiz_proj.x;
+    let p11 = eye.hiz_proj.y;
+    let p22 = eye.hiz_proj.z;
+    let p32 = eye.hiz_proj.w;
+    let p23 = eye.hiz_proj_ext.x;
+    let p33 = eye.hiz_proj_ext.y;
+    let off_x = eye.hiz_proj_ext.z;
+    let off_y = eye.hiz_proj_ext.w;
 
     let z_clip = p22 * (-d_near) + p32;
     let w_clip = p23 * (-d_near) + p33;
@@ -289,14 +294,14 @@ fn sphere_visible_in_hiz(world_center: vec3<f32>, radius: f32) -> bool {
     if z_min <= 0.0 {
         return true;
     }
-    let z_test = max(z_min - u.hiz_clip.y, 0.0);
+    let z_test = max(z_min - eye.hiz_clip.y, 0.0);
 
     var ndc_min_x: f32;
     var ndc_max_x: f32;
     var ndc_min_y: f32;
     var ndc_max_y: f32;
 
-    if u.hiz_clip.z > 0.5 {
+    if eye.hiz_clip.z > 0.5 {
         // Orthographic projection.
         let x0 = p00 * (cv.x - r) + off_x;
         let x1 = p00 * (cv.x + r) + off_x;
@@ -331,7 +336,7 @@ fn sphere_visible_in_hiz(world_center: vec3<f32>, radius: f32) -> bool {
     let v_min_raw = 0.5 - 0.5 * ndc_max_y;
     let v_max_raw = 0.5 - 0.5 * ndc_min_y;
 
-    if u.hiz_clip.w > 0.5 {
+    if eye.hiz_clip.w > 0.5 {
         // Testing against prior-frame Hi-Z: any portion outside last frame's screen has no valid
         // depth history, so keep it visible in Phase 1.
         if u_min_raw < 0.0 || u_max_raw > 1.0 || v_min_raw < 0.0 || v_max_raw > 1.0 {
@@ -375,11 +380,12 @@ fn sphere_visible_in_hiz(world_center: vec3<f32>, radius: f32) -> bool {
     let tx1 = min(px_max >> shift, mip_dims.x - 1u);
     let ty0 = min(py_min >> shift, mip_dims.y - 1u);
     let ty1 = min(py_max >> shift, mip_dims.y - 1u);
+    let layer = i32(eye_idx);
 
-    let d00 = textureLoad(hiz_tex, vec2<i32>(i32(tx0), i32(ty0)), i32(mip)).r;
-    let d10 = textureLoad(hiz_tex, vec2<i32>(i32(tx1), i32(ty0)), i32(mip)).r;
-    let d01 = textureLoad(hiz_tex, vec2<i32>(i32(tx0), i32(ty1)), i32(mip)).r;
-    let d11 = textureLoad(hiz_tex, vec2<i32>(i32(tx1), i32(ty1)), i32(mip)).r;
+    let d00 = textureLoad(hiz_tex, vec2<i32>(i32(tx0), i32(ty0)), layer, i32(mip)).r;
+    let d10 = textureLoad(hiz_tex, vec2<i32>(i32(tx1), i32(ty0)), layer, i32(mip)).r;
+    let d01 = textureLoad(hiz_tex, vec2<i32>(i32(tx0), i32(ty1)), layer, i32(mip)).r;
+    let d11 = textureLoad(hiz_tex, vec2<i32>(i32(tx1), i32(ty1)), layer, i32(mip)).r;
     let max_hiz = max(max(d00, d10), max(d01, d11));
 
     return !(z_test > max_hiz);
@@ -399,6 +405,7 @@ fn cs_cull(
     let count = u.counts.x;
     let cap = u.counts.y;
     let mode = u.counts.z;
+    let stereo = u.counts.w > 1u;
     let cand_base = cap * 2u;
 
     var survives = false;
@@ -406,14 +413,23 @@ fn cs_cull(
     var out_slot = gid.x;
 
     if mode == 3u {
-        // Phase 2 (Late disocclusion confirmation): test ONLY densely queued Phase-1 occluded slots.
+        // Phase 2 (Late disocclusion confirmation): test ONLY densely queued Phase-1 occluded slots
+        // against BOTH eyes' current frustums + current Hi-Z layers (survives if visible in EITHER eye).
         let cand_count = min(atomicLoad(&indirect_args[5]), cap);
         if gid.x < cand_count {
             let slot = vis_and_flags[cand_base + gid.x];
             let s = world_spheres[slot];
-            if s.w >= 0.0 && sphere_visible_in_hiz(s.xyz, s.w) {
-                survives = true;
-                out_slot = slot;
+            if s.w >= 0.0 {
+                var vis = sphere_in_frustum_eye(s.xyz, s.w, 0u)
+                    && sphere_visible_in_hiz_eye(s.xyz, s.w, 0u);
+                if !vis && stereo {
+                    vis = sphere_in_frustum_eye(s.xyz, s.w, 1u)
+                        && sphere_visible_in_hiz_eye(s.xyz, s.w, 1u);
+                }
+                if vis {
+                    survives = true;
+                    out_slot = slot;
+                }
             }
         }
     } else if gid.x < count {
@@ -422,12 +438,20 @@ fn cs_cull(
         let valid = s.w >= 0.0;
         if mode == 0u {
             survives = valid;
-        } else if valid && sphere_in_frustum(s.xyz, s.w) {
-            if sphere_visible_in_hiz(s.xyz, s.w) {
-                survives = true;
-            } else if mode == 2u {
-                // Occluded by prior-frame Hi-Z: append densely to Phase-2 candidate queue.
-                is_candidate = true;
+        } else if valid {
+            let in_f0 = sphere_in_frustum_eye(s.xyz, s.w, 0u);
+            let in_f1 = stereo && sphere_in_frustum_eye(s.xyz, s.w, 1u);
+            if in_f0 || in_f1 {
+                var vis = in_f0 && sphere_visible_in_hiz_eye(s.xyz, s.w, 0u);
+                if !vis && in_f1 {
+                    vis = sphere_visible_in_hiz_eye(s.xyz, s.w, 1u);
+                }
+                if vis {
+                    survives = true;
+                } else if mode == 2u {
+                    // Occluded by prior-frame Hi-Z in every frustum-intersecting eye: queue for Phase 2.
+                    is_candidate = true;
+                }
             }
         }
     }

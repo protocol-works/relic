@@ -23,11 +23,13 @@ mod living_water;
 mod neon_crt;
 mod pbr_papers;
 mod primitives;
+mod rain_storm;
 mod reflections;
 mod sky_clouds;
 mod splats;
 mod stage;
 mod stereo_xr;
+mod subsurface_sss;
 mod surface_detail;
 mod terrain_cdlod;
 mod text;
@@ -58,10 +60,12 @@ pub use living_water::LivingWater;
 pub use neon_crt::NeonCrt;
 pub use pbr_papers::PbrPapers;
 pub use primitives::Primitives;
+pub use rain_storm::RainStorm;
 pub use reflections::Reflections;
 pub use sky_clouds::SkyClouds;
 pub use splats::GaussianSplats;
 pub use stereo_xr::StereoXr;
+pub use subsurface_sss::SubsurfaceSss;
 pub use surface_detail::SurfaceDetail;
 pub use terrain_cdlod::TerrainCdlod;
 pub use text::Typography;
@@ -197,6 +201,14 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: DispersionDecals::INFO,
         build: || Box::new(DispersionDecals::new()),
+    },
+    FeatureEntry {
+        info: SubsurfaceSss::INFO,
+        build: || Box::new(SubsurfaceSss::new()),
+    },
+    FeatureEntry {
+        info: RainStorm::INFO,
+        build: || Box::new(RainStorm::new()),
     },
 ];
 
@@ -651,6 +663,42 @@ pub struct FeatureLensFlare {
     pub chromatic_distortion: f32,
 }
 
+/// Opt-in separable screen-space subsurface scattering settings a feature scene asks its host
+/// to apply (see [`FeatureScene::subsurface`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureSubsurface {
+    /// Whether screen-space subsurface scattering is enabled.
+    pub enabled: bool,
+    /// Scatter blend strength in `0.0..=1.0`.
+    pub strength: f32,
+    /// World-space scatter width / radius in meters.
+    pub radius: f32,
+    /// Linear RGB Burley diffusion falloff tint.
+    pub falloff: [f32; 3],
+    /// Relative linear-depth discontinuity threshold rejecting silhouette bleed.
+    pub depth_threshold: f32,
+}
+
+/// Opt-in single-pass HDR rain streaks & world-space dynamic wetness ripples settings a feature
+/// scene asks its host to apply (see [`FeatureScene::rain`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureRain {
+    /// Whether the rain & wetness stage is enabled.
+    pub enabled: bool,
+    /// Overall rain intensity (`0.0..=2.0`).
+    pub intensity: f32,
+    /// Horizontal wind slant (`-1.0..=1.0`).
+    pub wind_slant: f32,
+    /// Ripple expansion speed multiplier (`0.2..=3.0`).
+    pub ripple_speed: f32,
+    /// Surface wetness strength (`0.0..=1.0`).
+    pub wetness: f32,
+    /// Parallax rain streak opacity (`0.0..=1.5`).
+    pub streak_opacity: f32,
+    /// Deterministic animation time in seconds.
+    pub time: f32,
+}
+
 /// Desktop / single-viewport display layout for a stereoscopic feature scene
 /// (see [`FeatureScene::stereo`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -852,6 +900,18 @@ pub trait FeatureScene {
 
     /// Screen-space anamorphic lens flare parameters the host should apply right now, if any.
     fn lens_flare(&self) -> Option<FeatureLensFlare> {
+        None
+    }
+
+    /// Separable screen-space subsurface scattering parameters the host should apply right now,
+    /// if any.
+    fn subsurface(&self) -> Option<FeatureSubsurface> {
+        None
+    }
+
+    /// Single-pass HDR rain streaks & world-space wetness parameters the host should apply right
+    /// now, if any.
+    fn rain(&self) -> Option<FeatureRain> {
         None
     }
 

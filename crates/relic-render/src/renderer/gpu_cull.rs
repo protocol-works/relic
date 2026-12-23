@@ -15,8 +15,8 @@ use {
     super::shadow_cache::DeterministicHasher,
     super::{GeoBatch, GeoKey, MeshDraw, base_mesh, base_scale},
     crate::compute::cull::{
-        EARLY_INDIRECT_OFFSET, GpuCullMode, GpuCullReadback, GpuCulledBatch, GpuInstanceCuller,
-        LATE_INDIRECT_OFFSET, RetainedInstances,
+        CullCameras, EARLY_INDIRECT_OFFSET, GpuCullMode, GpuCullReadback, GpuCulledBatch,
+        GpuInstanceCuller, HiZCameras, LATE_INDIRECT_OFFSET, RetainedInstances,
     },
     crate::mesh::InstancedMeshPass,
     crate::timing::{GpuTimer, sub_compute_pass_writes},
@@ -35,6 +35,8 @@ pub(super) struct RendererGpuCull {
     pub(super) supported: bool,
     #[cfg(feature = "compute")]
     pub(super) culler: Option<GpuInstanceCuller>,
+    #[cfg(all(feature = "compute", feature = "xr"))]
+    pub(super) stereo_depth: super::gpu_cull_stereo::StereoDepthPrepass,
 }
 
 impl RendererGpuCull {
@@ -47,6 +49,8 @@ impl RendererGpuCull {
                 config: GpuOcclusionConfig::default(),
                 supported,
                 culler: None,
+                #[cfg(feature = "xr")]
+                stereo_depth: super::gpu_cull_stereo::StereoDepthPrepass::default(),
             }
         }
         #[cfg(not(feature = "compute"))]
@@ -328,6 +332,7 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         camera: &Camera,
+        right_camera: Option<&Camera>,
         target_size: Option<[u32; 2]>,
     ) {
         #[cfg(feature = "compute")]
@@ -346,10 +351,14 @@ impl Renderer {
             };
             culler.set_cur_scene_sig(scene_sig);
             let dims = (w.max(1), h.max(1));
-            if depth_prepass && any_solid && culler.can_reuse_static(camera, dims) {
+            let cameras = CullCameras {
+                primary: camera,
+                secondary: right_camera,
+            };
+            if depth_prepass && any_solid && culler.can_reuse_static(cameras, dims) {
                 return;
             }
-            let two_phase = depth_prepass && any_solid && culler.prior_hiz_valid(camera, dims);
+            let two_phase = depth_prepass && any_solid && culler.prior_hiz_valid(cameras, dims);
             if two_phase {
                 if culler.whole_draws.has_solid_draws() {
                     culler.whole_draws.two_phase_solid_this_frame = true;
@@ -374,7 +383,7 @@ impl Renderer {
         }
         #[cfg(not(feature = "compute"))]
         {
-            let _ = (device, camera, target_size);
+            let _ = (device, camera, right_camera, target_size);
         }
     }
 
@@ -449,6 +458,8 @@ impl Renderer {
             return self.encode_depth_prepass(encoder, target);
         }
 
+        let cameras = CullCameras::monocular(camera);
+
         // Depth prepass off or color-only target: run 1-phase GPU frustum culling.
         if !self.depth_prepass || !has_depth || !any_solid {
             let timer = self.gpu_timer.as_ref().map(GpuTimer::passes);
@@ -458,7 +469,7 @@ impl Renderer {
                     queue,
                     encoder,
                     &self.batches,
-                    camera,
+                    cameras,
                     None,
                     GpuCullMode::SinglePhase,
                     None,
@@ -476,7 +487,7 @@ impl Renderer {
             .gpu_cull
             .culler
             .as_ref()
-            .is_some_and(|c| c.can_reuse_static(camera, (w, h)))
+            .is_some_and(|c| c.can_reuse_static(cameras, (w, h)))
         {
             return self.encode_depth_prepass_phase(encoder, target);
         }
@@ -485,15 +496,15 @@ impl Renderer {
             .gpu_cull
             .culler
             .as_ref()
-            .filter(|c| c.prior_hiz_valid(camera, (w, h)))
-            .and_then(GpuInstanceCuller::prev_camera);
+            .filter(|c| c.prior_hiz_valid(cameras, (w, h)))
+            .and_then(GpuInstanceCuller::prev_monocular_camera);
 
         if let Some(prev_cam) = prior_cam {
             let static_settle = self
                 .gpu_cull
                 .culler
                 .as_ref()
-                .is_some_and(|c| c.is_unchanged_since_prev(camera, (w, h)));
+                .is_some_and(|c| c.is_unchanged_since_prev(cameras, (w, h)));
             // Two-phase steady-state & motion-safe Hi-Z culling:
             // 1. Phase 1 tests solid batches & whole draws against `cur_frustum` + `prev_hiz`.
             {
@@ -504,8 +515,12 @@ impl Renderer {
                         queue,
                         encoder,
                         &self.batches,
-                        camera,
-                        Some((&prev_cam, true)),
+                        cameras,
+                        Some(HiZCameras {
+                            primary: &prev_cam,
+                            secondary: None,
+                            require_inside_screen: true,
+                        }),
                         GpuCullMode::TwoPhaseEarly,
                         Some(true),
                         timer,
@@ -532,14 +547,19 @@ impl Renderer {
             //    main color pass), and culls any non-solid batches/draws against `cur_hiz`.
             {
                 let timer = self.gpu_timer.as_ref().map(GpuTimer::passes);
+                let cur_hiz = Some(HiZCameras {
+                    primary: camera,
+                    secondary: None,
+                    require_inside_screen: false,
+                });
                 if let Some(culler) = self.gpu_cull.culler.as_mut() {
                     culler.encode_cull_and_compact(
                         device,
                         queue,
                         encoder,
                         &self.batches,
-                        camera,
-                        Some((camera, false)),
+                        cameras,
+                        cur_hiz,
                         GpuCullMode::TwoPhaseLate,
                         Some(true),
                         timer,
@@ -550,8 +570,8 @@ impl Renderer {
                             queue,
                             encoder,
                             &self.batches,
-                            camera,
-                            Some((camera, false)),
+                            cameras,
+                            cur_hiz,
                             GpuCullMode::SinglePhase,
                             Some(false),
                             timer,
@@ -594,8 +614,12 @@ impl Renderer {
                         queue,
                         encoder,
                         &self.batches,
-                        camera,
-                        Some((camera, false)),
+                        cameras,
+                        Some(HiZCameras {
+                            primary: camera,
+                            secondary: None,
+                            require_inside_screen: false,
+                        }),
                         GpuCullMode::SinglePhase,
                         None,
                         timer,
@@ -635,7 +659,7 @@ impl Renderer {
                         queue,
                         encoder,
                         &self.batches,
-                        camera,
+                        cameras,
                         None,
                         GpuCullMode::SinglePhase,
                         None,

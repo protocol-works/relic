@@ -199,9 +199,19 @@ impl Renderer {
         self.motion.begin_frame(true);
         self.ensure_formats(device, targets.left.formats());
         let left_vp = targets.clamped_viewport_for(targets.left);
+        let right_vp = targets.clamped_viewport_for(targets.right);
         let left_size = left_vp.unwrap_or([targets.left.width(), targets.left.height()]);
+        let right_size = right_vp.unwrap_or([targets.right.width(), targets.right.height()]);
         self.set_viewport_size(left_size[0], left_size[1]);
         self.render_offscreen_views(device, queue, Some(encoder), scene, &center_cam);
+
+        let dual_gpu_cull = self.can_dual_eye_stereo_gpu_cull(
+            scene,
+            targets.left,
+            targets.right,
+            left_size,
+            right_size,
+        );
 
         // 1. Primary (Left) Eye: builds SceneLighting + ShadowAtlas draws ONCE for the stereo pair.
         let mut shared: Option<(SceneLighting, LitFrameBindings)> = None;
@@ -214,11 +224,15 @@ impl Renderer {
             Some(left_size),
             PrepareEyeMode::StereoPrimary {
                 center_camera: &center_cam,
+                gpu_cull_right: dual_gpu_cull.then_some(&right_cam),
                 out_shared: &mut shared,
             },
         );
         self.last_stereo_lighting_builds = 1;
         self.textures.flush_pending_mips(device, encoder);
+        if dual_gpu_cull {
+            self.encode_gpu_cull_syncs(device, queue, encoder);
+        }
         let shadow_will_render = self.shadow_count > 0
             && self.shadow_pass.is_some()
             && self.shadow_cache.dirty_count() > 0;
@@ -238,6 +252,22 @@ impl Renderer {
             );
         }
 
+        #[cfg(feature = "compute")]
+        let dual_prepass_ran = dual_gpu_cull.then(|| {
+            self.encode_dual_eye_cull_and_depth_prepass(
+                device,
+                queue,
+                encoder,
+                &left_cam,
+                &right_cam,
+                targets.left,
+                targets.right,
+                left_vp,
+            )
+        });
+        #[cfg(not(feature = "compute"))]
+        let dual_prepass_ran: Option<bool> = None;
+
         self.record_stereo_eye_pass(
             device,
             queue,
@@ -248,6 +278,7 @@ impl Renderer {
             targets.left,
             left_vp,
             false,
+            dual_prepass_ran,
             &mut custom_draws,
         );
         let left_stats = self.stats;
@@ -261,8 +292,6 @@ impl Renderer {
         // Zero offscreen counters so `finalize_stats` on the right eye counts only right-eye draws.
         self.reset_offscreen_frame_counters();
         self.ensure_formats(device, targets.right.formats());
-        let right_vp = targets.clamped_viewport_for(targets.right);
-        let right_size = right_vp.unwrap_or([targets.right.width(), targets.right.height()]);
         self.set_viewport_size(right_size[0], right_size[1]);
         let reused_right = targets.left.formats() == targets.right.formats()
             && self.prepare_stereo_secondary_fast(
@@ -311,6 +340,7 @@ impl Renderer {
             targets.right,
             right_vp,
             false,
+            reused_right.then_some(dual_prepass_ran).flatten(),
             &mut custom_draws,
         );
         self.stats = combine_stereo_stats(left_stats, self.stats);
@@ -392,6 +422,7 @@ impl Renderer {
             Some(left_hdr_size),
             PrepareEyeMode::StereoPrimary {
                 center_camera: &center_cam,
+                gpu_cull_right: None,
                 out_shared: &mut shared,
             },
         );
@@ -413,6 +444,7 @@ impl Renderer {
             &left_cam,
             &left_cam,
             targets.left,
+            None,
         );
         let left_stats = self.stats;
 
@@ -460,6 +492,7 @@ impl Renderer {
                 &right_cam,
                 &right_cam,
                 targets.right,
+                None,
             );
             self.stats = combine_stereo_stats(left_stats, self.stats);
         }
@@ -551,6 +584,17 @@ impl Renderer {
             composers.left.hdr_target().width(),
             composers.left.hdr_target().height(),
         ];
+        let right_hdr_size = [
+            composers.right.hdr_target().width(),
+            composers.right.hdr_target().height(),
+        ];
+        let dual_gpu_cull = self.can_dual_eye_stereo_gpu_cull(
+            scene,
+            EyeTarget::Offscreen(composers.left.hdr_target()),
+            EyeTarget::Offscreen(composers.right.hdr_target()),
+            left_hdr_size,
+            right_hdr_size,
+        );
         self.prepare_for_mode(
             device,
             queue,
@@ -560,16 +604,36 @@ impl Renderer {
             Some(left_hdr_size),
             PrepareEyeMode::StereoPrimary {
                 center_camera: &center_cam,
+                gpu_cull_right: dual_gpu_cull.then_some(&right_jittered),
                 out_shared: &mut shared,
             },
         );
         self.last_stereo_lighting_builds = 1;
         self.textures.flush_pending_mips(device, encoder);
+        if dual_gpu_cull {
+            self.encode_gpu_cull_syncs(device, queue, encoder);
+        }
         let shadow_will_render = self.shadow_count > 0
             && self.shadow_pass.is_some()
             && self.shadow_cache.dirty_count() > 0;
         self.encode_shadows(encoder);
         self.last_stereo_shadow_passes = u32::from(shadow_will_render);
+
+        #[cfg(feature = "compute")]
+        let dual_prepass_ran = dual_gpu_cull.then(|| {
+            self.encode_dual_eye_cull_and_depth_prepass(
+                device,
+                queue,
+                encoder,
+                &left_jittered,
+                &right_jittered,
+                EyeTarget::Offscreen(composers.left.hdr_target()),
+                EyeTarget::Offscreen(composers.right.hdr_target()),
+                None,
+            )
+        });
+        #[cfg(not(feature = "compute"))]
+        let dual_prepass_ran: Option<bool> = None;
 
         self.encode_composer_eye_after_prepare(
             &mut composers.left,
@@ -581,6 +645,7 @@ impl Renderer {
             &left_raw,
             &left_jittered,
             targets.left,
+            dual_prepass_ran,
         );
         let left_stats = self.stats;
 
@@ -588,10 +653,6 @@ impl Renderer {
         if let Some((shared_lighting, shared_lit)) = shared.as_ref() {
             self.reset_offscreen_frame_counters();
             self.ensure_formats(device, composers.right.hdr_target().formats());
-            let right_hdr_size = [
-                composers.right.hdr_target().width(),
-                composers.right.hdr_target().height(),
-            ];
             self.set_viewport_size(right_hdr_size[0], right_hdr_size[1]);
             self.lit_frame.texture_lod_bias = composers.right.texture_lod_bias();
             self.lit_frame.upscaled_output = composers.right.taa_upscaling().then(|| {
@@ -634,6 +695,7 @@ impl Renderer {
                 &right_raw,
                 &right_jittered,
                 targets.right,
+                reused_right.then_some(dual_prepass_ran).flatten(),
             );
             self.stats = combine_stereo_stats(left_stats, self.stats);
         }
@@ -643,6 +705,70 @@ impl Renderer {
         self.lit_frame.upscaled_output = None;
         self.staging_belt.finish_and_recall_on_submit(encoder);
         self.end_timed_frame();
+    }
+
+    fn can_dual_eye_stereo_gpu_cull(
+        &self,
+        scene: &Scene,
+        left_target: EyeTarget<'_>,
+        right_target: EyeTarget<'_>,
+        left_size: [u32; 2],
+        right_size: [u32; 2],
+    ) -> bool {
+        if !self.use_gpu_cull_for_view(Some(left_size))
+            || left_size != right_size
+            || left_target.formats() != right_target.formats()
+        {
+            return false;
+        }
+        let (Some(lv), Some(rv)) = (left_target.depth_view(), right_target.depth_view()) else {
+            return false;
+        };
+        if lv.texture() == rv.texture()
+            || !lv
+                .texture()
+                .usage()
+                .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            || !rv
+                .texture()
+                .usage()
+                .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+        {
+            return false;
+        }
+        if !scene.ribbons().is_empty()
+            || scene
+                .meshes()
+                .iter()
+                .any(|m| m.shader.is_some() && scene.graph().world_visible(m.node))
+        {
+            return false;
+        }
+        #[cfg(feature = "skinned")]
+        if scene
+            .skinned_meshes()
+            .iter()
+            .any(|m| scene.graph().world_visible(m.node))
+        {
+            return false;
+        }
+        #[cfg(feature = "vat")]
+        if scene
+            .vat_meshes()
+            .iter()
+            .any(|m| scene.graph().world_visible(m.node))
+        {
+            return false;
+        }
+        #[cfg(feature = "terrain-clipmaps")]
+        if scene.terrain.as_ref().is_some_and(|t| t.active()) {
+            return false;
+        }
+        #[cfg(feature = "grass-blades")]
+        if scene.grass.as_ref().is_some_and(|g| g.active()) {
+            return false;
+        }
+        true
     }
 
     fn reset_offscreen_frame_counters(&mut self) {
@@ -704,11 +830,26 @@ impl Renderer {
         }
         // Only reuse when water/decals did not require per-eye frustum re-collection.
         if !scene.waters().is_empty() || !scene.decals().is_empty() {
+            let prev_mips = self.scene_capture.needs_mips();
             let water_captures =
                 self.collect_water(device, queue, scene, camera, target_size.is_some());
             self.collect_decals(device, queue, scene, camera, target_size);
-            self.scene_capture =
-                super::SceneCapture::of(!self.transmissive_draws.is_empty(), water_captures);
+            self.scene_capture = super::SceneCapture::of(
+                !self.transmissive_draws.is_empty(),
+                prev_mips,
+                water_captures,
+            );
+            if self.scene_capture.any() {
+                let gw = (self.viewport[0].round() as u32).max(1);
+                let gh = (self.viewport[1].round() as u32).max(1);
+                let want_mips = self.scene_capture.needs_mips();
+                let color_fmt = self.formats.color;
+                let grab = self.transmission_grab.get_or_insert_with(|| {
+                    TransmissionGrabChain::new_for_target(device, gw, gh, color_fmt, want_mips)
+                });
+                grab.ensure_for_target(device, gw, gh, color_fmt, want_mips);
+                self.transmission_last_used_frame = self.frame;
+            }
         }
 
         let t_prepare = stats::FrameClock::start();
@@ -891,6 +1032,7 @@ impl Renderer {
         target: EyeTarget<'_>,
         viewport: Option<[u32; 2]>,
         keep_depth: bool,
+        precomputed_prepass: Option<bool>,
         custom_draws: &mut impl FnMut(&mut Self, XrEye, &Camera, &mut wgpu::RenderPass<'_>),
     ) {
         let clear = wgpu::Color {
@@ -899,7 +1041,8 @@ impl Renderer {
             b: f64::from(scene.background[2]),
             a: 1.0,
         };
-        let prepass_ran = self.encode_depth_prepass_eye(encoder, target, viewport);
+        let prepass_ran = precomputed_prepass
+            .unwrap_or_else(|| self.encode_depth_prepass_eye(encoder, target, viewport));
         if (self.scene_capture.any() || self.decals.has_draws())
             && let Some(offscreen) = target.offscreen()
         {
@@ -921,7 +1064,8 @@ impl Renderer {
                 && let Some(grab) = &mut self.transmission_grab
             {
                 let mips = self.scene_capture.needs_mips();
-                grab.capture_target_levels(device, queue, encoder, offscreen, mips);
+                let timer = self.gpu_timer.as_ref().map(crate::timing::GpuTimer::passes);
+                grab.capture_target_levels(device, queue, encoder, offscreen, mips, timer);
             }
             self.offscreen
                 .water
@@ -971,6 +1115,7 @@ impl Renderer {
         raw_camera: &Camera,
         jittered_camera: &Camera,
         output_target: EyeTarget<'_>,
+        precomputed_prepass: Option<bool>,
     ) {
         let cfg = *composer.config();
         let keep_depth = cfg.ssao.active()
@@ -987,6 +1132,7 @@ impl Renderer {
             hdr_eye,
             None,
             keep_depth,
+            precomputed_prepass,
             &mut |_, _, _, _| {},
         );
         self.feed_light_shafts(composer);

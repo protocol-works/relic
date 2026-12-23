@@ -708,8 +708,9 @@ impl Renderer {
         eye_mode: PrepareEyeMode<'_>,
     ) {
         let t_prepare = stats::FrameClock::start();
-        let (is_stereo, is_secondary_eye) = eye_mode.flags();
+        let (_, is_secondary_eye) = eye_mode.flags();
         let right_camera = eye_mode.right_camera();
+        let gpu_cull_mode = eye_mode.gpu_cull_secondary_camera();
         self.last_scene_id = scene.id();
         // Offscreen views are drawn within the frame of the main view that follows them; a stereo
         // pair shares one frame number across both eyes.
@@ -742,7 +743,7 @@ impl Renderer {
         if is_secondary_eye {
             self.shadow_count = saved_shadow_count;
         }
-        if !is_stereo {
+        if gpu_cull_mode.is_some() {
             self.begin_gpu_cull_view(target_size);
         }
         let t_cull = stats::FrameClock::start();
@@ -959,10 +960,10 @@ impl Renderer {
         }
 
         // 4b. Instanced meshes: instances stay uploaded, only what the camera sees is drawn.
-        let use_gpu_cull = !is_stereo && self.use_gpu_cull_for_view(target_size);
+        let use_gpu_cull = gpu_cull_mode.is_some() && self.use_gpu_cull_for_view(target_size);
         self.collect_instanced(
             (device, queue),
-            (scene, camera),
+            (scene, camera, &camera_frustum),
             use_gpu_cull,
             (&mut caster_bounds, &mut plane_bounds),
             (&mut scratch.sorted, &mut scratch.transmissive),
@@ -990,7 +991,9 @@ impl Renderer {
             }
         }
 
+        let mut transmissive_needs_mips = false;
         for item in scratch.transmissive.drain(..) {
+            transmissive_needs_mips |= item.needs_mips;
             match item.kind {
                 TransmissiveKind::Batch(draw) => {
                     self.transmissive_draws.push(TransmissiveDraw::Mesh(draw));
@@ -1089,7 +1092,11 @@ impl Renderer {
         let water_captures =
             self.collect_water(device, queue, scene, camera, target_size.is_some());
         self.collect_decals(device, queue, scene, camera, target_size);
-        self.scene_capture = SceneCapture::of(!self.transmissive_draws.is_empty(), water_captures);
+        self.scene_capture = SceneCapture::of(
+            !self.transmissive_draws.is_empty(),
+            transmissive_needs_mips,
+            water_captures,
+        );
 
         // 6b. Back-to-front transparent phase (farthest first, stable index tie-break).
         scratch
@@ -1280,10 +1287,12 @@ impl Renderer {
         if self.scene_capture.any() {
             let gw = (self.viewport[0].round() as u32).max(1);
             let gh = (self.viewport[1].round() as u32).max(1);
-            let grab = self
-                .transmission_grab
-                .get_or_insert_with(|| TransmissionGrabChain::new(device, gw, gh));
-            grab.ensure_size(device, gw, gh);
+            let want_mips = self.scene_capture.needs_mips();
+            let color_fmt = self.formats.color;
+            let grab = self.transmission_grab.get_or_insert_with(|| {
+                TransmissionGrabChain::new_for_target(device, gw, gh, color_fmt, want_mips)
+            });
+            grab.ensure_for_target(device, gw, gh, color_fmt, want_mips);
             self.transmission_last_used_frame = frame;
         }
         let formats = self.formats;
@@ -1637,12 +1646,26 @@ impl Renderer {
         if !is_secondary_eye {
             self.evict_stale();
         }
-        if is_stereo {
-            self.opaque_bundle.pause_for_view();
-        } else {
-            self.promote_opaque_batches_to_gpu_cull(device, queue, camera, target_size);
-            self.prepare_gpu_cull_for_bundle(device, camera, target_size);
-            self.prepare_opaque_bundle(device);
+        match gpu_cull_mode {
+            Some(None) => {
+                self.promote_opaque_batches_to_gpu_cull(device, queue, camera, None, target_size);
+                self.prepare_gpu_cull_for_bundle(device, camera, None, target_size);
+                self.prepare_opaque_bundle(device);
+            }
+            Some(Some(stereo_right)) => {
+                self.opaque_bundle.pause_for_view();
+                self.promote_opaque_batches_to_gpu_cull(
+                    device,
+                    queue,
+                    camera,
+                    Some(stereo_right),
+                    target_size,
+                );
+                self.prepare_gpu_cull_for_bundle(device, camera, Some(stereo_right), target_size);
+            }
+            None => {
+                self.opaque_bundle.pause_for_view();
+            }
         }
 
         // 9. Finalize exact RenderStats across shadow + main passes.
@@ -2090,7 +2113,13 @@ impl Renderer {
                 && let Some(grab) = &mut self.transmission_grab
             {
                 let mips = self.scene_capture.needs_mips();
-                grab.capture_target_levels(device, queue, encoder, target, mips);
+                let timer = self
+                    .offscreen
+                    .pass
+                    .is_none()
+                    .then(|| self.gpu_timer.as_ref().map(crate::timing::GpuTimer::passes))
+                    .flatten();
+                grab.capture_target_levels(device, queue, encoder, target, mips, timer);
             }
             self.offscreen.water.capture_depth(device, encoder, target);
             self.decals.capture_depth(device, encoder, target);
@@ -2157,6 +2186,8 @@ mod edge_cache;
 pub(crate) mod geo_key;
 mod gpu_cull;
 mod gpu_cull_batches;
+#[cfg(all(feature = "compute", feature = "xr"))]
+mod gpu_cull_stereo;
 mod gpu_timings;
 mod instanced;
 mod instanced_lod;

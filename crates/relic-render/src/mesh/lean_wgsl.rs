@@ -463,17 +463,17 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let f_env = f_schlick_roughness(ndotv, f0, roughness);
         let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
 
-        var pre_hdr = kd_env * albedo * irradiance_volume_light(in.world_pos, n)
+        var lo = vec3<f32>(0.0);
+        lo = kd_env * albedo * irradiance_volume_light(in.world_pos, n)
             + albedo * (glow * 1.15);
         let rim_factor = rim_strength * rim_global * studio_fill;
         if rim_factor > 0.0 {
-            pre_hdr += pow(1.0 - ndotv, 3.5) * rim_factor
+            lo += pow(1.0 - ndotv, 3.5) * rim_factor
                 * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75);
         }
 
-        var lo = vec3<f32>(0.0);
         var hemi_extra = vec3<f32>(0.0);
-        var primary_key_dir = normalize(vec3<f32>(-0.45, 0.78, 0.72));
+        var primary_key_dir = vec3<f32>(-0.3958974, 0.6862222, 0.6334359);
         var primary_key_tint = vec3<f32>(1.0);
         var found_dir = false;
 
@@ -529,19 +529,19 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let f_env = f_schlick_roughness(ndotv, f0, roughness);
         let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
 
-        var pre_hdr = baked_diffuse(
+        var lo = vec3<f32>(0.0);
+        lo = baked_diffuse(
             lightmap_sample, kd_env * albedo * ao,
             in.world_pos, n, geom_n,
         ) + in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
         let rim_factor = rim_strength * rim_global * studio_fill;
         if rim_factor > 0.0 {
-            pre_hdr += pow(1.0 - ndotv, 3.5) * rim_factor
+            lo += pow(1.0 - ndotv, 3.5) * rim_factor
                 * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75) * ao;
         }
 
-        var lo = vec3<f32>(0.0);
         var hemi_extra = vec3<f32>(0.0);
-        var primary_key_dir = normalize(vec3<f32>(-0.45, 0.78, 0.72));
+        var primary_key_dir = vec3<f32>(-0.3958974, 0.6862222, 0.6334359);
         var primary_key_tint = vec3<f32>(1.0);
         var found_dir = false;
 
@@ -580,8 +580,6 @@ const LEAN_FRAGMENT_MID_WGSL: &str = r#"
                 * f_env * ms_comp * env_scale * ao;
         }
 
-        ambient_diff += pre_hdr;
-
         var bevel = vec3<f32>(0.0);
         if bevel_strength > 0.0001 {
             let edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
@@ -589,16 +587,15 @@ const LEAN_FRAGMENT_MID_WGSL: &str = r#"
             let b = (1.0 - smoothstep(0.0, 0.07, edge)) * bevel_strength * (0.35 + 0.65 * ndl);
             bevel = mix(albedo, vec3<f32>(1.0, 0.97, 0.9), 0.45) * b;
         }
-        let non_point_hdr = ambient_diff + env_spec + bevel + post_direct;
+        lo += ambient_diff + env_spec + bevel + post_direct;
 
 "#;
 
 const LEAN_FRAGMENT_TAIL_WGSL: &str = r#"
-        let hdr = non_point_hdr + lo;
         if u.fog_color.w >= 0.5 {
-            shaded = hdr;
+            shaded = lo;
         } else {
-            let exposed = hdr * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
+            let exposed = lo * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
             shaded = tonemap_agx(max(exposed, vec3<f32>(0.0)));
         }
     }
@@ -678,18 +675,18 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let f_env_h = f_schlick_roughness_h(ndotv_h, f0_h, roughness_h);
         let kd_env = vec3<f32>((vec3<f16>(1.0h) - f_env_h) * (1.0h - metallic_h));
 
-        var pre_hdr = kd_env * albedo * irradiance_volume_light(in.world_pos, n)
+        var lo = vec3<f32>(0.0);
+        lo = kd_env * albedo * irradiance_volume_light(in.world_pos, n)
             + albedo * (glow * 1.15);
         let rim_factor = rim_strength * rim_global * studio_fill;
         if (rim_factor > 0.0) {
-            pre_hdr += pow(1.0 - f32(ndotv_h), 3.5) * rim_factor
+            lo += pow(1.0 - f32(ndotv_h), 3.5) * rim_factor
                 * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75);
         }
 
-        var lo = vec3<f32>(0.0);
         var hemi_extra = vec3<f32>(0.0);
-        var primary_key_dir = normalize(vec3<f32>(-0.45, 0.78, 0.72));
-        var primary_key_tint = vec3<f32>(1.0);
+        var primary_key_dir = vec3<f16>(-0.3959h, 0.6862h, 0.6334h);
+        var primary_key_tint = vec3<f16>(1.0h);
         var found_dir = false;
 
 "#;
@@ -751,20 +748,20 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let f_env_h = f_schlick_roughness_h(ndotv_h, f0_h, roughness_h);
         let kd_env = vec3<f32>((vec3<f16>(1.0h) - f_env_h) * (1.0h - metallic_h));
 
-        var pre_hdr = baked_diffuse(
+        var lo = vec3<f32>(0.0);
+        lo = baked_diffuse(
             lightmap_sample, kd_env * albedo * ao,
             in.world_pos, n, geom_n,
         ) + in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
         let rim_factor = rim_strength * rim_global * studio_fill;
         if (rim_factor > 0.0) {
-            pre_hdr += pow(1.0 - f32(ndotv_h), 3.5) * rim_factor
+            lo += pow(1.0 - f32(ndotv_h), 3.5) * rim_factor
                 * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75) * ao;
         }
 
-        var lo = vec3<f32>(0.0);
         var hemi_extra = vec3<f32>(0.0);
-        var primary_key_dir = normalize(vec3<f32>(-0.45, 0.78, 0.72));
-        var primary_key_tint = vec3<f32>(1.0);
+        var primary_key_dir = vec3<f16>(-0.3959h, 0.6862h, 0.6334h);
+        var primary_key_tint = vec3<f16>(1.0h);
         var found_dir = false;
 
 "#;
@@ -773,8 +770,7 @@ const LEAN_FRAGMENT_MID_F16_WGSL: &str = r#"
         var post_direct = vec3<f32>(0.0);
         let ms_comp = vec3<f32>(vec3<f16>(1.0h) + surf.f0 * surf.ms_k);
         if ((rim_global > 0.0) && (env_scale > 0.0) && (studio_fill > 0.0)) {
-            let fill_dir = normalize(vec3<f32>(-primary_key_dir.x * 0.8, 0.35, -primary_key_dir.z * 0.9));
-            let fill_dir_h = vec3<f16>(fill_dir);
+            let fill_dir_h = normalize(vec3<f16>(-primary_key_dir.x * 0.8h, 0.35h, -primary_key_dir.z * 0.9h));
             let fill_ndotl_h = dot(surf.n, fill_dir_h);
             if (fill_ndotl_h > 0.0h) {
                 let fill_rad = vec3<f32>(0.72, 0.82, 1.0) * (rim_global * 1.45 * env_scale * studio_fill);
@@ -800,20 +796,18 @@ const LEAN_FRAGMENT_MID_F16_WGSL: &str = r#"
             let hemi = mix(vec3<f32>(0.32, 0.30, 0.28), vec3<f32>(0.88, 0.92, 1.0), n.y * 0.5 + 0.5);
             ambient_diff = kd_env * albedo
                 * (hemi * u.ambient.rgb * u.ambient.w + hemi_extra) * ao;
-            env_spec = studio_env(refl, primary_key_dir, primary_key_tint, roughness)
+            env_spec = studio_env(refl, vec3<f32>(primary_key_dir), vec3<f32>(primary_key_tint), roughness)
                 * f_env * ms_comp * env_scale * ao;
         }
-
-        ambient_diff += pre_hdr;
 
         var bevel = vec3<f32>(0.0);
         if (bevel_strength > 0.0001) {
             let edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
-            let ndl = max(dot(n, primary_key_dir), 0.0);
+            let ndl = max(f32(dot(surf.n, primary_key_dir)), 0.0);
             let b = (1.0 - smoothstep(0.0, 0.07, edge)) * bevel_strength * (0.35 + 0.65 * ndl);
             bevel = mix(albedo, vec3<f32>(1.0, 0.97, 0.9), 0.45) * b;
         }
-        let non_point_hdr = ambient_diff + env_spec + bevel + post_direct;
+        lo += ambient_diff + env_spec + bevel + post_direct;
 
 "#;
 

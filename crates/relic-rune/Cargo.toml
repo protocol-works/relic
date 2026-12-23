@@ -28,6 +28,8 @@ grass-blades = ["relic/grass-blades"]
 lens-flare = ["relic/lens-flare"]
 aerial-perspective = ["relic/aerial-perspective"]
 pbr-dispersion = ["relic/pbr-dispersion"]
+pbr-sss = ["relic/pbr-sss"]
+weather-rain = ["relic/weather-rain"]
 tooling = ["rune/tooling"]
 
 [dependencies]

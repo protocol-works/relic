@@ -142,6 +142,8 @@ pub use mesh::{
     decode_f16, decode_oct_snorm16, encode_f16, encode_oct_snorm16,
 };
 pub use points::{PointInstance, PointsPass, PointsUniforms};
+#[cfg(feature = "weather-rain")]
+pub use post::RainConfig;
 pub use post::{
     BOKEH_SENSOR_HEIGHT_M, BloomConfig, BokehConfig, ContactShadowConfig, EffectComposer,
     FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z, FilmGrainConfig, FroxelFogConfig, FroxelFogLights,
@@ -155,6 +157,8 @@ pub use post::{
 };
 #[cfg(feature = "postfx-cinematic")]
 pub use post::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
+#[cfg(feature = "pbr-sss")]
+pub use post::{DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig};
 #[cfg(feature = "lens-flare")]
 pub use post::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
 #[cfg(feature = "volumetric-clouds")]

@@ -38,6 +38,10 @@ lens-flare = []
 aerial-perspective = []
 # Opt-in spectral glass dispersion (`KHR_materials_dispersion`, `StandardMaterial::dispersion`).
 pbr-dispersion = []
+# Opt-in separable screen-space subsurface scattering configuration (`SubsurfaceConfig`).
+pbr-sss = []
+# Opt-in weather rain streaks and world-space dynamic wetness ripples (`RainConfig`).
+weather-rain = []
 
 [dependencies]
 glam.workspace = true

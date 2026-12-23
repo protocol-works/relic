@@ -486,7 +486,7 @@ impl Renderer {
     pub(super) fn collect_instanced(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
-        (scene, camera): (&Scene, &Camera),
+        (scene, camera, camera_frustum): (&Scene, &Camera, &Frustum),
         use_gpu_cull: bool,
         (caster_bounds, plane_bounds): (&mut Bounds, &mut Bounds),
         (sorted, transmissive): (&mut Vec<SortedItem>, &mut Vec<TransmissiveItem>),
@@ -501,7 +501,7 @@ impl Renderer {
         let mut casters = std::mem::take(&mut self.instanced.casters);
         casters.clear();
         let frame = self.frame;
-        let frustum = Frustum::from_camera(camera);
+        let frustum = *camera_frustum;
         let forward = camera.forward();
         let worlds = scene.graph().world_matrices_slice();
         let mut ranges = std::mem::take(&mut self.instanced.ranges);
@@ -663,6 +663,7 @@ impl Renderer {
                         transmissive.push(TransmissiveItem {
                             depth,
                             order: transmissive.len(),
+                            needs_mips: super::water::material_needs_transmission_mips(material),
                             kind: TransmissiveKind::Batch(draw),
                         });
                     } else if material.is_transparent() {
@@ -699,6 +700,7 @@ impl Renderer {
                     transmissive.push(TransmissiveItem {
                         depth,
                         order: transmissive.len(),
+                        needs_mips: super::water::material_needs_transmission_mips(material),
                         kind: TransmissiveKind::Batch(draw),
                     });
                 } else if material.is_transparent() {

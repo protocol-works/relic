@@ -10,7 +10,7 @@ use super::opaque::{GpuOcclusionConfig, GpuOcclusionStats};
 
 #[cfg(feature = "compute")]
 use crate::compute::{
-    cull::{EARLY_INDIRECT_OFFSET, GpuInstanceCuller, LATE_INDIRECT_OFFSET},
+    cull::{CullCameras, EARLY_INDIRECT_OFFSET, GpuInstanceCuller, LATE_INDIRECT_OFFSET},
     cull_draw::WHOLE_DRAW_INDIRECT_STRIDE,
 };
 
@@ -74,6 +74,7 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         camera: &Camera,
+        right_camera: Option<&Camera>,
         target_size: Option<[u32; 2]>,
     ) {
         #[cfg(feature = "compute")]
@@ -151,7 +152,13 @@ impl Renderer {
                 return;
             };
             let dims = (w.max(1), h.max(1));
-            let prior_valid = culler.prior_hiz_valid(camera, dims);
+            let prior_valid = culler.prior_hiz_valid(
+                CullCameras {
+                    primary: camera,
+                    secondary: right_camera,
+                },
+                dims,
+            );
 
             // On Frame 0 / camera cuts (`!prior_valid`), keep the frontmost coarse depth bucket of
             // direct solid draws unpromoted when there are deeper draws behind it so foreground
@@ -216,6 +223,7 @@ impl Renderer {
                 device,
                 queue,
                 camera,
+                right_camera,
                 target_size,
                 GpuOcclusionStats::default,
             );

@@ -31,9 +31,12 @@ pub(super) enum PrepareEyeMode<'a> {
     /// Primary (left) eye of a stereoscopic pair: fits directional CSM shadow cascades to
     /// `center_camera`, builds [`crate::SceneLighting`] and [`crate::ShadowAtlas`] draw lists once
     /// for both eyes, and stores the shared lighting + frame bindings into `out_shared`.
+    /// When `gpu_cull_right` is `Some(right_camera)`, prepares shared union-frustum draws for
+    /// dual-eye conservative stereo GPU Hi-Z occlusion culling across both eyes.
     #[cfg(feature = "xr")]
     StereoPrimary {
         center_camera: &'a Camera,
+        gpu_cull_right: Option<&'a Camera>,
         out_shared: &'a mut Option<(
             crate::mesh::SceneLighting,
             crate::irradiance_volume::LitFrameBindings,
@@ -95,6 +98,31 @@ impl<'a> PrepareEyeMode<'a> {
             #[cfg(feature = "xr")]
             Self::StereoMultiview { right_camera, .. } => Some(right_camera),
             _ => None,
+        }
+    }
+
+    /// Returns `Some(None)` for monocular GPU culling, `Some(Some(right_camera))` for dual-eye
+    /// stereo GPU culling (`StereoMultiview` or dual-target `StereoPrimary`), or `None` when GPU
+    /// culling is disabled for this eye pass (`StereoSecondary` or single-target shared composer).
+    #[inline]
+    pub(super) const fn gpu_cull_secondary_camera(&self) -> Option<Option<&'a Camera>> {
+        match self {
+            Self::Monocular => Some(None),
+            #[cfg(feature = "xr")]
+            Self::StereoMultiview { right_camera, .. } => Some(Some(right_camera)),
+            #[cfg(feature = "xr")]
+            Self::StereoPrimary {
+                gpu_cull_right: Some(right_camera),
+                ..
+            } => Some(Some(right_camera)),
+            #[cfg(feature = "xr")]
+            Self::StereoPrimary {
+                gpu_cull_right: None,
+                ..
+            }
+            | Self::StereoSecondary { .. } => None,
+            #[cfg(not(feature = "xr"))]
+            Self::Unused(_) => None,
         }
     }
 }
