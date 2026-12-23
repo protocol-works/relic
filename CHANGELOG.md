@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **DMA `mip 0` Blit, Low-Roughness Mip Skip, 4-Tap Gaussian Downsample & Compact HDR `TransmissionGrabChain` (`crates/relic-render/src/ibl/{transmission,shaders}.rs`, `renderer/water.rs`, `renderer.rs`):**
   - Switched `TransmissionGrabChain` `mip 0` capture to a zero-shader hardware `copy_texture_to_texture` DMA blit whenever target and grab HDR formats match (`Rgba16Float` or compact `Rg11b10Ufloat`), skipped all 4 blurred mip-downsample passes and clamped `grab_max_mip = 0.0` when all visible transmissive draws are clear glass (`roughness < 0.08` without a roughness map; lazily upgrading from 1 mip to 5 mips only when rough transmissive surfaces enter view), replaced the 9-tap `3×3` downsample with a 4-tap `[1, 3, 3, 1]/8` cubic-binomial bilinear filter (`2.25×` fewer texture fetches), and matched compact `Rg11b10Ufloat` HDR targets for `50%` grab bandwidth (`> 55 dB` PSNR parity, `-18%` to `-33%` `scene transparent` GPU time at `2560×1440`).
 
+### Features — Wave 10: Separable Screen-Space Subsurface Scattering (`pbr-sss`) & Weather Rain Streaks / Wetness Ripples (`weather-rain`)
+
+- **Separable 2-Pass Screen-Space Subsurface Scattering (`--features pbr-sss`, default OFF):**
+  - Added opt-in default-OFF `pbr-sss` Cargo feature across `relic-core`, `relic-render`, `relic`, `relic-rune`, `examples/scenes`, and `examples/rune-embed` (`0 KB` default WASM bloat, `wgpu::Features::empty()` + `Limits::downlevel_defaults()` compliant).
+  - Added `SubsurfaceConfig` (`DEFAULT_SSS_FALLOFF`, `JADE_SSS_FALLOFF`, `MARBLE_SSS_FALLOFF`, `warm_wax`, `jade`, `marble`, `with_strength`, `with_radius`, `with_falloff`, `with_depth_threshold`) on `PostProcessConfig` and a lazy separable 2-pass (H + V) Jiménez / Burley diffusion stage (`crates/relic-render/src/post/sss.rs`, `sss_wgsl.rs`) inside `EffectComposer` with strict depth-discontinuity and sky rejection (zero silhouette bleed, zero pipelines/VRAM/ms when disabled).
+  - Added the `subsurface-sss` (`"Subsurface & Wax"`) showcase scene (`examples/scenes/src/feature/subsurface_sss.rs`) staging backlit Carrara marble, warm beeswax candlelight, and translucent imperial jade sculptures with live controls for SSS strength, scatter radius, warm-to-jade diffusion profile, backlight intensity, and depth edge guard.
+
 ### Performance — Wave 9: Hi-Z Occlusion & TBDR Bucketing, Shadow Caching, `LeanTransmissive`, VAT LOD & Pre-Culled `SplatPass`
 
 - **TBDR-Aware Opaque Tier Partitioning & Coarse Depth Bucketing (`crates/relic-render/src/renderer/opaque.rs`):**

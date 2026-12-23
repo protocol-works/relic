@@ -38,6 +38,8 @@ lens-flare = []
 aerial-perspective = []
 # Opt-in spectral glass dispersion (`KHR_materials_dispersion`, `StandardMaterial::dispersion`).
 pbr-dispersion = []
+# Opt-in separable screen-space subsurface scattering configuration (`SubsurfaceConfig`).
+pbr-sss = []
 
 [dependencies]
 glam.workspace = true

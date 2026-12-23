@@ -155,6 +155,8 @@ pub use post::{
 };
 #[cfg(feature = "postfx-cinematic")]
 pub use post::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
+#[cfg(feature = "pbr-sss")]
+pub use post::{DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig};
 #[cfg(feature = "lens-flare")]
 pub use post::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
 #[cfg(feature = "volumetric-clouds")]

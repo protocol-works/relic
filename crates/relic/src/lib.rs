@@ -428,6 +428,10 @@ pub mod prelude {
         GpuParticleParams, GpuParticleSystem, GpuSimParticle, GpuSpringCloth, HIZ_FORMAT,
         HiZPyramid, MAX_GPU_COLLIDER_PRIMITIVES, MAX_HIZ_MIPS, supports_compute,
     };
+    #[cfg(feature = "pbr-sss")]
+    pub use relic_render::{
+        DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig,
+    };
     #[cfg(feature = "decals")]
     pub use relic_render::{DecalGpu, DecalPass, DecalUniforms};
     #[cfg(feature = "xr")]

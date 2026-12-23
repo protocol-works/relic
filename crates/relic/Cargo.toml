@@ -74,6 +74,8 @@ lens-flare = ["relic-core/lens-flare", "relic-render/lens-flare"]
 aerial-perspective = ["relic-core/aerial-perspective", "relic-render/aerial-perspective"]
 # Opt-in spectral glass dispersion (`KHR_materials_dispersion`, `StandardMaterial::dispersion`).
 pbr-dispersion = ["relic-core/pbr-dispersion", "relic-render/pbr-dispersion"]
+# Opt-in separable screen-space subsurface scattering (`SubsurfaceConfig`).
+pbr-sss = ["relic-core/pbr-sss", "relic-render/pbr-sss"]
 # PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
 image = ["dep:relic-image"]
 # KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.

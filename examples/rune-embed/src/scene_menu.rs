@@ -91,7 +91,7 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
             "area-lights" | "light-shafts" | "baked-light" | "vbgi-atmosphere" | "sky-clouds"
             | "wet-reflections" | "aerial-gtso" => SceneCategory::Lighting,
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
-            | "grass-meadow" | "dispersion-decals" => SceneCategory::Materials,
+            | "grass-meadow" | "dispersion-decals" | "subsurface-sss" => SceneCategory::Materials,
             "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod" => {
                 SceneCategory::Geometry
             }
@@ -125,6 +125,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "living-water" => "Animated ocean waves & foliage wind",
             "grass-meadow" => "50K+ Bezier grass blades, wind & trampling",
             "dispersion-decals" => "Spectral glass dispersion & weathering decals",
+            "subsurface-sss" => "Separable screen-space subsurface scattering",
             "neon-crt" => "Emissive ribbons & CRT phosphor pass",
             "primitives" => "Parametric solids & smooth normals",
             "geometry" => "Extrusions, lathes & spline sweeps",
@@ -166,6 +167,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "living-water",
             "grass-meadow",
             "dispersion-decals",
+            "subsurface-sss",
             "neon-crt",
         ],
         SceneCategory::Geometry => &[
@@ -664,7 +666,7 @@ mod tests {
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 7);
-        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 7);
+        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 8);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 6);
     }

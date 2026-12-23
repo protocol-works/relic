@@ -11,6 +11,8 @@ use relic_core::{
     PointLight, RectAreaLight, Scene, SpotLight,
 };
 
+#[cfg(feature = "pbr-sss")]
+use super::SubsurfaceConfig;
 use super::{
     BokehConfig, ContactShadowConfig, FroxelFogConfig, LightShaftConfig, PostProcessConfig,
     RadianceCascadesConfig, SsaoConfig, SsrConfig, TaaConfig,
@@ -24,6 +26,8 @@ use super::{
 pub(super) struct UpstreamConfig {
     ssao: SsaoConfig,
     contact_shadows: ContactShadowConfig,
+    #[cfg(feature = "pbr-sss")]
+    subsurface: SubsurfaceConfig,
     radiance_cascades: Option<RadianceCascadesConfig>,
     ssr: SsrConfig,
     light_shafts: LightShaftConfig,
@@ -57,10 +61,14 @@ impl UpstreamConfig {
                 cinematic: _,
             #[cfg(feature = "lens-flare")]
                 lens_flare: _,
+            #[cfg(feature = "pbr-sss")]
+            subsurface,
         } = *config;
         Self {
             ssao,
             contact_shadows,
+            #[cfg(feature = "pbr-sss")]
+            subsurface,
             radiance_cascades,
             ssr,
             light_shafts,

@@ -102,6 +102,8 @@ pub mod scene;
 pub mod shape;
 pub mod skin;
 pub mod splat;
+#[cfg(feature = "pbr-sss")]
+pub mod subsurface;
 pub mod sweep;
 #[cfg(feature = "terrain-clipmaps")]
 pub mod terrain;
@@ -228,6 +230,8 @@ pub use splat::{
     GaussianSplat, GaussianSplatCloud, SH_C0, SPLAT_RECORD_BYTES, SplatDepthSorter,
     SplatTransparencyMode, load_splats_from_path, parse_ply_splats, parse_splat,
 };
+#[cfg(feature = "pbr-sss")]
+pub use subsurface::{DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig};
 pub use sweep::{LatheGeometry, LatheOptions, TubeGeometry, TubeOptions, lathe_mesh, tube_mesh};
 #[cfg(feature = "terrain-clipmaps")]
 pub use terrain::{

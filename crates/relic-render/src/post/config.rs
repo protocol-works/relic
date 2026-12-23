@@ -12,6 +12,8 @@ use super::ssr::SsrConfig;
 use super::taa::TaaConfig;
 #[cfg(feature = "lens-flare")]
 use relic_core::LensFlareConfig;
+#[cfg(feature = "pbr-sss")]
+use relic_core::SubsurfaceConfig;
 
 /// Default Relic selection-outline gold in linear RGB (`srgb_to_linear([0.96, 0.78, 0.36])`).
 const RELIC_GOLD_LINEAR: [f32; 3] = [0.911_407_6, 0.570_481_9, 0.106_539_24];
@@ -539,6 +541,10 @@ pub struct PostProcessConfig {
     /// (`enabled = false` by default).
     #[cfg(feature = "lens-flare")]
     pub lens_flare: LensFlareConfig,
+    /// Opt-in separable 2-pass (H + V) Jiménez / Burley screen-space subsurface scattering
+    /// (`enabled = false` by default).
+    #[cfg(feature = "pbr-sss")]
+    pub subsurface: SubsurfaceConfig,
 }
 
 impl Default for PostProcessConfig {
@@ -594,6 +600,8 @@ impl PostProcessConfig {
             cinematic: CinematicPostConfig::disabled(),
             #[cfg(feature = "lens-flare")]
             lens_flare: LensFlareConfig::disabled(),
+            #[cfg(feature = "pbr-sss")]
+            subsurface: SubsurfaceConfig::disabled(),
         }
     }
 
@@ -837,6 +845,24 @@ impl PostProcessConfig {
         self.lens_flare.active()
     }
 
+    /// Replaces the [`SubsurfaceConfig`] (separable 2-pass Jiménez / Burley screen-space
+    /// subsurface scattering).
+    #[cfg(feature = "pbr-sss")]
+    #[inline]
+    #[must_use]
+    pub const fn with_subsurface(mut self, subsurface: SubsurfaceConfig) -> Self {
+        self.subsurface = subsurface;
+        self
+    }
+
+    /// Whether the opt-in screen-space subsurface scattering stage is active.
+    #[cfg(feature = "pbr-sss")]
+    #[inline]
+    #[must_use]
+    pub fn subsurface_active(&self) -> bool {
+        self.subsurface.active()
+    }
+
     /// Returns `true` when every post-processing stage is disabled, [`Self::tone_mapping`] is
     /// [`ToneMapping::None`], and [`Self::exposure`] is identity (`1.0`), so rendering directly
     /// into an LDR target produces the same result with zero HDR or fullscreen composite overhead.
@@ -851,6 +877,10 @@ impl PostProcessConfig {
         let lens_flare_off = !self.lens_flare_active();
         #[cfg(not(feature = "lens-flare"))]
         let lens_flare_off = true;
+        #[cfg(feature = "pbr-sss")]
+        let subsurface_off = !self.subsurface_active();
+        #[cfg(not(feature = "pbr-sss"))]
+        let subsurface_off = true;
         !self.ssao.active()
             && !(self.bloom.enabled && self.bloom.intensity > 0.0)
             && self.tone_mapping == ToneMapping::None
@@ -869,6 +899,7 @@ impl PostProcessConfig {
             && self.radiance_cascades.as_ref().is_none_or(|c| !c.active())
             && cinematic_off
             && lens_flare_off
+            && subsurface_off
     }
 }
 

@@ -61,6 +61,10 @@ mod ssr;
 mod ssr_surface;
 mod ssr_surface_wgsl;
 mod ssr_wgsl;
+#[cfg(feature = "pbr-sss")]
+mod sss;
+#[cfg(feature = "pbr-sss")]
+mod sss_wgsl;
 pub(crate) mod stage;
 mod taa;
 mod taa_stage;
@@ -88,6 +92,8 @@ pub use froxel::{
     MAX_FROXEL_LIGHTS,
 };
 pub use outline_mask::OutlineMaskPipeline;
+#[cfg(feature = "pbr-sss")]
+pub use relic_core::{DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig};
 #[cfg(feature = "lens-flare")]
 pub use relic_core::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
 #[cfg(feature = "volumetric-clouds")]
