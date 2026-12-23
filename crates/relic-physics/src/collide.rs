@@ -1004,15 +1004,18 @@ fn collide_box_box(
     let mut best_face_overlap = f32::INFINITY;
     let mut best_face_kind = BoxAxisKind::FaceA(0);
     let mut best_face_axis = axes_a[0];
+    let mut abs_r = [Vec3::ZERO; 3];
 
-    // 3 face axes of Box A.
-    for i in 0..3 {
+    // 3 face axes of Box A (caches `|axes_a[i] · axes_b[j]|` for Box B).
+    for (i, row) in abs_r.iter_mut().enumerate() {
         let axis = axes_a[i];
-        let proj_a = he_a_arr[i];
-        let proj_b = he_b_arr[0] * axis.dot(axes_b[0]).abs()
-            + he_b_arr[1] * axis.dot(axes_b[1]).abs()
-            + he_b_arr[2] * axis.dot(axes_b[2]).abs();
-        let overlap = proj_a + proj_b - t_world.dot(axis).abs();
+        *row = Vec3::new(
+            axis.dot(axes_b[0]),
+            axis.dot(axes_b[1]),
+            axis.dot(axes_b[2]),
+        )
+        .abs();
+        let overlap = he_a_arr[i] + he_b.dot(*row) - t_world.dot(axis).abs();
         if overlap < 0.0 {
             return None;
         }
@@ -1023,14 +1026,10 @@ fn collide_box_box(
         }
     }
 
-    // 3 face axes of Box B.
-    for j in 0..3 {
-        let axis = axes_b[j];
-        let proj_a = he_a_arr[0] * axis.dot(axes_a[0]).abs()
-            + he_a_arr[1] * axis.dot(axes_a[1]).abs()
-            + he_a_arr[2] * axis.dot(axes_a[2]).abs();
-        let proj_b = he_b_arr[j];
-        let overlap = proj_a + proj_b - t_world.dot(axis).abs();
+    // 3 face axes of Box B (reuses cached `abs_r`).
+    for (j, &axis) in axes_b.iter().enumerate() {
+        let proj_a = he_a.dot(Vec3::new(abs_r[0][j], abs_r[1][j], abs_r[2][j]));
+        let overlap = proj_a + he_b_arr[j] - t_world.dot(axis).abs();
         if overlap < 0.0 {
             return None;
         }

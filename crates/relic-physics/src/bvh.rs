@@ -102,17 +102,19 @@ fn aabbs_overlap(a: &Aabb, b: &Aabb) -> bool {
 
 #[derive(Clone, Copy)]
 struct RaySlabPrecomp {
-    origin_v: Vec3,
     inv_dir_v: Vec3,
+    min_bias_v: Vec3,
+    max_bias_v: Vec3,
     origin: [f32; 3],
     inv_dir: [f32; 3],
     parallel: [bool; 3],
     has_parallel: bool,
+    pad: [f32; 3],
 }
 
 impl RaySlabPrecomp {
     #[inline]
-    fn new(ray: &Ray) -> Self {
+    fn new(ray: &Ray, pad: Vec3) -> Self {
         let origin = ray.origin.to_array();
         let dir = ray.dir.to_array();
         let mut inv_dir = [0.0_f32; 3];
@@ -126,21 +128,26 @@ impl RaySlabPrecomp {
                 inv_dir[axis] = 1.0 / dir[axis];
             }
         }
+        let inv_dir_v = Vec3::from_array(inv_dir);
+        let min_bias_v = -(ray.origin + pad) * inv_dir_v;
+        let max_bias_v = -(ray.origin - pad) * inv_dir_v;
         Self {
-            origin_v: ray.origin,
-            inv_dir_v: Vec3::from_array(inv_dir),
+            inv_dir_v,
+            min_bias_v,
+            max_bias_v,
             origin,
             inv_dir,
             parallel,
             has_parallel,
+            pad: pad.to_array(),
         }
     }
 
     #[inline]
-    fn intersect_padded(&self, aabb: &Aabb, max_t: f32, pad: Vec3) -> Option<f32> {
+    fn intersect(&self, aabb: &Aabb, max_t: f32) -> Option<f32> {
         if !self.has_parallel {
-            let t0 = (aabb.min - pad - self.origin_v) * self.inv_dir_v;
-            let t1 = (aabb.max + pad - self.origin_v) * self.inv_dir_v;
+            let t0 = aabb.min * self.inv_dir_v + self.min_bias_v;
+            let t1 = aabb.max * self.inv_dir_v + self.max_bias_v;
             let near = t0.min(t1);
             let far = t0.max(t1);
             let t_enter = near.max_element();
@@ -152,10 +159,9 @@ impl RaySlabPrecomp {
             };
         }
 
-        let pad_arr = pad.to_array();
         let mut t_enter = f32::NEG_INFINITY;
         let mut t_exit = f32::INFINITY;
-        for (axis, &p_axis) in pad_arr.iter().enumerate() {
+        for (axis, &p_axis) in self.pad.iter().enumerate() {
             let lo = aabb.min[axis] - p_axis;
             let hi = aabb.max[axis] + p_axis;
             let o = self.origin[axis];
@@ -398,9 +404,9 @@ impl TriMeshBvh {
         if local_ray.dir.length_squared() < 1e-12 || initial_max_t < 0.0 {
             return;
         }
-        let pre = RaySlabPrecomp::new(local_ray);
         let pad = local_pad.abs() + Vec3::splat(SLAB_PAD_EPS);
-        let Some(root_t) = pre.intersect_padded(&root.aabb, initial_max_t, pad) else {
+        let pre = RaySlabPrecomp::new(local_ray, pad);
+        let Some(root_t) = pre.intersect(&root.aabb, initial_max_t) else {
             return;
         };
 
@@ -432,11 +438,11 @@ impl TriMeshBvh {
                 let left_t = self
                     .nodes
                     .get(left_idx as usize)
-                    .and_then(|n| pre.intersect_padded(&n.aabb, best_t, pad));
+                    .and_then(|n| pre.intersect(&n.aabb, best_t));
                 let right_t = self
                     .nodes
                     .get(right_idx as usize)
-                    .and_then(|n| pre.intersect_padded(&n.aabb, best_t, pad));
+                    .and_then(|n| pre.intersect(&n.aabb, best_t));
                 match (left_t, right_t) {
                     (Some(lt), Some(rt)) => {
                         let ((near_i, near_t), (far_i, far_t)) = if lt <= rt {

@@ -253,7 +253,7 @@ mod tests {
     use crate::joints::DistanceJoint;
     use crate::manifold::{ContactPoint, ManifoldPoints};
     use crate::solver::{
-        PreparedContacts, SolverVelBody, WarmStartCache, pre_step_contacts_into,
+        PreparedContacts, SolverMass, SolverVel, WarmStartCache, pre_step_contacts_into,
         solve_contacts_velocity_iteration,
     };
 
@@ -498,13 +498,20 @@ mod tests {
         let detected_now = manifold(slid);
 
         let mut solve = |manifold: ContactManifold, fresh: bool| {
-            let mut vel_bodies: Vec<SolverVelBody> = world
+            let mut vel_bodies: Vec<SolverVel> = world
                 .slots
                 .iter()
                 .filter_map(|entry| entry.slot.as_ref())
-                .map(|slot| SolverVelBody {
+                .map(|slot| SolverVel {
                     lin_vel: Vec3A::from(slot.body.linear_velocity),
                     ang_vel: Vec3A::from(slot.body.angular_velocity),
+                })
+                .collect();
+            let mass_bodies: Vec<SolverMass> = world
+                .slots
+                .iter()
+                .filter_map(|entry| entry.slot.as_ref())
+                .map(|slot| SolverMass {
                     inv_mass: slot.body.solver_inv_mass(),
                     inv_inertia: Mat3A::from(slot.body.solver_world_inv_inertia()),
                 })
@@ -516,6 +523,7 @@ mod tests {
                 fresh,
                 &WarmStartCache::new(),
                 &arena,
+                &mass_bodies,
                 &mut vel_bodies,
                 &mut prepared,
             );

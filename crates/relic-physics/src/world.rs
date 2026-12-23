@@ -10,21 +10,25 @@ use relic_core::{Aabb, MeshData, Ray, Scene};
 use crate::body::{BodyType, PhysicsShape, RigidBody, RigidBodyId, normalize_quat_safe};
 use crate::broadphase::{BroadphaseProxy, BroadphaseSoa};
 use crate::bvh::TriMeshBvh;
-use crate::collide::{ContactManifold, ShapeQueryRef, TriContactScratch, collide_shapes_into};
+use crate::collide::{
+    ContactManifold, ShapeQueryRef, TriContactScratch, collide_shapes_into_with_scratch,
+};
 use crate::joints::{DistanceJoint, HingeJoint, JointId, StoredJoint};
 use crate::query::{
     CharacterMoveResult, PhysicsRayHit, SweepHit, WheelSuspensionSample, raycast_shape,
     sweep_sphere_shape,
 };
 use crate::solver::{
-    BodyArenaAccess, PreparedContacts, SolverVelBody, WarmStartCache, pre_step_contacts_into,
-    propagate_wake_across_links_with_scratch, refresh_warm_cache,
+    BodyArenaAccess, PreparedContacts, SolverMass, SolverVel, WarmStartCache,
+    pre_step_contacts_into, propagate_wake_across_links_with_scratch, refresh_warm_cache,
     solve_contacts_position_iteration, solve_contacts_velocity_iteration,
     update_island_sleeping_with_scratch,
 };
 
+mod body_bvh;
 mod detect;
 
+use body_bvh::{QUERY_BVH_MIN_BODIES, QueryBvhCache};
 use detect::{DetectScope, PairSpan};
 
 #[derive(Clone, Debug)]
@@ -224,7 +228,8 @@ struct PhysicsScratch {
     tri_scratch: TriContactScratch,
     contact_pairs: Vec<(RigidBodyId, RigidBodyId)>,
     joint_pairs: Vec<(RigidBodyId, RigidBodyId)>,
-    vel_bodies: Vec<SolverVelBody>,
+    vel_bodies: Vec<SolverVel>,
+    mass_bodies: Vec<SolverMass>,
     prepared_contacts: PreparedContacts,
     uf_parent: Vec<usize>,
     uf_awake_dynamic: Vec<bool>,
@@ -305,6 +310,7 @@ pub struct PhysicsWorld {
     manifolds: Vec<ContactManifold>,
     warm_cache: WarmStartCache,
     scratch: PhysicsScratch,
+    query_bvh: QueryBvhCache,
 }
 
 impl Default for PhysicsWorld {
@@ -333,6 +339,7 @@ impl PhysicsWorld {
             manifolds: Vec::new(),
             warm_cache: WarmStartCache::new(),
             scratch: PhysicsScratch::default(),
+            query_bvh: QueryBvhCache::default(),
         }
     }
 
@@ -400,6 +407,7 @@ impl PhysicsWorld {
 
     /// Inserts a [`RigidBody`] into the world and returns its generational [`RigidBodyId`].
     pub fn add_body(&mut self, body: RigidBody) -> RigidBodyId {
+        self.query_bvh.invalidate();
         let slot = BodySlot::new(body);
         self.live_bodies += 1;
         if let Some(index) = self.free_body_slots.pop() {
@@ -425,6 +433,7 @@ impl PhysicsWorld {
     /// Mutable access to a [`RigidBody`] by [`RigidBodyId`].
     #[inline]
     pub fn body_mut(&mut self, id: RigidBodyId) -> Option<&mut RigidBody> {
+        self.query_bvh.invalidate();
         let slot = self.slot_mut(id)?;
         slot.aabb_cache = None;
         Some(&mut slot.body)
@@ -433,6 +442,7 @@ impl PhysicsWorld {
     /// Removes a [`RigidBody`] (along with any joints or cached contacts attached to it), waking
     /// neighbors that were resting against it.
     pub fn remove_body(&mut self, id: RigidBodyId) -> Option<RigidBody> {
+        self.query_bvh.invalidate();
         let entry = self.slots.get_mut(id.index())?;
         if entry.generation != id.generation() {
             return None;
@@ -495,6 +505,7 @@ impl PhysicsWorld {
 
     /// Iterates `(id, &mut RigidBody)` over all live bodies in deterministic ascending [`RigidBodyId`] order.
     pub fn bodies_mut(&mut self) -> impl Iterator<Item = (RigidBodyId, &mut RigidBody)> + '_ {
+        self.query_bvh.invalidate();
         self.slots.iter_mut().enumerate().filter_map(|(i, entry)| {
             let generation = entry.generation;
             entry.slot.as_mut().map(|s| {
@@ -608,6 +619,7 @@ impl PhysicsWorld {
         if !dt.is_finite() || dt <= 0.0 {
             return 0;
         }
+        self.query_bvh.invalidate();
         let fixed_dt = self.fixed_dt.max(1e-5);
         let max_substeps = self.max_substeps.max(1);
         let max_total_dt = fixed_dt * (max_substeps as f32);
@@ -644,15 +656,6 @@ impl PhysicsWorld {
         substeps
     }
 
-    /// Number of dynamic bodies currently asleep.
-    fn sleeping_body_count(&self) -> usize {
-        self.slots
-            .iter()
-            .filter_map(|entry| entry.slot.as_ref())
-            .filter(|slot| slot.body.sleeping)
-            .count()
-    }
-
     /// Advances one substep of `h` seconds. With `detect_all`, every contact is found afresh
     /// first; otherwise only bodies about to move far enough are detected again. Returns whether
     /// a sleeping body woke, which means the pairs the broadphase skipped while it slept (with
@@ -671,7 +674,9 @@ impl PhysicsWorld {
                 if inv_m > 0.0 {
                     let lin_acc = self.gravity * b.gravity_scale + b.force_accum * inv_m;
                     b.linear_velocity += lin_acc * h;
-                    b.angular_velocity += (b.world_inv_inertia() * b.torque_accum) * h;
+                    if b.torque_accum != Vec3::ZERO {
+                        b.angular_velocity += (b.world_inv_inertia() * b.torque_accum) * h;
+                    }
 
                     let lin_damp = (-b.linear_damping.max(0.0) * h).exp();
                     let ang_damp = (-b.angular_damping.max(0.0) * h).exp();
@@ -691,7 +696,7 @@ impl PhysicsWorld {
             }
         }
 
-        // 2. Deterministic `+X` sweep-and-prune broadphase + narrowphase contact generation.
+        // 2. Deterministic sweep-and-prune broadphase + narrowphase contact generation.
         if detect_all {
             self.detect_contacts(DetectScope::AllPairs);
         } else if self.any_body_needs_contact_refresh() {
@@ -699,8 +704,7 @@ impl PhysicsWorld {
         }
 
         // 3. Propagate wake across active contacts and joints.
-        let asleep_before = self.sleeping_body_count();
-        {
+        let woke_a_body = {
             let mut arena = SlotArena(&mut self.slots);
             propagate_wake_across_links_with_scratch(
                 arena.0.len(),
@@ -710,9 +714,8 @@ impl PhysicsWorld {
                 &mut self.scratch.uf_parent,
                 &mut self.scratch.uf_awake_dynamic,
                 &mut self.scratch.uf_island_can_sleep,
-            );
-        }
-        let woke_a_body = self.sleeping_body_count() < asleep_before;
+            )
+        };
 
         self.solve_substep(h, detect_all);
         woke_a_body
@@ -725,6 +728,8 @@ impl PhysicsWorld {
         //    pre-step contacts (warm-starting) and joints.
         self.scratch.vel_bodies.clear();
         self.scratch.vel_bodies.reserve(self.slots.len());
+        self.scratch.mass_bodies.clear();
+        self.scratch.mass_bodies.reserve(self.slots.len());
         for entry in &self.slots {
             if let Some(slot) = &entry.slot {
                 let inv_mass = slot.body.solver_inv_mass();
@@ -733,14 +738,17 @@ impl PhysicsWorld {
                 } else {
                     Mat3A::ZERO
                 };
-                self.scratch.vel_bodies.push(SolverVelBody {
+                self.scratch.vel_bodies.push(SolverVel {
                     lin_vel: Vec3A::from(slot.body.linear_velocity),
                     ang_vel: Vec3A::from(slot.body.angular_velocity),
+                });
+                self.scratch.mass_bodies.push(SolverMass {
                     inv_mass,
                     inv_inertia,
                 });
             } else {
-                self.scratch.vel_bodies.push(SolverVelBody::default());
+                self.scratch.vel_bodies.push(SolverVel::default());
+                self.scratch.mass_bodies.push(SolverMass::default());
             }
         }
 
@@ -751,6 +759,7 @@ impl PhysicsWorld {
                 fresh_contacts,
                 &self.warm_cache,
                 &arena,
+                &self.scratch.mass_bodies,
                 &mut self.scratch.vel_bodies,
                 &mut self.scratch.prepared_contacts,
             );
@@ -957,6 +966,10 @@ impl PhysicsWorld {
         let mut best_limit = max_distance;
         let mut best: Option<PhysicsRayHit> = None;
 
+        if self.live_bodies >= QUERY_BVH_MIN_BODIES {
+            return self.raycast_bvh(&unit_ray, max_distance, exclude);
+        }
+
         for (i, entry) in self.slots.iter().enumerate() {
             let Some(slot) = &entry.slot else {
                 continue;
@@ -1015,6 +1028,10 @@ impl PhysicsWorld {
 
         let mut best_limit = max_distance;
         let mut best: Option<SweepHit> = None;
+
+        if self.live_bodies >= QUERY_BVH_MIN_BODIES {
+            return self.sweep_sphere_bvh(origin, r, unit_dir, max_distance, exclude);
+        }
 
         for (i, entry) in self.slots.iter().enumerate() {
             let Some(slot) = &entry.slot else {
@@ -1211,6 +1228,10 @@ impl PhysicsWorld {
         };
         let sentinel_id = RigidBodyId::SENTINEL;
         let mut manifolds = Vec::new();
+        let mut tri_scratch = TriContactScratch::default();
+        let mut candidates = Vec::new();
+        let use_bvh = self.live_bodies >= QUERY_BVH_MIN_BODIES;
+        let bvh = use_bvh.then(|| self.query_bvh.get_or_build(&self.slots));
 
         for _ in 0..4 {
             let query_aabb = Aabb {
@@ -1218,39 +1239,75 @@ impl PhysicsWorld {
                 max: *pos + Vec3::new(r + skin, hh + r + skin, r + skin),
             };
             manifolds.clear();
-            for (i, entry) in self.slots.iter().enumerate() {
-                let Some(slot) = &entry.slot else {
-                    continue;
-                };
-                let b_aabb = slot.world_aabb_readonly();
-                if query_aabb.min.x > b_aabb.max.x
-                    || query_aabb.max.x < b_aabb.min.x
-                    || query_aabb.min.y > b_aabb.max.y
-                    || query_aabb.max.y < b_aabb.min.y
-                    || query_aabb.min.z > b_aabb.max.z
-                    || query_aabb.max.z < b_aabb.min.z
-                {
-                    continue;
+            if let Some(bvh) = bvh {
+                candidates.clear();
+                bvh.query_aabb(&query_aabb, |entry| candidates.push(entry));
+                candidates.sort_unstable_by_key(|e| e.slot_index);
+                for bvh_entry in &candidates {
+                    let Some(slot) = self
+                        .slots
+                        .get(bvh_entry.slot_index as usize)
+                        .and_then(|e| e.slot.as_ref())
+                    else {
+                        continue;
+                    };
+                    collide_shapes_into_with_scratch(
+                        ShapeQueryRef {
+                            id: sentinel_id,
+                            shape: &cap_shape,
+                            pos: *pos,
+                            rot: Quat::IDENTITY,
+                            bvh: None,
+                            world_aabb: Some(query_aabb),
+                        },
+                        ShapeQueryRef {
+                            id: RigidBodyId::from_parts(bvh_entry.slot_index, bvh_entry.generation),
+                            shape: &slot.body.shape,
+                            pos: slot.body.position,
+                            rot: slot.body.rotation,
+                            bvh: slot.valid_cached_bvh(),
+                            world_aabb: Some(bvh_entry.aabb),
+                        },
+                        &mut manifolds,
+                        &mut tri_scratch,
+                    );
                 }
-                collide_shapes_into(
-                    ShapeQueryRef {
-                        id: sentinel_id,
-                        shape: &cap_shape,
-                        pos: *pos,
-                        rot: Quat::IDENTITY,
-                        bvh: None,
-                        world_aabb: Some(query_aabb),
-                    },
-                    ShapeQueryRef {
-                        id: RigidBodyId::from_parts(i as u32, entry.generation),
-                        shape: &slot.body.shape,
-                        pos: slot.body.position,
-                        rot: slot.body.rotation,
-                        bvh: slot.valid_cached_bvh(),
-                        world_aabb: Some(b_aabb),
-                    },
-                    &mut manifolds,
-                );
+            } else {
+                for (i, entry) in self.slots.iter().enumerate() {
+                    let Some(slot) = &entry.slot else {
+                        continue;
+                    };
+                    let b_aabb = slot.world_aabb_readonly();
+                    if query_aabb.min.x > b_aabb.max.x
+                        || query_aabb.max.x < b_aabb.min.x
+                        || query_aabb.min.y > b_aabb.max.y
+                        || query_aabb.max.y < b_aabb.min.y
+                        || query_aabb.min.z > b_aabb.max.z
+                        || query_aabb.max.z < b_aabb.min.z
+                    {
+                        continue;
+                    }
+                    collide_shapes_into_with_scratch(
+                        ShapeQueryRef {
+                            id: sentinel_id,
+                            shape: &cap_shape,
+                            pos: *pos,
+                            rot: Quat::IDENTITY,
+                            bvh: None,
+                            world_aabb: Some(query_aabb),
+                        },
+                        ShapeQueryRef {
+                            id: RigidBodyId::from_parts(i as u32, entry.generation),
+                            shape: &slot.body.shape,
+                            pos: slot.body.position,
+                            rot: slot.body.rotation,
+                            bvh: slot.valid_cached_bvh(),
+                            world_aabb: Some(b_aabb),
+                        },
+                        &mut manifolds,
+                        &mut tri_scratch,
+                    );
+                }
             }
 
             if manifolds.is_empty() {
