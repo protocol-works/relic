@@ -646,6 +646,20 @@ impl ModelPose {
         count
     }
 
+    /// Writes final rigid skinning dual quaternions (`DualQuat::from_mat4(model * ibm)`) into `out`
+    /// in [`Skeleton::joints`] palette order, returning the number of dual quaternions written
+    /// (`0` allocations).
+    pub fn write_joint_dual_quats(&self, rig: &Rig, out: &mut [relic_core::DualQuat]) -> usize {
+        let count = rig.skeleton_joint_count().min(out.len());
+        for (j, slot) in out.iter_mut().enumerate().take(count) {
+            let bone = rig.bone_for_skeleton_joint(j).unwrap_or(j);
+            let model = self.matrix(bone);
+            let ibm = rig.inverse_bind_matrix(bone);
+            *slot = relic_core::DualQuat::from_mat4(model * ibm);
+        }
+        count
+    }
+
     /// Writes this model pose into `skeleton`'s [`Scene`] graph nodes so [`Scene`], [`Skeleton`],
     /// and GPU/CPU [`relic_core::SkinnedMesh`] rendering reflect the animated pose (`0` allocations).
     pub fn apply_to_scene(&self, rig: &Rig, skeleton: &Skeleton, scene: &mut Scene) {

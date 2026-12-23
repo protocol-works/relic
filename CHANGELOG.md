@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Features & Performance — Wave 13: `relic-anim` Character Animation Stack & CPU/GPU Dual-Quaternion Skinning (`DQS`)
+
+- **`crates/relic-anim` — GPU- & UI-Free Character Animation Crate (opt-in `--features anim` on `relic`, default OFF, `0 KB` default WASM bloat):**
+  - Added pure-CPU (`glam` + `relic-core` only, `#![forbid(unsafe_code)]`, `wasm32`-ready) skeletal animation stack: `Rig` / `RigBuilder`, `LocalPose`, `ModelPose` (with `apply_to_scene`, `write_joint_matrices`, and `write_joint_dual_quats`), `BoneMask`, `PoseClip`, `AnimEvent`, and `RootMotionDelta` (`12.38 us/character` for a full 64-bone character stack in `bench_anim`).
+  - Added cubic-polynomial `Inertializer` for zero-pop arbitrary-pose transitions, `BlendSpace1D` / `BlendSpace2D` (delaunay/barycentric & polar blending), `AnimStateMachine` with inertialized/crossfade transitions, analytic `solve_two_bone_ik` (pole vector + soft-clamp), `solve_fabrik` with swing/twist cone limits, `solve_look_at_chain`, `apply_twist_bone` swing-twist redistribution, stride & orientation warping, deterministic `SpringBoneChain` secondary physics with sphere/capsule colliders, and `MotionDatabase` + `TrajectoryPredictor` motion matching.
+- **CPU & GPU Dual-Quaternion Skinning (`crates/relic-core/src/math.rs`, `skin.rs`, `crates/relic-render/src/skinned*`):**
+  - Added `DualQuat` (32-byte `#[repr(C)]` unit dual quaternion with rigid `Mat4` / `Transform` conversions, antipodal hemisphere sign alignment, and `transform_point3` / `transform_vector3`) and `SkinningMode` (`LinearBlend` default, `DualQuaternion` opt-in via `SkinnedMesh::with_skinning_mode`).
+  - Implemented volume-preserving GPU Dual-Quaternion Skinning in `relic-render` (`SkinnedMeshPass` + `SkinnedShadowPass` + `SkinnedDepthPass`), halving bone-palette storage bandwidth (`32 B` per joint vs `64 B` `Mat4`, `50%` reduction) with `-10.1%` median / `-27.4%` p90 frame time on a 24×64-bone Metal benchmark while preserving `wgpu::Features::empty()` and `Limits::downlevel_defaults()`.
+- **`character-rig` (`"Character Rig"`) Interactive Showcase (`examples/scenes/src/feature/character_rig.rs`, `examples/rune-embed`):**
+  - Added an articulated 24-bone procedurally rigged & skinned automaton with a 5-bone spring-physics crimson cape on a stepped/sloped stage with an orbiting Look-At target orb, live `DQS` vs `LBS` toggle, Foot IK, Motion Matching + Inertialization, Speed, Wind, and Animate controls.
+
 ### Performance — Wave 12: Engine-Wide Algorithmic Complexity & Hot-Loop Audit (`relic-core`, `relic-physics`, `relic-render`, `relic-rune`, `relic-image`)
 
 - **`relic-core` (`world/{pick_tlas,occlusion,bounds,keyed*}.rs`, `scene.rs`, `bvh/*`, `animation.rs`, `skin.rs`, `bake/*`):**

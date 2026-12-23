@@ -99,7 +99,7 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
                 SceneCategory::Geometry
             }
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
-            | "stereo-xr" => SceneCategory::Systems,
+            | "stereo-xr" | "character-rig" => SceneCategory::Systems,
             _ => SceneCategory::Systems,
         },
     }
@@ -146,6 +146,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "gltf-export" => "Live scene glTF 2.0 round-trip",
             "audio-pulse" => "Procedural synth & FFT reactive bars",
             "stereo-xr" => "Side-by-side & anaglyph XR stereo",
+            "character-rig" => "IK, inertialization, spring cape & DQS skinning",
             _ => id.info().summary,
         },
     }
@@ -196,6 +197,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "gltf-export",
             "audio-pulse",
             "stereo-xr",
+            "character-rig",
         ],
     };
     let mut out = Vec::with_capacity(ordered_ids.len());
@@ -679,7 +681,7 @@ mod tests {
         assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 10);
         assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 9);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 6);
-        assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 6);
+        assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 7);
     }
 
     #[test]

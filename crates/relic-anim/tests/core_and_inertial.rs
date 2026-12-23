@@ -339,3 +339,47 @@ fn state_machine_and_1d_2d_blend_spaces() {
     }
     assert_eq!(sm.current_state(), State::Locomotion1D);
 }
+
+#[test]
+fn write_joint_dual_quats_matches_rigid_joint_matrices() {
+    let rig = make_simple_rig();
+    let mut local = LocalPose::from_rig(&rig);
+    local.set(
+        0,
+        Transform::from_xyz(0.25, 1.1, -0.35).with_rotation(Quat::from_rotation_y(0.6)),
+    );
+    local.set(
+        1,
+        Transform::from_xyz(0.0, 0.4, 0.0).with_rotation(Quat::from_rotation_z(-0.7)),
+    );
+    local.set(
+        2,
+        Transform::from_xyz(0.0, 0.3, 0.0).with_rotation(Quat::from_rotation_x(1.1)),
+    );
+    local.set(
+        3,
+        Transform::from_xyz(-0.25, 0.25, 0.0).with_rotation(Quat::from_euler(
+            glam::EulerRot::XYZ,
+            0.4,
+            -0.5,
+            0.8,
+        )),
+    );
+    let mut model = ModelPose::from_rig(&rig);
+    model.compute_from(&rig, &local);
+
+    let mut mats = [Mat4::IDENTITY; 4];
+    let mut dqs = [relic_core::DualQuat::IDENTITY; 4];
+    assert_eq!(model.write_joint_matrices(&rig, &mut mats), 4);
+    assert_eq!(model.write_joint_dual_quats(&rig, &mut dqs), 4);
+
+    let probe = Vec3::new(0.15, 0.72, -0.22);
+    for (m, dq) in mats.iter().zip(dqs.iter()) {
+        let p_mat = m.transform_point3(probe);
+        let p_dq = dq.transform_point3(probe);
+        assert!(
+            p_mat.distance(p_dq) < 1e-4,
+            "DualQuat transform diverged from Mat4: {p_mat:?} vs {p_dq:?}"
+        );
+    }
+}
