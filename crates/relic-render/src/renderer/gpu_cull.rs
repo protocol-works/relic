@@ -4,6 +4,9 @@
 use relic_core::Camera;
 
 use super::Renderer;
+#[cfg(feature = "compute")]
+use super::opaque::GpuIndirectKind;
+use super::opaque::GpuOcclusionConfig;
 use crate::target::OffscreenTarget;
 
 #[cfg(feature = "compute")]
@@ -16,6 +19,7 @@ use {
         LATE_INDIRECT_OFFSET, RetainedInstances,
     },
     crate::mesh::InstancedMeshPass,
+    crate::timing::{GpuTimer, sub_compute_pass_writes},
     glam::Mat4,
     relic_core::Aabb,
     std::hash::{Hash, Hasher},
@@ -25,9 +29,10 @@ use {
 /// Renderer-owned GPU culling toggle and lazily compiled compute culler state.
 #[derive(Debug)]
 pub(super) struct RendererGpuCull {
-    enabled: bool,
+    pub(super) enabled: bool,
+    pub(super) config: GpuOcclusionConfig,
     #[cfg(feature = "compute")]
-    supported: bool,
+    pub(super) supported: bool,
     #[cfg(feature = "compute")]
     pub(super) culler: Option<GpuInstanceCuller>,
 }
@@ -39,6 +44,7 @@ impl RendererGpuCull {
             let supported = GpuInstanceCuller::is_supported(device);
             Self {
                 enabled: supported,
+                config: GpuOcclusionConfig::default(),
                 supported,
                 culler: None,
             }
@@ -46,7 +52,10 @@ impl RendererGpuCull {
         #[cfg(not(feature = "compute"))]
         {
             let _ = device;
-            Self { enabled: false }
+            Self {
+                enabled: false,
+                config: GpuOcclusionConfig::default(),
+            }
         }
     }
 
@@ -91,6 +100,7 @@ impl Renderer {
     /// frustum culling) on default non-compute builds, downlevel non-compute adapters, or when
     /// disabled with `set_gpu_culling(false)`.
     pub fn set_gpu_culling(&mut self, enabled: bool) {
+        self.gpu_cull.config.enabled = enabled;
         #[cfg(feature = "compute")]
         {
             let next = enabled && self.gpu_cull.supported;
@@ -104,7 +114,6 @@ impl Renderer {
         }
         #[cfg(not(feature = "compute"))]
         {
-            let _ = enabled;
             self.gpu_cull.enabled = false;
         }
     }
@@ -296,9 +305,9 @@ impl Renderer {
         for draw in &self.opaque_draws {
             draw.key.hash(&mut h);
             h.write_bool(draw.solid);
-            h.write_bool(draw.gpu_indirect);
+            draw.gpu_indirect.hash(&mut h);
             h.write_bool(draw.pipeline.double_sided);
-            if draw.solid && !draw.gpu_indirect {
+            if !matches!(draw.gpu_indirect, GpuIndirectKind::RetainedCompacted) {
                 h.mix_u64(u64::from(draw.range.start));
                 h.mix_u64(u64::from(draw.range.end));
                 if let Some(batch) = self.batches.get(&draw.key) {
@@ -329,7 +338,7 @@ impl Renderer {
             if !self.use_gpu_cull_for_view(target_size) {
                 return;
             }
-            let any_solid = self.opaque_draws.iter().any(|d| d.solid);
+            let any_solid = self.has_solid_opaque_draws();
             let depth_prepass = self.depth_prepass;
             let scene_sig = self.compute_gpu_cull_scene_sig();
             let Some(culler) = self.gpu_cull.culler.as_mut() else {
@@ -342,12 +351,23 @@ impl Renderer {
             }
             let two_phase = depth_prepass && any_solid && culler.prior_hiz_valid(camera, dims);
             if two_phase {
-                for draw in &self.opaque_draws {
-                    if draw.gpu_indirect
-                        && draw.solid
-                        && let Some(b) = culler.batch_mut_for_bundle(&draw.key, device)
-                    {
-                        let _ = b;
+                if culler.whole_draws.has_solid_draws() {
+                    culler.whole_draws.two_phase_solid_this_frame = true;
+                }
+                for draw in &self.opaque_draws[..self.solid_opaque_count] {
+                    match draw.gpu_indirect {
+                        GpuIndirectKind::Direct => {}
+                        GpuIndirectKind::RetainedCompacted => {
+                            if let Some(b) = culler.batch_mut_for_bundle(&draw.key, device) {
+                                let _ = b;
+                            }
+                        }
+                        GpuIndirectKind::AutoBatchCompacted(slot) => {
+                            if let Some(s) = culler.auto_batches.slot_mut_for_bundle(slot, device) {
+                                let _ = s;
+                            }
+                        }
+                        GpuIndirectKind::WholeDrawIndirect(_) => {}
                     }
                 }
             }
@@ -369,7 +389,8 @@ impl Renderer {
             && self.gpu_cull.enabled
             && let Some(culler) = self.gpu_cull.culler.as_mut()
         {
-            culler.encode_pending_syncs(device, queue, encoder, &self.batches);
+            let timer = self.gpu_timer.as_ref().map(GpuTimer::passes);
+            culler.encode_pending_syncs(device, queue, encoder, &self.batches, timer);
         }
         #[cfg(not(feature = "compute"))]
         {
@@ -410,7 +431,7 @@ impl Renderer {
         target: &OffscreenTarget,
     ) -> bool {
         let has_depth = target.has_depth();
-        let any_solid = self.opaque_draws.iter().any(|d| d.solid);
+        let any_solid = self.has_solid_opaque_draws();
         let (w, h, samples) = (target.width(), target.height(), target.samples());
 
         let has_gpu_batches = self
@@ -419,9 +440,8 @@ impl Renderer {
             .as_ref()
             .is_some_and(GpuInstanceCuller::has_camera_drawn_batches);
 
-        // No GPU-culled instanced batches in view: run standard depth prepass without allocating
-        // or dispatching a full-screen Hi-Z pyramid (when a GPU-culled batch later enters view,
-        // Frame-0 Hi-Z seeds from regular solid occluders on demand).
+        // No GPU-culled batches/draws in view: run standard depth prepass without allocating
+        // or dispatching a full-screen Hi-Z pyramid.
         if !has_gpu_batches {
             if let Some(culler) = self.gpu_cull.culler.as_mut() {
                 culler.reset_history();
@@ -431,6 +451,7 @@ impl Renderer {
 
         // Depth prepass off or color-only target: run 1-phase GPU frustum culling.
         if !self.depth_prepass || !has_depth || !any_solid {
+            let timer = self.gpu_timer.as_ref().map(GpuTimer::passes);
             if let Some(culler) = self.gpu_cull.culler.as_mut() {
                 culler.encode_cull_and_compact(
                     device,
@@ -441,15 +462,16 @@ impl Renderer {
                     None,
                     GpuCullMode::SinglePhase,
                     None,
+                    timer,
                 );
                 culler.commit_frame_static_state(false);
             }
             return false;
         }
 
-        // Static converged frame: camera, viewport, regular solid occluders, and retained GPU
-        // batches are all unchanged after a 2-phase settle frame, so `early_instance_buf` and
-        // `indirect_args_buf` already hold the exact Hi-Z-culled survivors (0 compute passes!).
+        // Static converged frame: camera, viewport, regular solid occluders, and GPU-culled
+        // batches/draws are all unchanged after a 2-phase settle frame, so `early_instance_buf`
+        // and `indirect_args_buf` already hold the exact Hi-Z-culled survivors (0 compute passes!).
         if self
             .gpu_cull
             .culler
@@ -473,29 +495,33 @@ impl Renderer {
                 .as_ref()
                 .is_some_and(|c| c.is_unchanged_since_prev(camera, (w, h)));
             // Two-phase steady-state & motion-safe Hi-Z culling:
-            // 1. Phase 1 tests solid batches against `cur_frustum` + `prev_hiz`.
-            if let Some(culler) = self.gpu_cull.culler.as_mut() {
-                culler.encode_cull_and_compact(
-                    device,
-                    queue,
-                    encoder,
-                    &self.batches,
-                    camera,
-                    Some((&prev_cam, true)),
-                    GpuCullMode::TwoPhaseEarly,
-                    Some(true),
-                );
+            // 1. Phase 1 tests solid batches & whole draws against `cur_frustum` + `prev_hiz`.
+            {
+                let timer = self.gpu_timer.as_ref().map(GpuTimer::passes);
+                if let Some(culler) = self.gpu_cull.culler.as_mut() {
+                    culler.encode_cull_and_compact(
+                        device,
+                        queue,
+                        encoder,
+                        &self.batches,
+                        camera,
+                        Some((&prev_cam, true)),
+                        GpuCullMode::TwoPhaseEarly,
+                        Some(true),
+                        timer,
+                    );
+                }
             }
-            // 2. Single Early depth prepass (`Clear(1.0)`): regular solid meshes + Phase-1 survivors.
+            // 2. Single Early depth prepass (`Clear(1.0)`): direct solid meshes + Phase-1 survivors.
             let prepass_ran = self.encode_depth_prepass_phase(encoder, target);
             // 3. Build current-frame Hi-Z pyramid from Early depth prepass.
             if let (Some(depth_view), Some(culler)) =
                 (target.depth_view(), self.gpu_cull.culler.as_mut())
             {
-                let ts = Self::compute_pass_timestamps_with(
-                    self.gpu_timer.as_ref(),
-                    self.offscreen.pass.is_some(),
+                let ts = sub_compute_pass_writes(
+                    self.gpu_timer.as_ref().map(GpuTimer::passes),
                     "hiz pyramid",
+                    "hiz:early",
                 );
                 culler.build_hiz_from_depth(
                     device, queue, encoder, depth_view, w, h, samples, camera, ts,
@@ -503,20 +529,66 @@ impl Renderer {
             }
             // 4. Phase 2 tests Phase-1-occluded candidates against `cur_hiz` for immediate
             //    disocclusion (drawn with `OpaqueColorMode::Solid` depth-write directly in the
-            //    main color pass, avoiding a second full-screen MSAA depth pass!), and culls any
-            //    non-solid batches against `cur_hiz`.
-            if let Some(culler) = self.gpu_cull.culler.as_mut() {
-                culler.encode_cull_and_compact(
-                    device,
-                    queue,
-                    encoder,
-                    &self.batches,
-                    camera,
-                    Some((camera, false)),
-                    GpuCullMode::TwoPhaseLate,
-                    Some(true),
+            //    main color pass), and culls any non-solid batches/draws against `cur_hiz`.
+            {
+                let timer = self.gpu_timer.as_ref().map(GpuTimer::passes);
+                if let Some(culler) = self.gpu_cull.culler.as_mut() {
+                    culler.encode_cull_and_compact(
+                        device,
+                        queue,
+                        encoder,
+                        &self.batches,
+                        camera,
+                        Some((camera, false)),
+                        GpuCullMode::TwoPhaseLate,
+                        Some(true),
+                        timer,
+                    );
+                    if culler.has_active_nonsolid_batches() {
+                        culler.encode_cull_and_compact(
+                            device,
+                            queue,
+                            encoder,
+                            &self.batches,
+                            camera,
+                            Some((camera, false)),
+                            GpuCullMode::SinglePhase,
+                            Some(false),
+                            timer,
+                        );
+                    }
+                    culler.commit_frame_static_state(static_settle);
+                }
+            }
+            return prepass_ran;
+        }
+
+        // Frame 0 / resize / camera cut (no prior-frame Hi-Z):
+        let has_regular_solid = self
+            .solid_opaque_draws()
+            .iter()
+            .any(|d| !d.is_gpu_indirect());
+        if has_regular_solid {
+            // 1. Rasterize direct solid meshes (foreground walls, terrain, buildings) into depth first.
+            let prepass_ran = self.encode_regular_solid_depth_prepass(encoder, target);
+            // 2. Build `cur_hiz` from those static occluders so even Frame 0 occludes behind walls!
+            if let (Some(depth_view), Some(culler)) =
+                (target.depth_view(), self.gpu_cull.culler.as_mut())
+            {
+                let ts = sub_compute_pass_writes(
+                    self.gpu_timer.as_ref().map(GpuTimer::passes),
+                    "hiz pyramid",
+                    "hiz:early",
                 );
-                if culler.has_active_nonsolid_batches() {
+                culler.build_hiz_from_depth(
+                    device, queue, encoder, depth_view, w, h, samples, camera, ts,
+                );
+            }
+            // 3. Single-phase GPU frustum + `cur_hiz` cull for all active indirect batches/draws.
+            let mut has_solid_gpu = false;
+            {
+                let timer = self.gpu_timer.as_ref().map(GpuTimer::passes);
+                if let Some(culler) = self.gpu_cull.culler.as_mut() {
                     culler.encode_cull_and_compact(
                         device,
                         queue,
@@ -525,56 +597,26 @@ impl Renderer {
                         camera,
                         Some((camera, false)),
                         GpuCullMode::SinglePhase,
-                        Some(false),
+                        None,
+                        timer,
                     );
+                    has_solid_gpu = culler.has_active_solid_batches();
                 }
-                culler.commit_frame_static_state(static_settle);
             }
-            return prepass_ran;
-        }
-
-        // Frame 0 / resize / camera cut (no prior-frame Hi-Z):
-        let has_regular_solid = self.opaque_draws.iter().any(|d| d.solid && !d.gpu_indirect);
-        if has_regular_solid {
-            // 1. Rasterize regular solid meshes (walls, terrain, buildings) into depth first.
-            let prepass_ran = self.encode_regular_solid_depth_prepass(encoder, target);
-            // 2. Build `cur_hiz` from those static occluders so even Frame 0 occludes behind walls!
-            if let (Some(depth_view), Some(culler)) =
-                (target.depth_view(), self.gpu_cull.culler.as_mut())
-            {
-                let ts = Self::compute_pass_timestamps_with(
-                    self.gpu_timer.as_ref(),
-                    self.offscreen.pass.is_some(),
-                    "hiz pyramid",
-                );
-                culler.build_hiz_from_depth(
-                    device, queue, encoder, depth_view, w, h, samples, camera, ts,
-                );
-            }
-            // 3. Single-phase GPU frustum + `cur_hiz` cull for all active instanced batches.
-            let mut has_solid_gpu = false;
-            if let Some(culler) = self.gpu_cull.culler.as_mut() {
-                culler.encode_cull_and_compact(
-                    device,
-                    queue,
-                    encoder,
-                    &self.batches,
-                    camera,
-                    Some((camera, false)),
-                    GpuCullMode::SinglePhase,
-                    None,
-                );
-                has_solid_gpu = culler.has_active_solid_batches();
-            }
-            // 4. Stamp surviving solid instanced draws into depth (`LoadOp::Load`) and refresh
-            //    `cur_hiz` so Frame 1 also self-occludes among instanced props.
+            // 4. Stamp surviving solid indirect draws into depth (`LoadOp::Load`) and refresh
+            //    `cur_hiz` so Frame 1 also self-occludes among indirect props.
             if has_solid_gpu {
                 self.encode_indirect_only_depth_prepass_load(encoder, target);
                 if let (Some(depth_view), Some(culler)) =
                     (target.depth_view(), self.gpu_cull.culler.as_mut())
                 {
+                    let ts = sub_compute_pass_writes(
+                        self.gpu_timer.as_ref().map(GpuTimer::passes),
+                        "hiz pyramid",
+                        "hiz:refresh",
+                    );
                     culler.build_hiz_from_depth(
-                        device, queue, encoder, depth_view, w, h, samples, camera, None,
+                        device, queue, encoder, depth_view, w, h, samples, camera, ts,
                     );
                 }
             }
@@ -583,29 +625,33 @@ impl Renderer {
             }
             prepass_ran
         } else {
-            // Only instanced meshes exist on Frame 0: single-phase GPU frustum cull -> depth
+            // Only indirect batches exist on Frame 0: single-phase GPU frustum cull -> depth
             // prepass -> build Hi-Z for Frame 1+.
-            if let Some(culler) = self.gpu_cull.culler.as_mut() {
-                culler.encode_cull_and_compact(
-                    device,
-                    queue,
-                    encoder,
-                    &self.batches,
-                    camera,
-                    None,
-                    GpuCullMode::SinglePhase,
-                    None,
-                );
+            {
+                let timer = self.gpu_timer.as_ref().map(GpuTimer::passes);
+                if let Some(culler) = self.gpu_cull.culler.as_mut() {
+                    culler.encode_cull_and_compact(
+                        device,
+                        queue,
+                        encoder,
+                        &self.batches,
+                        camera,
+                        None,
+                        GpuCullMode::SinglePhase,
+                        None,
+                        timer,
+                    );
+                }
             }
             let prepass_ran = self.encode_depth_prepass_phase(encoder, target);
             if prepass_ran
                 && let (Some(depth_view), Some(culler)) =
                     (target.depth_view(), self.gpu_cull.culler.as_mut())
             {
-                let ts = Self::compute_pass_timestamps_with(
-                    self.gpu_timer.as_ref(),
-                    self.offscreen.pass.is_some(),
+                let ts = sub_compute_pass_writes(
+                    self.gpu_timer.as_ref().map(GpuTimer::passes),
                     "hiz pyramid",
+                    "hiz:early",
                 );
                 culler.build_hiz_from_depth(
                     device, queue, encoder, depth_view, w, h, samples, camera, ts,
@@ -631,40 +677,62 @@ impl Renderer {
         pass.set_bind_group(0, &self.depth_camera_bg, &[]);
         let mut active_double_sided: Option<bool> = None;
         let mut active_batch_ptr = 0usize;
-        for draw in &self.opaque_draws {
-            if !draw.solid {
-                continue;
-            }
+        for draw in self.solid_opaque_draws() {
             let Some(batch) = self.batches.get(&draw.key) else {
                 continue;
             };
-            if draw.gpu_indirect {
-                let Some(cull_batch) = self.gpu_culled_batch(&draw.key) else {
-                    continue;
-                };
-                let ds = draw.pipeline.double_sided;
-                if active_double_sided != Some(ds) {
-                    pass.set_pipeline(self.mesh_shared.depth_pipeline(ds));
-                    active_double_sided = Some(ds);
+            let ds = draw.pipeline.double_sided;
+            if active_double_sided != Some(ds) {
+                pass.set_pipeline(self.mesh_shared.depth_pipeline(ds));
+                active_double_sided = Some(ds);
+            }
+            match draw.gpu_indirect {
+                GpuIndirectKind::Direct => {
+                    batch.pass.draw_depth_prepass_tracked(
+                        &mut pass,
+                        draw.range.clone(),
+                        &mut active_batch_ptr,
+                    );
                 }
-                batch.pass.draw_depth_prepass_indirect(
-                    &mut pass,
-                    &cull_batch.early_instance_buf,
-                    &cull_batch.indirect_args_buf,
-                    EARLY_INDIRECT_OFFSET,
-                    &mut active_batch_ptr,
-                );
-            } else {
-                let ds = draw.pipeline.double_sided;
-                if active_double_sided != Some(ds) {
-                    pass.set_pipeline(self.mesh_shared.depth_pipeline(ds));
-                    active_double_sided = Some(ds);
+                GpuIndirectKind::RetainedCompacted => {
+                    if let Some(cull_batch) = self.gpu_culled_batch(&draw.key) {
+                        batch.pass.draw_depth_prepass_indirect(
+                            &mut pass,
+                            &cull_batch.early_instance_buf,
+                            &cull_batch.indirect_args_buf,
+                            EARLY_INDIRECT_OFFSET,
+                            &mut active_batch_ptr,
+                        );
+                    }
                 }
-                batch.pass.draw_depth_prepass_tracked(
-                    &mut pass,
-                    draw.range.clone(),
-                    &mut active_batch_ptr,
-                );
+                GpuIndirectKind::AutoBatchCompacted(slot) => {
+                    if let Some(auto_slot) = self
+                        .gpu_cull
+                        .culler
+                        .as_ref()
+                        .and_then(|c| c.auto_batches.slot(slot))
+                    {
+                        batch.pass.draw_depth_prepass_indirect(
+                            &mut pass,
+                            &auto_slot.early_instance_buf,
+                            &auto_slot.indirect_args_buf,
+                            EARLY_INDIRECT_OFFSET,
+                            &mut active_batch_ptr,
+                        );
+                    }
+                }
+                GpuIndirectKind::WholeDrawIndirect(slot) => {
+                    if let Some(culler) = self.gpu_cull.culler.as_ref() {
+                        let (early_off, _) = self.whole_draw_indirect_offsets(slot, true);
+                        batch.pass.draw_depth_prepass_indirect_slice(
+                            &mut pass,
+                            draw.range.clone(),
+                            &culler.whole_draws.indirect_args_buf,
+                            early_off,
+                            &mut active_batch_ptr,
+                        );
+                    }
+                }
             }
         }
         true
@@ -683,8 +751,8 @@ impl Renderer {
         pass.set_bind_group(0, &self.depth_camera_bg, &[]);
         let mut active_double_sided: Option<bool> = None;
         let mut active_batch_ptr = 0usize;
-        for draw in &self.opaque_draws {
-            if !draw.solid || draw.gpu_indirect {
+        for draw in self.solid_opaque_draws() {
+            if draw.is_gpu_indirect() {
                 continue;
             }
             let Some(batch) = self.batches.get(&draw.key) else {
@@ -716,14 +784,11 @@ impl Renderer {
         pass.set_bind_group(0, &self.depth_camera_bg, &[]);
         let mut active_double_sided: Option<bool> = None;
         let mut active_batch_ptr = 0usize;
-        for draw in &self.opaque_draws {
-            if !draw.solid || !draw.gpu_indirect {
+        for draw in self.solid_opaque_draws() {
+            if !draw.is_gpu_indirect() {
                 continue;
             }
-            let (Some(batch), Some(cull_batch)) = (
-                self.batches.get(&draw.key),
-                self.gpu_culled_batch(&draw.key),
-            ) else {
+            let Some(batch) = self.batches.get(&draw.key) else {
                 continue;
             };
             let ds = draw.pipeline.double_sided;
@@ -731,13 +796,48 @@ impl Renderer {
                 pass.set_pipeline(self.mesh_shared.depth_pipeline(ds));
                 active_double_sided = Some(ds);
             }
-            batch.pass.draw_depth_prepass_indirect(
-                &mut pass,
-                &cull_batch.early_instance_buf,
-                &cull_batch.indirect_args_buf,
-                EARLY_INDIRECT_OFFSET,
-                &mut active_batch_ptr,
-            );
+            match draw.gpu_indirect {
+                GpuIndirectKind::Direct => {}
+                GpuIndirectKind::RetainedCompacted => {
+                    if let Some(cull_batch) = self.gpu_culled_batch(&draw.key) {
+                        batch.pass.draw_depth_prepass_indirect(
+                            &mut pass,
+                            &cull_batch.early_instance_buf,
+                            &cull_batch.indirect_args_buf,
+                            EARLY_INDIRECT_OFFSET,
+                            &mut active_batch_ptr,
+                        );
+                    }
+                }
+                GpuIndirectKind::AutoBatchCompacted(slot) => {
+                    if let Some(auto_slot) = self
+                        .gpu_cull
+                        .culler
+                        .as_ref()
+                        .and_then(|c| c.auto_batches.slot(slot))
+                    {
+                        batch.pass.draw_depth_prepass_indirect(
+                            &mut pass,
+                            &auto_slot.early_instance_buf,
+                            &auto_slot.indirect_args_buf,
+                            EARLY_INDIRECT_OFFSET,
+                            &mut active_batch_ptr,
+                        );
+                    }
+                }
+                GpuIndirectKind::WholeDrawIndirect(slot) => {
+                    if let Some(culler) = self.gpu_cull.culler.as_ref() {
+                        let (early_off, _) = self.whole_draw_indirect_offsets(slot, true);
+                        batch.pass.draw_depth_prepass_indirect_slice(
+                            &mut pass,
+                            draw.range.clone(),
+                            &culler.whole_draws.indirect_args_buf,
+                            early_off,
+                            &mut active_batch_ptr,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -749,10 +849,10 @@ impl Renderer {
         mode: crate::mesh::MeshColorMode,
         state: &mut crate::mesh::ActiveMeshDrawState,
     ) {
-        let (Some(batch), Some(cull_batch)) = (
-            self.batches.get(&draw.key),
-            self.gpu_culled_batch(&draw.key),
-        ) else {
+        let Some(batch) = self.batches.get(&draw.key) else {
+            return;
+        };
+        let Some(culler) = self.gpu_cull.culler.as_ref() else {
             return;
         };
         let scene_bg = batch
@@ -761,23 +861,71 @@ impl Renderer {
             .flatten();
         let material_bg = self.material_bgs.get(&draw.tex).map(|c| &c.value);
         let detail_bg = self.surface_details.bind_group(&draw.tex);
-        let late_buf = cull_batch
-            .two_phase_this_frame
-            .then_some(cull_batch.late_instance_buf.as_ref())
-            .flatten();
-        batch.pass.draw_detailed_indirect_with_state(
-            pass,
-            draw.pipeline,
-            mode,
-            scene_bg,
-            material_bg,
-            detail_bg,
-            &cull_batch.early_instance_buf,
-            late_buf,
-            &cull_batch.indirect_args_buf,
-            EARLY_INDIRECT_OFFSET,
-            LATE_INDIRECT_OFFSET,
-            state,
-        );
+
+        match draw.gpu_indirect {
+            GpuIndirectKind::Direct => {}
+            GpuIndirectKind::RetainedCompacted => {
+                let Some(cull_batch) = culler.batch(&draw.key) else {
+                    return;
+                };
+                let late_buf = cull_batch
+                    .two_phase_this_frame
+                    .then_some(cull_batch.late_instance_buf.as_ref())
+                    .flatten();
+                batch.pass.draw_detailed_indirect_with_state(
+                    pass,
+                    draw.pipeline,
+                    mode,
+                    scene_bg,
+                    material_bg,
+                    detail_bg,
+                    &cull_batch.early_instance_buf,
+                    late_buf,
+                    &cull_batch.indirect_args_buf,
+                    EARLY_INDIRECT_OFFSET,
+                    LATE_INDIRECT_OFFSET,
+                    state,
+                );
+            }
+            GpuIndirectKind::AutoBatchCompacted(slot) => {
+                let Some(auto_slot) = culler.auto_batches.slot(slot) else {
+                    return;
+                };
+                let late_buf = auto_slot
+                    .two_phase_this_frame
+                    .then_some(auto_slot.late_instance_buf.as_ref())
+                    .flatten();
+                batch.pass.draw_detailed_indirect_with_state(
+                    pass,
+                    draw.pipeline,
+                    mode,
+                    scene_bg,
+                    material_bg,
+                    detail_bg,
+                    &auto_slot.early_instance_buf,
+                    late_buf,
+                    &auto_slot.indirect_args_buf,
+                    EARLY_INDIRECT_OFFSET,
+                    LATE_INDIRECT_OFFSET,
+                    state,
+                );
+            }
+            GpuIndirectKind::WholeDrawIndirect(slot) => {
+                let (early_off, late_off) = self.whole_draw_indirect_offsets(slot, draw.solid);
+                batch.pass.draw_detailed_indirect_slice_with_state(
+                    pass,
+                    draw.pipeline,
+                    mode,
+                    scene_bg,
+                    material_bg,
+                    detail_bg,
+                    draw.range.clone(),
+                    &culler.whole_draws.indirect_args_buf,
+                    early_off,
+                    late_off,
+                    state,
+                );
+            }
+        }
     }
 }

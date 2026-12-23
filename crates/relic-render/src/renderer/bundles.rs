@@ -9,6 +9,7 @@
 use std::hash::{Hash, Hasher};
 
 use super::Renderer;
+use super::opaque::GpuIndirectKind;
 use super::shadow_cache::DeterministicHasher;
 use crate::mesh::{ActiveMeshDrawState, OpaqueColorMode};
 
@@ -125,28 +126,54 @@ impl Renderer {
             draw.pipeline.hash(&mut h);
             draw.profile.hash(&mut h);
             draw.tex.hash(&mut h);
+            draw.tbdr_tier.hash(&mut h);
             h.write_bool(draw.solid);
-            h.write_bool(draw.gpu_indirect);
+            draw.gpu_indirect.hash(&mut h);
             let Some(batch) = self.batches.get(&draw.key) else {
                 h.mix_u64(0);
                 continue;
             };
             #[cfg(feature = "compute")]
-            if draw.gpu_indirect {
-                if let Some(cull_batch) = self.gpu_culled_batch(&draw.key) {
-                    h.mix_u64(cull_batch.buffer_generation());
-                    h.write_bool(cull_batch.two_phase_this_frame);
-                } else {
-                    h.mix_u64(0);
+            match draw.gpu_indirect {
+                GpuIndirectKind::Direct => {}
+                GpuIndirectKind::RetainedCompacted => {
+                    if let Some(cull_batch) = self.gpu_culled_batch(&draw.key) {
+                        h.mix_u64(cull_batch.buffer_generation());
+                        h.write_bool(cull_batch.two_phase_this_frame);
+                    } else {
+                        h.mix_u64(0);
+                    }
+                }
+                GpuIndirectKind::AutoBatchCompacted(slot) => {
+                    if let Some(auto_slot) = self
+                        .gpu_cull
+                        .culler
+                        .as_ref()
+                        .and_then(|c| c.auto_batches.slot(slot))
+                    {
+                        h.mix_u64(auto_slot.buffer_generation());
+                        h.write_bool(auto_slot.two_phase_this_frame);
+                    } else {
+                        h.mix_u64(0);
+                    }
+                }
+                GpuIndirectKind::WholeDrawIndirect(_) => {
+                    if let Some(culler) = self.gpu_cull.culler.as_ref() {
+                        h.mix_u64(culler.whole_draws.buffer_generation());
+                        h.write_bool(draw.solid && culler.whole_draws.two_phase_solid_this_frame);
+                    } else {
+                        h.mix_u64(0);
+                    }
                 }
             }
             let count = batch.pass.count();
-            let start = if draw.gpu_indirect {
+            let full_retained = matches!(draw.gpu_indirect, GpuIndirectKind::RetainedCompacted);
+            let start = if full_retained {
                 0
             } else {
                 draw.range.start.min(count)
             };
-            let end = if draw.gpu_indirect {
+            let end = if full_retained {
                 count
             } else {
                 draw.range.end.min(count)
@@ -174,7 +201,7 @@ impl Renderer {
             return;
         }
 
-        let prepass_ran = self.depth_prepass() && self.opaque_draws.iter().any(|d| d.solid);
+        let prepass_ran = self.depth_prepass() && self.has_solid_opaque_draws();
         let sig = self.compute_opaque_bundle_signature(prepass_ran);
         if self
             .opaque_bundle
@@ -213,20 +240,16 @@ impl Renderer {
             } else {
                 OpaqueColorMode::Solid
             };
-            for draw in &self.opaque_draws {
-                if draw.solid {
-                    self.draw_mesh_with_state(&mut encoder, draw, solid_mode, &mut mesh_state);
-                }
+            for draw in self.solid_opaque_draws() {
+                self.draw_mesh_with_state(&mut encoder, draw, solid_mode, &mut mesh_state);
             }
-            for draw in &self.opaque_draws {
-                if !draw.solid {
-                    self.draw_mesh_with_state(
-                        &mut encoder,
-                        draw,
-                        OpaqueColorMode::Standard,
-                        &mut mesh_state,
-                    );
-                }
+            for draw in self.nonsolid_opaque_draws() {
+                self.draw_mesh_with_state(
+                    &mut encoder,
+                    draw,
+                    OpaqueColorMode::Standard,
+                    &mut mesh_state,
+                );
             }
             let bundle = encoder.finish(&wgpu::RenderBundleDescriptor {
                 label: Some("relic-opaque-render-bundle"),

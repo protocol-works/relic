@@ -219,8 +219,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         target: &OffscreenTarget,
     ) -> bool {
-        if !self.depth_prepass || !target.has_depth() || !self.opaque_draws.iter().any(|d| d.solid)
-        {
+        if !self.depth_prepass || !target.has_depth() || !self.has_solid_opaque_draws() {
             return false;
         }
         let timestamps = self.pass_timestamps("depth prepass");
@@ -238,8 +237,7 @@ impl Renderer {
         target: crate::xr::EyeTarget<'_>,
         viewport: Option<[u32; 2]>,
     ) -> bool {
-        if !self.depth_prepass || !target.has_depth() || !self.opaque_draws.iter().any(|d| d.solid)
-        {
+        if !self.depth_prepass || !target.has_depth() || !self.has_solid_opaque_draws() {
             return false;
         }
         let timestamps = self.pass_timestamps("depth prepass");
@@ -258,10 +256,7 @@ impl Renderer {
         pass.set_bind_group(0, &self.depth_camera_bg, &[]);
         let mut active_double_sided: Option<bool> = None;
         let mut active_batch_ptr = 0usize;
-        for draw in &self.opaque_draws {
-            if !draw.solid {
-                continue;
-            }
+        for draw in self.solid_opaque_draws() {
             let Some(batch) = self.batches.get(&draw.key) else {
                 continue;
             };
@@ -470,7 +465,7 @@ impl Renderer {
     ) {
         let color_mode = MeshColorMode::new(mode, draw.profile);
         #[cfg(feature = "compute")]
-        if draw.gpu_indirect {
+        if draw.is_gpu_indirect() {
             self.draw_gpu_indirect_mesh_with_state(pass, draw, color_mode, state);
             return;
         }
@@ -525,20 +520,11 @@ impl Renderer {
             } else {
                 OpaqueColorMode::Solid
             };
-            for draw in &self.opaque_draws {
-                if draw.solid {
-                    self.draw_mesh_with_state(pass, draw, solid_mode, &mut mesh_state);
-                }
+            for draw in self.solid_opaque_draws() {
+                self.draw_mesh_with_state(pass, draw, solid_mode, &mut mesh_state);
             }
-            for draw in &self.opaque_draws {
-                if !draw.solid {
-                    self.draw_mesh_with_state(
-                        pass,
-                        draw,
-                        OpaqueColorMode::Standard,
-                        &mut mesh_state,
-                    );
-                }
+            for draw in self.nonsolid_opaque_draws() {
+                self.draw_mesh_with_state(pass, draw, OpaqueColorMode::Standard, &mut mesh_state);
             }
         }
         #[cfg(feature = "vat")]

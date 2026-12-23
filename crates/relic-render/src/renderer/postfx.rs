@@ -5,6 +5,8 @@
 use relic_core::{Camera, Scene};
 
 use super::Renderer;
+#[cfg(feature = "compute")]
+use super::opaque::GpuIndirectKind;
 #[cfg(feature = "volumetric-clouds")]
 use crate::post::VolumetricCloudSources;
 use crate::post::{EffectComposer, FroxelFogSources, LightShaftSources};
@@ -330,27 +332,76 @@ impl Renderer {
                 let detail_bg = self.surface_details.bind_group(&draw.tex);
                 let double_sided = draw.pipeline.double_sided;
                 #[cfg(feature = "compute")]
-                if draw.gpu_indirect {
-                    if let Some(cull_batch) = self.gpu_culled_batch(&draw.key) {
-                        let late_buf = cull_batch
-                            .two_phase_this_frame
-                            .then_some(cull_batch.late_instance_buf.as_ref())
-                            .flatten();
-                        surface_pipe.draw_instanced_detailed_indirect(
-                            &mut pass,
-                            &batch.pass,
-                            material_bg,
-                            detail_bg,
-                            double_sided,
-                            &cull_batch.early_instance_buf,
-                            late_buf,
-                            &cull_batch.indirect_args_buf,
-                            crate::compute::cull::EARLY_INDIRECT_OFFSET,
-                            crate::compute::cull::LATE_INDIRECT_OFFSET,
-                            &mut state,
-                        );
+                match draw.gpu_indirect {
+                    GpuIndirectKind::Direct => {}
+                    GpuIndirectKind::RetainedCompacted => {
+                        if let Some(cull_batch) = self.gpu_culled_batch(&draw.key) {
+                            let late_buf = cull_batch
+                                .two_phase_this_frame
+                                .then_some(cull_batch.late_instance_buf.as_ref())
+                                .flatten();
+                            surface_pipe.draw_instanced_detailed_indirect(
+                                &mut pass,
+                                &batch.pass,
+                                material_bg,
+                                detail_bg,
+                                double_sided,
+                                &cull_batch.early_instance_buf,
+                                late_buf,
+                                &cull_batch.indirect_args_buf,
+                                crate::compute::cull::EARLY_INDIRECT_OFFSET,
+                                crate::compute::cull::LATE_INDIRECT_OFFSET,
+                                &mut state,
+                            );
+                        }
+                        continue;
                     }
-                    continue;
+                    GpuIndirectKind::AutoBatchCompacted(slot) => {
+                        if let Some(auto_slot) = self
+                            .gpu_cull
+                            .culler
+                            .as_ref()
+                            .and_then(|c| c.auto_batches.slot(slot))
+                        {
+                            let late_buf = auto_slot
+                                .two_phase_this_frame
+                                .then_some(auto_slot.late_instance_buf.as_ref())
+                                .flatten();
+                            surface_pipe.draw_instanced_detailed_indirect(
+                                &mut pass,
+                                &batch.pass,
+                                material_bg,
+                                detail_bg,
+                                double_sided,
+                                &auto_slot.early_instance_buf,
+                                late_buf,
+                                &auto_slot.indirect_args_buf,
+                                crate::compute::cull::EARLY_INDIRECT_OFFSET,
+                                crate::compute::cull::LATE_INDIRECT_OFFSET,
+                                &mut state,
+                            );
+                        }
+                        continue;
+                    }
+                    GpuIndirectKind::WholeDrawIndirect(slot) => {
+                        if let Some(culler) = self.gpu_cull.culler.as_ref() {
+                            let (early_off, late_off) =
+                                self.whole_draw_indirect_offsets(slot, draw.solid);
+                            surface_pipe.draw_instanced_detailed_indirect_slice(
+                                &mut pass,
+                                &batch.pass,
+                                material_bg,
+                                detail_bg,
+                                double_sided,
+                                draw.range.clone(),
+                                &culler.whole_draws.indirect_args_buf,
+                                early_off,
+                                late_off,
+                                &mut state,
+                            );
+                        }
+                        continue;
+                    }
                 }
                 surface_pipe.draw_instanced_detailed(
                     &mut pass,

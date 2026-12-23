@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Wave 9: GPU-Driven Two-Phase Hi-Z Occlusion Culling & TBDR Opaque Depth Bucketing
+
+- **TBDR-Aware Opaque Tier Partitioning & Coarse Depth Bucketing (`crates/relic-render/src/renderer/opaque.rs`):**
+  - Strictly partitioned `Renderer::opaque_draws` across all monocular, `RenderBundle`, `depth_prepass`-off, and stereo `VK_KHR_multiview` passes into `Solid` (`0..solid_opaque_count`, `discard`-free, keeping Apple Silicon HSR and Quest 3 Adreno LRZ active across all solid opaque draws), `AlphaToCoverage` (`solid_opaque_count..coverage_opaque_end`), and `AlphaMaskDiscard` (`coverage_opaque_end..`), and introduced `8` coarse exponential front-to-back depth buckets (`(fine >> 6).min(7)`) ahead of `(pipeline_bucket, tex)` in the opaque sort key so Early-Z rejects distant rooms before shading while preserving intra-band auto-instancing and `RenderBundle` cache hit stability.
+- **GPU-Driven Two-Phase `HiZPyramid` Whole-Draw & Auto-Batch Occlusion Culling (`--features compute`, `wgpu::Features::empty()`):**
+  - Added `GpuOcclusionConfig`, `GpuOcclusionStats`, `Renderer::{gpu_occlusion_config, set_gpu_occlusion_config, read_gpu_occlusion_stats}`, batched 8-corner world-AABB whole-draw indirect occlusion culling (`cs_cull_whole_draws`, `instance_count = 0 | N`, `first_instance = 0` via vertex-buffer sub-range slicing), automatic direct-`InstanceData` per-instance Hi-Z compaction for large `Scene::meshes` batches (`cs_cull_direct_instances`), telescoping indirect `dispatch_workgroups_indirect` workgroup counts for Phase-1/2 `cs_compact` and Phase-2 candidate-only `cs_cull`, static-frame convergence reuse across scenes with non-solid cutouts, unrolled `2×`/`4×` MSAA `HiZPyramid` reduction (`2.65×` faster `hiz:early` at `2560×1440` `4×` MSAA), and detailed sub-pass GPU timestamps (`gpu_cull:sync`, `gpu_cull:early`, `gpu_cull:late`, `hiz:early`, `hiz:refresh`).
+
 ### Performance — Wave 8: GPU Compute `LightClusters`, Specialized Post-FX & CPU `MeshPickTlas` / `QBVH` / `Physics`
 
 - **GPU Compute Finer-Grid `LightClusters` & `scene opaque` (`--features compute`, `crates/relic-render/src/light_clusters/{gpu,gpu_wgsl,stereo,wgsl}.rs`, `mesh/*`):**

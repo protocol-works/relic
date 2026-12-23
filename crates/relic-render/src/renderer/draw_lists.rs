@@ -41,17 +41,21 @@ impl Renderer {
     pub(super) fn push_mesh_draw(list: &mut Vec<MeshDraw>, draw: MeshDraw) {
         match list.last_mut() {
             Some(last)
-                if !last.gpu_indirect
-                    && !draw.gpu_indirect
+                if !last.is_gpu_indirect()
+                    && !draw.is_gpu_indirect()
                     && last.key == draw.key
                     && last.pipeline == draw.pipeline
                     && last.profile == draw.profile
                     && last.tex == draw.tex
+                    && last.tbdr_tier == draw.tbdr_tier
                     && last.solid == draw.solid
                     && last.range.end == draw.range.start =>
             {
                 last.range.end = draw.range.end;
                 last.depth_bucket = last.depth_bucket.min(draw.depth_bucket);
+                last.coarse_depth_bucket =
+                    super::opaque::coarse_opaque_depth_bucket(last.depth_bucket);
+                last.world_aabb = super::opaque::union_opt_aabb(last.world_aabb, draw.world_aabb);
             }
             _ => list.push(draw),
         }

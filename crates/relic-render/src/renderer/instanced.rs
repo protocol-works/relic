@@ -20,6 +20,7 @@ use relic_core::{
     StandardMaterial, bounding_sphere_of_aabb, transform_aabb,
 };
 
+use super::opaque::{GpuIndirectKind, classify_opaque_tbdr_tier, coarse_opaque_depth_bucket};
 use super::shadow_cache::DeterministicHasher;
 use super::{
     Bounds, FastHashMap, GeoBatch, GeoKey, MatTexKey, MeshDraw, Renderer, ShadowBatchDraw,
@@ -626,6 +627,13 @@ impl Renderer {
             let center = world_aabb.map_or_else(|| world.w_axis.truncate(), |b| b.center());
             let depth = (center - camera.eye).dot(forward);
             let depth_bucket = quantized_front_to_back_depth(depth);
+            let coarse_depth_bucket = coarse_opaque_depth_bucket(depth_bucket);
+            let tbdr_tier = classify_opaque_tbdr_tier(solid, pipeline, self.formats.samples);
+            let draw_bounds = if part.frustum_culled {
+                world_aabb
+            } else {
+                None
+            };
             #[cfg(feature = "compute")]
             if part_gpu_cull {
                 if outlined {
@@ -644,9 +652,12 @@ impl Renderer {
                         profile,
                         pipeline_bucket: pipe_bucket,
                         tex,
+                        tbdr_tier,
+                        coarse_depth_bucket,
                         depth_bucket,
                         solid,
-                        gpu_indirect: true,
+                        world_aabb: draw_bounds,
+                        gpu_indirect: GpuIndirectKind::RetainedCompacted,
                     };
                     if material.is_transmissive() {
                         transmissive.push(TransmissiveItem {
@@ -677,9 +688,12 @@ impl Renderer {
                     profile,
                     pipeline_bucket: pipe_bucket,
                     tex,
+                    tbdr_tier,
+                    coarse_depth_bucket,
                     depth_bucket,
                     solid,
-                    gpu_indirect: false,
+                    world_aabb: draw_bounds,
+                    gpu_indirect: GpuIndirectKind::Direct,
                 };
                 if material.is_transmissive() {
                     transmissive.push(TransmissiveItem {

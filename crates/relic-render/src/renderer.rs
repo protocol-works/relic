@@ -67,8 +67,8 @@ use pipeline_key::{
 #[cfg(feature = "skinned")]
 use scratch::SkinnedItem;
 use scratch::{
-    AssignedCaster, Bounds, MeshItem, OffscreenCaster, PrepareScratch, SortedItem, SortedKind,
-    TransmissiveItem, TransmissiveKind,
+    Bounds, MeshItem, OffscreenCaster, PrepareScratch, SortedItem, SortedKind, TransmissiveItem,
+    TransmissiveKind,
 };
 use shadow_cache::PrepareEyeMode;
 #[cfg(feature = "skinned")]
@@ -151,9 +151,19 @@ struct MeshDraw {
     profile: MeshShadingProfile,
     pipeline_bucket: u16,
     tex: MatTexKey,
+    tbdr_tier: opaque::OpaqueTbdrTier,
+    coarse_depth_bucket: u8,
     depth_bucket: u16,
     solid: bool,
-    gpu_indirect: bool,
+    world_aabb: Option<relic_core::Aabb>,
+    gpu_indirect: opaque::GpuIndirectKind,
+}
+
+impl MeshDraw {
+    #[inline]
+    const fn is_gpu_indirect(&self) -> bool {
+        !matches!(self.gpu_indirect, opaque::GpuIndirectKind::Direct)
+    }
 }
 
 /// One instanced shadow-caster draw (`range` into a batch's instance buffer).
@@ -291,6 +301,8 @@ pub struct Renderer {
     ribbons: Option<RibbonPass>,
     decals: decals::DecalState,
     opaque_draws: Vec<MeshDraw>,
+    solid_opaque_count: usize,
+    coverage_opaque_end: usize,
     opaque_bundle: bundles::OpaqueBundleCache,
     opaque_shader_count: usize,
     transmissive_draws: Vec<TransmissiveDraw>,
@@ -430,6 +442,8 @@ impl Renderer {
             ribbons: None,
             decals: decals::DecalState::default(),
             opaque_draws: Vec::new(),
+            solid_opaque_count: 0,
+            coverage_opaque_end: 0,
             opaque_bundle: bundles::OpaqueBundleCache::default(),
             opaque_shader_count: 0,
             transmissive_draws: Vec::new(),
@@ -950,122 +964,10 @@ impl Renderer {
             (&mut scratch.sorted, &mut scratch.transmissive),
         );
 
-        // 5. Assign instance ranges: group opaque items by (pipeline_bucket, mat_tex_key,
-        //    batch_order, solid, alpha_to_coverage) first so identical static meshes automatically
-        //    collapse into one contiguous hardware-instanced draw call, ordering instances within
-        //    each batch by shadow-caster flag and quantized front-to-back depth for early-Z.
-        //    Sort compact index keys instead of moving large `MeshItem` structs in place.
-        let pack_tail = |item: &scratch::MeshItem| -> u64 {
-            ((item.batch_order as u64 & 0x1fff_ffff) << 19)
-                | (u64::from(item.solid) << 18)
-                | (u64::from(item.pipeline.alpha_to_coverage) << 17)
-                | (u64::from(!item.cast_shadow) << 16)
-                | u64::from(item.depth_bucket)
-        };
-        let all_untextured = scratch
-            .opaque
-            .iter()
-            .all(|item| item.tex == material_cache::NO_TEXTURES);
-        if all_untextured {
-            scratch.opaque_order_fast.clear();
-            scratch
-                .opaque_order_fast
-                .extend(scratch.opaque.iter().enumerate().map(|(i, item)| {
-                    let key = (u64::from(item.pipeline_bucket) << 48) | pack_tail(item);
-                    (key, i as u32)
-                }));
-            scratch.opaque_order_fast.sort_unstable_by_key(|&(k, _)| k);
-        } else {
-            scratch.opaque_order_tex.clear();
-            scratch.opaque_order_tex.extend(
-                scratch
-                    .opaque
-                    .iter()
-                    .enumerate()
-                    .map(|(i, item)| (item.pipeline_bucket, item.tex, pack_tail(item), i as u32)),
-            );
-            scratch
-                .opaque_order_tex
-                .sort_unstable_by_key(|&(b, t, tail, _)| (b, t, tail));
-        }
-
-        {
-            let batches = &mut self.batches;
-            let motion = &mut self.motion;
-            let outline_mesh_draws = &mut self.outline_mesh_draws;
-            let opaque_draws = &mut self.opaque_draws;
-            let mut active_key: Option<GeoKey> = None;
-            let mut active_batch: Option<&mut GeoBatch> = None;
-            let count = if all_untextured {
-                scratch.opaque_order_fast.len()
-            } else {
-                scratch.opaque_order_tex.len()
-            };
-            for ord in 0..count {
-                let idx = if all_untextured {
-                    scratch.opaque_order_fast[ord].1 as usize
-                } else {
-                    scratch.opaque_order_tex[ord].3 as usize
-                };
-                let item = &scratch.opaque[idx];
-                if active_key != Some(item.key) {
-                    active_key = Some(item.key);
-                    active_batch = batches.get_mut(&item.key);
-                }
-                let Some(batch) = active_batch.as_deref_mut() else {
-                    continue;
-                };
-                let start = batch.instances.len() as u32;
-                batch.instances.push(item.instance);
-                motion.record(item.key, start, item.node, &item.instance);
-                if item.outlined {
-                    Self::push_outline_mesh_draw(outline_mesh_draws, item.key, start);
-                }
-                if item.cast_shadow {
-                    scratch.assigned_casters.push(AssignedCaster {
-                        key: item.key,
-                        batch_order: item.batch_order,
-                        inst_idx: start,
-                        cutout: item.cutout,
-                        frustum_culled: item.frustum_culled,
-                        world_aabb: item.world_aabb,
-                    });
-                }
-                match opaque_draws.last_mut() {
-                    Some(last)
-                        if !last.gpu_indirect
-                            && last.range.end == start
-                            && last.key == item.key
-                            && last.pipeline == item.pipeline
-                            && last.profile == item.profile
-                            && last.tex == item.tex
-                            && last.solid == item.solid =>
-                    {
-                        last.range.end = start + 1;
-                        last.depth_bucket = last.depth_bucket.min(item.depth_bucket);
-                    }
-                    _ => opaque_draws.push(MeshDraw {
-                        key: item.key,
-                        range: start..start + 1,
-                        pipeline: item.pipeline,
-                        profile: item.profile,
-                        pipeline_bucket: item.pipeline_bucket,
-                        tex: item.tex,
-                        depth_bucket: item.depth_bucket,
-                        solid: item.solid,
-                        gpu_indirect: false,
-                    }),
-                }
-            }
-        }
-        self.opaque_draws.sort_unstable_by_key(|draw| {
-            (
-                draw.pipeline_bucket,
-                draw.tex,
-                draw.depth_bucket,
-                draw.range.start,
-            )
-        });
+        // 5. Assign contiguous auto-instanced batch ranges and sort/partition `opaque_draws`
+        //    strictly by TBDR tier (`Solid` -> `AlphaToCoverage` -> `AlphaMaskDiscard`) and coarse
+        //    front-to-back depth buckets (`renderer/opaque.rs`).
+        self.assign_and_sort_opaque_draws(&mut scratch);
         #[cfg(feature = "vat")]
         self.assign_opaque_vat_draws(&mut scratch.opaque_vat, &mut scratch.assigned_vat_casters);
 
@@ -1105,13 +1007,16 @@ impl Renderer {
                         profile: mesh.profile,
                         pipeline_bucket: mesh.pipeline_bucket,
                         tex: mesh.tex,
+                        tbdr_tier: opaque::OpaqueTbdrTier::AlphaMaskDiscard,
+                        coarse_depth_bucket: opaque::coarse_opaque_depth_bucket(mesh.depth_bucket),
                         depth_bucket: mesh.depth_bucket,
                         solid: false,
-                        gpu_indirect: false,
+                        world_aabb: None,
+                        gpu_indirect: opaque::GpuIndirectKind::Direct,
                     };
                     match self.transmissive_draws.last_mut() {
                         Some(TransmissiveDraw::Mesh(last))
-                            if !last.gpu_indirect
+                            if !last.is_gpu_indirect()
                                 && last.key == draw.key
                                 && last.pipeline == draw.pipeline
                                 && last.profile == draw.profile
@@ -1203,13 +1108,16 @@ impl Renderer {
                         profile: mesh.profile,
                         pipeline_bucket: mesh.pipeline_bucket,
                         tex: mesh.tex,
+                        tbdr_tier: opaque::OpaqueTbdrTier::AlphaMaskDiscard,
+                        coarse_depth_bucket: opaque::coarse_opaque_depth_bucket(mesh.depth_bucket),
                         depth_bucket: mesh.depth_bucket,
                         solid: false,
-                        gpu_indirect: false,
+                        world_aabb: None,
+                        gpu_indirect: opaque::GpuIndirectKind::Direct,
                     };
                     match self.sorted_draws.last_mut() {
                         Some(SortedDraw::Mesh(last))
-                            if !last.gpu_indirect
+                            if !last.is_gpu_indirect()
                                 && last.key == draw.key
                                 && last.pipeline == draw.pipeline
                                 && last.profile == draw.profile
@@ -1722,6 +1630,7 @@ impl Renderer {
         if is_stereo {
             self.opaque_bundle.pause_for_view();
         } else {
+            self.promote_opaque_batches_to_gpu_cull(device, queue, camera, target_size);
             self.prepare_gpu_cull_for_bundle(device, camera, target_size);
             self.prepare_opaque_bundle(device);
         }
@@ -1754,6 +1663,8 @@ impl Renderer {
         self.lightmaps.begin_view();
         self.surface_details.begin_view();
         self.opaque_draws.clear();
+        self.solid_opaque_count = 0;
+        self.coverage_opaque_end = 0;
         #[cfg(feature = "skinned")]
         {
             self.opaque_skinned_count = 0;
@@ -2235,6 +2146,7 @@ mod draw_lists;
 mod edge_cache;
 pub(crate) mod geo_key;
 mod gpu_cull;
+mod gpu_cull_batches;
 mod gpu_timings;
 mod instanced;
 mod instanced_lod;
@@ -2243,6 +2155,7 @@ mod lod;
 mod material_cache;
 mod motion;
 mod offscreen;
+mod opaque;
 mod pipeline_key;
 mod postfx;
 mod prims;
@@ -2266,6 +2179,7 @@ mod warm;
 mod water;
 mod wireframe;
 
+pub use opaque::{GpuOcclusionConfig, GpuOcclusionStats};
 pub use stats::{CpuFrameTimings, RenderStats};
 pub use texture_cache::TextureBudget;
 pub use viewport::{EmbeddedViewport, ViewportPool};

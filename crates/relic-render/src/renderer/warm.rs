@@ -1318,7 +1318,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::renderer::pipeline_key::{pipeline_bucket, quantized_front_to_back_depth};
+    use crate::renderer::pipeline_key::quantized_front_to_back_depth;
     use crate::{GpuContext, TargetFormats, ViewportPool};
 
     #[test]
@@ -1494,18 +1494,12 @@ mod tests {
         let keys: Vec<_> = renderer
             .opaque_draws
             .iter()
-            .map(|d| {
-                (
-                    pipeline_bucket(d.pipeline, d.profile, samples),
-                    d.tex,
-                    d.depth_bucket,
-                )
-            })
+            .map(crate::renderer::opaque::opaque_draw_sort_key)
             .collect();
         for pair in keys.windows(2) {
             assert!(
                 pair[0] <= pair[1],
-                "opaque draws must be sorted by (pipeline_bucket, mat_tex_key, depth_bucket): {:?} > {:?}",
+                "opaque draws must be sorted by (tbdr_tier, coarse_depth_bucket, pipeline_bucket, mat_tex_key, depth_bucket): {:?} > {:?}",
                 pair[0],
                 pair[1]
             );
@@ -1516,29 +1510,25 @@ mod tests {
         assert!(quantized_front_to_back_depth(2.0) < quantized_front_to_back_depth(10.0));
         assert!(quantized_front_to_back_depth(10.0) < quantized_front_to_back_depth(50.0));
 
-        // Material-first sort holds both with and without a separate depth pre-pass so ASTC
-        // `@group(1)` bind-group switches are minimized while TBDR visibility binning builds LRZ.
+        // TBDR tier + coarse front-to-back depth sort holds both with and without a separate depth
+        // pre-pass so Apple Silicon HSR and Adreno LRZ reject occluded tiles ahead of PBR shading
+        // while keeping `@group(1)` bind-group switches batched within each coarse depth band.
         renderer.set_depth_prepass(false);
         renderer.prepare(&gpu.device, &gpu.queue, &scene, &camera);
         let no_prepass_keys: Vec<_> = renderer
             .opaque_draws
             .iter()
-            .map(|d| {
-                (
-                    pipeline_bucket(d.pipeline, d.profile, samples),
-                    d.tex,
-                    d.depth_bucket,
-                )
-            })
+            .map(crate::renderer::opaque::opaque_draw_sort_key)
             .collect();
         for pair in no_prepass_keys.windows(2) {
             assert!(
                 pair[0] <= pair[1],
-                "no-prepass opaque draws must sort by (pipeline_bucket, tex, depth_bucket): {:?} > {:?}",
+                "no-prepass opaque draws must sort by (tbdr_tier, coarse_depth_bucket, pipeline_bucket, tex, depth_bucket): {:?} > {:?}",
                 pair[0],
                 pair[1]
             );
         }
+        let _ = samples;
     }
 
     #[test]

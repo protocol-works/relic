@@ -17,20 +17,26 @@ pub(crate) use super::cull_batch::{
     CompactUniforms, CullUniforms, EARLY_INDIRECT_OFFSET, GpuCullMode, GpuCullReadback,
     GpuCulledBatch, GpuLocalInstance, LATE_INDIRECT_OFFSET, RetainedInstances, SyncUniforms,
 };
-use super::cull_batch::{GpuBatchSyncState, GpuSyncPlan, PendingSyncDispatch};
+use super::cull_batch::{
+    EARLY_COMPACT_DISPATCH_OFFSET, GpuBatchSyncState, GpuSyncPlan, LATE_COMPACT_DISPATCH_OFFSET,
+    PHASE2_CULL_DISPATCH_OFFSET, PendingSyncDispatch,
+};
+use super::cull_draw::{GpuAutoBatchPool, GpuWholeDrawCuller};
 use super::cull_wgsl::{CULL_COMPACT_WGSL, CULL_PASS_WGSL, CULL_SYNC_WGSL};
 use super::hiz::{HIZ_FORMAT, HiZPyramid, supports_hiz};
 use super::{dynamic_uniform_entry, read_gpu_pod_slice, storage_entry};
 use crate::context::RenderError;
 use crate::mesh::InstanceData;
 use crate::post::is_camera_cut;
+use crate::renderer::GpuOcclusionStats;
 use crate::renderer::geo_key::GeoKey;
+use crate::timing::{PassTimer, sub_compute_pass_writes};
 
 const CULL_RING_SLOTS: u32 = 4096;
 const WORKGROUP_SIZE: u32 = 64;
 /// Conservative clip-depth bias subtracted from a sphere's nearest projected depth before testing
 /// against [`HiZPyramid`] so `f32` raster/projection rounding never self-occludes visible faces.
-const HIZ_DEPTH_EPSILON: f32 = 2e-5;
+pub(super) const HIZ_DEPTH_EPSILON: f32 = 2e-5;
 
 /// GPU compute pipelines, uniform ring buffers, [`HiZPyramid`], and retained per-batch state
 /// driving indirect frustum and occlusion culling on [`crate::Renderer`].
@@ -64,6 +70,8 @@ pub(crate) struct GpuInstanceCuller {
     batches: HashMap<GeoKey, GpuCulledBatch>,
     active_keys: Vec<GeoKey>,
     local_scratch: Vec<GpuLocalInstance>,
+    pub(crate) whole_draws: GpuWholeDrawCuller,
+    pub(crate) auto_batches: GpuAutoBatchPool,
 }
 
 impl GpuInstanceCuller {
@@ -133,7 +141,7 @@ impl GpuInstanceCuller {
                 ),
                 storage_entry(1, wgpu::ShaderStages::COMPUTE, true, 16),
                 storage_entry(2, wgpu::ShaderStages::COMPUTE, false, 12),
-                storage_entry(3, wgpu::ShaderStages::COMPUTE, false, 64),
+                storage_entry(3, wgpu::ShaderStages::COMPUTE, false, 128),
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -179,7 +187,7 @@ impl GpuInstanceCuller {
                     std::mem::size_of::<InstanceData>(),
                 ),
                 storage_entry(2, wgpu::ShaderStages::COMPUTE, true, 12),
-                storage_entry(3, wgpu::ShaderStages::COMPUTE, true, 64),
+                storage_entry(3, wgpu::ShaderStages::COMPUTE, true, 128),
                 storage_entry(
                     4,
                     wgpu::ShaderStages::COMPUTE,
@@ -242,6 +250,9 @@ impl GpuInstanceCuller {
         });
         let dummy_hiz_view = dummy_hiz_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let whole_draws = GpuWholeDrawCuller::new(device);
+        let auto_batches = GpuAutoBatchPool::new(device);
+
         Some(Self {
             sync_bgl,
             sync_pipeline,
@@ -271,11 +282,15 @@ impl GpuInstanceCuller {
             batches: HashMap::new(),
             active_keys: Vec::new(),
             local_scratch: Vec::new(),
+            whole_draws,
+            auto_batches,
         })
     }
 
     pub(crate) fn begin_view(&mut self) {
         self.active_keys.clear();
+        self.whole_draws.begin_view();
+        self.auto_batches.begin_view();
         self.cur_hiz_built_this_frame = false;
         self.any_synced_this_frame = false;
         self.cur_scene_sig = 0;
@@ -320,7 +335,6 @@ impl GpuInstanceCuller {
             && self.prev_camera.as_ref() == Some(camera)
             && self.prev_scene_sig == Some(self.cur_scene_sig)
             && self.hiz.view().is_some()
-            && !self.has_active_nonsolid_batches()
     }
 
     /// True when the scene and camera did not move since the previous frame (making this frame the
@@ -369,29 +383,35 @@ impl GpuInstanceCuller {
 
     #[inline]
     pub(crate) fn has_camera_drawn_batches(&self) -> bool {
-        self.active_keys.iter().any(|k| {
-            self.batches
-                .get(k)
-                .is_some_and(|b| b.camera_drawn_this_frame)
-        })
+        self.whole_draws.total_draws() > 0
+            || !self.auto_batches.active_slots().is_empty()
+            || self.active_keys.iter().any(|k| {
+                self.batches
+                    .get(k)
+                    .is_some_and(|b| b.camera_drawn_this_frame)
+            })
     }
 
     #[inline]
     pub(crate) fn has_active_solid_batches(&self) -> bool {
-        self.active_keys.iter().any(|k| {
-            self.batches
-                .get(k)
-                .is_some_and(|b| b.camera_drawn_this_frame && b.solid_opaque)
-        })
+        self.whole_draws.has_solid_draws()
+            || self.auto_batches.has_active_solid()
+            || self.active_keys.iter().any(|k| {
+                self.batches
+                    .get(k)
+                    .is_some_and(|b| b.camera_drawn_this_frame && b.solid_opaque)
+            })
     }
 
     #[inline]
     pub(crate) fn has_active_nonsolid_batches(&self) -> bool {
-        self.active_keys.iter().any(|k| {
-            self.batches
-                .get(k)
-                .is_some_and(|b| b.camera_drawn_this_frame && !b.solid_opaque)
-        })
+        self.whole_draws.has_nonsolid_draws()
+            || self.auto_batches.has_active_nonsolid()
+            || self.active_keys.iter().any(|k| {
+                self.batches
+                    .get(k)
+                    .is_some_and(|b| b.camera_drawn_this_frame && !b.solid_opaque)
+            })
     }
 
     /// Whether prior-frame [`HiZPyramid`] history is valid for `camera` at `target_size` (no resize,
@@ -607,6 +627,7 @@ impl GpuInstanceCuller {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         batches: &HashMap<GeoKey, super::super::renderer::GeoBatch, S>,
+        pass_timer: Option<&PassTimer>,
     ) {
         let any_pending = self.active_keys.iter().any(|k| {
             self.batches
@@ -654,7 +675,7 @@ impl GpuInstanceCuller {
 
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("relic-cull-sync-retained-pass"),
-            timestamp_writes: None,
+            timestamp_writes: sub_compute_pass_writes(pass_timer, "gpu cull", "gpu_cull:sync"),
         });
         pass.set_pipeline(&self.sync_pipeline);
 
@@ -691,9 +712,13 @@ impl GpuInstanceCuller {
         }
     }
 
-    /// Encodes compute frustum (+ optional [`HiZPyramid`]) culling and compaction for batches
-    /// matching `filter_solid` (`Some(true)` = solid opaque only, `Some(false)` = non-solid only,
-    /// `None` = all active batches).
+    /// Encodes compute frustum (+ optional [`HiZPyramid`]) culling and compaction for retained
+    /// batches, auto-instanced large batches, and whole-draw AABB entries matching `filter_solid`
+    /// (`Some(true)` = solid opaque only, `Some(false)` = non-solid only, `None` = all active).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched GPU cull pass encodes retained, auto-batch, and whole-draw dispatches with optional timestamp timer"
+    )]
     pub(crate) fn encode_cull_and_compact<S: std::hash::BuildHasher>(
         &mut self,
         device: &wgpu::Device,
@@ -704,8 +729,9 @@ impl GpuInstanceCuller {
         hiz_camera: Option<(&Camera, bool)>,
         mode: GpuCullMode,
         filter_solid: Option<bool>,
+        pass_timer: Option<&PassTimer>,
     ) {
-        let matching_any = self.active_keys.iter().any(|k| {
+        let matching_retained = self.active_keys.iter().any(|k| {
             self.batches.get(k).is_some_and(|b| {
                 b.camera_drawn_this_frame
                     && b.count > 0
@@ -713,9 +739,6 @@ impl GpuInstanceCuller {
                     && (mode != GpuCullMode::TwoPhaseLate || b.two_phase_this_frame)
             })
         });
-        if !matching_any {
-            return;
-        }
 
         let use_hiz = hiz_camera.is_some() && self.hiz.view().is_some() && self.hiz.mip_count() > 0;
         let hiz_view = if use_hiz {
@@ -726,201 +749,290 @@ impl GpuInstanceCuller {
         let (src_w, src_h) = self.hiz.source_dimensions().unwrap_or((1, 1));
         let hiz_mips = if use_hiz { self.hiz.mip_count() } else { 0 };
 
-        // Prepare indirect args reset and bind groups before opening the compute pass.
-        for key in &self.active_keys {
-            let (Some(cull_batch), Some(geo_batch)) = (self.batches.get_mut(key), batches.get(key))
-            else {
-                continue;
-            };
-            if !cull_batch.camera_drawn_this_frame
-                || cull_batch.count == 0
-                || filter_solid.is_some_and(|want| cull_batch.solid_opaque != want)
-                || (mode == GpuCullMode::TwoPhaseLate && !cull_batch.two_phase_this_frame)
-            {
-                continue;
-            }
-            if mode != GpuCullMode::TwoPhaseLate {
-                // Clear `instance_count` + counters of both Early (4..32) and Late (36..64),
-                // leaving `u32[0]` and `u32[8]` (`index_count`) intact.
-                encoder.clear_buffer(&cull_batch.indirect_args_buf, 4, Some(28));
-                encoder.clear_buffer(&cull_batch.indirect_args_buf, 36, Some(28));
-                cull_batch.two_phase_this_frame =
-                    mode == GpuCullMode::TwoPhaseEarly && cull_batch.frustum_culled && use_hiz;
-                if cull_batch.two_phase_this_frame {
-                    cull_batch.ensure_late_buffer(device);
-                }
-            }
+        let matching_auto = self.auto_batches.prepare_slots_for_pass(
+            device,
+            encoder,
+            &self.compact_bgl,
+            &self.compact_uniform_buf,
+            &hiz_view,
+            use_hiz,
+            mode,
+            filter_solid,
+        );
+        let whole_draw_plan = self.whole_draws.prepare_for_pass(
+            device,
+            queue,
+            encoder,
+            &hiz_view,
+            (src_w, src_h, hiz_mips),
+            hiz_camera,
+            mode,
+            filter_solid,
+        );
+        if !matching_retained && !matching_auto && whole_draw_plan.is_none() {
+            return;
+        }
 
-            if cull_batch
-                .cull_bg
-                .as_ref()
-                .is_none_or(|(v, _)| *v != hiz_view)
-            {
-                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("relic-cull-pass-bg"),
-                    layout: &self.cull_bgl,
-                    entries: &[
-                        dyn_uniform_bind(
-                            0,
-                            &self.cull_uniform_buf,
-                            std::mem::size_of::<CullUniforms>(),
-                        ),
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: cull_batch.world_spheres_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: cull_batch.vis_and_flags_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: cull_batch.indirect_args_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::TextureView(&hiz_view),
-                        },
-                    ],
-                });
-                cull_batch.cull_bg = Some((hiz_view.clone(), bg));
-            }
-
-            if mode == GpuCullMode::TwoPhaseLate {
-                if cull_batch.compact_late_bg.is_none()
-                    && let Some(late_buf) = cull_batch.late_instance_buf.as_ref()
+        // Prepare indirect args reset, Phase-2 indirect workgroup count copies, and bind groups
+        // before opening the compute pass.
+        if matching_retained {
+            for key in &self.active_keys {
+                let (Some(cull_batch), Some(geo_batch)) =
+                    (self.batches.get_mut(key), batches.get(key))
+                else {
+                    continue;
+                };
+                if !cull_batch.camera_drawn_this_frame
+                    || cull_batch.count == 0
+                    || filter_solid.is_some_and(|want| cull_batch.solid_opaque != want)
+                    || (mode == GpuCullMode::TwoPhaseLate && !cull_batch.two_phase_this_frame)
                 {
-                    cull_batch.compact_late_bg = Some(create_compact_bg(
+                    continue;
+                }
+                if mode == GpuCullMode::TwoPhaseLate {
+                    encoder.copy_buffer_to_buffer(
+                        &cull_batch.indirect_args_buf,
+                        PHASE2_CULL_DISPATCH_OFFSET,
+                        &cull_batch.phase2_dispatch_buf,
+                        0,
+                        12,
+                    );
+                } else {
+                    // Clear `instance_count` + counters of both Early (4..32) and Late (36..64),
+                    // plus the three `wg_x` dispatch words, leaving `index_count` and `wg_y/z = 1` intact.
+                    encoder.clear_buffer(&cull_batch.indirect_args_buf, 4, Some(28));
+                    encoder.clear_buffer(&cull_batch.indirect_args_buf, 36, Some(28));
+                    encoder.clear_buffer(
+                        &cull_batch.indirect_args_buf,
+                        EARLY_COMPACT_DISPATCH_OFFSET,
+                        Some(4),
+                    );
+                    encoder.clear_buffer(
+                        &cull_batch.indirect_args_buf,
+                        PHASE2_CULL_DISPATCH_OFFSET,
+                        Some(4),
+                    );
+                    encoder.clear_buffer(
+                        &cull_batch.indirect_args_buf,
+                        LATE_COMPACT_DISPATCH_OFFSET,
+                        Some(4),
+                    );
+                    cull_batch.two_phase_this_frame =
+                        mode == GpuCullMode::TwoPhaseEarly && cull_batch.frustum_culled && use_hiz;
+                    if cull_batch.two_phase_this_frame {
+                        cull_batch.ensure_late_buffer(device);
+                    }
+                }
+
+                if cull_batch
+                    .cull_bg
+                    .as_ref()
+                    .is_none_or(|(v, _)| *v != hiz_view)
+                {
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("relic-cull-pass-bg"),
+                        layout: &self.cull_bgl,
+                        entries: &[
+                            dyn_uniform_bind(
+                                0,
+                                &self.cull_uniform_buf,
+                                std::mem::size_of::<CullUniforms>(),
+                            ),
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: cull_batch.world_spheres_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: cull_batch.vis_and_flags_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: cull_batch.indirect_args_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(&hiz_view),
+                            },
+                        ],
+                    });
+                    cull_batch.cull_bg = Some((hiz_view.clone(), bg));
+                }
+
+                if mode == GpuCullMode::TwoPhaseLate {
+                    if cull_batch.compact_late_bg.is_none()
+                        && let Some(late_buf) = cull_batch.late_instance_buf.as_ref()
+                    {
+                        cull_batch.compact_late_bg = Some(create_compact_bg(
+                            device,
+                            &self.compact_bgl,
+                            &self.compact_uniform_buf,
+                            geo_batch.pass.instance_buffer(),
+                            &cull_batch.vis_and_flags_buf,
+                            &cull_batch.indirect_args_buf,
+                            late_buf,
+                        ));
+                    }
+                } else if cull_batch.compact_early_bg.is_none() {
+                    cull_batch.compact_early_bg = Some(create_compact_bg(
                         device,
                         &self.compact_bgl,
                         &self.compact_uniform_buf,
                         geo_batch.pass.instance_buffer(),
                         &cull_batch.vis_and_flags_buf,
                         &cull_batch.indirect_args_buf,
-                        late_buf,
+                        &cull_batch.early_instance_buf,
                     ));
                 }
-            } else if cull_batch.compact_early_bg.is_none() {
-                cull_batch.compact_early_bg = Some(create_compact_bg(
-                    device,
-                    &self.compact_bgl,
-                    &self.compact_uniform_buf,
-                    geo_batch.pass.instance_buffer(),
-                    &cull_batch.vis_and_flags_buf,
-                    &cull_batch.indirect_args_buf,
-                    &cull_batch.early_instance_buf,
-                ));
             }
         }
 
-        let frustum = Frustum::from_camera(camera);
-        let frustum_planes = frustum
-            .planes
-            .map(|p| [p.normal.x, p.normal.y, p.normal.z, p.d]);
-        let (hiz_view_mat, hiz_proj, hiz_proj_ext, hiz_clip) = match hiz_camera {
-            Some((hcam, require_inside)) if use_hiz => pack_hiz_camera_params(hcam, require_inside),
-            _ => (
-                Mat4::IDENTITY.to_cols_array_2d(),
-                [0.0; 4],
-                [0.0; 4],
-                [0.1, HIZ_DEPTH_EPSILON, 0.0, 0.0],
-            ),
+        let detailed_name = match mode {
+            GpuCullMode::TwoPhaseLate => "gpu_cull:late",
+            _ => "gpu_cull:early",
         };
-
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(match mode {
                 GpuCullMode::TwoPhaseLate => "relic-gpu-cull-late-pass",
                 _ => "relic-gpu-cull-early-pass",
             }),
-            timestamp_writes: None,
+            timestamp_writes: sub_compute_pass_writes(pass_timer, "gpu cull", detailed_name),
         });
 
-        // 1. Visibility test & index compaction (`cs_cull`).
-        pass.set_pipeline(&self.cull_pipeline);
-        for key in &self.active_keys {
-            let Some(cull_batch) = self.batches.get(key) else {
-                continue;
+        if matching_retained {
+            let frustum = Frustum::from_camera(camera);
+            let frustum_planes = frustum
+                .planes
+                .map(|p| [p.normal.x, p.normal.y, p.normal.z, p.d]);
+            let (hiz_view_mat, hiz_proj, hiz_proj_ext, hiz_clip) = match hiz_camera {
+                Some((hcam, require_inside)) if use_hiz => {
+                    pack_hiz_camera_params(hcam, require_inside)
+                }
+                _ => (
+                    Mat4::IDENTITY.to_cols_array_2d(),
+                    [0.0; 4],
+                    [0.0; 4],
+                    [0.1, HIZ_DEPTH_EPSILON, 0.0, 0.0],
+                ),
             };
-            if !cull_batch.camera_drawn_this_frame
-                || cull_batch.count == 0
-                || filter_solid.is_some_and(|want| cull_batch.solid_opaque != want)
-                || (mode == GpuCullMode::TwoPhaseLate && !cull_batch.two_phase_this_frame)
-            {
-                continue;
+
+            // 1. Visibility test & index compaction (`cs_cull`).
+            pass.set_pipeline(&self.cull_pipeline);
+            for key in &self.active_keys {
+                let Some(cull_batch) = self.batches.get(key) else {
+                    continue;
+                };
+                if !cull_batch.camera_drawn_this_frame
+                    || cull_batch.count == 0
+                    || filter_solid.is_some_and(|want| cull_batch.solid_opaque != want)
+                    || (mode == GpuCullMode::TwoPhaseLate && !cull_batch.two_phase_this_frame)
+                {
+                    continue;
+                }
+                let Some((_, cull_bg)) = cull_batch.cull_bg.as_ref() else {
+                    continue;
+                };
+                let batch_mode = if !cull_batch.frustum_culled {
+                    GpuCullMode::Unculled
+                } else if mode == GpuCullMode::TwoPhaseEarly && !use_hiz {
+                    GpuCullMode::SinglePhase
+                } else {
+                    mode
+                };
+                let batch_hiz_on = u32::from(use_hiz && cull_batch.frustum_culled);
+                let uniforms = CullUniforms {
+                    frustum_planes,
+                    hiz_view: hiz_view_mat,
+                    hiz_proj,
+                    hiz_proj_ext,
+                    hiz_clip,
+                    hiz_info: [src_w, src_h, batch_hiz_on, hiz_mips],
+                    counts: [
+                        cull_batch.count,
+                        cull_batch.capacity as u32,
+                        batch_mode as u32,
+                        0,
+                    ],
+                };
+                let offset = next_cull_ring_offset(&self.cull_cursor, self.cull_stride);
+                queue.write_buffer(
+                    &self.cull_uniform_buf,
+                    u64::from(offset),
+                    bytemuck::bytes_of(&uniforms),
+                );
+                pass.set_bind_group(0, cull_bg, &[offset]);
+                if mode == GpuCullMode::TwoPhaseLate {
+                    pass.dispatch_workgroups_indirect(&cull_batch.phase2_dispatch_buf, 0);
+                } else {
+                    pass.dispatch_workgroups(cull_batch.count.div_ceil(WORKGROUP_SIZE), 1, 1);
+                }
             }
-            let Some((_, cull_bg)) = cull_batch.cull_bg.as_ref() else {
-                continue;
-            };
-            let batch_mode = if !cull_batch.frustum_culled {
-                GpuCullMode::Unculled
-            } else if mode == GpuCullMode::TwoPhaseEarly && !use_hiz {
-                GpuCullMode::SinglePhase
-            } else {
-                mode
-            };
-            let batch_hiz_on = u32::from(use_hiz && cull_batch.frustum_culled);
-            let uniforms = CullUniforms {
-                frustum_planes,
-                hiz_view: hiz_view_mat,
-                hiz_proj,
-                hiz_proj_ext,
-                hiz_clip,
-                hiz_info: [src_w, src_h, batch_hiz_on, hiz_mips],
-                counts: [
-                    cull_batch.count,
-                    cull_batch.capacity as u32,
-                    batch_mode as u32,
-                    0,
-                ],
-            };
-            let offset = next_cull_ring_offset(&self.cull_cursor, self.cull_stride);
-            queue.write_buffer(
-                &self.cull_uniform_buf,
-                u64::from(offset),
-                bytemuck::bytes_of(&uniforms),
-            );
-            pass.set_bind_group(0, cull_bg, &[offset]);
-            pass.dispatch_workgroups(cull_batch.count.div_ceil(WORKGROUP_SIZE), 1, 1);
+
+            // 2. Gather surviving `InstanceData` records (`cs_compact`) via `dispatch_workgroups_indirect`
+            //    so workgroups scale strictly with surviving instances rather than total capacity.
+            pass.set_pipeline(&self.compact_pipeline);
+            for key in &self.active_keys {
+                let Some(cull_batch) = self.batches.get(key) else {
+                    continue;
+                };
+                if !cull_batch.camera_drawn_this_frame
+                    || cull_batch.count == 0
+                    || filter_solid.is_some_and(|want| cull_batch.solid_opaque != want)
+                    || (mode == GpuCullMode::TwoPhaseLate && !cull_batch.two_phase_this_frame)
+                {
+                    continue;
+                }
+                let (bg_opt, vis_base, count_idx, dispatch_off) =
+                    if mode == GpuCullMode::TwoPhaseLate {
+                        (
+                            cull_batch.compact_late_bg.as_ref(),
+                            cull_batch.capacity as u32,
+                            9_u32,
+                            LATE_COMPACT_DISPATCH_OFFSET,
+                        )
+                    } else {
+                        (
+                            cull_batch.compact_early_bg.as_ref(),
+                            0_u32,
+                            1_u32,
+                            EARLY_COMPACT_DISPATCH_OFFSET,
+                        )
+                    };
+                let Some(compact_bg) = bg_opt else {
+                    continue;
+                };
+                let uniforms = CompactUniforms {
+                    params: [vis_base, count_idx, cull_batch.capacity as u32, 0],
+                };
+                let offset = next_cull_ring_offset(&self.compact_cursor, self.compact_stride);
+                queue.write_buffer(
+                    &self.compact_uniform_buf,
+                    u64::from(offset),
+                    bytemuck::bytes_of(&uniforms),
+                );
+                pass.set_bind_group(0, compact_bg, &[offset]);
+                pass.dispatch_workgroups_indirect(&cull_batch.indirect_args_buf, dispatch_off);
+            }
         }
 
-        // 2. Gather compacted `InstanceData` records (`cs_compact`) in the same compute pass
-        // (`wgpu` automatically inserts the storage read_write -> read pipeline barrier between
-        // dispatches, avoiding a second Metal compute command encoder per phase).
-        pass.set_pipeline(&self.compact_pipeline);
-        for key in &self.active_keys {
-            let Some(cull_batch) = self.batches.get(key) else {
-                continue;
-            };
-            if !cull_batch.camera_drawn_this_frame
-                || cull_batch.count == 0
-                || filter_solid.is_some_and(|want| cull_batch.solid_opaque != want)
-                || (mode == GpuCullMode::TwoPhaseLate && !cull_batch.two_phase_this_frame)
-            {
-                continue;
-            }
-            let (bg_opt, vis_base, count_idx) = if mode == GpuCullMode::TwoPhaseLate {
-                (
-                    cull_batch.compact_late_bg.as_ref(),
-                    cull_batch.capacity as u32,
-                    9_u32,
-                )
-            } else {
-                (cull_batch.compact_early_bg.as_ref(), 0_u32, 1_u32)
-            };
-            let Some(compact_bg) = bg_opt else {
-                continue;
-            };
-            let uniforms = CompactUniforms {
-                params: [vis_base, count_idx, cull_batch.capacity as u32, 0],
-            };
-            let offset = next_cull_ring_offset(&self.compact_cursor, self.compact_stride);
-            queue.write_buffer(
+        if matching_auto {
+            self.auto_batches.record_in_pass(
+                queue,
+                &mut pass,
+                &self.compact_pipeline,
                 &self.compact_uniform_buf,
-                u64::from(offset),
-                bytemuck::bytes_of(&uniforms),
+                &self.compact_cursor,
+                self.compact_stride,
+                CULL_RING_SLOTS,
+                (src_w, src_h, hiz_mips),
+                hiz_camera,
+                mode,
+                filter_solid,
             );
-            pass.set_bind_group(0, compact_bg, &[offset]);
-            pass.dispatch_workgroups(cull_batch.count.div_ceil(WORKGROUP_SIZE), 1, 1);
+        }
+
+        if let Some((dyn_offset, wgs)) = whole_draw_plan {
+            self.whole_draws.record_in_pass(&mut pass, dyn_offset, wgs);
         }
     }
 
@@ -999,6 +1111,66 @@ impl GpuInstanceCuller {
         };
         Ok(Some((counts, all_vis)))
     }
+
+    /// Reads back aggregated GPU indirect draw & instance occlusion telemetry across all active
+    /// retained batches, auto-instanced batches, and whole-draw AABB entries of the last frame.
+    pub(crate) fn read_occlusion_stats(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<GpuOcclusionStats, RenderError> {
+        let mut stats = GpuOcclusionStats::default();
+        for key in &self.active_keys {
+            let Some(batch) = self.batches.get(key) else {
+                continue;
+            };
+            if !batch.camera_drawn_this_frame || batch.count == 0 {
+                continue;
+            }
+            let words = read_gpu_pod_slice::<u32>(device, queue, &batch.indirect_args_buf, 16)?;
+            let early = words[1];
+            let late = if batch.two_phase_this_frame {
+                words[9]
+            } else {
+                0
+            };
+            let vis = early.saturating_add(late);
+            stats.submitted_draws += 1;
+            stats.submitted_instances += batch.count;
+            stats.early_visible_instances += early;
+            stats.late_disoccluded_instances += late;
+            stats.culled_instances += batch.count.saturating_sub(vis);
+            if early > 0 {
+                stats.early_visible_draws += 1;
+            } else if late > 0 {
+                stats.late_disoccluded_draws += 1;
+            } else {
+                stats.culled_draws += 1;
+            }
+        }
+
+        let (a_sub_d, a_early_d, a_late_d, a_sub_i, a_early_i, a_late_i) =
+            self.auto_batches.read_stats(device, queue)?;
+        stats.submitted_draws += a_sub_d;
+        stats.early_visible_draws += a_early_d;
+        stats.late_disoccluded_draws += a_late_d;
+        stats.culled_draws += a_sub_d.saturating_sub(a_early_d + a_late_d);
+        stats.submitted_instances += a_sub_i;
+        stats.early_visible_instances += a_early_i;
+        stats.late_disoccluded_instances += a_late_i;
+        stats.culled_instances += a_sub_i.saturating_sub(a_early_i + a_late_i);
+
+        let (w_arr, w_sub_d, w_sub_i) = self.whole_draws.read_stats(device, queue)?;
+        stats.submitted_draws += w_sub_d;
+        stats.early_visible_draws += w_arr[0];
+        stats.late_disoccluded_draws += w_arr[2];
+        stats.culled_draws += w_arr[3];
+        stats.submitted_instances += w_sub_i;
+        stats.early_visible_instances += w_arr[4];
+        stats.late_disoccluded_instances += w_arr[5];
+        stats.culled_instances += w_arr[6];
+        Ok(stats)
+    }
 }
 
 fn next_cull_ring_offset(cursor: &AtomicU32, stride: u64) -> u32 {
@@ -1051,7 +1223,7 @@ fn create_compact_bg(
     })
 }
 
-fn pack_hiz_camera_params(
+pub(super) fn pack_hiz_camera_params(
     camera: &Camera,
     require_inside_screen: bool,
 ) -> ([[f32; 4]; 4], [f32; 4], [f32; 4], [f32; 4]) {
