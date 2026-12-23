@@ -6,9 +6,9 @@ use std::sync::Arc;
 use glam::Vec3;
 use relic_core::{
     Aabb, AmbientLight, BoxGeometry, Camera, CylinderGeometry, DirectionalLight, GeometryVideo,
-    GeometryVideoConfig, InstancedMesh, Mesh, MorphTarget, PerspectiveCamera, PlaneGeometry, Scene,
-    Skeleton, SkinnedMesh, SphereGeometry, SpotLight, StandardMaterial, Texture2D, Transform,
-    VatMesh, VatSource, pack_vat_position_texture,
+    GeometryVideoConfig, InstancedMesh, Lightmap, Mesh, MorphTarget, PerspectiveCamera,
+    PlaneGeometry, Scene, Skeleton, SkinnedMesh, SphereGeometry, SpotLight, StandardMaterial,
+    Texture2D, Transform, VatMesh, VatSource, pack_vat_position_texture,
 };
 use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
 
@@ -147,6 +147,86 @@ fn static_shadow_tiles_skip_rerender_and_invalidate_on_edits() {
     // Frame 5: unchanged again -> both tiles hit cache.
     let _frame5 = render_frame(&gpu, &mut renderer, &scene_caster_moved, &camera, &target);
     assert_eq!(renderer.stats().cached_shadow_tiles, 2);
+}
+
+#[test]
+fn a_viewer_who_turns_round_keeps_the_tile_of_a_spot_light() {
+    let Ok(gpu) = GpuContext::headless() else {
+        return;
+    };
+    let formats = TargetFormats {
+        samples: 1,
+        ..TargetFormats::default()
+    };
+    let target = OffscreenTarget::new(&gpu.device, 96, 96, formats);
+    let mut scene = build_shadow_scene(0.0, 0.0);
+    scene.directional_light.cast_shadow = false;
+    // Many of one shape, so that some of them are in the picture and some are not.
+    for i in 0..9 {
+        let look = StandardMaterial::new([0.8, 0.25, 0.2], 0.0, 0.5);
+        scene.add_mesh(
+            Mesh::new(BoxGeometry::new(0.3, 0.3, 0.3), look).with_position(Vec3::new(
+                (i % 3) as f32 * 1.5 - 1.5,
+                0.6,
+                (i / 3) as f32 * 1.5 - 1.5,
+            )),
+        );
+    }
+    // Cutouts with a lightmap: a caster out of view is drawn without the lightmap.
+    let holes = scene.add_texture(Texture2D::from_rgba8(
+        2,
+        1,
+        vec![255, 255, 255, 255, 255, 255, 255, 0],
+    ));
+    let light = scene.add_texture(Texture2D::solid_rgba8([90, 90, 90, 255], false));
+    for (x, z) in [(1.9, 0.4), (-1.9, 0.4), (0.0, -1.9)] {
+        let grate = StandardMaterial::new([0.6, 0.6, 0.6], 0.0, 0.5)
+            .with_albedo_map(holes)
+            .with_alpha_cutoff(0.5);
+        scene.add_mesh(
+            Mesh::new(BoxGeometry::new(0.5, 0.5, 0.5), grate)
+                .with_position(Vec3::new(x, 1.3, z))
+                .with_lightmap(Lightmap::new(light)),
+        );
+    }
+    let looking_at = |x: f32, z: f32| {
+        PerspectiveCamera::new(45.0_f32.to_radians(), 1.0, 0.1, 80.0)
+            .look_at(Vec3::new(0.0, 1.6, 0.4), Vec3::new(x, 0.8, z))
+            .into_camera()
+    };
+    let mut renderer = Renderer::new(&gpu.device, formats);
+    let mut fresh = Renderer::new(&gpu.device, formats);
+    fresh.set_shadow_caching(false);
+    for (turn, (x, z)) in [(3.0, 0.0), (0.0, -3.0), (-3.0, 0.5), (0.5, 3.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let camera = looking_at(x, z);
+        let kept = render_frame(&gpu, &mut renderer, &scene, &camera, &target);
+        let stats = renderer.stats();
+        assert_eq!(stats.shadow_tiles, 1);
+        assert_eq!(
+            stats.cached_shadow_tiles,
+            u32::from(turn > 0),
+            "turn {turn}"
+        );
+        let drawn = render_frame(&gpu, &mut fresh, &scene, &camera, &target);
+        assert_eq!(kept, drawn, "turn {turn}");
+    }
+
+    // A caster that is added while the viewer turns does change the tile.
+    scene.add_mesh(
+        Mesh::new(
+            BoxGeometry::new(0.3, 0.3, 0.3),
+            StandardMaterial::new([0.8, 0.25, 0.2], 0.0, 0.5),
+        )
+        .with_position(Vec3::new(1.0, 1.6, 0.9)),
+    );
+    let camera = looking_at(3.0, 0.0);
+    let redrawn = render_frame(&gpu, &mut renderer, &scene, &camera, &target);
+    assert_eq!(renderer.stats().cached_shadow_tiles, 0);
+    let drawn = render_frame(&gpu, &mut fresh, &scene, &camera, &target);
+    assert_eq!(redrawn, drawn);
 }
 
 #[test]

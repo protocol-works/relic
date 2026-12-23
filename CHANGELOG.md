@@ -133,6 +133,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the page collected garbage. `ShaderPass::remove_mesh` and `SkinnedMeshPass::remove_mesh` do the
   same, so call them only once the encoders that draw the mesh have been submitted.
 - A shadow tile that is kept from an earlier frame no longer adds its draws to `RenderStats`.
+- The shadow tile of a spot or point light is kept while the viewer turns round. It used to be drawn
+  again whenever a mesh came into view or left it, although no shadow had changed. The cascades of a
+  directional light still follow the view, and VAT meshes still redraw their tiles.
 - Specular antialiasing follows the paper it is named for (Tokuyoshi & Kaplanyan): the shading
   normal's screen-space variance now widens the GGX lobe in `alpha²` space rather than in
   roughness, and it includes the normal map's relief, not only the surface curvature. Glossy
