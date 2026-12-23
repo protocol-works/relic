@@ -84,6 +84,9 @@ dynamic-bounce = ["relic-core/dynamic-bounce", "relic-render/dynamic-bounce"]
 dust-motes = ["relic-core/dust-motes", "relic-render/dust-motes"]
 # Opt-in dual-lobe anisotropic velvet / hair / brushed microfiber strand shading (`StrandParams`).
 pbr-strand = ["relic-core/pbr-strand", "relic-render/pbr-strand"]
+# Opt-in character animation, spring inertialization, blend spaces, IK, spring bones, and motion
+# matching (`relic::anim` / `relic-anim`).
+anim = ["dep:relic-anim"]
 # PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
 image = ["dep:relic-image"]
 # KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.
@@ -92,6 +95,7 @@ ktx2 = ["image", "relic-image/ktx2"]
 webp = ["image", "relic-image/webp"]
 
 [dependencies]
+relic-anim = { workspace = true, optional = true }
 relic-core.workspace = true
 relic-image = { workspace = true, optional = true }
 relic-physics = { workspace = true, optional = true }

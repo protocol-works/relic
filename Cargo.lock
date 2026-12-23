@@ -1494,10 +1494,19 @@ dependencies = [
 name = "relic"
 version = "0.1.0-dev"
 dependencies = [
+ "relic-anim",
  "relic-core",
  "relic-image",
  "relic-physics",
  "relic-render",
+]
+
+[[package]]
+name = "relic-anim"
+version = "0.1.0-dev"
+dependencies = [
+ "glam",
+ "relic-core",
 ]
 
 [[package]]
