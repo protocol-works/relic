@@ -708,8 +708,9 @@ impl Renderer {
         eye_mode: PrepareEyeMode<'_>,
     ) {
         let t_prepare = stats::FrameClock::start();
-        let (is_stereo, is_secondary_eye) = eye_mode.flags();
+        let (_, is_secondary_eye) = eye_mode.flags();
         let right_camera = eye_mode.right_camera();
+        let gpu_cull_mode = eye_mode.gpu_cull_secondary_camera();
         self.last_scene_id = scene.id();
         // Offscreen views are drawn within the frame of the main view that follows them; a stereo
         // pair shares one frame number across both eyes.
@@ -742,7 +743,7 @@ impl Renderer {
         if is_secondary_eye {
             self.shadow_count = saved_shadow_count;
         }
-        if !is_stereo {
+        if gpu_cull_mode.is_some() {
             self.begin_gpu_cull_view(target_size);
         }
         let t_cull = stats::FrameClock::start();
@@ -959,10 +960,10 @@ impl Renderer {
         }
 
         // 4b. Instanced meshes: instances stay uploaded, only what the camera sees is drawn.
-        let use_gpu_cull = !is_stereo && self.use_gpu_cull_for_view(target_size);
+        let use_gpu_cull = gpu_cull_mode.is_some() && self.use_gpu_cull_for_view(target_size);
         self.collect_instanced(
             (device, queue),
-            (scene, camera),
+            (scene, camera, &camera_frustum),
             use_gpu_cull,
             (&mut caster_bounds, &mut plane_bounds),
             (&mut scratch.sorted, &mut scratch.transmissive),
@@ -1637,12 +1638,26 @@ impl Renderer {
         if !is_secondary_eye {
             self.evict_stale();
         }
-        if is_stereo {
-            self.opaque_bundle.pause_for_view();
-        } else {
-            self.promote_opaque_batches_to_gpu_cull(device, queue, camera, target_size);
-            self.prepare_gpu_cull_for_bundle(device, camera, target_size);
-            self.prepare_opaque_bundle(device);
+        match gpu_cull_mode {
+            Some(None) => {
+                self.promote_opaque_batches_to_gpu_cull(device, queue, camera, None, target_size);
+                self.prepare_gpu_cull_for_bundle(device, camera, None, target_size);
+                self.prepare_opaque_bundle(device);
+            }
+            Some(Some(stereo_right)) => {
+                self.opaque_bundle.pause_for_view();
+                self.promote_opaque_batches_to_gpu_cull(
+                    device,
+                    queue,
+                    camera,
+                    Some(stereo_right),
+                    target_size,
+                );
+                self.prepare_gpu_cull_for_bundle(device, camera, Some(stereo_right), target_size);
+            }
+            None => {
+                self.opaque_bundle.pause_for_view();
+            }
         }
 
         // 9. Finalize exact RenderStats across shadow + main passes.
@@ -2157,6 +2172,8 @@ mod edge_cache;
 pub(crate) mod geo_key;
 mod gpu_cull;
 mod gpu_cull_batches;
+#[cfg(all(feature = "compute", feature = "xr"))]
+mod gpu_cull_stereo;
 mod gpu_timings;
 mod instanced;
 mod instanced_lod;

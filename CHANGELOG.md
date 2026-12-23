@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Wave 10: Single-Pass Multiview & Dual-Eye Stereo GPU Hi-Z Occlusion Culling
+
+- **Multiview Stereo `HiZPyramid` & Dual-Eye Conservative Two-Phase Occlusion Culling (`--features compute`, `crates/relic-render/src/compute/{hiz,cull*}.rs`, `renderer/{gpu_cull*,stereo_multiview,stereo}.rs`):**
+  - Extended `HiZPyramid` (`layer_count`, `layer_view`, `array_view`, `encode_stereo`, `encode_stereo_array`) to reduce `2`-layer stereoscopic depth attachments (`1×`, `2×`, and `4×` MSAA `D2Array` or paired `D2` depth views) into independent per-eye `R32Float` max-Z mip pyramids inside a single interleaved SPD compute pass (`wgpu::Features::empty()`, `Limits::downlevel_defaults()`, zero cross-eye seam bleed across arbitrary odd dimensions).
+  - Extended all three GPU indirect cullers (`cs_cull` retained `InstancedMesh` / `BatchedMesh`, `cs_cull_whole_draws` 8-corner world-AABB whole-draw culling, and `cs_cull_direct_instances` auto-instanced batch compaction) to test against both left and right eye frustums and per-eye `HiZPyramid` layers, culling an object or instance only when occluded or outside the frustum in **both** eyes (zero binocular rivalry) with full two-phase disocclusion (`Phase 1` prior stereo Hi-Z -> stereo depth pre-pass -> refresh stereo Hi-Z -> `Phase 2` candidate disocclusion) across `Renderer::encode_stereo_multiview_into`, `encode_space_warp_motion_into`, `encode_stereo_into`, and `encode_stereo_with_stereo_composer`.
+
 ### Performance — Wave 9: Hi-Z Occlusion & TBDR Bucketing, Shadow Caching, `LeanTransmissive`, VAT LOD & Pre-Culled `SplatPass`
 
 - **TBDR-Aware Opaque Tier Partitioning & Coarse Depth Bucketing (`crates/relic-render/src/renderer/opaque.rs`):**

@@ -66,6 +66,97 @@ impl<'a> MultiviewTarget<'a> {
             .unwrap_or([self.width.max(1), self.height.max(1)])
     }
 
+    /// Begins a fragment-free (`color_attachments: &[]`) single-pass stereoscopic
+    /// (`multiview_mask = 0b11`) depth pre-pass clearing both layers to `1.0` and storing depth
+    /// for `HiZPyramid` reduction and [`Self::begin_after_depth_prepass`].
+    #[cfg(feature = "compute")]
+    pub(crate) fn begin_depth_prepass<'e>(
+        self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> wgpu::RenderPass<'e> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("relic-xr-multiview-depth-prepass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: self.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: timestamps,
+            occlusion_query_set: None,
+            multiview_mask: STEREO_MULTIVIEW_MASK,
+        })
+    }
+
+    /// Begins a continuation fragment-free single-pass stereoscopic (`multiview_mask = 0b11`)
+    /// depth pre-pass loading the already-populated 2-layer depth attachment (`LoadOp::Load`) and
+    /// storing updated depth (`StoreOp::Store`).
+    #[cfg(feature = "compute")]
+    pub(crate) fn begin_depth_prepass_load<'e>(
+        self,
+        encoder: &'e mut wgpu::CommandEncoder,
+    ) -> wgpu::RenderPass<'e> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("relic-xr-multiview-depth-prepass-late"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: self.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: STEREO_MULTIVIEW_MASK,
+        })
+    }
+
+    /// Begins the single-pass stereoscopic (`multiview_mask = 0b11`) main color pass after
+    /// [`Self::begin_depth_prepass`], clearing color to `clear`, loading the pre-populated 2-layer
+    /// depth attachment (`LoadOp::Load`), and discarding transient MSAA color and depth on chip at
+    /// pass completion (`StoreOp::Discard`).
+    #[cfg(feature = "compute")]
+    pub(crate) fn begin_after_depth_prepass<'e>(
+        self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        clear: wgpu::Color,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> wgpu::RenderPass<'e> {
+        let (view, resolve_target, color_store) = match self.msaa_view {
+            Some(msaa) => (msaa, Some(self.color_view), wgpu::StoreOp::Discard),
+            None => (self.color_view, None, wgpu::StoreOp::Store),
+        };
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("relic-xr-multiview-after-prepass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: color_store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: self.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: timestamps,
+            occlusion_query_set: None,
+            multiview_mask: STEREO_MULTIVIEW_MASK,
+        })
+    }
+
     /// Begins a single-pass stereoscopic (`multiview_mask = 0b11`) render pass clearing color and
     /// depth, resolving MSAA into [`Self::color_view`] when multisampled, and discarding both
     /// transient MSAA color and depth on chip (`StoreOp::Discard`).
@@ -123,7 +214,7 @@ impl StereoMultiviewAttachments {
     /// enabled on `device`) for per-eye dimensions `(width, height)`.
     ///
     /// Both the transient MSAA color attachment (`resolve_target = color_view`) and MSAA depth
-    /// attachment use [`wgpu::StoreOp::Discard`] inside [`MultiviewTarget::begin_clear_pass`] so
+    /// attachment use [`wgpu::StoreOp::Discard`] inside `MultiviewTarget::begin_clear_pass` so
     /// tile-based mobile GPUs (such as Adreno 740 on Quest 3) resolve `2×`/`4×` MSAA entirely in
     /// on-chip GMEM without flushing multisampled tiles to DRAM. When `device` lacks
     /// [`wgpu::Features::MULTISAMPLE_ARRAY`], `samples` degrades gracefully to `1`.
@@ -163,7 +254,8 @@ impl StereoMultiviewAttachments {
                 sample_count: samples,
                 dimension: wgpu::TextureDimension::D2,
                 format: formats.depth,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
             .create_view(&array_view_desc);

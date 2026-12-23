@@ -71,17 +71,26 @@ const _: () = assert!(std::mem::size_of::<SyncUniforms>().is_multiple_of(16));
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub(crate) struct CullUniforms {
+pub(crate) struct CullEyeUniforms {
     pub(crate) frustum_planes: [[f32; 4]; 6],
     pub(crate) hiz_view: [[f32; 4]; 4],
     pub(crate) hiz_proj: [f32; 4],
     pub(crate) hiz_proj_ext: [f32; 4],
     pub(crate) hiz_clip: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<CullEyeUniforms>() == 208);
+const _: () = assert!(std::mem::size_of::<CullEyeUniforms>().is_multiple_of(16));
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct CullUniforms {
+    pub(crate) eyes: [CullEyeUniforms; 2],
     pub(crate) hiz_info: [u32; 4],
     pub(crate) counts: [u32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<CullUniforms>() == 240);
+const _: () = assert!(std::mem::size_of::<CullUniforms>() == 448);
 const _: () = assert!(std::mem::size_of::<CullUniforms>().is_multiple_of(16));
 
 #[repr(C)]

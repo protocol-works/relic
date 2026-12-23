@@ -5,8 +5,12 @@
 use glam::Vec3;
 use relic_core::{Camera, Scene, XrEye, XrStereoViews};
 
+#[cfg(feature = "compute")]
+use super::opaque::GpuIndirectKind;
 use super::shadow_cache::PrepareEyeMode;
 use super::{GeoBatch, Renderer};
+#[cfg(feature = "compute")]
+use crate::compute::cull::{EARLY_INDIRECT_OFFSET, LATE_INDIRECT_OFFSET};
 use crate::xr::{
     MultiviewTarget, STEREO_MULTIVIEW_MASK, SpaceWarpMotionTarget, begin_space_warp_pass,
 };
@@ -114,7 +118,7 @@ impl Renderer {
         let mut runs = std::mem::take(&mut self.space_warp.runs);
         runs.clear();
         for draw in self.solid_opaque_draws() {
-            if draw.range.start >= draw.range.end {
+            if draw.is_gpu_indirect() || draw.range.start >= draw.range.end {
                 continue;
             }
             let Some(batch) = self.batches.get(&draw.key) else {
@@ -123,8 +127,7 @@ impl Renderer {
             let Ok(order) = u32::try_from(batch.order) else {
                 continue;
             };
-            if !draw.is_gpu_indirect()
-                && draw.range.end - draw.range.start == 1
+            if draw.range.end - draw.range.start == 1
                 && sub_texel_instance(batch, draw.range.start, eye)
             {
                 continue;
@@ -166,6 +169,89 @@ impl Renderer {
                     batch
                         .pass
                         .draw_shadow_tracked(pass, start..end, &mut active_batch_ptr);
+                }
+                #[cfg(feature = "compute")]
+                for draw in self.solid_opaque_draws() {
+                    if !draw.is_gpu_indirect() {
+                        continue;
+                    }
+                    let (Some(batch), Some(culler)) =
+                        (self.batches.get(&draw.key), self.gpu_cull.culler.as_ref())
+                    else {
+                        continue;
+                    };
+                    let ds = draw.pipeline.double_sided;
+                    if active_ds != Some(ds) {
+                        pass.set_pipeline(&pipes[usize::from(ds)]);
+                        active_ds = Some(ds);
+                    }
+                    match draw.gpu_indirect {
+                        GpuIndirectKind::Direct => {}
+                        GpuIndirectKind::RetainedCompacted => {
+                            if let Some(cb) = culler.batch(&draw.key) {
+                                batch.pass.draw_depth_prepass_indirect(
+                                    pass,
+                                    &cb.early_instance_buf,
+                                    &cb.indirect_args_buf,
+                                    EARLY_INDIRECT_OFFSET,
+                                    &mut active_batch_ptr,
+                                );
+                                if cb.two_phase_this_frame
+                                    && let Some(late_buf) = cb.late_instance_buf.as_ref()
+                                {
+                                    batch.pass.draw_depth_prepass_indirect(
+                                        pass,
+                                        late_buf,
+                                        &cb.indirect_args_buf,
+                                        LATE_INDIRECT_OFFSET,
+                                        &mut active_batch_ptr,
+                                    );
+                                }
+                            }
+                        }
+                        GpuIndirectKind::AutoBatchCompacted(slot) => {
+                            if let Some(aslot) = culler.auto_batches.slot(slot) {
+                                batch.pass.draw_depth_prepass_indirect(
+                                    pass,
+                                    &aslot.early_instance_buf,
+                                    &aslot.indirect_args_buf,
+                                    EARLY_INDIRECT_OFFSET,
+                                    &mut active_batch_ptr,
+                                );
+                                if aslot.two_phase_this_frame
+                                    && let Some(late_buf) = aslot.late_instance_buf.as_ref()
+                                {
+                                    batch.pass.draw_depth_prepass_indirect(
+                                        pass,
+                                        late_buf,
+                                        &aslot.indirect_args_buf,
+                                        LATE_INDIRECT_OFFSET,
+                                        &mut active_batch_ptr,
+                                    );
+                                }
+                            }
+                        }
+                        GpuIndirectKind::WholeDrawIndirect(slot) => {
+                            let (early_off, late_off) =
+                                self.whole_draw_indirect_offsets(slot, draw.solid);
+                            batch.pass.draw_depth_prepass_indirect_slice(
+                                pass,
+                                draw.range.clone(),
+                                &culler.whole_draws.indirect_args_buf,
+                                early_off,
+                                &mut active_batch_ptr,
+                            );
+                            if let Some(l_off) = late_off {
+                                batch.pass.draw_depth_prepass_indirect_slice(
+                                    pass,
+                                    draw.range.clone(),
+                                    &culler.whole_draws.indirect_args_buf,
+                                    l_off,
+                                    &mut active_batch_ptr,
+                                );
+                            }
+                        }
+                    }
                 }
                 if has_moved && let Some(dyn_p) = dyn_pipes {
                     let mut dyn_ds: Option<bool> = None;
@@ -452,6 +538,7 @@ impl Renderer {
         );
         self.last_stereo_lighting_builds = 1;
         self.textures.flush_pending_mips(device, encoder);
+        self.encode_gpu_cull_syncs(device, queue, encoder);
         let shadow_will_render = self.shadow_count > 0
             && self.shadow_pass.is_some()
             && self.shadow_cache.dirty_count() > 0;
@@ -471,6 +558,13 @@ impl Renderer {
             );
         }
 
+        #[cfg(feature = "compute")]
+        let prepass_ran = self.encode_multiview_cull_and_depth_prepass(
+            device, queue, encoder, &left_cam, &right_cam, target,
+        );
+        #[cfg(not(feature = "compute"))]
+        let prepass_ran = false;
+
         let clear = wgpu::Color {
             r: f64::from(scene.background[0]),
             g: f64::from(scene.background[1]),
@@ -479,13 +573,20 @@ impl Renderer {
         };
         {
             let ts = self.pass_timestamps("scene multiview");
+            #[cfg(feature = "compute")]
+            let mut pass = if prepass_ran {
+                target.begin_after_depth_prepass(encoder, clear, ts)
+            } else {
+                target.begin_clear_pass(encoder, clear, ts)
+            };
+            #[cfg(not(feature = "compute"))]
             let mut pass = target.begin_clear_pass(encoder, clear, ts);
             if let Some([vw, vh]) = target.clamped_viewport() {
                 pass.set_viewport(0.0, 0.0, vw as f32, vh as f32, 0.0, 1.0);
                 pass.set_scissor_rect(0, 0, vw, vh);
             }
             self.hidden_area_mask.draw_multiview(&mut pass);
-            self.draw_opaque_phase_with_prepass(&mut pass, false);
+            self.draw_opaque_phase_with_prepass(&mut pass, prepass_ran);
             self.draw_transmissive_and_transparent_phase(&mut pass);
         }
 
