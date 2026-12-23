@@ -177,15 +177,15 @@ pub use post::{
 pub use reflector::{MAX_REFLECTORS, ReflectorPass, ReflectorSurface, ReflectorUniforms};
 #[cfg(feature = "aerial-perspective")]
 pub use relic_core::{AERIAL_PERSPECTIVE_LUT_SIZE, AerialPerspectiveConfig};
-#[cfg(feature = "dust-motes")]
-pub use relic_core::{
-    DEFAULT_DUST_MOTE_COUNT, DEFAULT_DUST_MOTE_TINT_HEX, DustMotesConfig, MAX_DUST_MOTE_SIZE,
-    MAX_DUST_MOTES, MIN_DUST_MOTE_SIZE,
-};
 #[cfg(feature = "dynamic-bounce")]
 pub use relic_core::{
     BounceEmitter, BounceLightSample, DEFAULT_BOUNCE_DAMPING, DEFAULT_BOUNCE_NORMAL_OFFSET,
     DynamicBounceConfig, DynamicBounceSolver, MAX_BOUNCE_CONE_RAYS, MAX_DYNAMIC_BOUNCE_LIGHTS,
+};
+#[cfg(feature = "dust-motes")]
+pub use relic_core::{
+    DEFAULT_DUST_MOTE_COUNT, DEFAULT_DUST_MOTE_TINT_HEX, DustMotesConfig, MAX_DUST_MOTE_SIZE,
+    MAX_DUST_MOTES, MIN_DUST_MOTE_SIZE,
 };
 #[cfg(feature = "grass-blades")]
 pub use relic_core::{
