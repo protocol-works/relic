@@ -694,7 +694,7 @@ impl EffectComposer {
                 .lazy
                 .occlusion
                 .get_or_insert_with(|| Box::new(OcclusionStage::new(device)))
-                .prepare(&cx, &color, ao, ao_norm);
+                .prepare(&cx, &color, ao, ao_norm, contact, run_ssao, &cfg.ssao);
         }
         #[cfg(feature = "volumetric-clouds")]
         if clouds {

@@ -69,6 +69,7 @@ impl Scene {
         match att {
             NodeAttachment::Mesh(i) => {
                 if i < self.meshes.len() {
+                    self.invalidate_mesh_pick_tlas();
                     let removed = self.meshes.swap_remove(i);
                     if removed.material.transmission > 0.0 {
                         self.invalidate_transmissive_materials();
@@ -228,6 +229,7 @@ impl Scene {
         self.node_to_key.clear();
         self.node_attachments.clear();
         self.has_transmissive_materials = std::sync::OnceLock::from(false);
+        self.invalidate_mesh_pick_tlas();
     }
 
     /// Configures one of Relic's memoized procedural HDR [`EnvPreset`]s (`StudioSoftbox`, `Sunset`,
@@ -519,8 +521,11 @@ impl Scene {
             entry.geometry = geometry;
             entry.material = material;
             entry.shader = shader;
-            if !geom_same && !entry.morph_targets.is_empty() {
-                entry.morph_generation = next_morph_generation();
+            if !geom_same {
+                if !entry.morph_targets.is_empty() {
+                    entry.morph_generation = next_morph_generation();
+                }
+                self.invalidate_mesh_pick_tlas();
             }
             if trans_changed {
                 self.invalidate_transmissive_materials();

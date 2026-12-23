@@ -38,6 +38,7 @@ mod clouds_wgsl;
 mod composite;
 mod config;
 mod contact;
+mod contact_wgsl;
 mod film;
 mod froxel;
 mod froxel_sources;

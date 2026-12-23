@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Wave 8: GPU Compute `LightClusters`, Specialized Post-FX & CPU `MeshPickTlas` / `QBVH` / `Physics`
+
+- **GPU Compute Finer-Grid `LightClusters` & `scene opaque` (`--features compute`, `crates/relic-render/src/light_clusters/{gpu,gpu_wgsl,stereo,wgsl}.rs`, `mesh/*`):**
+  - Added a baseline WebGPU compute light binner (`128 × 72 × 64` tiles + `512` Z-bins, `wgpu::Features::empty()`, `@workgroup_size(8, 4, 1)` cooperative super-tile frustum pre-cull, 16-slot `StagingBelt` dynamic UBO ring, and an 8-column `Rgba32Uint` storage texture eliminating CPU tile rasterization and the `1.34 MB` `queue.write_texture` upload), with monocular, stereo multiview, and offscreen planar reflection support plus automatic lazy CPU fallback when `compute` is disabled (`120.0 dB` exact / `61.82 dB` `f16+subgroups` parity).
+  - Upgraded clustered light loops to `firstTrailingBit` scanning, hoisted tail-word masking, added `point_attenuation_inv` (`inverseSqrt`) deferring `color_intensity` loads past range/backface culling, guarded `sample_brdf_lut`, and added a 5-tap uniform lit/umbra early-out before `tap5..tap8` in `shadow_wgsl.rs`.
+- **Specialized `OcclusionStage`, Depth-Packed `LightShafts` & Post-FX ALU (`crates/relic-render/src/post/*`):**
+  - Specialized `OcclusionStage` by `(contact, ao_mode)` (`post/contact_wgsl.rs`) so contact-shadows-only, AO-only, and combined variants compile without dynamic branch divergence or dead bindings; packed `view_distance` into `Rgba16Float.a` across `LightShafts` (eliminating `18` strided `4×` MSAA depth reads across `blur-h`/`blur-v`/`composite`) and hoisted affine CSM stepping + spotlight sphere-ray culling; removed `discard` helper-lane stalls in `outline:overlay` and hoisted invariants in `ssao_f16` / `vbgi_f16`.
+- **CPU `MeshPickTlas`, `QBVH` / `InstanceBvh`, `PhysicsWorld` & 50k Prep/Cull (`crates/relic-core`, `relic-physics`, `relic-render`):**
+  - Added lazy Morton-sorted top-level AABB BVH (`world/pick_tlas.rs`, `~13,000×` faster 50k `Mesh` `pick_screen`), per-instance leaf pruning & 3-pass LSD radix sort in `InstanceBvh` (`12–14×` faster), cached `SceneGraph::world_visibility_slice()` & identity/translation parent fast paths, sign-indexed `WideNode` slab tests + deferred-division Möller–Trumbore in `bvh/wide.rs` (`-27.6%` `ns/ray`), static-body fast paths & SIMD early-skip in `relic-physics` (`-11%` to `-30%` `us/step`, bit-exact checksums), compact 16-byte `(u64, u32)` opaque sort indices, and `InstancedMesh`/`BatchedMesh` `Composer` fast paths (`-16%` to `-39%` on 50k moving scenes).
+
 ### Features — Android Headsets & Mobile XR Performance in `relic-xr` (`openxr`)
 
 - `OpenXrBackend` runs on Android headsets (Meta Quest): it initializes the Android OpenXR loader with the JVM and activity registered in `ndk-context`, enables `XR_KHR_android_create_instance` where available, and holds last-tracked eye poses across brief tracking losses (`openxr_backend/poses.rs`).

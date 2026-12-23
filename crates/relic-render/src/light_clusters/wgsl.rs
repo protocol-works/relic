@@ -1,5 +1,7 @@
-//! WGSL side of Z-binned clustered light culling, including opt-in `subgroupOr` SIMDgroup
-//! mask scalarization and `enable f16;` mixed-precision point-light loop headers.
+//! WGSL side of Z-binned clustered light culling, including `8`-column 2D slice-sheet +
+//! power-of-two Z-bin lookup (zero runtime integer `/` or `%`), opt-in `subgroupOr` SIMDgroup
+//! mask scalarization, `firstTrailingBit` bitmask scanning for both prefix and point-tail light
+//! loops, and `enable f16;` mixed-precision point-light loop headers.
 
 /// Adapter-masked shader capabilities (`enable f16;` mixed-precision BRDF and `subgroupOr`
 /// clustered light-mask scalarization) selected for a [`wgpu::Device`].
@@ -61,8 +63,8 @@ pub(crate) const fn light_cluster_uniform_init_wgsl(subgroups: bool) -> &'static
     }
 }
 
-/// Cluster + 1D Z-bin mask lookup shared by every lit forward fragment shader (see [`super`]).
-/// The texture binding is [`super::LIGHT_CLUSTER_BINDING`].
+/// Cluster (`8`-column 2D slice sheet) + 1D Z-bin (`256`-per-row) mask lookup shared by every lit
+/// forward fragment shader (see [`super`]). The texture binding is [`super::LIGHT_CLUSTER_BINDING`].
 pub(crate) const LIGHT_CLUSTER_WGSL: &str = r#"
 @group(0) @binding(8) var light_clusters: texture_2d<u32>;
 
@@ -79,15 +81,15 @@ fn light_cluster_mask(frag_xy: vec2<f32>, world_pos: vec3<f32>) -> vec4<u32> {
     let slice_count = u32(slices.z) + 1u;
     let tile_mask = textureLoad(
         light_clusters,
-        vec2<u32>(tile.x, tile.y + slice * tiles_y),
+        vec2<u32>((slice & 7u) * tiles_x + tile.x, (slice >> 3u) * tiles_y + tile.y),
         0,
     );
-    let z_max = f32(slice_count * 8u - 1u);
+    let z_max = f32((slice_count << 3u) - 1u);
     let z_bin = u32(clamp(slice_pos * 8.0, 0.0, z_max));
-    let z_base_y = slice_count * tiles_y;
+    let z_base_y = ((slice_count + 7u) >> 3u) * tiles_y;
     let z_mask = textureLoad(
         light_clusters,
-        vec2<u32>(z_bin % tiles_x, z_base_y + z_bin / tiles_x),
+        vec2<u32>(z_bin & 255u, z_base_y + (z_bin >> 8u)),
         0,
     );
     return tile_mask & z_mask;
@@ -102,10 +104,10 @@ fn cluster_mask_word(mask: vec4<u32>, word: u32) -> u32 {
 }
 "#;
 
-/// WGSL that shades the prefix lights `0..pt_start` (`u.camera_pos.w`) in SIMD-uniform slot order
-/// (skipping lights masked off in `cluster_mask` when clustered culling is active), covering all
-/// directional, spot, shadowed-point, area, and hemisphere lights before non-direct surface/IBL
-/// terms are finalized and live registers are released.
+/// WGSL that shades the prefix lights `0..pt_start` (`u.camera_pos.w`) in ascending slot order
+/// (scanning only set bits of `cluster_mask` with `firstTrailingBit` when clustered culling is
+/// active), covering all directional, spot, shadowed-point, area, and hemisphere lights before
+/// non-direct surface/IBL terms are finalized and live registers are released.
 #[cfg(feature = "skinned")]
 pub(crate) fn light_prefix_loop_wgsl(general_body: &str) -> String {
     light_prefix_loop_wgsl_with(general_body, false)
@@ -114,34 +116,41 @@ pub(crate) fn light_prefix_loop_wgsl(general_body: &str) -> String {
 /// [`light_prefix_loop_wgsl`] with optional `subgroups` pre-initialized `cluster_mask` from
 /// [`light_cluster_uniform_init_wgsl`].
 pub(crate) fn light_prefix_loop_wgsl_with(general_body: &str, subgroups: bool) -> String {
-    if subgroups {
-        format!(
-            r"        let light_count = min(u32(u.counts.x), 128u);
-        let pt_start = min(u32(max(u.camera_pos.w, 0.0)), light_count);
-        for (var i: u32 = 0u; i < pt_start; i = i + 1u) {{
-            if (culled_lights && ((cluster_mask_word(cluster_mask, i >> 5u) & (1u << (i & 31u))) == 0u)) {{
-                continue;
-            }}
-{general_body}        }}
-"
-        )
+    let init = if subgroups {
+        ""
     } else {
-        format!(
-            r"        let light_count = min(u32(u.counts.x), 128u);
-        let pt_start = min(u32(max(u.camera_pos.w, 0.0)), light_count);
-        let culled_lights = u.light_slices.z >= 0.5;
+        r#"        let culled_lights = u.light_slices.z >= 0.5;
         var cluster_mask = vec4<u32>(0xffffffffu);
-        if culled_lights {{
+        if (culled_lights) {
             cluster_mask = light_cluster_mask(in.clip_pos.xy, in.world_pos);
-        }}
-        for (var i: u32 = 0u; i < pt_start; i = i + 1u) {{
-            if culled_lights && (cluster_mask_word(cluster_mask, i >> 5u) & (1u << (i & 31u))) == 0u {{
-                continue;
+        }
+"#
+    };
+    format!(
+        r"{init}        let light_count = min(u32(u.counts.x), 128u);
+        let pt_start = min(u32(max(u.camera_pos.w, 0.0)), light_count);
+        if (pt_start > 0u) {{
+            if (!culled_lights) {{
+                for (var i: u32 = 0u; i < pt_start; i = i + 1u) {{
+{general_body}                }}
+            }} else {{
+                let prefix_words = (pt_start + 31u) >> 5u;
+                for (var p_word: u32 = 0u; p_word < prefix_words; p_word = p_word + 1u) {{
+                    var p_pending = cluster_mask_word(cluster_mask, p_word);
+                    let p_base = p_word << 5u;
+                    let p_rem = pt_start - p_base;
+                    if (p_rem < 32u) {{
+                        p_pending = p_pending & ((1u << p_rem) - 1u);
+                    }}
+                    for (; p_pending != 0u; ) {{
+                        let i = p_base + firstTrailingBit(p_pending);
+                        p_pending = p_pending & (p_pending - 1u);
+{general_body}                    }}
+                }}
             }}
-{general_body}        }}
+        }}
 "
-        )
-    }
+    )
 }
 
 /// WGSL that shades the trailing unshadowed point-light slice `pt_start..light_count` for the
@@ -167,7 +176,7 @@ pub(crate) fn lean_light_point_tail_loop_wgsl_with(plain_body: &str, shader_f16:
         )
     } else {
         format!(
-            r"        if pt_start < light_count {{
+            r"        if (pt_start < light_count) {{
             let p_n = surf.n;
             let p_v = surf.v;
             let p_diff = surf.albedo_diff;
@@ -186,7 +195,7 @@ pub(crate) fn lean_light_point_tail_loop_wgsl_with(plain_body: &str, shader_f16:
 
 fn build_point_tail_branch(body: &str) -> String {
     format!(
-        r"                if !culled_lights {{
+        r"                if (!culled_lights) {{
                     for (var i: u32 = pt_start; i < light_count; i = i + 1u) {{
 {body}                    }}
                 }} else {{
@@ -194,19 +203,17 @@ fn build_point_tail_branch(body: &str) -> String {
                     let word_limit = (light_count + 31u) >> 5u;
                     for (var mask_word: u32 = start_word; mask_word < word_limit; mask_word = mask_word + 1u) {{
                         var pending = cluster_mask_word(cluster_mask, mask_word);
-                        if mask_word == start_word {{
+                        let word_base = mask_word << 5u;
+                        if (mask_word == start_word) {{
                             pending = pending & (0xffffffffu << (pt_start & 31u));
                         }}
-                        if pending == 0u {{
-                            continue;
+                        let word_rem = light_count - word_base;
+                        if (word_rem < 32u) {{
+                            pending = pending & ((1u << word_rem) - 1u);
                         }}
-                        let word_base = mask_word << 5u;
                         for (; pending != 0u; ) {{
                             let i = word_base + firstTrailingBit(pending);
                             pending = pending & (pending - 1u);
-                            if i >= light_count {{
-                                break;
-                            }}
 {body}                        }}
                     }}
                 }}"
@@ -312,12 +319,12 @@ pub(crate) fn light_point_tail_loop_wgsl_with(
         )
     } else {
         format!(
-            r"        if pt_start < light_count {{
-            let plain_pbr = !transl_on
-                && surf.aniso_strength <= 0.0
-                && surf.sheen_inv_alpha <= 0.0
-                && surf.clearcoat <= 0.0;
-            if plain_pbr {{
+            r"        if (pt_start < light_count) {{
+            let plain_pbr = (!transl_on)
+                && (surf.aniso_strength <= 0.0)
+                && (surf.sheen_inv_alpha <= 0.0)
+                && (surf.clearcoat <= 0.0);
+            if (plain_pbr) {{
                 let p_n = surf.n;
                 let p_v = surf.v;
                 let p_diff = surf.albedo_diff;

@@ -469,6 +469,16 @@ fn distance_attenuation_sq(dist2: f32, cutoff_range: f32) -> f32 {
     return inv_sq * window * window;
 }
 
+fn point_attenuation_inv(dist2: f32, inv_dist: f32, cutoff_range: f32) -> f32 {
+    let inv_sq = min(inv_dist * inv_dist, 25.0);
+    if (cutoff_range <= 0.0) {
+        return inv_sq;
+    }
+    let r2 = dist2 / (cutoff_range * cutoff_range);
+    let window = clamp(1.0 - r2 * r2, 0.0, 1.0);
+    return inv_sq * window * window;
+}
+
 /*SHADOW_SAMPLING*/
 fn perturb_normal(
     geom_n: vec3<f32>,
@@ -608,9 +618,13 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
             n, v, ndotv, albedo, f0, metallic, roughness,
             diffuse_loss, clearcoat, cc_rough, sheen_rgb, sheen_rough,
         );
-        let brdf_lut = sample_brdf_lut(vec2<f32>(ndotv, roughness)).xyz;
-        let e_ss = max(brdf_lut.x + brdf_lut.y, 0.05);
-        let ms_k = select(0.0, 1.0 / e_ss - 1.0, u.irr_fog.w > 0.5);
+        var brdf_lut = vec2<f32>(1.0, 0.0);
+        var ms_k = 0.0;
+        if ((u.ibl_params.x > 0.0) || (u.irr_fog.w > 0.5)) {
+            brdf_lut = sample_brdf_lut(vec2<f32>(ndotv, roughness)).xy;
+            let e_ss = max(brdf_lut.x + brdf_lut.y, 0.05);
+            ms_k = select(0.0, 1.0 / e_ss - 1.0, u.irr_fog.w > 0.5);
+        }
         surf.ms_k = ms_k;
         let aniso_strength = min(length(aniso_film.xy), 1.0);
         if aniso_strength > 1e-4 {
@@ -826,27 +840,25 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
 /// Isotropic standard-PBR (`StandardMaterial`, no clearcoat/sheen/anisotropy/translucency)
 /// unshadowed point-light loop body reading only scalar/vec3 locals so extended `BrdfSurface`
 /// fields do not occupy live registers across the clustered point-light loop.
-pub(crate) const MESH_PLAIN_POINT_BODY_WGSL: &str = r#"                            let light = u.lights[i];
-                            let to_light = light.pos_kind.xyz - in.world_pos;
-                            let range = light.dir_range.w;
+pub(crate) const MESH_PLAIN_POINT_BODY_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
+                            let range = u.lights[i].dir_range.w;
                             let dist2 = dot(to_light, to_light);
-                            if (range > 0.0 && dist2 >= range * range) || dot(p_n, to_light) <= 0.0 {
+                            let n_dot_tl = dot(p_n, to_light);
+                            if (((range > 0.0) && (dist2 >= range * range)) || (n_dot_tl <= 0.0)) {
                                 continue;
                             }
-                            let color_int = light.color_intensity;
+                            let color_int = u.lights[i].color_intensity;
                             let l_intensity = color_int.w;
-                            if l_intensity <= 0.0 {
+                            if (l_intensity <= 0.0) {
                                 continue;
                             }
-                            let atten = distance_attenuation_sq(dist2, range);
-                            if atten <= 0.0 {
+                            let inv_dist = inverseSqrt(max(dist2, 1e-8));
+                            let atten = point_attenuation_inv(dist2, inv_dist, range);
+                            if (atten <= 0.0) {
                                 continue;
                             }
-                            let l = to_light * inverseSqrt(max(dist2, 1e-8));
-                            let ndotl = dot(p_n, l);
-                            if ndotl <= 0.0 {
-                                continue;
-                            }
+                            let l = to_light * inv_dist;
+                            let ndotl = min(n_dot_tl * inv_dist, 1.0);
                             let h = normalize(p_v + l);
                             let ndoth = max(dot(p_n, h), 0.0);
                             let vdoth = max(dot(p_v, h), 0.0);
@@ -860,24 +872,24 @@ pub(crate) const MESH_PLAIN_POINT_BODY_WGSL: &str = r#"                         
 
 /// Specialized shading body for the trailing unshadowed point-light slice `pt_start..light_count`
 /// when clearcoat, sheen, anisotropy, or translucency is active.
-pub(crate) const MESH_UNSHADOWED_POINT_BODY_WGSL: &str = r#"                            let light = u.lights[i];
-            let to_light = light.pos_kind.xyz - in.world_pos;
-            let range = light.dir_range.w;
+pub(crate) const MESH_UNSHADOWED_POINT_BODY_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
+            let range = u.lights[i].dir_range.w;
             let dist2 = dot(to_light, to_light);
-            if (range > 0.0 && dist2 >= range * range)
-                || (dot(surf.n, to_light) <= 0.0 && !transl_on) {
+            if (((range > 0.0) && (dist2 >= range * range))
+                || ((dot(surf.n, to_light) <= 0.0) && (!transl_on))) {
                 continue;
             }
-            let color_int = light.color_intensity;
+            let color_int = u.lights[i].color_intensity;
             let l_intensity = color_int.w;
             if l_intensity <= 0.0 {
                 continue;
             }
-            let atten = distance_attenuation_sq(dist2, range);
+            let inv_dist = inverseSqrt(max(dist2, 1e-8));
+            let atten = point_attenuation_inv(dist2, inv_dist, range);
             if atten <= 0.0 {
                 continue;
             }
-            let l = to_light * inverseSqrt(max(dist2, 1e-8));
+            let l = to_light * inv_dist;
             let ndotl = dot(surf.n, l);
             let rad = color_int.rgb * (l_intensity * 2.35 * atten);
             lo += eval_direct_light(surf, l, ndotl, rad, transl_diff, transl_on);

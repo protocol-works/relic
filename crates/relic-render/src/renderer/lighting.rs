@@ -26,7 +26,9 @@ const SPOT_SHADOW_NEAR: f32 = 0.15;
 /// GPU state behind [`LitFrameBindings`], owned by a [`Renderer`] across frames.
 #[derive(Debug, Default)]
 pub(super) struct LitFrameState {
-    clusters: LightClusters,
+    pub(super) clusters: LightClusters,
+    #[cfg(feature = "compute")]
+    pub(super) offscreen_clusters: LightClusters,
     #[cfg(feature = "xr")]
     stereo_right_clusters: LightClusters,
     irradiance: IrradianceVolumeCache,
@@ -460,14 +462,19 @@ impl Renderer {
 
         // Only a frame encoded into a known target has fragment coordinates the grid can address.
         let clusters = match target_size {
-            Some(size) if self.light_culling => self.lit_frame.clusters.update_with_right(
-                device,
-                queue,
-                camera,
-                right_camera,
-                &lighting.lights,
-                size,
-            ),
+            Some(size) if self.light_culling => {
+                let belt = &mut self.staging_belt;
+                let frame_enc = encoder.as_deref_mut().map(|enc| (belt, enc));
+                self.lit_frame.clusters.update_with_right(
+                    device,
+                    queue,
+                    frame_enc,
+                    camera,
+                    right_camera,
+                    &lighting.lights,
+                    size,
+                )
+            }
             _ => None,
         };
         if clusters.is_some() {
@@ -519,19 +526,25 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: Option<&mut wgpu::CommandEncoder>,
         camera: &Camera,
         target_size: Option<[u32; 2]>,
         shared_lighting: &SceneLighting,
         shared_lit: &LitFrameBindings,
     ) -> LitFrameBindings {
         let clusters = match target_size {
-            Some(size) if self.light_culling => self.lit_frame.stereo_right_clusters.update(
-                device,
-                queue,
-                camera,
-                &shared_lighting.lights,
-                size,
-            ),
+            Some(size) if self.light_culling => {
+                let belt = &mut self.staging_belt;
+                let frame_enc = encoder.map(|enc| (belt, enc));
+                self.lit_frame.stereo_right_clusters.update(
+                    device,
+                    queue,
+                    frame_enc,
+                    camera,
+                    &shared_lighting.lights,
+                    size,
+                )
+            }
             _ => None,
         };
         if clusters.is_some() {

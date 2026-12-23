@@ -40,6 +40,10 @@ pub(super) fn traverse_occluded<const CULL_BACKFACES: bool>(
     let bary_lo = Vec4::splat(-BARY_EPS);
     let bary_hi = Vec4::splat(1.0 + BARY_EPS);
 
+    let sx = usize::from(inv_dir.x < 0.0);
+    let sy = usize::from(inv_dir.y < 0.0);
+    let sz = usize::from(inv_dir.z < 0.0);
+
     let mut stack = [0_u32; STACK_CAP];
     let mut sp = 0_usize;
     let mut cur_child = 0_u32;
@@ -49,15 +53,15 @@ pub(super) fn traverse_occluded<const CULL_BACKFACES: bool>(
             let Some(node) = nodes.get(cur_child as usize) else {
                 break;
             };
-            let t0x = simd_madd(node.min_x, ix, neg_ox_ix);
-            let t1x = simd_madd(node.max_x, ix, neg_ox_ix);
-            let t0y = simd_madd(node.min_y, iy, neg_oy_iy);
-            let t1y = simd_madd(node.max_y, iy, neg_oy_iy);
-            let t0z = simd_madd(node.min_z, iz, neg_oz_iz);
-            let t1z = simd_madd(node.max_z, iz, neg_oz_iz);
+            let t0x = simd_madd(node.x[sx], ix, neg_ox_ix);
+            let t1x = simd_madd(node.x[1 - sx], ix, neg_ox_ix);
+            let t0y = simd_madd(node.y[sy], iy, neg_oy_iy);
+            let t1y = simd_madd(node.y[1 - sy], iy, neg_oy_iy);
+            let t0z = simd_madd(node.z[sz], iz, neg_oz_iz);
+            let t1z = simd_madd(node.z[1 - sz], iz, neg_oz_iz);
 
-            let near = t0x.min(t1x).max(t0y.min(t1y)).max(t0z.min(t1z));
-            let far = t0x.max(t1x).min(t0y.max(t1y)).min(t0z.max(t1z));
+            let near = t0x.max(t0y).max(t0z);
+            let far = t1x.min(t1y).min(t1z);
             let hit = near.cmple(far) & far.cmpge(Vec4::ZERO) & near.cmplt(max_t_v);
             let mut mask = hit.bitmask();
 
@@ -90,28 +94,40 @@ pub(super) fn traverse_occluded<const CULL_BACKFACES: bool>(
             for packet in leaf_packets {
                 let pvec = cross(dir4, packet.e2);
                 let det = dot(packet.e1, pvec);
-                let facing = if CULL_BACKFACES {
-                    det.cmpgt(det_eps)
-                } else {
-                    det.abs().cmpgt(det_eps)
-                };
-                let inv_det = Vec4::ONE / det;
                 let tvec = [
                     origin4[0] - packet.a[0],
                     origin4[1] - packet.a[1],
                     origin4[2] - packet.a[2],
                 ];
-                let u = dot(tvec, pvec) * inv_det;
+                let u_raw = dot(tvec, pvec);
+                let (pos_det, u_num, neg_det) = if CULL_BACKFACES {
+                    (det, u_raw, glam::BVec4A::FALSE)
+                } else {
+                    let neg = det.cmplt(Vec4::ZERO);
+                    (det.abs(), Vec4::select(neg, -u_raw, u_raw), neg)
+                };
+                let lo = pos_det * bary_lo;
+                let hi = pos_det * bary_hi;
+                let u_ok = pos_det.cmpgt(det_eps) & u_num.cmpge(lo) & u_num.cmple(hi);
+                if u_ok.bitmask() == 0 {
+                    continue;
+                }
                 let qvec = cross(tvec, packet.e1);
-                let v = dot(dir4, qvec) * inv_det;
-                let t = dot(packet.e2, qvec) * inv_det;
-                let hit = facing
-                    & u.cmpge(bary_lo)
-                    & u.cmple(bary_hi)
-                    & v.cmpge(bary_lo)
-                    & (u + v).cmple(bary_hi)
-                    & t.cmpge(Vec4::ZERO)
-                    & t.cmplt(max_t_v);
+                let v_raw = dot(dir4, qvec);
+                let t_raw = dot(packet.e2, qvec);
+                let (v_num, t_num) = if CULL_BACKFACES {
+                    (v_raw, t_raw)
+                } else {
+                    (
+                        Vec4::select(neg_det, -v_raw, v_raw),
+                        Vec4::select(neg_det, -t_raw, t_raw),
+                    )
+                };
+                let hit = u_ok
+                    & v_num.cmpge(lo)
+                    & (u_num + v_num).cmple(hi)
+                    & t_num.cmpge(Vec4::ZERO)
+                    & t_num.cmplt(pos_det * max_t_v);
                 if hit.bitmask() != 0 {
                     return true;
                 }

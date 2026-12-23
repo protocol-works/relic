@@ -17,6 +17,7 @@ use super::super::{
 use super::SharedMeshResources;
 
 impl SharedMeshResources {
+    #[cfg(feature = "vat")]
     #[expect(
         clippy::too_many_arguments,
         reason = "scene bind group key checks shadow atlas, IBL environment, grab mip chain, clusters, and irradiance volume explicitly"

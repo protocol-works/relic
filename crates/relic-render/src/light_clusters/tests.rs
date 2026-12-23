@@ -91,7 +91,9 @@ fn cluster_of_with_key_error(
     }
     let slice_pos = key * scale + bias;
     let slice = slice_pos.clamp(0.0, last) as usize;
-    Some((slice * TILES_Y + ty) * TILES_X + tx)
+    let tex_x = (slice & 7) * TILES_X + tx;
+    let tex_y = (slice >> 3) * TILES_Y + ty;
+    Some(tex_y * CPU_TEX_WIDTH + tex_x)
 }
 
 fn z_bin_of_with_key_error(camera: &Camera, slices: DepthSlices, p: Vec3, steps: i32) -> usize {
@@ -155,7 +157,7 @@ fn assert_conservative(
                 visible += 1;
                 let z_bin = z_bin_of_with_key_error(camera, slices, p, 0);
                 assert!(
-                    has(&grid.masks()[cluster], i) && has(&grid.z_bins()[z_bin], i),
+                    has(&grid.masks()[cluster], i) && has(&grid.z_bin(z_bin), i),
                     "light {i} missing from cluster {cluster} or z_bin {z_bin} for point {p}"
                 );
             }
@@ -353,7 +355,7 @@ fn thin_distant_depth_range_survives_shader_rounding_of_the_depth_key() {
                     visible += 1;
                     let z_bin = z_bin_of_with_key_error(&camera, slices, p, steps);
                     assert!(
-                        has(&grid.masks()[cluster], 0) && has(&grid.z_bins()[z_bin], 0),
+                        has(&grid.masks()[cluster], 0) && has(&grid.z_bin(z_bin), 0),
                         "light missing {steps} key steps away from {p}"
                     );
                 }
@@ -382,7 +384,7 @@ fn spot_cone_bounding_sphere_culls_clusters_behind_apex_while_covering_cone() {
     let behind_apex = apex - shine_dir * 5.5;
     let cluster = cluster_of(&camera, slices, behind_apex).expect("on screen");
     let z_bin = z_bin_of_with_key_error(&camera, slices, behind_apex, 0);
-    let active = (grid.masks()[cluster][0] & grid.z_bins()[z_bin][0]) & 1;
+    let active = (grid.masks()[cluster][0] & grid.z_bin(z_bin)[0]) & 1;
     assert_eq!(
         active, 0,
         "spot cone bounding sphere should cull fragments behind the spotlight apex"
@@ -426,8 +428,8 @@ fn fine_z_bins_reject_disjoint_lights_sharing_the_same_coarse_slice() {
         zb_front, zb_back,
         "fine 1D Z-bins must separate the two depths"
     );
-    assert!(has(&grid.z_bins()[zb_front], 2) && !has(&grid.z_bins()[zb_front], 3));
-    assert!(has(&grid.z_bins()[zb_back], 3) && !has(&grid.z_bins()[zb_back], 2));
+    assert!(has(&grid.z_bin(zb_front), 2) && !has(&grid.z_bin(zb_front), 3));
+    assert!(has(&grid.z_bin(zb_back), 3) && !has(&grid.z_bin(zb_back), 2));
 }
 
 #[test]
@@ -484,7 +486,9 @@ fn stereo_multiview_clusters_cover_both_asymmetric_and_canted_eyes() {
         let slice = slice_pos.clamp(0.0, last) as usize;
         let z_max = ((SLICES * Z_BINS_PER_SLICE) - 1) as f32;
         let z_bin = (slice_pos * Z_BINS_PER_SLICE as f32).clamp(0.0, z_max) as usize;
-        Some(((slice * TILES_Y + ty) * TILES_X + tx, z_bin))
+        let tex_x = (slice & 7) * TILES_X + tx;
+        let tex_y = (slice >> 3) * TILES_Y + ty;
+        Some((tex_y * CPU_TEX_WIDTH + tex_x, z_bin))
     };
 
     for (left_cam, right_cam) in [asym_pair, canted_pair] {
@@ -512,7 +516,7 @@ fn stereo_multiview_clusters_cover_both_asymmetric_and_canted_eyes() {
                     if let Some((cluster, z_bin)) = eye_lookup(eye_cam, &left_cam, slices, p) {
                         checked += 1;
                         assert!(
-                            has(&grid.masks()[cluster], idx) && has(&grid.z_bins()[z_bin], idx),
+                            has(&grid.masks()[cluster], idx) && has(&grid.z_bin(z_bin), idx),
                             "stereo multiview cluster missed light {idx} at {p}"
                         );
                     }
@@ -560,6 +564,7 @@ fn light_clusters_skip_upload_below_min_clustered_lights_threshold() {
             .update_with_right(
                 &gpu.device,
                 &gpu.queue,
+                None,
                 &cam,
                 None,
                 &lights[..4],
@@ -570,8 +575,286 @@ fn light_clusters_skip_upload_below_min_clustered_lights_threshold() {
     );
     assert!(
         clusters
-            .update_with_right(&gpu.device, &gpu.queue, &cam, None, &lights, [512, 512])
+            .update_with_right(
+                &gpu.device,
+                &gpu.queue,
+                None,
+                &cam,
+                None,
+                &lights,
+                [512, 512]
+            )
             .is_some(),
         "5 or more cullable lights must produce a LightClusterBinding"
     );
+}
+
+#[cfg(feature = "compute")]
+fn read_gpu_cluster_texels(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+) -> Vec<LightMask> {
+    let size = texture.size();
+    let row_bytes = size.width * (std::mem::size_of::<LightMask>() as u32);
+    let padded_row =
+        row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let total_bytes = u64::from(padded_row) * u64::from(size.height);
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test-gpu-cluster-readback"),
+        size: total_bytes,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(size.height),
+            },
+        },
+        size,
+    );
+    queue.submit([enc.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    staging.map_async(wgpu::MapMode::Read, .., move |res| {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "receiver outlives poll; send error cannot be acted on inside callback"
+        )]
+        let _ = tx.send(res);
+    });
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("GPU poll succeeded");
+    rx.recv()
+        .expect("map callback received")
+        .expect("staging map succeeded");
+    let mapped = staging.get_mapped_range(..).expect("mapped range");
+    let mut out = Vec::with_capacity((size.width * size.height) as usize);
+    for row in 0..size.height as usize {
+        let start = row * (padded_row as usize);
+        let end = start + (row_bytes as usize);
+        out.extend_from_slice(bytemuck::cast_slice::<u8, LightMask>(&mapped[start..end]));
+    }
+    drop(mapped);
+    staging.unmap();
+    out
+}
+
+#[cfg(feature = "compute")]
+#[test]
+fn gpu_compute_finer_clusters_bin_conservatively_across_monocular_ortho_stereo_and_downlevel() {
+    use super::gpu::{GPU_TEX_WIDTH, GPU_TILES_X, GPU_TILES_Y, GpuLightClusterBinner};
+    use relic_core::{XrPose, XrStereoViews};
+
+    let Ok(gpu) = crate::GpuContext::headless() else {
+        return;
+    };
+    let mut binner = GpuLightClusterBinner::try_new(&gpu.device)
+        .expect("GpuLightClusterBinner runs on baseline downlevel_defaults() without features");
+
+    let gpu_lookup = |proj_cam: &Camera, depth_cam: &Camera, slices: DepthSlices, p: Vec3| {
+        let clip = proj_cam.view_proj() * p.extend(1.0);
+        if clip.w <= 0.0 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if ndc.x.abs() > 1.0 || ndc.y.abs() > 1.0 || !(0.0..=1.0).contains(&ndc.z) {
+            return None;
+        }
+        let tx = ((ndc.x * 0.5 + 0.5) * GPU_TILES_X as f32).clamp(0.0, (GPU_TILES_X - 1) as f32)
+            as usize;
+        let ty = ((0.5 - ndc.y * 0.5) * GPU_TILES_Y as f32).clamp(0.0, (GPU_TILES_Y - 1) as f32)
+            as usize;
+        let depth = (p - depth_cam.eye).dot(depth_cam.forward());
+        let [scale, bias, last, log] = slices.uniform();
+        let key = if log > 0.5 {
+            depth.max(1.0e-6).log2()
+        } else {
+            depth
+        };
+        let slice_pos = key * scale + bias;
+        let slice = slice_pos.clamp(0.0, last) as usize;
+        let z_max = ((SLICES * Z_BINS_PER_SLICE) - 1) as f32;
+        let z_bin = (slice_pos * Z_BINS_PER_SLICE as f32).clamp(0.0, z_max) as usize;
+        let tex_x = (slice & 7) * GPU_TILES_X + tx;
+        let tex_y = (slice >> 3) * GPU_TILES_Y + ty;
+        let z_base_y = GPU_TILES_Y * SLICE_ROWS;
+        let z_idx = (z_base_y + (z_bin >> 8)) * (GPU_TEX_WIDTH as usize) + (z_bin & 255);
+        Some((tex_y * (GPU_TEX_WIDTH as usize) + tex_x, z_idx))
+    };
+
+    // 1. 128-light perspective + spot + directional scene: verify 100% conservative coverage AND
+    //    tighter mean lights/cluster than the coarser CPU grid.
+    let persp = perspective();
+    let mut lights = vec![GpuLight::directional(Vec3::Y, [1.0; 3], 1.0)];
+    lights.push(GpuLight::spot(
+        Vec3::new(6.0, 7.5, 6.0),
+        Vec3::new(-6.0, -7.5, -6.0),
+        [1.0; 3],
+        1.0,
+        22.0,
+        0.3,
+        0.48,
+    ));
+    for k in 0..126 {
+        let ring = (k % 5) as f32;
+        let angle = k as f32 * 0.251 + ring * 0.7;
+        let radius = 2.6 + ring * 2.55;
+        lights.push(point(
+            Vec3::new(angle.cos() * radius, 1.2, angle.sin() * radius),
+            4.8 + (k % 3) as f32 * 0.7,
+        ));
+    }
+    let (cpu_grid, _, _) = assert_conservative(&persp, &lights);
+    let cpu_mean = cpu_grid
+        .masks()
+        .iter()
+        .map(|m| m.iter().map(|w| w.count_ones()).sum::<u32>())
+        .sum::<u32>() as f32
+        / (cpu_grid.masks().len() as f32);
+
+    let gpu_slices = binner.bin_and_dispatch(&gpu.device, &gpu.queue, None, &persp, None, &lights);
+    let gpu_texels = read_gpu_cluster_texels(&gpu.device, &gpu.queue, binner.texture());
+    let gpu_cluster_count = GPU_TILES_X * GPU_TILES_Y * SLICES;
+    let gpu_mean = gpu_texels[..gpu_cluster_count]
+        .iter()
+        .map(|m| m.iter().map(|w| w.count_ones()).sum::<u32>())
+        .sum::<u32>() as f32
+        / (gpu_cluster_count as f32);
+    assert!(
+        gpu_mean <= cpu_mean,
+        "finer GPU cluster grid ({gpu_mean:.2} lights/cluster) must be at least as tight as CPU grid ({cpu_mean:.2})"
+    );
+
+    let mut seq = Sequence(0x9e37_79b9);
+    let mut checked = 0_usize;
+    for (i, light) in lights.iter().enumerate() {
+        let center = Vec3::new(light.pos_kind[0], light.pos_kind[1], light.pos_kind[2]);
+        let range = light.dir_range[3];
+        if light.pos_kind[3] < 0.5 || light.pos_kind[3] > 2.5 || range <= 0.0 {
+            continue;
+        }
+        let is_spot = (1.5..2.5).contains(&light.pos_kind[3]);
+        let towards_light = Vec3::new(light.dir_range[0], light.dir_range[1], light.dir_range[2])
+            .normalize_or_zero();
+        let cos_outer = light.spot_shadow[1];
+        for _ in 0..1500 {
+            let offset = seq.in_unit_ball() * range;
+            if is_spot
+                && offset.length_squared() > 1.0e-12
+                && (-offset.normalize()).dot(towards_light) <= cos_outer
+            {
+                continue;
+            }
+            let p = center + offset;
+            if let Some((c_idx, z_idx)) = gpu_lookup(&persp, &persp, gpu_slices, p) {
+                checked += 1;
+                assert!(
+                    has(&gpu_texels[c_idx], i) && has(&gpu_texels[z_idx], i),
+                    "GPU cluster missed light {i} at {p}"
+                );
+            }
+        }
+    }
+    assert!(checked > 40_000, "only {checked} GPU samples checked");
+
+    // 2. Orthographic camera (including negative near plane) + hemisphere light.
+    let ortho = orthographic();
+    let ortho_lights = [
+        point(Vec3::new(0.0, 0.5, 0.0), 2.0),
+        point(Vec3::new(-9.0, 1.0, 3.0), 5.0),
+        point(ortho.eye - ortho.forward() * 3.0, 1.5),
+        point(Vec3::new(40.0, 0.0, 0.0), 3.0),
+        point(Vec3::new(2.0, 1.5, -2.0), 2.5),
+        GpuLight::hemisphere(Vec3::Y, [1.0; 3], [0.2; 3], 1.0),
+    ];
+    let ortho_slices =
+        binner.bin_and_dispatch(&gpu.device, &gpu.queue, None, &ortho, None, &ortho_lights);
+    let ortho_texels = read_gpu_cluster_texels(&gpu.device, &gpu.queue, binner.texture());
+    for (i, l) in ortho_lights[..5].iter().enumerate() {
+        let center = Vec3::new(l.pos_kind[0], l.pos_kind[1], l.pos_kind[2]);
+        let r = l.dir_range[3];
+        for _ in 0..800 {
+            let p = center + seq.in_unit_ball() * r;
+            if let Some((c_idx, z_idx)) = gpu_lookup(&ortho, &ortho, ortho_slices, p) {
+                assert!(
+                    has(&ortho_texels[c_idx], i) && has(&ortho_texels[z_idx], i),
+                    "GPU ortho cluster missed light {i} at {p}"
+                );
+            }
+        }
+    }
+
+    // 3. Stereo multiview asymmetric FoV pair.
+    let stereo = XrStereoViews::from_head_pose(
+        XrPose::from_position(Vec3::new(0.0, 2.0, 10.0)),
+        0.064,
+        1.05,
+        1.0,
+    );
+    let (left_cam, right_cam) = (stereo.left_camera(), stereo.right_camera());
+    let stereo_slices = binner.bin_and_dispatch(
+        &gpu.device,
+        &gpu.queue,
+        None,
+        &left_cam,
+        Some(&right_cam),
+        &lights[..26],
+    );
+    let stereo_texels = read_gpu_cluster_texels(&gpu.device, &gpu.queue, binner.texture());
+    let mut stereo_checked = 0_usize;
+    for (i, l) in lights[2..26].iter().enumerate() {
+        let idx = i + 2;
+        let center = Vec3::new(l.pos_kind[0], l.pos_kind[1], l.pos_kind[2]);
+        let r = l.dir_range[3];
+        for _ in 0..250 {
+            let p = center + seq.in_unit_ball() * r;
+            for eye_cam in [&left_cam, &right_cam] {
+                if let Some((c_idx, z_idx)) = gpu_lookup(eye_cam, &left_cam, stereo_slices, p) {
+                    stereo_checked += 1;
+                    assert!(
+                        has(&stereo_texels[c_idx], idx) && has(&stereo_texels[z_idx], idx),
+                        "GPU stereo cluster missed light {idx} at {p}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(stereo_checked > 1000);
+
+    // 4. Downlevel WebGL2-class device (`0` storage buffers / storage textures) falls back cleanly
+    //    to the CPU `48 × 27` grid without panicking.
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    if let Ok(adapter) =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        && let Ok((dl_device, dl_queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("test-clusters-webgl2-fallback"),
+                required_features: wgpu::Features::empty(),
+                required_limits:
+                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+                ..Default::default()
+            }))
+    {
+        let mut fallback_clusters = LightClusters::default();
+        let binding = fallback_clusters
+            .update_with_right(
+                &dl_device,
+                &dl_queue,
+                None,
+                &persp,
+                None,
+                &lights[..10],
+                [640, 360],
+            )
+            .expect("CPU fallback produces valid LightClusterBinding");
+        assert_eq!(binding.grid[2], (TILES_X - 1) as f32);
+        assert_eq!(binding.grid[3], (TILES_Y - 1) as f32);
+    }
 }

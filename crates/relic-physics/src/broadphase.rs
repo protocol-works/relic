@@ -127,21 +127,27 @@ pub(crate) fn sweep_and_prune(
                     );
                     let hit = simd.and_m32s(x_ok, simd.and_m32s(y_ok, z_ok));
 
-                    let hit_u32 = simd.select_u32s(hit, one_u32, zero_u32);
-                    let (buf_v, _) = S::as_mut_simd_u32s(&mut hit_buf[..lane_width]);
-                    buf_v[0] = hit_u32;
+                    if simd.first_true_m32s(hit) < lane_width {
+                        let hit_u32 = simd.select_u32s(hit, one_u32, zero_u32);
+                        let (buf_v, _) = S::as_mut_simd_u32s(&mut hit_buf[..lane_width]);
+                        buf_v[0] = hit_u32;
 
-                    for (lane, &is_hit) in hit_buf.iter().enumerate().take(lane_width) {
-                        if is_hit != 0 {
-                            let b = self.proxies[j + lane];
-                            if should_collide_pair(a.body_type, a.sleeping, b.body_type, b.sleeping)
-                            {
-                                let pair = if a.id < b.id {
-                                    (a.id, b.id)
-                                } else {
-                                    (b.id, a.id)
-                                };
-                                self.out_pairs.push(pair);
+                        for (lane, &is_hit) in hit_buf.iter().enumerate().take(lane_width) {
+                            if is_hit != 0 {
+                                let b = self.proxies[j + lane];
+                                if should_collide_pair(
+                                    a.body_type,
+                                    a.sleeping,
+                                    b.body_type,
+                                    b.sleeping,
+                                ) {
+                                    let pair = if a.id < b.id {
+                                        (a.id, b.id)
+                                    } else {
+                                        (b.id, a.id)
+                                    };
+                                    self.out_pairs.push(pair);
+                                }
                             }
                         }
                     }

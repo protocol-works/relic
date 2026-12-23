@@ -361,7 +361,11 @@ impl ShaftStage {
                 cfg.intensity.max(0.0),
                 count as f32,
                 if cfg.sky_mask { 1.0 } else { 0.0 },
-                0.0,
+                if targets.march.format == super::HDR_COLOR_FORMAT {
+                    1.0
+                } else {
+                    0.0
+                },
             ],
             temporal: [
                 frame_phase,

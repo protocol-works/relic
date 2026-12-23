@@ -617,23 +617,23 @@ const LEAN_TRANSLUCENT_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.
             }
 "#;
 
-const LEAN_TRANSLUCENT_POINT_F32_WGSL: &str = r#"                            let light = u.lights[i];
-                            let to_light = light.pos_kind.xyz - in.world_pos;
-                            let range = light.dir_range.w;
+const LEAN_TRANSLUCENT_POINT_F32_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
+                            let range = u.lights[i].dir_range.w;
                             let dist2 = dot(to_light, to_light);
                             if ((range > 0.0) && (dist2 >= range * range)) {
                                 continue;
                             }
-                            let color_int = light.color_intensity;
+                            let color_int = u.lights[i].color_intensity;
                             let l_intensity = color_int.w;
                             if (l_intensity <= 0.0) {
                                 continue;
                             }
-                            let atten = distance_attenuation_sq(dist2, range);
+                            let inv_dist = inverseSqrt(max(dist2, 1e-8));
+                            let atten = point_attenuation_inv(dist2, inv_dist, range);
                             if (atten <= 0.0) {
                                 continue;
                             }
-                            let l = to_light * inverseSqrt(max(dist2, 1e-8));
+                            let l = to_light * inv_dist;
                             let ndotl = dot(p_n, l);
                             let rad = color_int.rgb * (l_intensity * 2.35 * atten);
                             if (ndotl > 0.0) {
@@ -649,23 +649,23 @@ const LEAN_TRANSLUCENT_POINT_F32_WGSL: &str = r#"                            let
                             lo += transl_diff * rad * translucent_lobe(ndotl);
 "#;
 
-const LEAN_TRANSLUCENT_POINT_F16_WGSL: &str = r#"                            let light = u.lights[i];
-                            let to_light = light.pos_kind.xyz - in.world_pos;
-                            let range = light.dir_range.w;
+const LEAN_TRANSLUCENT_POINT_F16_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
+                            let range = u.lights[i].dir_range.w;
                             let dist2 = dot(to_light, to_light);
                             if ((range > 0.0) && (dist2 >= range * range)) {
                                 continue;
                             }
-                            let color_int = light.color_intensity;
+                            let color_int = u.lights[i].color_intensity;
                             let l_intensity = color_int.w;
                             if (l_intensity <= 0.0) {
                                 continue;
                             }
-                            let atten = distance_attenuation_sq(dist2, range);
+                            let inv_dist = inverseSqrt(max(dist2, 1e-8));
+                            let atten = point_attenuation_inv(dist2, inv_dist, range);
                             if (atten <= 0.0) {
                                 continue;
                             }
-                            let l = to_light * inverseSqrt(max(dist2, 1e-8));
+                            let l = to_light * inv_dist;
                             let l_h = vec3<f16>(l);
                             let ndotl = dot(n, l);
                             let rad = color_int.rgb * (l_intensity * 2.35 * atten);
