@@ -12,7 +12,9 @@ use relic_core::{
     PointLight, Scene, Skeleton, SkinnedMesh, SphereGeometry, SpotLight, StandardMaterial, VatMesh,
     box_mesh,
 };
-use relic_render::{GpuContext, OffscreenTarget, RenderStats, Renderer, TargetFormats};
+use relic_render::{
+    GpuContext, GpuContextOptions, OffscreenTarget, RenderStats, Renderer, TargetFormats,
+};
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 200;
@@ -307,4 +309,109 @@ fn switching_culling_off_and_on_swaps_the_mask_binding_on_one_renderer() {
     assert_eq!(renderer.stats().clustered_lights, 122);
     let (max, _) = difference(&read(&gpu, &target), &reference, 0);
     assert!(max <= 1, "culling back on: a channel changed by {max}");
+}
+
+fn rgb_psnr_db(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let mut sq_sum = 0.0_f64;
+    let mut channels = 0_usize;
+    for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+        for c in 0..3 {
+            let d = f64::from(pa[c]) - f64::from(pb[c]);
+            sq_sum += d * d;
+        }
+        channels += 3;
+    }
+    if sq_sum == 0.0 {
+        return 120.0;
+    }
+    let mse = sq_sum / (channels as f64);
+    10.0 * (255.0 * 255.0 / mse).log10()
+}
+
+fn render_on_device(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    samples: u32,
+    scene: &Scene,
+    camera: &Camera,
+    light_culling: bool,
+) -> (Vec<u8>, RenderStats) {
+    let target = OffscreenTarget::new(device, WIDTH, HEIGHT, formats(samples));
+    let mut renderer = Renderer::new(device, formats(samples));
+    renderer.set_light_culling(light_culling);
+    for _ in 0..2 {
+        renderer.render(device, queue, scene, camera, &target);
+    }
+    let rgba = target
+        .read_rgba(device, queue)
+        .expect("readback of the resolved target");
+    (rgba, renderer.stats())
+}
+
+#[test]
+fn gpu_compute_finer_clusters_match_cpu_fallback_and_unculled_above_55_db_psnr() {
+    let opts = GpuContextOptions::new()
+        .with_shader_f16(true)
+        .with_subgroups(true);
+    let gpu = match GpuContext::headless_with(opts) {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            return;
+        }
+    };
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let downlevel =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .ok()
+            .and_then(|adapter| {
+                let limits =
+                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("test-cpu-cluster-fallback"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: limits,
+                    ..Default::default()
+                }))
+                .ok()
+            });
+
+    let scene = many_light_scene(Some(1.0));
+    let cameras = cameras();
+    let mut min_vs_unculled_psnr = f64::INFINITY;
+    let mut min_vs_cpu_psnr = f64::INFINITY;
+
+    for samples in [1, 4] {
+        for (name, camera) in &cameras {
+            let (gpu_culled, gpu_stats) =
+                render_on_device(&gpu.device, &gpu.queue, samples, &scene, camera, true);
+            let (unculled, _) =
+                render_on_device(&gpu.device, &gpu.queue, samples, &scene, camera, false);
+            assert_eq!(gpu_stats.clustered_lights, 122);
+
+            let psnr_unculled = rgb_psnr_db(&gpu_culled, &unculled);
+            min_vs_unculled_psnr = min_vs_unculled_psnr.min(psnr_unculled);
+            let (max_diff, _) = difference(&gpu_culled, &unculled, 0);
+            assert!(
+                psnr_unculled > 55.0 && max_diff <= 1,
+                "{name} ({samples}x MSAA) GPU clusters vs unculled: PSNR={psnr_unculled:.2} dB, max_diff={max_diff}"
+            );
+
+            if let Some((dl_device, dl_queue)) = &downlevel {
+                let (cpu_culled, cpu_stats) =
+                    render_on_device(dl_device, dl_queue, samples, &scene, camera, true);
+                assert_eq!(cpu_stats.clustered_lights, 122);
+                let psnr_cpu = rgb_psnr_db(&gpu_culled, &cpu_culled);
+                min_vs_cpu_psnr = min_vs_cpu_psnr.min(psnr_cpu);
+                assert!(
+                    psnr_cpu > 55.0,
+                    "{name} ({samples}x MSAA) GPU clusters (f16+subgroups) vs CPU fallback (f32): PSNR={psnr_cpu:.2} dB"
+                );
+            }
+        }
+    }
+    eprintln!(
+        "light_culling PSNR parity: GPU clusters vs unculled min = {min_vs_unculled_psnr:.2} dB, GPU clusters (f16+subgroups) vs CPU fallback (f32) min = {min_vs_cpu_psnr:.2} dB"
+    );
 }

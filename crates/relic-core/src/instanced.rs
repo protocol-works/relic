@@ -422,6 +422,48 @@ fn spread_bits(v: u32) -> u32 {
     (x | (x << 2)) & 0x0924_9249
 }
 
+/// Stable 3-pass 10-bit LSD radix sort over `(morton_30bit << 32) | ascending_index` keys.
+/// Preserves ascending index order on equal Morton codes (identical to `sort_unstable` when input
+/// indices are `0..len`).
+fn radix_sort_morton_keys(keys: &mut Vec<u64>, scratch: &mut Vec<u64>) {
+    let n = keys.len();
+    if n < 256 {
+        keys.sort_unstable();
+        return;
+    }
+    scratch.resize(n, 0);
+    let mut counts = [[0_u32; 1024]; 3];
+    for &k in keys.iter() {
+        counts[0][((k >> 32) & 0x3ff) as usize] += 1;
+        counts[1][((k >> 42) & 0x3ff) as usize] += 1;
+        counts[2][((k >> 52) & 0x3ff) as usize] += 1;
+    }
+    for hist in &mut counts {
+        let mut sum = 0_u32;
+        for c in hist.iter_mut() {
+            let v = *c;
+            *c = sum;
+            sum += v;
+        }
+    }
+    for (pass, shift) in [32_u32, 42, 52].into_iter().enumerate() {
+        let offsets = &mut counts[pass];
+        let (src, dst) = if pass % 2 == 0 {
+            (keys.as_slice(), scratch.as_mut_slice())
+        } else {
+            (scratch.as_slice(), keys.as_mut_slice())
+        };
+        for &k in src {
+            let bucket = ((k >> shift) & 0x3ff) as usize;
+            let pos = offsets[bucket] as usize;
+            offsets[bucket] = (pos + 1) as u32;
+            dst[pos] = k;
+        }
+    }
+    // 3 passes end in `scratch`; swap buffers so `keys` owns the sorted result with zero copy.
+    std::mem::swap(keys, scratch);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
     Outside,
@@ -486,6 +528,8 @@ pub struct InstanceBvh {
     bounds: Vec<Aabb>,
     /// Sort keys of the last build, kept for their allocation.
     keys: Vec<u64>,
+    /// Ping-pong scratch buffer for `O(N)` 30-bit Morton radix sort.
+    keys_scratch: Vec<u64>,
     order: Vec<u32>,
     slot_of: Vec<u32>,
     /// Bounds per level, leaves (chunks) first, the root last.
@@ -511,6 +555,7 @@ impl InstanceBvh {
             id: 0,
             bounds: Vec::new(),
             keys: Vec::new(),
+            keys_scratch: Vec::new(),
             order: Vec::new(),
             slot_of: Vec::new(),
             boxes: Vec::new(),
@@ -521,6 +566,7 @@ impl InstanceBvh {
         let Self {
             bounds,
             keys,
+            keys_scratch,
             order,
             slot_of,
             boxes,
@@ -550,7 +596,7 @@ impl InstanceBvh {
                 | (spread_bits(q.z as u32) << 2);
             (u64::from(code) << 32) | i as u64
         }));
-        keys.sort_unstable();
+        radix_sort_morton_keys(keys, keys_scratch);
         order.clear();
         order.extend(keys.iter().map(|k| *k as u32));
         slot_of.clear();
@@ -667,15 +713,29 @@ impl InstanceBvh {
         let Some(slot) = self.slot_of(instance) else {
             return;
         };
+        let prev = self.bounds[instance];
         self.bounds[instance] = aabb;
         let mut index = slot as usize / Self::CHUNK;
         self.chunk_versions[index] = version;
-        let slots = self.node_slots(0, index);
-        let mut tight = self.order[slots.start as usize..slots.end as usize]
-            .iter()
-            .map(|&i| self.bounds[i as usize])
-            .reduce(union)
-            .unwrap_or(ZERO_AABB);
+        let cur_chunk = self.boxes[index];
+        // If `prev` did not touch any face of `cur_chunk`, moving it cannot shrink the chunk box,
+        // so the exact tight box is `union(cur_chunk, aabb)` in O(1) without scanning all 32 slots.
+        let strictly_inside = prev.min.x > cur_chunk.min.x
+            && prev.min.y > cur_chunk.min.y
+            && prev.min.z > cur_chunk.min.z
+            && prev.max.x < cur_chunk.max.x
+            && prev.max.y < cur_chunk.max.y
+            && prev.max.z < cur_chunk.max.z;
+        let mut tight = if strictly_inside {
+            union(cur_chunk, aabb)
+        } else {
+            let slots = self.node_slots(0, index);
+            self.order[slots.start as usize..slots.end as usize]
+                .iter()
+                .map(|&i| self.bounds[i as usize])
+                .reduce(union)
+                .unwrap_or(ZERO_AABB)
+        };
         for level in 0..self.level_starts.len() {
             let start = self.level_starts[level] as usize;
             if self.boxes[start + index] == tight {
@@ -810,6 +870,11 @@ impl InstanceBvh {
             if level == 0 {
                 for slot in self.node_slots(0, index) {
                     let instance = self.order[slot as usize];
+                    if ray_enters(origin, inv_dir, &self.bounds[instance as usize], nearest)
+                        .is_none()
+                    {
+                        continue;
+                    }
                     if let Some(t) = hit(instance, nearest)
                         && t < nearest
                     {

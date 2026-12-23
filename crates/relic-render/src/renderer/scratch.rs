@@ -189,6 +189,10 @@ impl Bounds {
 #[derive(Debug, Default)]
 pub(super) struct PrepareScratch {
     pub(super) opaque: Vec<MeshItem>,
+    /// Compact `(packed_key, opaque_index)` sort buffer for untextured opaque items (16 bytes/item).
+    pub(super) opaque_order_fast: Vec<(u64, u32)>,
+    /// Compact `(pipeline_bucket, tex, packed_tail, opaque_index)` sort buffer when textured items exist.
+    pub(super) opaque_order_tex: Vec<(u16, MatTexKey, u64, u32)>,
     pub(super) offscreen_casters: Vec<OffscreenCaster>,
     pub(super) assigned_casters: Vec<AssignedCaster>,
     #[cfg(feature = "skinned")]
@@ -211,6 +215,8 @@ pub(super) struct PrepareScratch {
 impl PrepareScratch {
     pub(super) fn clear(&mut self) {
         self.opaque.clear();
+        self.opaque_order_fast.clear();
+        self.opaque_order_tex.clear();
         self.offscreen_casters.clear();
         self.assigned_casters.clear();
         #[cfg(feature = "skinned")]

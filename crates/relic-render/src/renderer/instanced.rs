@@ -258,10 +258,25 @@ struct Composer<'a> {
 }
 
 impl Composer<'_> {
-    fn instance(&self, index: u32) -> InstanceData {
+    #[inline]
+    fn compose_one(
+        &self,
+        index: u32,
+        world_is_identity: bool,
+        world_is_translation: bool,
+        world_pos: Vec3,
+        has_thickness: bool,
+    ) -> InstanceData {
         let i = index as usize;
         let local = self.matrices.get(i).copied().unwrap_or(Mat4::IDENTITY);
-        let (scale, rotation, position) = (self.world * local).to_scale_rotation_translation();
+        let (scale, rotation, mut position) = if world_is_identity || world_is_translation {
+            local.to_scale_rotation_translation()
+        } else {
+            (self.world * local).to_scale_rotation_translation()
+        };
+        if world_is_translation {
+            position += world_pos;
+        }
         // A collapsed instance (zero scale is the usual way to hide one) has no rotation.
         let rotation = if rotation.is_finite() {
             rotation
@@ -269,30 +284,45 @@ impl Composer<'_> {
             Quat::IDENTITY
         };
         let scale = if scale.is_finite() { scale } else { Vec3::ZERO };
-        let tint = self
-            .colors
-            .and_then(|c| c.get(i))
-            .copied()
-            .unwrap_or([1.0; 3]);
         let mut instance = self.template;
         instance.pos_emissive[..3].copy_from_slice(&position.to_array());
         instance.scale_fog[..3].copy_from_slice(&(scale * self.geom_scale).to_array());
         instance.rotation = rotation.to_array();
-        for (channel, out) in instance.color_metallic[..3].iter_mut().enumerate() {
-            *out = self.material.color[channel] * tint[channel];
+        if let Some(colors) = self.colors
+            && let Some(&tint) = colors.get(i)
+        {
+            instance.color_metallic[0] = self.material.color[0] * tint[0];
+            instance.color_metallic[1] = self.material.color[1] * tint[1];
+            instance.color_metallic[2] = self.material.color[2] * tint[2];
         }
-        instance.set_volume_thickness(self.material.thickness * volume_scale(scale));
+        if has_thickness {
+            instance.set_volume_thickness(self.material.thickness * volume_scale(scale));
+        }
         instance
     }
 
     /// Fills `out` with the instances of `slots`, in slot order.
     fn fill(&self, index: &InstanceBvh, slots: Range<u32>, out: &mut Vec<InstanceData>) {
         out.clear();
-        out.extend(
-            index.order()[slots.start as usize..slots.end as usize]
-                .iter()
-                .map(|instance| self.instance(*instance)),
-        );
+        let slice = &index.order()[slots.start as usize..slots.end as usize];
+        out.reserve(slice.len());
+        let world_is_identity = self.world == Mat4::IDENTITY;
+        let world_is_translation = !world_is_identity
+            && self.world.x_axis == Vec4::X
+            && self.world.y_axis == Vec4::Y
+            && self.world.z_axis == Vec4::Z
+            && self.world.w_axis.w.to_bits() == 1.0_f32.to_bits();
+        let world_pos = self.world.w_axis.truncate();
+        let has_thickness = self.material.thickness > 0.0;
+        out.extend(slice.iter().map(|&inst| {
+            self.compose_one(
+                inst,
+                world_is_identity,
+                world_is_translation,
+                world_pos,
+                has_thickness,
+            )
+        }));
     }
 }
 

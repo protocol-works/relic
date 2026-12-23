@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use glam::{Mat4, Quat, Vec3};
-use relic_core::{Aabb, Camera, Frustum, Geometry, MeshData, NodeId, Scene, transform_aabb};
+use glam::{Mat4, Quat, Vec3, Vec4};
+use relic_core::{Aabb, Camera, Frustum, Geometry, MeshData, NodeId, Scene};
 
 use super::geo_key::{GeoKey, base_scale};
 use super::pipeline_key::{
@@ -20,9 +20,30 @@ use crate::mesh::InstanceData;
 /// L1-resident SoA tile size for SIMD batch AABB frustum culling.
 const CULL_TILE: usize = 64;
 
+/// Transforms a local [`Aabb`] by `world` and returns `(world_aabb, center, half_extents)`
+/// in one pass without recomputing `(min + max) * 0.5` and `(max - min) * 0.5`.
+#[inline]
+fn transform_aabb_center_half(local: Aabb, world: Mat4) -> (Aabb, Vec3, Vec3) {
+    let lc = (local.min + local.max) * 0.5;
+    let lh = (local.max - local.min) * 0.5;
+    let c = world.transform_point3(lc);
+    let ax = world.x_axis.truncate().abs();
+    let ay = world.y_axis.truncate().abs();
+    let az = world.z_axis.truncate().abs();
+    let h = ax * lh.x + ay * lh.y + az * lh.z;
+    (
+        Aabb {
+            min: c - h,
+            max: c + h,
+        },
+        c,
+        h,
+    )
+}
+
 /// Fast world-transform decomposition: avoids `Mat4::to_scale_rotation_translation` (3× `sqrt` +
-/// `Quat::from_mat3`) when the node sits at the scene root or under an identity parent with
-/// positive scale and normalized rotation.
+/// `Quat::from_mat3`) when the node sits at the scene root or under an identity / pure-translation
+/// parent with positive scale and normalized rotation.
 #[inline]
 pub(super) fn decompose_world(
     scene: &Scene,
@@ -31,13 +52,20 @@ pub(super) fn decompose_world(
     world: Mat4,
 ) -> (Vec3, Quat, Vec3) {
     if let Some(sn) = scene.graph().node(node) {
-        let parent_is_identity = sn
-            .parent
-            .is_none_or(|p| worlds.get(p.index()) == Some(&Mat4::IDENTITY));
-        if parent_is_identity {
+        let parent_translation = match sn.parent {
+            None => Some(Vec3::ZERO),
+            Some(p) => worlds.get(p.index()).and_then(|pw| {
+                (pw.x_axis == Vec4::X
+                    && pw.y_axis == Vec4::Y
+                    && pw.z_axis == Vec4::Z
+                    && pw.w_axis.w.to_bits() == 1.0_f32.to_bits())
+                .then(|| pw.w_axis.truncate())
+            }),
+        };
+        if let Some(parent_pos) = parent_translation {
             let t = sn.transform;
             if t.scale.x > 0.0 && t.scale.y > 0.0 && t.scale.z > 0.0 && t.rotation.is_normalized() {
-                return (t.scale, t.rotation, t.position);
+                return (t.scale, t.rotation, parent_pos + t.position);
             }
         }
     }
@@ -78,7 +106,7 @@ impl Renderer {
         let eye = camera.eye;
         let forward = camera.forward();
         let has_outlines = !scene.outlined_nodes().is_empty();
-        let graph = scene.graph();
+        let visible_nodes = scene.graph().world_visibility_slice();
 
         let mut last_batch_cache: Option<(GeoKey, usize)> = None;
 
@@ -87,6 +115,7 @@ impl Renderer {
         let mut in_camera = [false; CULL_TILE];
         let mut tile_worlds = [Mat4::IDENTITY; CULL_TILE];
         let mut tile_aabbs: [Option<Aabb>; CULL_TILE] = [None; CULL_TILE];
+        let mut tile_centers = [Vec3::ZERO; CULL_TILE];
         let mut tile_probes = [None; CULL_TILE];
         let mut tile_morphed: [Option<(u64, Arc<MeshData>)>; CULL_TILE] =
             std::array::from_fn(|_| None);
@@ -109,7 +138,10 @@ impl Renderer {
                 let entry = &meshes[tile_base + slot];
                 let probe = offscreen::live_probe(scene, entry);
                 if (mirror_pass && !entry.reflect_in_mirrors)
-                    || !graph.world_visible(entry.node)
+                    || !visible_nodes
+                        .get(entry.node.index())
+                        .copied()
+                        .unwrap_or(false)
                     || self.offscreen.hides(probe)
                     || entry.geometry.is_empty()
                 {
@@ -129,7 +161,13 @@ impl Renderer {
                     Some((_, mesh_arc)) => mesh_arc.local_aabb(),
                     None => entry.geometry.local_aabb(),
                 };
-                let world_aabb = local_aabb.map(|b| transform_aabb(b, world));
+                let (world_aabb, center, half) = match local_aabb {
+                    Some(b) => {
+                        let (wb, c, h) = transform_aabb_center_half(b, world);
+                        (Some(wb), c, h)
+                    }
+                    None => (None, world.w_axis.truncate(), Vec3::ZERO),
+                };
                 if max_draw_distance.is_some()
                     && !offscreen::within_draw_distance(
                         eye,
@@ -146,20 +184,17 @@ impl Renderer {
                 active[slot] = true;
                 tile_worlds[slot] = world;
                 tile_aabbs[slot] = world_aabb;
+                tile_centers[slot] = center;
                 tile_probes[slot] = probe;
                 tile_morphed[slot] = morphed;
 
-                if entry.frustum_culled
-                    && let Some(wb) = world_aabb
-                {
-                    let c = (wb.min + wb.max) * 0.5;
-                    let h = (wb.max - wb.min) * 0.5;
-                    cx[batch_n] = c.x;
-                    cy[batch_n] = c.y;
-                    cz[batch_n] = c.z;
-                    hx[batch_n] = h.x;
-                    hy[batch_n] = h.y;
-                    hz[batch_n] = h.z;
+                if entry.frustum_culled && world_aabb.is_some() {
+                    cx[batch_n] = center.x;
+                    cy[batch_n] = center.y;
+                    cz[batch_n] = center.z;
+                    hx[batch_n] = half.x;
+                    hy[batch_n] = half.y;
+                    hz[batch_n] = half.z;
                     batch_slots[batch_n] = slot;
                     batch_n += 1;
                 } else {
@@ -226,8 +261,7 @@ impl Renderer {
                     entry.shader.is_none() && !entry.material.wireframe && morphed.is_none();
                 let key = self.probed_key(scene_id, entry.node, probe, key, plain);
 
-                let center =
-                    world_aabb.map_or_else(|| world.w_axis.truncate(), |b| (b.min + b.max) * 0.5);
+                let center = tile_centers[slot];
 
                 if let Some(shader) = &entry.shader {
                     if let Some((morph_gen, ref mesh_arc)) = morphed {

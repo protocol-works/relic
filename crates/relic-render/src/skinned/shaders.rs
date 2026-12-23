@@ -325,6 +325,16 @@ fn distance_attenuation_sq(dist2: f32, cutoff_range: f32) -> f32 {
     return inv_sq * window * window;
 }
 
+fn point_attenuation_inv(dist2: f32, inv_dist: f32, cutoff_range: f32) -> f32 {
+    let inv_sq = min(inv_dist * inv_dist, 25.0);
+    if (cutoff_range <= 0.0) {
+        return inv_sq;
+    }
+    let r2 = dist2 / (cutoff_range * cutoff_range);
+    let window = clamp(1.0 - r2 * r2, 0.0, 1.0);
+    return inv_sq * window * window;
+}
+
 /*SHADOW_SAMPLING*/
 fn perturb_normal(
     geom_n: vec3<f32>,
@@ -511,9 +521,13 @@ fn shade_skinned_physical(
             n, v, ndotv, albedo, f0, metallic, roughness,
             diffuse_loss, clearcoat, cc_rough, sheen_rgb, sheen_rough,
         );
-        let brdf_lut = sample_brdf_lut(vec2<f32>(ndotv, roughness)).xyz;
-        let e_ss = max(brdf_lut.x + brdf_lut.y, 0.05);
-        let ms_k = select(0.0, 1.0 / e_ss - 1.0, u.irr_fog.w > 0.5);
+        var brdf_lut = vec2<f32>(1.0, 0.0);
+        var ms_k = 0.0;
+        if ((u.ibl_params.x > 0.0) || (u.irr_fog.w > 0.5)) {
+            brdf_lut = sample_brdf_lut(vec2<f32>(ndotv, roughness)).xy;
+            let e_ss = max(brdf_lut.x + brdf_lut.y, 0.05);
+            ms_k = select(0.0, 1.0 / e_ss - 1.0, u.irr_fog.w > 0.5);
+        }
         surf.ms_k = ms_k;
         let ms_comp = vec3<f32>(1.0) + f0 * ms_k;
         let aniso_strength = min(length(aniso_film.xy), 1.0);

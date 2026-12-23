@@ -47,6 +47,7 @@ mod lights;
 mod mesh;
 mod occlusion;
 mod offscreen;
+mod pick_tlas;
 mod primitives;
 mod query;
 mod vat;
@@ -99,6 +100,8 @@ pub struct Scene {
     primitives_revision: u64,
     /// Memoized answer to [`Self::has_transmissive_materials`].
     pub(crate) has_transmissive_materials: std::sync::OnceLock<bool>,
+    /// Lazily built top-level AABB BVH over [`Self::meshes`] for fast scene picking.
+    pub(crate) mesh_pick_tlas: std::sync::OnceLock<pick_tlas::MeshPickTlas>,
     pub(crate) key_to_node: HashMap<Key3d, NodeId>,
     pub(crate) node_to_key: Vec<Option<Key3d>>,
     pub(crate) node_attachments: Vec<Option<NodeAttachment>>,
@@ -181,6 +184,7 @@ impl Scene {
             offscreen: offscreen::OffscreenViews::default(),
             primitives_revision: 0,
             has_transmissive_materials: std::sync::OnceLock::from(false),
+            mesh_pick_tlas: std::sync::OnceLock::new(),
             key_to_node: HashMap::new(),
             node_to_key: Vec::new(),
             node_attachments: Vec::new(),
@@ -331,6 +335,7 @@ impl Scene {
 
     /// Mutable access to the underlying [`SceneGraph`].
     pub fn graph_mut(&mut self) -> &mut SceneGraph {
+        self.invalidate_mesh_pick_tlas();
         &mut self.graph
     }
 
@@ -413,7 +418,13 @@ impl Scene {
         let _ = self.has_transmissive_materials.take();
     }
 
+    #[inline]
+    pub(crate) fn invalidate_mesh_pick_tlas(&mut self) {
+        let _ = self.mesh_pick_tlas.take();
+    }
+
     pub(crate) fn attach_mesh_on_node(&mut self, node: NodeId, mut mesh: Mesh) {
+        self.invalidate_mesh_pick_tlas();
         self.note_added_material(&mesh.material);
         if !mesh.morph_targets.is_empty() {
             mesh.morph_weights.resize(mesh.morph_targets.len(), 0.0);
@@ -876,6 +887,7 @@ impl Scene {
     /// Mutable access to the [`MeshEntry`] attached to `id` in `O(1)`.
     pub fn mesh_mut(&mut self, id: NodeId) -> Option<&mut MeshEntry> {
         self.invalidate_transmissive_materials();
+        self.invalidate_mesh_pick_tlas();
         match self.node_attachment(id) {
             Some(NodeAttachment::Mesh(i)) => self.meshes.get_mut(i),
             _ => None,
@@ -889,6 +901,7 @@ impl Scene {
 
     /// Mutates a node's local [`Transform`].
     pub fn transform_mut(&mut self, id: NodeId) -> Option<&mut Transform> {
+        self.invalidate_mesh_pick_tlas();
         self.graph.transform_mut(id)
     }
 
@@ -919,6 +932,7 @@ impl Scene {
     pub fn set_morph_weights(&mut self, id: NodeId, weights: &[f32]) -> bool {
         match self.node_attachment(id) {
             Some(NodeAttachment::Mesh(i)) => {
+                self.invalidate_mesh_pick_tlas();
                 if let Some(m) = self.meshes.get_mut(i) {
                     apply_morph_weights_update(
                         m.morph_targets.len(),
@@ -1107,37 +1121,7 @@ impl Scene {
         let worlds = self.graph.world_matrices_slice();
         let mut best: Option<RayHit<NodeId>> = None;
 
-        for entry in &self.meshes {
-            if !entry.pickable || !self.graph.world_visible(entry.node) {
-                continue;
-            }
-            let world = worlds
-                .get(entry.node.index())
-                .copied()
-                .unwrap_or(Mat4::IDENTITY);
-            let double_sided = entry.is_double_sided();
-            let limit = best.map_or(max_distance, |bh| bh.distance.min(max_distance));
-            let candidate = if entry.has_active_morphs() {
-                raycast_morphed_mesh_entry(entry, world, double_sided, ray, limit)
-            } else {
-                raycast_geometry_entry_within(&entry.geometry, world, double_sided, ray, limit)
-            };
-
-            if let Some((distance, normal, uv, face_index)) = candidate
-                && distance <= max_distance
-                && best.is_none_or(|bh| distance < bh.distance)
-            {
-                best = Some(RayHit {
-                    tag: entry.node,
-                    distance,
-                    point: ray.at(distance),
-                    normal,
-                    uv,
-                    face_index,
-                    instance_id: None,
-                });
-            }
-        }
+        self.pick_meshes_within(worlds, ray, max_distance, &mut best);
 
         for lod in &self.lods {
             if !lod.pickable || !self.graph.world_visible(lod.node) {

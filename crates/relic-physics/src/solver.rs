@@ -429,49 +429,130 @@ pub(crate) fn solve_contacts_velocity_iteration(
         let mut avb = vel_bodies[ib].ang_vel;
 
         let len = points.len();
-        for raw_idx in 0..len {
-            let idx = if reverse_points {
-                len - 1 - raw_idx
-            } else {
-                raw_idx
-            };
-            let pt = &mut points[idx];
+        let a_static = m.inv_ma == 0.0 && lva == Vec3A::ZERO && ava == Vec3A::ZERO;
+        let b_static = m.inv_mb == 0.0 && lvb == Vec3A::ZERO && avb == Vec3A::ZERO;
 
-            // 1. Non-negative normal impulse (`lambda_n >= 0`).
-            let vn = pt.normal.relative_velocity(normal, lvb - lva, ava, avb);
-            let delta_n = (pt.velocity_bias - vn) * pt.normal.eff_mass;
-            let next_n = (pt.normal_impulse + delta_n).max(0.0);
-            let applied_n = next_n - pt.normal_impulse;
-            pt.normal_impulse = next_n;
+        if a_static {
+            for raw_idx in 0..len {
+                let idx = if reverse_points {
+                    len - 1 - raw_idx
+                } else {
+                    raw_idx
+                };
+                let pt = &mut points[idx];
 
-            lva -= n_a * applied_n;
-            ava -= pt.normal.ang_a * applied_n;
-            lvb += n_b * applied_n;
-            avb += pt.normal.ang_b * applied_n;
+                let vn = normal.dot(lvb) + pt.normal.torque_b.dot(avb);
+                let delta_n = (pt.velocity_bias - vn) * pt.normal.eff_mass;
+                let next_n = (pt.normal_impulse + delta_n).max(0.0);
+                let applied_n = next_n - pt.normal_impulse;
+                pt.normal_impulse = next_n;
 
-            // 2. Isotropic 2D Coulomb friction cone (`|(lambda_t1, lambda_t2)| <= mu * lambda_n`).
-            let lin_rel = lvb - lva;
-            let vt1 = pt.tangent1.relative_velocity(tangent1, lin_rel, ava, avb);
-            let vt2 = pt.tangent2.relative_velocity(tangent2, lin_rel, ava, avb);
+                lvb += n_b * applied_n;
+                avb += pt.normal.ang_b * applied_n;
 
-            let mut cand_t1 = pt.tangent_impulse_1 - vt1 * pt.tangent1.eff_mass;
-            let mut cand_t2 = pt.tangent_impulse_2 - vt2 * pt.tangent2.eff_mass;
-            let max_friction = m.friction * pt.normal_impulse;
-            let mag_sq = cand_t1 * cand_t1 + cand_t2 * cand_t2;
-            if mag_sq > max_friction * max_friction && mag_sq > 1e-16 {
-                let scale = max_friction / mag_sq.sqrt();
-                cand_t1 *= scale;
-                cand_t2 *= scale;
+                let vt1 = tangent1.dot(lvb) + pt.tangent1.torque_b.dot(avb);
+                let vt2 = tangent2.dot(lvb) + pt.tangent2.torque_b.dot(avb);
+
+                let mut cand_t1 = pt.tangent_impulse_1 - vt1 * pt.tangent1.eff_mass;
+                let mut cand_t2 = pt.tangent_impulse_2 - vt2 * pt.tangent2.eff_mass;
+                let max_friction = m.friction * pt.normal_impulse;
+                let mag_sq = cand_t1 * cand_t1 + cand_t2 * cand_t2;
+                if mag_sq > max_friction * max_friction && mag_sq > 1e-16 {
+                    let scale = max_friction / mag_sq.sqrt();
+                    cand_t1 *= scale;
+                    cand_t2 *= scale;
+                }
+                let app_t1 = cand_t1 - pt.tangent_impulse_1;
+                let app_t2 = cand_t2 - pt.tangent_impulse_2;
+                pt.tangent_impulse_1 = cand_t1;
+                pt.tangent_impulse_2 = cand_t2;
+
+                lvb += t1_b * app_t1 + t2_b * app_t2;
+                avb += pt.tangent1.ang_b * app_t1 + pt.tangent2.ang_b * app_t2;
             }
-            let app_t1 = cand_t1 - pt.tangent_impulse_1;
-            let app_t2 = cand_t2 - pt.tangent_impulse_2;
-            pt.tangent_impulse_1 = cand_t1;
-            pt.tangent_impulse_2 = cand_t2;
+        } else if b_static {
+            for raw_idx in 0..len {
+                let idx = if reverse_points {
+                    len - 1 - raw_idx
+                } else {
+                    raw_idx
+                };
+                let pt = &mut points[idx];
 
-            lva -= t1_a * app_t1 + t2_a * app_t2;
-            ava -= pt.tangent1.ang_a * app_t1 + pt.tangent2.ang_a * app_t2;
-            lvb += t1_b * app_t1 + t2_b * app_t2;
-            avb += pt.tangent1.ang_b * app_t1 + pt.tangent2.ang_b * app_t2;
+                let vn = -(normal.dot(lva) + pt.normal.torque_a.dot(ava));
+                let delta_n = (pt.velocity_bias - vn) * pt.normal.eff_mass;
+                let next_n = (pt.normal_impulse + delta_n).max(0.0);
+                let applied_n = next_n - pt.normal_impulse;
+                pt.normal_impulse = next_n;
+
+                lva -= n_a * applied_n;
+                ava -= pt.normal.ang_a * applied_n;
+
+                let vt1 = -(tangent1.dot(lva) + pt.tangent1.torque_a.dot(ava));
+                let vt2 = -(tangent2.dot(lva) + pt.tangent2.torque_a.dot(ava));
+
+                let mut cand_t1 = pt.tangent_impulse_1 - vt1 * pt.tangent1.eff_mass;
+                let mut cand_t2 = pt.tangent_impulse_2 - vt2 * pt.tangent2.eff_mass;
+                let max_friction = m.friction * pt.normal_impulse;
+                let mag_sq = cand_t1 * cand_t1 + cand_t2 * cand_t2;
+                if mag_sq > max_friction * max_friction && mag_sq > 1e-16 {
+                    let scale = max_friction / mag_sq.sqrt();
+                    cand_t1 *= scale;
+                    cand_t2 *= scale;
+                }
+                let app_t1 = cand_t1 - pt.tangent_impulse_1;
+                let app_t2 = cand_t2 - pt.tangent_impulse_2;
+                pt.tangent_impulse_1 = cand_t1;
+                pt.tangent_impulse_2 = cand_t2;
+
+                lva -= t1_a * app_t1 + t2_a * app_t2;
+                ava -= pt.tangent1.ang_a * app_t1 + pt.tangent2.ang_a * app_t2;
+            }
+        } else {
+            for raw_idx in 0..len {
+                let idx = if reverse_points {
+                    len - 1 - raw_idx
+                } else {
+                    raw_idx
+                };
+                let pt = &mut points[idx];
+
+                // 1. Non-negative normal impulse (`lambda_n >= 0`).
+                let vn = pt.normal.relative_velocity(normal, lvb - lva, ava, avb);
+                let delta_n = (pt.velocity_bias - vn) * pt.normal.eff_mass;
+                let next_n = (pt.normal_impulse + delta_n).max(0.0);
+                let applied_n = next_n - pt.normal_impulse;
+                pt.normal_impulse = next_n;
+
+                lva -= n_a * applied_n;
+                ava -= pt.normal.ang_a * applied_n;
+                lvb += n_b * applied_n;
+                avb += pt.normal.ang_b * applied_n;
+
+                // 2. Isotropic 2D Coulomb friction cone (`|(lambda_t1, lambda_t2)| <= mu * lambda_n`).
+                let lin_rel = lvb - lva;
+                let vt1 = pt.tangent1.relative_velocity(tangent1, lin_rel, ava, avb);
+                let vt2 = pt.tangent2.relative_velocity(tangent2, lin_rel, ava, avb);
+
+                let mut cand_t1 = pt.tangent_impulse_1 - vt1 * pt.tangent1.eff_mass;
+                let mut cand_t2 = pt.tangent_impulse_2 - vt2 * pt.tangent2.eff_mass;
+                let max_friction = m.friction * pt.normal_impulse;
+                let mag_sq = cand_t1 * cand_t1 + cand_t2 * cand_t2;
+                if mag_sq > max_friction * max_friction && mag_sq > 1e-16 {
+                    let scale = max_friction / mag_sq.sqrt();
+                    cand_t1 *= scale;
+                    cand_t2 *= scale;
+                }
+                let app_t1 = cand_t1 - pt.tangent_impulse_1;
+                let app_t2 = cand_t2 - pt.tangent_impulse_2;
+                pt.tangent_impulse_1 = cand_t1;
+                pt.tangent_impulse_2 = cand_t2;
+
+                lva -= t1_a * app_t1 + t2_a * app_t2;
+                ava -= pt.tangent1.ang_a * app_t1 + pt.tangent2.ang_a * app_t2;
+                lvb += t1_b * app_t1 + t2_b * app_t2;
+                avb += pt.tangent1.ang_b * app_t1 + pt.tangent2.ang_b * app_t2;
+            }
         }
 
         // An immovable body (static, kinematic, or asleep) keeps its velocity. Skipping the write
@@ -699,6 +780,7 @@ pub(crate) fn solve_contacts_position_iteration(
         let Some(sources) = prepared.sources.get(m.point_range()) else {
             continue;
         };
+        let normal = Vec3::from(m.normal);
         let len = sources.len();
         for raw_idx in 0..len {
             let idx = if reverse_points {
@@ -711,7 +793,6 @@ pub(crate) fn solve_contacts_position_iteration(
             let wb = bb.position + bb.rotation * source.local_b;
 
             // Exact incremental penetration tracking from pre-integration contact points.
-            let normal = Vec3::from(m.normal);
             let delta_sep = ((wa - source.world_a) - (wb - source.world_b)).dot(normal);
             let current_pen = source.penetration + delta_sep;
             let excess = current_pen - POSITION_SLOP;
@@ -719,8 +800,16 @@ pub(crate) fn solve_contacts_position_iteration(
                 continue;
             }
 
-            let inv_ia = ba.solver_world_inv_inertia();
-            let inv_ib = bb.solver_world_inv_inertia();
+            let inv_ia = if inv_ma > 0.0 {
+                ba.solver_world_inv_inertia()
+            } else {
+                Mat3::ZERO
+            };
+            let inv_ib = if inv_mb > 0.0 {
+                bb.solver_world_inv_inertia()
+            } else {
+                Mat3::ZERO
+            };
             let ra = wa - ba.position;
             let rb = wb - bb.position;
             let eff_mass = eff_mass_along(inv_ma, inv_ia, ra, inv_mb, inv_ib, rb, normal);
@@ -731,12 +820,12 @@ pub(crate) fn solve_contacts_position_iteration(
             let correction = (POSITION_BETA * excess).min(MAX_POSITION_CORRECTION);
             let p = normal * (correction * eff_mass);
 
-            ba.position -= p * inv_ma;
             if inv_ma > 0.0 {
+                ba.position -= p * inv_ma;
                 ba.rotation = integrate_quat_delta(ba.rotation, -(inv_ia * ra.cross(p)));
             }
-            bb.position += p * inv_mb;
             if inv_mb > 0.0 {
+                bb.position += p * inv_mb;
                 bb.rotation = integrate_quat_delta(bb.rotation, inv_ib * rb.cross(p));
             }
         }

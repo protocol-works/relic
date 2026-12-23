@@ -37,15 +37,14 @@ pub(super) const MAX_COLLAPSE_DEPTH: u32 = 24;
 const STACK_CAP: usize = (WIDTH - 1) * MAX_COLLAPSE_DEPTH as usize + WIDTH;
 
 /// Four child AABBs in SoA layout (`112` bytes: 6 `Vec4`s loaded in 3 SIMD pair loads + 4 `u32`s).
+/// Each axis stores `[min, max]` so traversal can index directly by ray-direction sign without
+/// per-axis `min`/`max` swaps.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub(super) struct WideNode {
-    min_x: Vec4,
-    max_x: Vec4,
-    min_y: Vec4,
-    max_y: Vec4,
-    min_z: Vec4,
-    max_z: Vec4,
+    x: [Vec4; 2],
+    y: [Vec4; 2],
+    z: [Vec4; 2],
     /// Per lane: `WideNode` index when `child & LEAF_BIT == 0`, else packed `(tri_count - 1, first_packet)`.
     child: [u32; WIDTH],
 }
@@ -205,12 +204,9 @@ impl WideNode {
             }))
         };
         Self {
-            min_x: col_min(|l| l.min.x),
-            max_x: col_max(|l| l.max.x),
-            min_y: col_min(|l| l.min.y),
-            max_y: col_max(|l| l.max.y),
-            min_z: col_min(|l| l.min.z),
-            max_z: col_max(|l| l.max.z),
+            x: [col_min(|l| l.min.x), col_max(|l| l.max.x)],
+            y: [col_min(|l| l.min.y), col_max(|l| l.max.y)],
+            z: [col_min(|l| l.min.z), col_max(|l| l.max.z)],
             child: std::array::from_fn(|i| lane(i).child),
         }
     }
@@ -410,7 +406,12 @@ fn traverse_closest<const CULL_BACKFACES: bool, const TRACK_STATS: bool>(
     let bary_lo = Vec4::splat(-BARY_EPS);
     let bary_hi = Vec4::splat(1.0 + BARY_EPS);
 
+    let sx = usize::from(inv_dir.x < 0.0);
+    let sy = usize::from(inv_dir.y < 0.0);
+    let sz = usize::from(inv_dir.z < 0.0);
+
     let mut best_t = max_t;
+    let mut best_t_v = Vec4::splat(max_t);
     let mut best_raw_u = 0.0_f32;
     let mut best_raw_v = 0.0_f32;
     let mut best_slot = u32::MAX;
@@ -428,16 +429,16 @@ fn traverse_closest<const CULL_BACKFACES: bool, const TRACK_STATS: bool>(
                 stats.nodes_visited += WIDTH as u32;
             }
 
-            let t0x = simd_madd(node.min_x, ix, neg_ox_ix);
-            let t1x = simd_madd(node.max_x, ix, neg_ox_ix);
-            let t0y = simd_madd(node.min_y, iy, neg_oy_iy);
-            let t1y = simd_madd(node.max_y, iy, neg_oy_iy);
-            let t0z = simd_madd(node.min_z, iz, neg_oz_iz);
-            let t1z = simd_madd(node.max_z, iz, neg_oz_iz);
+            let t0x = simd_madd(node.x[sx], ix, neg_ox_ix);
+            let t1x = simd_madd(node.x[1 - sx], ix, neg_ox_ix);
+            let t0y = simd_madd(node.y[sy], iy, neg_oy_iy);
+            let t1y = simd_madd(node.y[1 - sy], iy, neg_oy_iy);
+            let t0z = simd_madd(node.z[sz], iz, neg_oz_iz);
+            let t1z = simd_madd(node.z[1 - sz], iz, neg_oz_iz);
 
-            let near = t0x.min(t1x).max(t0y.min(t1y)).max(t0z.min(t1z));
-            let far = t0x.max(t1x).min(t0y.max(t1y)).min(t0z.max(t1z));
-            let hit = near.cmple(far) & far.cmpge(Vec4::ZERO) & near.cmplt(Vec4::splat(best_t));
+            let near = t0x.max(t0y).max(t0z);
+            let far = t1x.min(t1y).min(t1z);
+            let hit = near.cmple(far) & far.cmpge(Vec4::ZERO) & near.cmplt(best_t_v);
             let mask = hit.bitmask();
 
             if mask == 0 {
@@ -557,6 +558,7 @@ fn traverse_closest<const CULL_BACKFACES: bool, const TRACK_STATS: bool>(
                     flipped,
                     &tree.meta,
                     &mut best_t,
+                    &mut best_t_v,
                     &mut best_raw_u,
                     &mut best_raw_v,
                     &mut best_slot,
@@ -577,6 +579,7 @@ fn traverse_closest<const CULL_BACKFACES: bool, const TRACK_STATS: bool>(
                         flipped,
                         &tree.meta,
                         &mut best_t,
+                        &mut best_t_v,
                         &mut best_raw_u,
                         &mut best_raw_v,
                         &mut best_slot,
@@ -640,6 +643,7 @@ fn test_packet<const CULL_BACKFACES: bool>(
     flipped: bool,
     meta: &[TriHitMeta],
     best_t: &mut f32,
+    best_t_v: &mut Vec4,
     best_raw_u: &mut f32,
     best_raw_v: &mut f32,
     best_slot: &mut u32,
@@ -651,42 +655,58 @@ fn test_packet<const CULL_BACKFACES: bool>(
     };
     let pvec = cross(dir4, e2);
     let det = dot(e1, pvec);
-    let facing = if CULL_BACKFACES {
-        det.cmpgt(det_eps)
-    } else {
-        det.abs().cmpgt(det_eps)
-    };
-    // Issue `fdiv.4s` immediately so out-of-order execution overlaps its latency with `tvec`/`qvec`.
-    let inv_det = Vec4::ONE / det;
     let tvec = [
         origin4[0] - packet.a[0],
         origin4[1] - packet.a[1],
         origin4[2] - packet.a[2],
     ];
-    let u = dot(tvec, pvec) * inv_det;
+    let u_raw = dot(tvec, pvec);
+
+    let (pos_det, u_num, neg_det) = if CULL_BACKFACES {
+        (det, u_raw, glam::BVec4A::FALSE)
+    } else {
+        let neg = det.cmplt(Vec4::ZERO);
+        (det.abs(), Vec4::select(neg, -u_raw, u_raw), neg)
+    };
+
+    let lo = pos_det * bary_lo;
+    let hi = pos_det * bary_hi;
+    let u_ok = pos_det.cmpgt(det_eps) & u_num.cmpge(lo) & u_num.cmple(hi);
+    if u_ok.bitmask() == 0 {
+        return;
+    }
+
     let qvec = cross(tvec, e1);
-    let v = dot(dir4, qvec) * inv_det;
-    let t = dot(e2, qvec) * inv_det;
-    let hit = facing
-        & u.cmpge(bary_lo)
-        & u.cmple(bary_hi)
-        & v.cmpge(bary_lo)
-        & (u + v).cmple(bary_hi)
-        & t.cmpge(Vec4::ZERO)
-        & t.cmple(Vec4::splat(*best_t));
+    let v_raw = dot(dir4, qvec);
+    let t_raw = dot(e2, qvec);
+    let (v_num, t_num) = if CULL_BACKFACES {
+        (v_raw, t_raw)
+    } else {
+        (
+            Vec4::select(neg_det, -v_raw, v_raw),
+            Vec4::select(neg_det, -t_raw, t_raw),
+        )
+    };
+    let hit = u_ok
+        & v_num.cmpge(lo)
+        & (u_num + v_num).cmple(hi)
+        & t_num.cmpge(Vec4::ZERO)
+        & t_num.cmple(pos_det * (*best_t_v * Vec4::splat(1.0 + 1e-6)));
     let mut hits = hit.bitmask();
     if hits == 0 {
         return;
     }
 
-    let t_arr = t.to_array();
-    let u_arr = u.to_array();
-    let v_arr = v.to_array();
+    let det_arr = pos_det.to_array();
+    let t_arr = t_num.to_array();
+    let u_arr = u_num.to_array();
+    let v_arr = v_num.to_array();
     let base_slot = (packet_idx * WIDTH) as u32;
     while hits != 0 {
         let lane = hits.trailing_zeros() as usize;
         hits &= hits - 1;
-        let lane_t = t_arr[lane];
+        let inv_det = 1.0 / det_arr[lane];
+        let lane_t = t_arr[lane] * inv_det;
         let slot = base_slot + (lane as u32);
         let wins = if *best_slot == u32::MAX {
             lane_t < *best_t
@@ -703,8 +723,9 @@ fn test_packet<const CULL_BACKFACES: bool>(
         };
         if wins {
             *best_t = lane_t;
-            *best_raw_u = u_arr[lane];
-            *best_raw_v = v_arr[lane];
+            *best_t_v = Vec4::splat(lane_t);
+            *best_raw_u = u_arr[lane] * inv_det;
+            *best_raw_v = v_arr[lane] * inv_det;
             *best_slot = slot;
         }
     }

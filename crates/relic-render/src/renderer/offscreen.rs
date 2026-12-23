@@ -506,8 +506,23 @@ impl Renderer {
         );
         std::mem::swap(&mut self.transmission_grab, grab);
         self.hdr_output |= linear;
-        // Clusters are binned for one camera; the views shade every light instead.
-        self.light_culling = false;
+        #[cfg(feature = "compute")]
+        let swap_offscreen_clusters =
+            self.light_culling && crate::light_clusters::supports_gpu_light_clusters(device);
+        #[cfg(feature = "compute")]
+        if swap_offscreen_clusters {
+            std::mem::swap(
+                &mut self.lit_frame.clusters,
+                &mut self.lit_frame.offscreen_clusters,
+            );
+        } else {
+            self.light_culling = false;
+        }
+        #[cfg(not(feature = "compute"))]
+        {
+            // CPU clusters are binned for the main camera; avoid 1.34 MB write_texture per view.
+            self.light_culling = false;
+        }
         // Skip the separate depth pre-pass in offscreen reflection/probe views to avoid
         // storing and reloading multisampled depth on TBDR GPUs.
         self.depth_prepass = false;
@@ -533,6 +548,13 @@ impl Renderer {
         self.textures.hide_target(None);
         self.offscreen.pass = None;
         self.offscreen.count(self.stats);
+        #[cfg(feature = "compute")]
+        if swap_offscreen_clusters {
+            std::mem::swap(
+                &mut self.lit_frame.clusters,
+                &mut self.lit_frame.offscreen_clusters,
+            );
+        }
         std::mem::swap(&mut self.transmission_grab, grab);
         (
             self.viewport,
