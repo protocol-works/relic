@@ -26,8 +26,8 @@ use super::shadow_cache::DeterministicHasher;
 use super::{
     Bounds, FastHashMap, GeoBatch, GeoKey, MatTexId, MeshDraw, Renderer, ShadowBatchDraw,
     SortedItem, SortedKind, TransmissiveItem, TransmissiveKind, base_mesh, base_scale,
-    draw::is_node_outlined, is_solid_opaque, mesh_pipeline_key, mesh_shading_profile,
-    pipeline_bucket, pipeline_key::quantized_front_to_back_depth,
+    draw::is_node_outlined, is_solid_blended, is_solid_opaque, mesh_pipeline_key,
+    mesh_shading_profile, pipeline_bucket, pipeline_key::quantized_front_to_back_depth,
 };
 use crate::mesh::instance_ext::volume_scale;
 use crate::mesh::{InstanceData, InstancedMeshPass};
@@ -597,7 +597,8 @@ impl Renderer {
             let profile = mesh_shading_profile(material, pipeline, tex);
             let pipe_bucket = pipeline_bucket(pipeline, profile, self.formats.samples);
             let opaque = !material.is_transparent() && !material.is_transmissive();
-            let solid = is_solid_opaque(material, pipeline, 0.0);
+            let solid =
+                is_solid_opaque(material, pipeline, 0.0) || is_solid_blended(material, pipeline);
             let part_gpu_cull = use_gpu_cull && opaque;
             #[cfg(feature = "compute")]
             let (batch_id, world_aabb) = if part_gpu_cull {

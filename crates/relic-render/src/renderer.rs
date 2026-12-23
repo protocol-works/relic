@@ -58,7 +58,7 @@ pub(crate) use geo_key::GeoKey;
 use geo_key::{base_mesh, base_scale};
 use material_cache::{MatTexId, MaterialBindCache};
 use pipeline_key::{
-    is_solid_opaque, mesh_pipeline_key, mesh_shading_profile, pipeline_bucket,
+    is_solid_blended, is_solid_opaque, mesh_pipeline_key, mesh_shading_profile, pipeline_bucket,
     quantized_front_to_back_depth,
 };
 #[cfg(feature = "skinned")]

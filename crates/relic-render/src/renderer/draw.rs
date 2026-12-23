@@ -671,13 +671,13 @@ impl Renderer {
         for draw in &self.sorted_draws {
             match draw {
                 SortedDraw::Mesh(mesh) => {
+                    let mode = if mesh.solid {
+                        OpaqueColorMode::Blended
+                    } else {
+                        OpaqueColorMode::Standard
+                    };
                     tracked.notify_layout(lit_layout_kind(mesh.pipeline, mesh.profile));
-                    self.draw_mesh_with_state(
-                        &mut tracked,
-                        mesh,
-                        OpaqueColorMode::Standard,
-                        &mut mesh_state,
-                    );
+                    self.draw_mesh_with_state(&mut tracked, mesh, mode, &mut mesh_state);
                 }
                 #[cfg(feature = "vat")]
                 SortedDraw::Vat(vat) => {

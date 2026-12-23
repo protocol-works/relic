@@ -13,8 +13,8 @@ use relic_core::{Geometry, Lightmap, NodeId, Scene, StandardMaterial, TextureId}
 use super::geo_key::{GeoKey, base_mesh};
 use super::pipeline_key::{
     is_coated_surface_material, is_lean_standard_material, is_lean_translucent_material,
-    is_lean_transmissive_material, is_solid_opaque, is_unlit_material, mesh_pipeline_key,
-    shader_pipeline_key,
+    is_lean_transmissive_material, is_solid_blended, is_solid_opaque, is_unlit_material,
+    mesh_pipeline_key, shader_pipeline_key,
 };
 use super::warm_pipelines::WarmPipelineTask;
 use super::{Cached, GeoBatch, Renderer};
@@ -390,7 +390,7 @@ impl Renderer {
             );
             let key = GeoKey::of(&entry.geometry);
             self.warm_geometry_batch(device, key, &entry.geometry, None, frame, tracker);
-            self.warm_material_pipeline(&entry.material, entry.lightmap.is_some(), tracker);
+            self.warm_material_pipeline(&entry.material, entry.lightmap.is_some(), false, tracker);
         }
     }
 
@@ -511,7 +511,7 @@ impl Renderer {
                 let key = GeoKey::of(&level.geometry);
                 self.warm_geometry_batch(device, key, &level.geometry, None, frame, tracker);
             }
-            let profile = self.warm_material_pipeline(&lod.material, false, tracker);
+            let profile = self.warm_material_pipeline(&lod.material, false, false, tracker);
             if lod.cross_fade > 0.0 {
                 self.warm_mesh_pipeline_mode(
                     mesh_pipeline_key(&lod.material),
@@ -570,7 +570,7 @@ impl Renderer {
                     );
                 }
             }
-            self.warm_material_pipeline(&entry.mesh.material, false, tracker);
+            self.warm_material_pipeline(&entry.mesh.material, false, true, tracker);
         }
     }
 
@@ -614,7 +614,7 @@ impl Renderer {
                     );
                 }
             }
-            self.warm_material_pipeline(&batch.material, false, tracker);
+            self.warm_material_pipeline(&batch.material, false, true, tracker);
         }
     }
 
@@ -1199,6 +1199,7 @@ impl Renderer {
         &self,
         material: &StandardMaterial,
         has_lightmap: bool,
+        instanced: bool,
         tracker: &mut WarmTracker,
     ) -> MeshShadingProfile {
         let key = mesh_pipeline_key(material);
@@ -1248,11 +1249,13 @@ impl Renderer {
                 }
             }
         } else {
-            self.warm_mesh_pipeline_mode(
-                key,
-                MeshColorMode::new(OpaqueColorMode::Standard, profile),
-                tracker,
-            );
+            // Only instances are drawn without `discard` as they blend.
+            let mode = if instanced && is_solid_blended(material, key) {
+                OpaqueColorMode::Blended
+            } else {
+                OpaqueColorMode::Standard
+            };
+            self.warm_mesh_pipeline_mode(key, MeshColorMode::new(mode, profile), tracker);
         }
         profile
     }
