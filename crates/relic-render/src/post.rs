@@ -96,10 +96,10 @@ pub use froxel::{
     MAX_FROXEL_LIGHTS,
 };
 pub use outline_mask::OutlineMaskPipeline;
-#[cfg(feature = "pbr-sss")]
-pub use relic_core::{DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig};
 #[cfg(feature = "weather-rain")]
 pub use relic_core::RainConfig;
+#[cfg(feature = "pbr-sss")]
+pub use relic_core::{DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig};
 #[cfg(feature = "lens-flare")]
 pub use relic_core::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
 #[cfg(feature = "volumetric-clouds")]

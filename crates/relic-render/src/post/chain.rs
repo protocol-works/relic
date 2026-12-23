@@ -544,7 +544,15 @@ impl EffectComposer {
         let rain = self.lazy.rain.is_some();
         #[cfg(not(feature = "weather-rain"))]
         let rain = false;
-        base || extended || froxel || rc || cinematic || clouds || lens_flare || aerial || sss || rain
+        base || extended
+            || froxel
+            || rc
+            || cinematic
+            || clouds
+            || lens_flare
+            || aerial
+            || sss
+            || rain
     }
 
     /// Frees the targets of every lazy stage the current config disables.
@@ -727,7 +735,16 @@ impl EffectComposer {
         let occlusion = contact
             || bent_gtso
             || (run_ssao
-                && (sss || aerial || clouds || rc || ssr || shafts || froxel || rain || bokeh || taa));
+                && (sss
+                    || aerial
+                    || clouds
+                    || rc
+                    || ssr
+                    || shafts
+                    || froxel
+                    || rain
+                    || bokeh
+                    || taa));
         #[cfg(feature = "compute")]
         let froxel_bit = u16::from(froxel) * FROXEL_BIT;
         #[cfg(not(feature = "compute"))]

@@ -490,7 +490,9 @@ mod tests {
                 wgpu::TextureFormat::Rgba8UnormSrgb,
             );
             ctx.queue.submit([encoder.finish()]);
-            let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+            ctx.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("device poll");
             if i >= 2
                 && let Some(t) = viewport.renderer().gpu_timings()
                 && let Some(&(_, ms)) = t.passes().iter().find(|&&(name, _)| name == "rain")

@@ -12,10 +12,10 @@ use super::ssr::SsrConfig;
 use super::taa::TaaConfig;
 #[cfg(feature = "lens-flare")]
 use relic_core::LensFlareConfig;
-#[cfg(feature = "pbr-sss")]
-use relic_core::SubsurfaceConfig;
 #[cfg(feature = "weather-rain")]
 use relic_core::RainConfig;
+#[cfg(feature = "pbr-sss")]
+use relic_core::SubsurfaceConfig;
 
 /// Default Relic selection-outline gold in linear RGB (`srgb_to_linear([0.96, 0.78, 0.36])`).
 const RELIC_GOLD_LINEAR: [f32; 3] = [0.911_407_6, 0.570_481_9, 0.106_539_24];

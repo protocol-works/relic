@@ -9,8 +9,7 @@ use relic_example_scenes::{
     AntiAliasing, ControlInput, ControlKind, Detail, FeatureCinematic, FeatureDeck,
     FeatureFroxelFog, FeatureId, FeatureLensFlare, FeatureRain, FeatureScene, FeatureSsao,
     FeatureSsr, FeatureStereoMode, FeatureSubsurface, FeatureToneMapping, FeatureVbgi, Gesture,
-    HostSetup,
-    LightShafts, SceneKind,
+    HostSetup, LightShafts, SceneKind,
 };
 use relic_rune::prelude::*;
 
