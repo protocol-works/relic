@@ -48,8 +48,8 @@ pub mod openxr_backend;
 
 pub use config::{
     DEFAULT_HEADLESS_EYE_EXTENT, VisibilityMaskMesh, XrActionProfile, XrActions, XrBlendMode,
-    XrConfig, XrError, XrFoveationLevel, XrFrame, XrPerformanceLevel, XrQuadLayer, XrQuadLayerId,
-    XrReferenceSpace, XrSessionState,
+    XrConfig, XrError, XrFoveationLevel, XrFrame, XrLayerSharpening, XrPerformanceLevel,
+    XrQuadLayer, XrQuadLayerId, XrReferenceSpace, XrSessionState,
 };
 pub use mock::HeadlessXrBackend;
 #[cfg(feature = "openxr")]
@@ -390,8 +390,15 @@ mod tests {
         );
         assert!(!cfg.space_warp);
         assert!(cfg.clone().with_space_warp(true).space_warp);
-        assert!(!cfg.layer_sharpening);
-        assert!(cfg.clone().with_layer_sharpening(true).layer_sharpening);
+        assert_eq!(cfg.layer_sharpening, XrLayerSharpening::Off);
+        let sharpened = cfg.clone().with_layer_sharpening(true);
+        assert_eq!(sharpened.layer_sharpening, XrLayerSharpening::Quality);
+        let cheap = sharpened.with_layer_sharpening_mode(XrLayerSharpening::Normal);
+        assert_eq!(cheap.layer_sharpening, XrLayerSharpening::Normal);
+        assert_eq!(
+            cheap.with_layer_sharpening(false).layer_sharpening,
+            XrLayerSharpening::Off
+        );
         assert_eq!(cfg.foveation_level, XrFoveationLevel::Off);
         assert_eq!(
             cfg.clone()

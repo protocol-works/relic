@@ -160,6 +160,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Implemented volume-preserving GPU Dual-Quaternion Skinning in `relic-render` (`SkinnedMeshPass` + `SkinnedShadowPass` + `SkinnedDepthPass`), halving bone-palette storage bandwidth (`32 B` per joint vs `64 B` `Mat4`, `50%` reduction) with `-10.1%` median / `-27.4%` p90 frame time on a 24×64-bone Metal benchmark while preserving `wgpu::Features::empty()` and `Limits::downlevel_defaults()`.
 - **`character-rig` (`"Character Rig"`) Interactive Showcase (`examples/scenes/src/feature/character_rig/`, `examples/rune-embed`):**
   - Added a multi-material 24-bone stylized Astral Wayfarer patrolling a closed twilight courtyard loop (`Walk` across flagstones, `Climb` up a 3-step stone-and-brass staircase with grounded Two-Bone Foot IK & damped pelvis tracking, `Idle` on an upper overlook gazing at an orbiting golden astrolabe wisp, and `Run` down a sloped return ramp with a 5-bone spring-physics crimson velvet cloak) driven by `AnimStateMachine` with live Inspector state-machine & Foot IK readouts, `Patrol`/`Idle`/`Walk`/`Climb`/`Run` mode selector, `DQS` vs `LBS`, Foot IK, Motion Matching, Speed, Wind, and Animate controls.
+### Features — Compositor Sharpening by Choice (`relic-xr`)
+
+- Added `XrLayerSharpening` (`Off`, `Normal`, `Quality`) and `XrConfig::with_layer_sharpening_mode`:
+  the compositor's cheap filter can be chosen, which matters because it runs at the display's rate.
+  `with_layer_sharpening(bool)` stays and asks for `Quality`. **Breaking:** the field
+  `XrConfig::layer_sharpening` is an `XrLayerSharpening` now.
+
 ### Features — Textures Kept on the GPU Alone
 
 - Added `Renderer::keep_textures` and `Renderer::keep_texture`: once a scene's textures are uploaded

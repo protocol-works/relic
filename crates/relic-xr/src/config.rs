@@ -144,6 +144,23 @@ pub enum XrFoveationLevel {
     HighTop,
 }
 
+/// How the headset's compositor sharpens the projection layer while it enlarges it to the display,
+/// requested via `XR_FB_composition_layer_settings` when supported (`Off` by default).
+///
+/// The compositor filters every displayed frame, so its cost is paid at the display's refresh rate,
+/// not at the application's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum XrLayerSharpening {
+    /// Plain bilinear filtering.
+    #[default]
+    Off,
+    /// The cheap filter (`NORMAL_SHARPENING`).
+    Normal,
+    /// The best filter (`QUALITY_SHARPENING`, on Meta Quest its edge-aware Super Resolution),
+    /// falling back to [`Self::Normal`] if the runtime rejects it.
+    Quality,
+}
+
 /// Lifecycle state machine of an XR session (mirroring OpenXR `XrSessionState`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum XrSessionState {
@@ -219,10 +236,9 @@ pub struct XrConfig {
     /// Whether to allocate `XR_FB_space_warp` (Application SpaceWarp) motion-vector and depth
     /// swapchains when the runtime supports it (`false` by default).
     pub space_warp: bool,
-    /// Whether to request hardware compositor contrast-adaptive sharpening via
-    /// `XR_FB_composition_layer_settings` (`QUALITY_SHARPENING`, with runtime fallback to
-    /// `NORMAL_SHARPENING` / off) when supported (`false` by default).
-    pub layer_sharpening: bool,
+    /// Compositor sharpening requested via `XR_FB_composition_layer_settings` when supported (`Off`
+    /// by default).
+    pub layer_sharpening: XrLayerSharpening,
     /// Fixed Foveated Rendering level requested via `XR_FB_foveation` + `XR_FB_foveation_vulkan`
     /// when compiled with `feature = "openxr-foveation"` (`Off` by default).
     pub foveation_level: XrFoveationLevel,
@@ -261,7 +277,7 @@ impl XrConfig {
             gpu_performance_level: XrPerformanceLevel::SustainedHigh,
             refresh_rate_hz: None,
             space_warp: false,
-            layer_sharpening: false,
+            layer_sharpening: XrLayerSharpening::Off,
             foveation_level: XrFoveationLevel::Off,
             optional_features: wgpu::Features::empty(),
             fallback_eye_extent: DEFAULT_HEADLESS_EYE_EXTENT,
@@ -403,11 +419,22 @@ impl XrConfig {
     /// Enables or disables hardware compositor contrast-adaptive sharpening via
     /// `XR_FB_composition_layer_settings` (`QUALITY_SHARPENING`, compatible with `XR_FB_space_warp`
     /// and falling back automatically to `NORMAL_SHARPENING` / off if rejected by the runtime;
-    /// `false` by default).
+    /// `false` by default). [`Self::with_layer_sharpening_mode`] can ask for the cheap filter.
     #[inline]
     #[must_use]
-    pub const fn with_layer_sharpening(mut self, enabled: bool) -> Self {
-        self.layer_sharpening = enabled;
+    pub const fn with_layer_sharpening(self, enabled: bool) -> Self {
+        self.with_layer_sharpening_mode(if enabled {
+            XrLayerSharpening::Quality
+        } else {
+            XrLayerSharpening::Off
+        })
+    }
+
+    /// Chooses the compositor's sharpening filter (see [`XrLayerSharpening`]).
+    #[inline]
+    #[must_use]
+    pub const fn with_layer_sharpening_mode(mut self, mode: XrLayerSharpening) -> Self {
+        self.layer_sharpening = mode;
         self
     }
 
