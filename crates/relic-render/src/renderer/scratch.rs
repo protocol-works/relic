@@ -14,7 +14,7 @@ use super::vat_encode::{AssignedVatCaster, VatItem};
 use super::{MeshDraw, ShaderTexKey};
 use crate::mesh::{GpuLight, InstanceData, MeshPipelineKey, MeshShadingProfile};
 #[cfg(feature = "skinned")]
-use crate::skinned::SkinnedDrawUniforms;
+use crate::skinned::{SkinnedDqsDrawUniforms, SkinnedDrawUniforms, SkinnedUniformsRef};
 use crate::sprite::SpriteInstance;
 
 /// Per-frame PBR mesh record before instance-buffer assignment.
@@ -123,6 +123,29 @@ impl AssignedCaster {
     }
 }
 
+/// Per-character LBS (`4,256` B) or DQS (`2,208` B) GPU draw uniforms prepared by the renderer.
+#[cfg(feature = "skinned")]
+#[derive(Clone, Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stored contiguously inside PrepareScratch::skinned_items with zero per-frame heap allocations"
+)]
+pub(super) enum SkinnedPaletteUniforms {
+    LinearBlend(SkinnedDrawUniforms),
+    DualQuaternion(SkinnedDqsDrawUniforms),
+}
+
+#[cfg(feature = "skinned")]
+impl SkinnedPaletteUniforms {
+    #[inline]
+    pub(super) fn as_ref(&self) -> SkinnedUniformsRef<'_> {
+        match self {
+            Self::LinearBlend(u) => SkinnedUniformsRef::LinearBlend(u),
+            Self::DualQuaternion(u) => SkinnedUniformsRef::DualQuaternion(u),
+        }
+    }
+}
+
 /// Per-frame GPU-skinned mesh record before [`crate::SkinnedMeshPass`] upload.
 #[cfg(feature = "skinned")]
 #[derive(Clone, Debug)]
@@ -131,7 +154,7 @@ pub(super) struct SkinnedItem {
     /// Which upload of its vertices the mesh holds ([`super::skin_cache::SkinSlot::revision`]).
     pub(super) revision: u64,
     pub(super) tri_count: u64,
-    pub(super) uniforms: SkinnedDrawUniforms,
+    pub(super) uniforms: SkinnedPaletteUniforms,
     pub(super) pipeline: MeshPipelineKey,
     pub(super) tex: MatTexId,
     pub(super) cast_shadow: bool,

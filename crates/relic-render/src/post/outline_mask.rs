@@ -41,6 +41,8 @@ pub struct OutlineMaskPipeline {
     skinned_pipeline: wgpu::RenderPipeline,
     #[cfg(feature = "skinned")]
     skin_bgl: wgpu::BindGroupLayout,
+    #[cfg(feature = "skinned")]
+    cam_bgl: wgpu::BindGroupLayout,
     camera_buf: wgpu::Buffer,
     camera_bg: wgpu::BindGroup,
 }
@@ -182,6 +184,8 @@ impl OutlineMaskPipeline {
             skinned_pipeline,
             #[cfg(feature = "skinned")]
             skin_bgl,
+            #[cfg(feature = "skinned")]
+            cam_bgl,
             camera_buf,
             camera_bg,
         }
@@ -210,6 +214,14 @@ impl OutlineMaskPipeline {
     #[inline]
     pub fn skin_bind_group_layout(&self) -> &wgpu::BindGroupLayout {
         &self.skin_bgl
+    }
+
+    #[cfg(feature = "skinned")]
+    #[inline]
+    pub(crate) fn camera_bind_group_and_layout(
+        &self,
+    ) -> (&wgpu::BindGroup, &wgpu::BindGroupLayout) {
+        (&self.camera_bg, &self.cam_bgl)
     }
 
     /// Creates a `@group(1)` skinned-draw bind group over a [`crate::SkinnedDrawUniforms`] buffer.

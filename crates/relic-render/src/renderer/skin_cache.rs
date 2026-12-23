@@ -3,16 +3,20 @@
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
-use relic_core::{Frustum, MeshData, NodeId, Scene, SkinnedMeshEntry, Vertex};
+use relic_core::{
+    DualQuat, Frustum, MAX_SKIN_JOINTS, MeshData, NodeId, Scene, SkinnedMeshEntry, SkinningMode,
+    Vertex,
+};
 
 use super::material_cache::NO_TEXTURES;
 use super::offscreen;
 use super::pipeline_key::mesh_pipeline_key;
 use super::scratch::{
-    Bounds, PrepareScratch, SkinnedItem, SortedItem, SortedKind, TransmissiveItem, TransmissiveKind,
+    Bounds, PrepareScratch, SkinnedItem, SkinnedPaletteUniforms, SortedItem, SortedKind,
+    TransmissiveItem, TransmissiveKind,
 };
 use super::{FastHashMap, Renderer};
-use crate::skinned::{GpuSkinVertex, SkinnedDrawUniforms, SkinnedMeshPass};
+use crate::skinned::{GpuSkinVertex, SkinnedDqsDrawUniforms, SkinnedDrawUniforms, SkinnedMeshPass};
 
 /// GPU work a [`SkinnedMeshEntry`] needs before it can be drawn this frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,12 +249,31 @@ impl Renderer {
                         caster_bounds.add_aabb(wb);
                     }
                     let slot = self.ensure_skinned_mesh(device, queue, scene_id, entry, frame);
-                    let joint_matrices = entry.skeleton.compute_joint_matrices(worlds);
-                    let uniforms = SkinnedDrawUniforms::from_standard_material(
-                        &joint_matrices,
-                        &entry.material,
-                    )
-                    .with_receive_shadow(entry.receive_shadow);
+                    let uniforms = match entry.skinning_mode {
+                        SkinningMode::LinearBlend => {
+                            let joint_matrices = entry.skeleton.compute_joint_matrices(worlds);
+                            SkinnedPaletteUniforms::LinearBlend(
+                                SkinnedDrawUniforms::from_standard_material(
+                                    &joint_matrices,
+                                    &entry.material,
+                                )
+                                .with_receive_shadow(entry.receive_shadow),
+                            )
+                        }
+                        SkinningMode::DualQuaternion => {
+                            let mut dq_stack = [DualQuat::IDENTITY; MAX_SKIN_JOINTS];
+                            let count = entry
+                                .skeleton
+                                .compute_joint_dual_quats_stack(worlds, &mut dq_stack);
+                            SkinnedPaletteUniforms::DualQuaternion(
+                                SkinnedDqsDrawUniforms::from_standard_material(
+                                    &dq_stack[..count],
+                                    &entry.material,
+                                )
+                                .with_receive_shadow(entry.receive_shadow),
+                            )
+                        }
+                    };
                     scratch.offscreen_skinned_casters.push(SkinnedItem {
                         mesh_id: slot.mesh_id,
                         revision: slot.revision,
@@ -281,9 +304,8 @@ impl Renderer {
             self.stats.instances += 1;
             let slot = self.ensure_skinned_mesh(device, queue, scene_id, entry, frame);
             let mesh_id = slot.mesh_id;
-            let joint_matrices = entry.skeleton.compute_joint_matrices(worlds);
             let (uniforms, tex) =
-                self.skinned_surface(device, queue, scene, entry, &joint_matrices, mesh_id, frame);
+                self.skinned_surface(device, queue, scene, entry, worlds, mesh_id, frame);
             let item = SkinnedItem {
                 mesh_id,
                 revision: slot.revision,

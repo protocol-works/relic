@@ -187,6 +187,8 @@ pub use relic_core::{
     DEFAULT_DUST_MOTE_COUNT, DEFAULT_DUST_MOTE_TINT_HEX, DustMotesConfig, MAX_DUST_MOTE_SIZE,
     MAX_DUST_MOTES, MIN_DUST_MOTE_SIZE,
 };
+#[cfg(feature = "skinned")]
+pub use relic_core::{DualQuat, SkinningMode};
 #[cfg(feature = "grass-blades")]
 pub use relic_core::{
     GrassFieldConfig, GrassInteractor, MAX_GRASS_AREA_SIZE, MAX_GRASS_BLADES,
@@ -214,7 +216,8 @@ pub use shadow::{
 };
 #[cfg(feature = "skinned")]
 pub use skinned::{
-    GpuSkinVertex, MAX_GPU_JOINTS, SkinnedDrawCall, SkinnedDrawUniforms, SkinnedMeshPass,
+    GpuSkinVertex, MAX_GPU_JOINTS, SkinnedDqsDrawCall, SkinnedDqsDrawUniforms, SkinnedDrawCall,
+    SkinnedDrawUniforms, SkinnedMeshPass,
 };
 #[cfg(feature = "splats")]
 pub use splat::{

@@ -9,9 +9,9 @@ use relic_core::{Frustum, Scene};
 use super::batch_arena::{BatchId, BatchLookupCache};
 use super::cull::{CULL_TILE, decompose_world, eval_shadow_slot_masks_simd};
 use super::geo_key::{GeoKey, base_scale};
-#[cfg(feature = "skinned")]
-use super::scratch::SkinnedItem;
 use super::scratch::{AssignedCaster, OffscreenCasterKind, PrepareScratch};
+#[cfg(feature = "skinned")]
+use super::scratch::{SkinnedItem, SkinnedPaletteUniforms};
 use super::shadow_cache::DeterministicHasher;
 use super::{Renderer, ShadowBatchDraw};
 #[cfg(feature = "skinned")]
@@ -515,7 +515,15 @@ impl Renderer {
                             h.mix_u64(item.mesh_id);
                             h.mix_u64(item.revision);
                             h.mix_u64(item.tri_count);
-                            h.write(bytemuck::bytes_of(&item.uniforms.joints));
+                            match &item.uniforms {
+                                SkinnedPaletteUniforms::LinearBlend(u) => {
+                                    h.write(bytemuck::bytes_of(&u.joints));
+                                }
+                                SkinnedPaletteUniforms::DualQuaternion(u) => {
+                                    h.mix_u64(0xd951_d951_u64);
+                                    h.write(bytemuck::bytes_of(&u.joints));
+                                }
+                            }
                         }
                     }
                 }

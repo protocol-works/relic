@@ -2616,6 +2616,7 @@ dependencies = [
 name = "relic-core"
 version = "0.1.0-dev"
 dependencies = [
+ "bytemuck",
  "glam",
  "pulp",
 ]
