@@ -110,10 +110,10 @@ impl Renderer {
                 if insts == 0 {
                     continue;
                 }
-                let Some(batch) = self.batches.get(&draw.key) else {
+                let Some(batch) = self.batches.get_id(draw.batch_id) else {
                     continue;
                 };
-                let mesh_tris = (batch.mesh.indices.len() / 3) as u64;
+                let mesh_tris = batch.tri_count;
                 if mesh_tris == 0 {
                     continue;
                 }
@@ -182,11 +182,11 @@ impl Renderer {
                 {
                     continue;
                 }
-                let Some(batch) = batches.get(&draw.key) else {
+                let Some(batch) = batches.get_id(draw.batch_id) else {
                     continue;
                 };
                 let index_count = batch.pass.index_count();
-                let mesh_tris = (index_count / 3) as u64;
+                let mesh_tris = batch.tri_count;
                 if mesh_tris == 0 {
                     continue;
                 }

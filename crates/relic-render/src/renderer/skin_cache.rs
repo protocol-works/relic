@@ -208,10 +208,14 @@ impl Renderer {
     ) {
         let scene_id = scene.id();
         let world_of = |node: NodeId| worlds.get(node.index()).copied().unwrap_or(Mat4::IDENTITY);
+        let visible_nodes = scene.graph().world_visibility_slice();
         let view_depth = |pos: Vec3| (pos - eye).dot(forward);
         for entry in scene.skinned_meshes() {
             if (mirror_pass && !entry.reflect_in_mirrors)
-                || !scene.graph().world_visible(entry.node)
+                || !visible_nodes
+                    .get(entry.node.index())
+                    .copied()
+                    .unwrap_or(false)
                 || entry.base_mesh.is_empty()
             {
                 continue;

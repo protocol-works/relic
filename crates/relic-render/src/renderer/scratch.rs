@@ -6,8 +6,9 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3};
 use relic_core::{Aabb, CubeCameraId, MeshData, NodeId};
 
+use super::batch_arena::BatchId;
 use super::geo_key::GeoKey;
-use super::material_cache::MatTexKey;
+use super::material_cache::MatTexId;
 #[cfg(feature = "vat")]
 use super::vat_encode::{AssignedVatCaster, VatItem};
 use super::{MeshDraw, ShaderTexKey};
@@ -20,16 +21,17 @@ use crate::sprite::SpriteInstance;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MeshItem {
     pub(super) node: NodeId,
+    pub(super) batch_id: BatchId,
     pub(super) key: GeoKey,
     pub(super) batch_order: usize,
     pub(super) instance: InstanceData,
     pub(super) pipeline: MeshPipelineKey,
     pub(super) profile: MeshShadingProfile,
     pub(super) pipeline_bucket: u16,
-    pub(super) tex: MatTexKey,
+    pub(super) tex: MatTexId,
     pub(super) depth_bucket: u16,
     pub(super) solid: bool,
-    pub(super) cutout: Option<(MatTexKey, bool)>,
+    pub(super) alpha_masked: bool,
     pub(super) cast_shadow: bool,
     pub(super) frustum_culled: bool,
     pub(super) world_aabb: Option<Aabb>,
@@ -39,12 +41,13 @@ pub(super) struct MeshItem {
 /// Source entry for an off-camera opaque PBR shadow caster whose transform decomposition,
 /// [`InstanceData`] packing, material texture resolution, and batch lookup are deferred until its
 /// world AABB actually intersects an active shadow frustum.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum OffscreenCasterKind {
     Mesh {
         entry_index: u32,
         probe: Option<CubeCameraId>,
-        morphed: Option<(u64, Arc<MeshData>)>,
+        /// Index into [`PrepareScratch::offscreen_morphed`], or `u32::MAX` when unmorphed.
+        morph_idx: u32,
     },
     Lod {
         lod_index: u32,
@@ -53,22 +56,71 @@ pub(super) enum OffscreenCasterKind {
 }
 
 /// Off-camera opaque PBR shadow caster skipped by camera culling but eligible for shadow slots.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct OffscreenCaster {
     pub(super) kind: OffscreenCasterKind,
-    pub(super) frustum_culled: bool,
-    pub(super) world_aabb: Option<Aabb>,
+    pub(super) bounded: bool,
+    pub(super) center: Vec3,
+    pub(super) half: Vec3,
 }
 
-/// Assigned opaque PBR shadow caster with its concrete instance-buffer slot index.
+/// Camera-visible opaque PBR shadow caster awaiting SIMD per-slot shadow-frustum mask evaluation.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VisibleCaster {
+    pub(super) batch_id: BatchId,
+    pub(super) batch_order: u32,
+    pub(super) inst_idx: u32,
+    pub(super) cutout: Option<(MatTexId, bool)>,
+    pub(super) bounded: bool,
+    pub(super) center: Vec3,
+    pub(super) half: Vec3,
+}
+
+/// Compact 20-byte assigned opaque PBR shadow caster carrying its concrete instance-buffer index
+/// and pre-evaluated 16-slot shadow visibility bitmask.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct AssignedCaster {
-    pub(super) key: GeoKey,
-    pub(super) batch_order: usize,
+    pub(super) batch_id: BatchId,
+    pub(super) batch_order: u32,
     pub(super) inst_idx: u32,
-    pub(super) cutout: Option<(MatTexKey, bool)>,
-    pub(super) frustum_culled: bool,
-    pub(super) world_aabb: Option<Aabb>,
+    pub(super) slot_mask: u16,
+    /// `0` = no cutout, `1` = single-sided cutout, `2` = double-sided cutout.
+    pub(super) cutout_flags: u8,
+    pub(super) cutout_tex: MatTexId,
+}
+
+impl AssignedCaster {
+    #[inline]
+    pub(super) const fn new(
+        batch_id: BatchId,
+        batch_order: u32,
+        inst_idx: u32,
+        slot_mask: u16,
+        cutout: Option<(MatTexId, bool)>,
+    ) -> Self {
+        let (cutout_flags, cutout_tex) = match cutout {
+            None => (0, MatTexId::NONE),
+            Some((tex, false)) => (1, tex),
+            Some((tex, true)) => (2, tex),
+        };
+        Self {
+            batch_id,
+            batch_order,
+            inst_idx,
+            slot_mask,
+            cutout_flags,
+            cutout_tex,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn cutout(self) -> Option<(MatTexId, bool)> {
+        match self.cutout_flags {
+            0 => None,
+            1 => Some((self.cutout_tex, false)),
+            _ => Some((self.cutout_tex, true)),
+        }
+    }
 }
 
 /// Per-frame GPU-skinned mesh record before [`crate::SkinnedMeshPass`] upload.
@@ -81,7 +133,7 @@ pub(super) struct SkinnedItem {
     pub(super) tri_count: u64,
     pub(super) uniforms: SkinnedDrawUniforms,
     pub(super) pipeline: MeshPipelineKey,
-    pub(super) tex: MatTexKey,
+    pub(super) tex: MatTexId,
     pub(super) cast_shadow: bool,
     pub(super) frustum_culled: bool,
     pub(super) world_aabb: Option<Aabb>,
@@ -98,10 +150,6 @@ pub(super) struct ShaderItem {
     pub(super) tex: ShaderTexKey,
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "MeshDraw stays unboxed to avoid per-frame heap allocations on transmissive batches"
-)]
 #[derive(Clone, Debug)]
 pub(super) enum TransmissiveKind {
     Mesh(Box<MeshItem>),
@@ -194,12 +242,17 @@ impl Bounds {
 #[derive(Debug, Default)]
 pub(super) struct PrepareScratch {
     pub(super) opaque: Vec<MeshItem>,
+    pub(super) has_textured_opaque: bool,
     /// Compact `(packed_key, opaque_index)` sort buffer for untextured opaque items (16 bytes/item).
     pub(super) opaque_order_fast: Vec<(u64, u32)>,
-    /// Compact `(pipeline_bucket, tex, packed_tail, opaque_index)` sort buffer when textured items exist.
-    pub(super) opaque_order_tex: Vec<(u16, MatTexKey, u64, u32)>,
+    /// Compact `(packed_hi, packed_lo, opaque_index)` sort buffer when textured items exist (24 bytes/item).
+    pub(super) opaque_order_tex: Vec<(u64, u64, u32)>,
     pub(super) offscreen_casters: Vec<OffscreenCaster>,
+    pub(super) offscreen_morphed: Vec<(u64, Arc<MeshData>)>,
+    pub(super) visible_casters: Vec<VisibleCaster>,
     pub(super) assigned_casters: Vec<AssignedCaster>,
+    pub(super) assigned_casters_sorted: Vec<AssignedCaster>,
+    pub(super) caster_batch_offsets: Vec<u32>,
     #[cfg(feature = "skinned")]
     pub(super) skinned_items: Vec<SkinnedItem>,
     #[cfg(feature = "skinned")]
@@ -220,10 +273,15 @@ pub(super) struct PrepareScratch {
 impl PrepareScratch {
     pub(super) fn clear(&mut self) {
         self.opaque.clear();
+        self.has_textured_opaque = false;
         self.opaque_order_fast.clear();
         self.opaque_order_tex.clear();
         self.offscreen_casters.clear();
+        self.offscreen_morphed.clear();
+        self.visible_casters.clear();
         self.assigned_casters.clear();
+        self.assigned_casters_sorted.clear();
+        self.caster_batch_offsets.clear();
         #[cfg(feature = "skinned")]
         {
             self.skinned_items.clear();

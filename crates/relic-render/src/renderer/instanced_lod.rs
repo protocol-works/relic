@@ -15,6 +15,7 @@ use relic_core::{
     projected_screen_height, transform_aabb,
 };
 
+use super::batch_arena::BatchId;
 use super::draw::is_node_outlined;
 use super::instanced::{InstancedCaster, Part};
 use super::opaque::{GpuIndirectKind, classify_opaque_tbdr_tier, coarse_opaque_depth_bucket};
@@ -52,13 +53,17 @@ impl Renderer {
         let count = lod_mesh.instance_count();
         let opaque = !material.is_transparent() && !material.is_transmissive();
 
-        let world_aabb = if opaque && part.cast_shadow {
-            self.sync_instanced(device, queue, part, world, frame)
+        let (shadow_batch_id, world_aabb) = if opaque && part.cast_shadow {
+            let (bid, aabb) = self.sync_instanced(device, queue, part, world, frame);
+            (Some(bid), aabb)
         } else {
-            (0..index.chunk_count())
-                .filter_map(|chunk| index.chunk_aabb(chunk))
-                .map(|aabb| transform_aabb(aabb, world))
-                .reduce(|a, b| Aabb::new(a.min.min(b.min), a.max.max(b.max)))
+            (
+                None,
+                (0..index.chunk_count())
+                    .filter_map(|chunk| index.chunk_aabb(chunk))
+                    .map(|aabb| transform_aabb(aabb, world))
+                    .reduce(|a, b| Aabb::new(a.min.min(b.min), a.max.max(b.max))),
+            )
         };
 
         let tex = self.resolve_material_textures(device, queue, scene, material, frame);
@@ -66,7 +71,7 @@ impl Renderer {
         let profile = mesh_shading_profile(material, pipeline, tex);
         let pipe_bucket = super::pipeline_bucket(pipeline, profile, self.formats.samples);
 
-        if opaque && part.cast_shadow {
+        if let Some(shadow_bid) = shadow_batch_id {
             match world_aabb {
                 Some(aabb) if matches!(lod_mesh.geometry(), Geometry::Plane(_)) => {
                     plane_bounds.add_aabb(aabb);
@@ -76,6 +81,7 @@ impl Renderer {
             }
             casters.push(InstancedCaster::new(
                 part.node,
+                shadow_bid,
                 part.key,
                 material
                     .is_alpha_masked()
@@ -297,12 +303,14 @@ impl Renderer {
             }
             let tier_geo = lod_mesh.lod_geometry(tier);
             let batch_key = GeoKey::InstancedLod(scene.id(), part.node, tier as u32);
-            self.upload_instanced_lod_tier(device, queue, batch_key, tier_geo, bucket, frame);
+            let batch_id =
+                self.upload_instanced_lod_tier(device, queue, batch_key, tier_geo, bucket, frame);
             let range = 0..bucket.len() as u32;
             if outlined {
-                self.outline_mesh_draws.push((batch_key, range.clone()));
+                self.outline_mesh_draws.push((batch_id, range.clone()));
             }
             let draw = MeshDraw {
+                batch_id,
                 key: batch_key,
                 range,
                 pipeline,
@@ -346,7 +354,7 @@ impl Renderer {
         geometry: &Geometry,
         instances: &[InstanceData],
         frame: u64,
-    ) {
+    ) -> BatchId {
         let geo_key = GeoKey::of(geometry);
         if self
             .instanced
@@ -363,32 +371,31 @@ impl Renderer {
         self.instanced.lod_geo_keys.insert(batch_key, geo_key);
 
         let mesh_shared = &self.mesh_shared;
-        let batch = self.batches.entry(batch_key).or_insert_with(|| {
+        let batch = self.batches.get_or_insert_with(batch_key, || {
             let base = base_mesh(geometry);
-            GeoBatch {
-                pass: InstancedMeshPass::with_shared(
+            GeoBatch::new(
+                InstancedMeshPass::with_shared(
                     device,
                     Arc::clone(mesh_shared),
                     &base,
                     instances.len().max(1),
                 ),
                 geo_key,
-                mesh: base,
-                instances: Vec::new(),
-                bevel: geo_key == GeoKey::Box,
-                order: usize::MAX,
-                uses_shared_scene_bg: false,
-                last_used: frame,
-            }
+                base,
+                geo_key == GeoKey::Box,
+                frame,
+            )
         });
+        let batch_id = batch.id;
         batch.last_used = frame;
         if batch.order == usize::MAX {
             batch.order = self.batch_order.len();
-            self.batch_order.push(batch_key);
+            self.batch_order.push(batch_id);
         }
         batch.pass.retain_instances(device, instances.len());
         batch.pass.write_instances(queue, 0, instances);
         self.stats.uploaded_instances += instances.len() as u32;
+        batch_id
     }
 }
 

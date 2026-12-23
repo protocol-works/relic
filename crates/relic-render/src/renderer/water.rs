@@ -158,10 +158,20 @@ pub(super) struct WaterFrame<'a> {
 /// World matrix of `entry` if it is shown and inside `frustum`.
 #[cfg(feature = "water")]
 fn in_view(scene: &Scene, entry: &WaterEntry, frustum: &Frustum) -> Option<Mat4> {
-    if !scene.graph().world_visible(entry.node) {
+    let graph = scene.graph();
+    if !graph
+        .world_visibility_slice()
+        .get(entry.node.index())
+        .copied()
+        .unwrap_or(false)
+    {
         return None;
     }
-    let world = scene.world_matrix(entry.node);
+    let world = graph
+        .world_matrices_slice()
+        .get(entry.node.index())
+        .copied()
+        .unwrap_or(Mat4::IDENTITY);
     let half = Vec3::new(entry.size.x * 0.5, 0.0, entry.size.y * 0.5);
     frustum
         .intersects_aabb(&transform_aabb(Aabb::new(-half, half), world))

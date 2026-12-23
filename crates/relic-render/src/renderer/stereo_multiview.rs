@@ -121,7 +121,7 @@ impl Renderer {
             if draw.is_gpu_indirect() || draw.range.start >= draw.range.end {
                 continue;
             }
-            let Some(batch) = self.batches.get(&draw.key) else {
+            let Some(batch) = self.batches.get_id(draw.batch_id) else {
                 continue;
             };
             let Ok(order) = u32::try_from(batch.order) else {
@@ -158,7 +158,7 @@ impl Renderer {
                     let Some(batch) = self
                         .batch_order
                         .get(order as usize)
-                        .and_then(|key| self.batches.get(key))
+                        .and_then(|&id| self.batches.get_id(id))
                     else {
                         continue;
                     };
@@ -175,9 +175,10 @@ impl Renderer {
                     if !draw.is_gpu_indirect() {
                         continue;
                     }
-                    let (Some(batch), Some(culler)) =
-                        (self.batches.get(&draw.key), self.gpu_cull.culler.as_ref())
-                    else {
+                    let (Some(batch), Some(culler)) = (
+                        self.batches.get_id(draw.batch_id),
+                        self.gpu_cull.culler.as_ref(),
+                    ) else {
                         continue;
                     };
                     let ds = draw.pipeline.double_sided;
@@ -258,7 +259,7 @@ impl Renderer {
                     let mut dyn_batch_ptr: usize = 0;
                     for draw in self.solid_opaque_draws() {
                         let (Some(batch), Some((prev_buf, moved))) = (
-                            self.batches.get(&draw.key),
+                            self.batches.get_id(draw.batch_id),
                             self.motion.moved_batch(&draw.key),
                         ) else {
                             continue;
@@ -404,69 +405,56 @@ impl Renderer {
         if scene.cube_cameras().next().is_some() {
             return false;
         }
-        if scene
-            .reflectors()
-            .iter()
-            .any(|r| scene.graph().world_visible(r.node))
-        {
+        let vis = scene.graph().world_visibility_slice();
+        let vis_of = |node: relic_core::NodeId| vis.get(node.index()).copied().unwrap_or(false);
+        if scene.reflectors().iter().any(|r| vis_of(r.node)) {
             return false;
         }
         if !scene.ribbons().is_empty() {
             return false;
         }
-        if scene
-            .lines()
-            .iter()
-            .any(|l| scene.graph().world_visible(l.node))
-        {
+        if scene.lines().iter().any(|l| vis_of(l.node)) {
+            return false;
+        }
+        if scene.sprites().iter().any(|s| vis_of(s.node)) {
+            return false;
+        }
+        if scene.decals().iter().any(|d| vis_of(d.node)) {
             return false;
         }
         if scene
-            .sprites()
+            .waters()
             .iter()
-            .any(|s| scene.graph().world_visible(s.node))
+            .any(|w| vis_of(w.node) && (self.water_scene_capture || w.surface.planar_reflection))
         {
-            return false;
-        }
-        if scene
-            .decals()
-            .iter()
-            .any(|d| scene.graph().world_visible(d.node))
-        {
-            return false;
-        }
-        if scene.waters().iter().any(|w| {
-            scene.graph().world_visible(w.node)
-                && (self.water_scene_capture || w.surface.planar_reflection)
-        }) {
             return false;
         }
         if scene.has_transmissive_materials() {
             if scene
                 .meshes()
                 .iter()
-                .any(|m| scene.graph().world_visible(m.node) && m.material.transmission > 0.0)
+                .any(|m| vis_of(m.node) && m.material.transmission > 0.0)
             {
                 return false;
             }
             if scene
                 .instanced_meshes()
                 .iter()
-                .any(|m| scene.graph().world_visible(m.node) && m.mesh.material.transmission > 0.0)
+                .any(|m| vis_of(m.node) && m.mesh.material.transmission > 0.0)
             {
                 return false;
             }
             if scene
                 .batched_meshes()
                 .iter()
-                .any(|m| scene.graph().world_visible(m.node) && m.mesh.material.transmission > 0.0)
+                .any(|m| vis_of(m.node) && m.mesh.material.transmission > 0.0)
             {
                 return false;
             }
             if scene
                 .lods()
                 .iter()
-                .any(|l| scene.graph().world_visible(l.node) && l.material.transmission > 0.0)
+                .any(|l| vis_of(l.node) && l.material.transmission > 0.0)
             {
                 return false;
             }
@@ -474,17 +462,13 @@ impl Renderer {
             if scene
                 .skinned_meshes()
                 .iter()
-                .any(|m| scene.graph().world_visible(m.node) && m.material.transmission > 0.0)
+                .any(|m| vis_of(m.node) && m.material.transmission > 0.0)
             {
                 return false;
             }
         }
         #[cfg(feature = "vat")]
-        if scene
-            .vat_meshes()
-            .iter()
-            .any(|m| scene.graph().world_visible(m.node))
-        {
+        if scene.vat_meshes().iter().any(|m| vis_of(m.node)) {
             return false;
         }
         #[cfg(feature = "terrain-clipmaps")]

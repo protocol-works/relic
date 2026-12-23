@@ -297,7 +297,7 @@ impl Renderer {
         let mut active_double_sided: Option<bool> = None;
         let mut active_batch_ptr = 0usize;
         for draw in self.solid_opaque_draws() {
-            let Some(batch) = self.batches.get(&draw.key) else {
+            let Some(batch) = self.batches.get_id(draw.batch_id) else {
                 continue;
             };
             let ds = draw.pipeline.double_sided;
@@ -366,7 +366,7 @@ impl Renderer {
                         let mut active_batch_ptr = 0usize;
                         let mut active_mat_ptr = 0usize;
                         for draw in &self.shadow_draws[slot] {
-                            let Some(batch) = self.batches.get(&draw.key) else {
+                            let Some(batch) = self.batches.get_id(draw.batch_id) else {
                                 continue;
                             };
                             if let Some((tex, double_sided)) = draw.cutout {
@@ -377,7 +377,7 @@ impl Renderer {
                                     active_batch_ptr = 0;
                                     active_mat_ptr = 0;
                                 }
-                                let mat_bg = self.material_bgs.get(&tex).map(|c| &c.value);
+                                let mat_bg = self.material_bgs.get(tex);
                                 batch.pass.draw_shadow_cutout_tracked(
                                     &mut pass,
                                     mat_bg,
@@ -439,7 +439,7 @@ impl Renderer {
                 let mut active_batch_ptr = 0usize;
                 let mut active_mat_ptr = 0usize;
                 for draw in &self.shadow_draws[slot] {
-                    let Some(batch) = self.batches.get(&draw.key) else {
+                    let Some(batch) = self.batches.get_id(draw.batch_id) else {
                         continue;
                     };
                     if let Some((tex, double_sided)) = draw.cutout {
@@ -450,7 +450,7 @@ impl Renderer {
                             active_batch_ptr = 0;
                             active_mat_ptr = 0;
                         }
-                        let mat_bg = self.material_bgs.get(&tex).map(|c| &c.value);
+                        let mat_bg = self.material_bgs.get(tex);
                         batch.pass.draw_shadow_cutout_tracked(
                             &mut pass,
                             mat_bg,
@@ -511,15 +511,15 @@ impl Renderer {
             self.draw_gpu_indirect_mesh_with_state(pass, draw, color_mode, state);
             return;
         }
-        let Some(batch) = self.batches.get(&draw.key) else {
+        let Some(batch) = self.batches.get_id(draw.batch_id) else {
             return;
         };
         let scene_bg = batch
             .uses_shared_scene_bg
             .then(|| self.shared_lit_scene.bind_group())
             .flatten();
-        let material_bg = self.material_bgs.get(&draw.tex).map(|c| &c.value);
-        let detail_bg = self.surface_details.bind_group(&draw.tex);
+        let material_bg = self.material_bgs.get(draw.tex);
+        let detail_bg = self.detail_bind_group(draw.tex);
         batch.pass.draw_detailed_with_state(
             pass,
             draw.pipeline,

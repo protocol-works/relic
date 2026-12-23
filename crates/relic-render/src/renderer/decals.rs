@@ -224,12 +224,22 @@ impl Renderer {
         let frustum = Frustum::from_camera(camera);
         let frame = self.frame;
         let half = Vec3::splat(0.5);
+        let worlds = scene.graph().world_matrices_slice();
+        let visible_nodes = scene.graph().world_visibility_slice();
 
         for entry in scene.decals() {
-            if entry.opacity <= 0.001 || !scene.graph().world_visible(entry.node) {
+            if entry.opacity <= 0.001
+                || !visible_nodes
+                    .get(entry.node.index())
+                    .copied()
+                    .unwrap_or(false)
+            {
                 continue;
             }
-            let world = scene.world_matrix(entry.node);
+            let world = worlds
+                .get(entry.node.index())
+                .copied()
+                .unwrap_or(glam::Mat4::IDENTITY);
             if world.determinant().abs() <= 1e-12 {
                 continue;
             }

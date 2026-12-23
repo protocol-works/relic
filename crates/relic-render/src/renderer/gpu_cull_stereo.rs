@@ -869,7 +869,7 @@ impl Renderer {
                 DepthDrawFilter::IndirectOnly if !draw.is_gpu_indirect() => continue,
                 DepthDrawFilter::IndirectOnly => {}
             }
-            let Some(batch) = self.batches.get(&draw.key) else {
+            let Some(batch) = self.batches.get_id(draw.batch_id) else {
                 continue;
             };
             let ds = draw.pipeline.double_sided;

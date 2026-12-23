@@ -129,7 +129,7 @@ impl Renderer {
             draw.tbdr_tier.hash(&mut h);
             h.write_bool(draw.solid);
             draw.gpu_indirect.hash(&mut h);
-            let Some(batch) = self.batches.get(&draw.key) else {
+            let Some(batch) = self.batches.get_id(draw.batch_id) else {
                 h.mix_u64(0);
                 continue;
             };

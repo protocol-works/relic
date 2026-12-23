@@ -1,7 +1,5 @@
 //! Material texture resolution: the [`MatTexKey`] of a mesh's maps and lightmap, and the
-//! `@group(1)` bind group cached under it.
-
-use std::collections::HashMap;
+//! `@group(1)` bind group interned under a 4-byte [`MatTexId`] handle for `O(1)` draw-time lookup.
 
 #[cfg(feature = "skinned")]
 use glam::Mat4;
@@ -9,7 +7,8 @@ use glam::Mat4;
 use relic_core::SkinnedMeshEntry;
 use relic_core::{Lightmap, LightmapFilter, Scene, StandardMaterial, TextureFilter};
 
-use super::{Cached, GeoKey, Renderer};
+use super::batch_arena::BatchId;
+use super::{FastHashMap, FastHashSet, Renderer};
 use crate::mesh::InstanceData;
 #[cfg(feature = "skinned")]
 use crate::skinned::SkinnedDrawUniforms;
@@ -17,6 +16,158 @@ use crate::texture::{
     GpuTexture2D, LightmapBinding, LightmapParams, SurfaceDetailBinding, SurfaceDetailParams,
     SurfaceDetailUniform, create_surface_detail_bind_group,
 };
+
+/// Compact 32-bit handle for an interned `@group(1)` material bind group (and optional `@group(2)`
+/// [`DetailKey`]) in [`MaterialBindCache`].
+///
+/// `MatTexId::NONE` (`0`, also exported as [`NO_TEXTURES`]) stands for the untextured default
+/// material bind group (`MatTexKey::default()`) with zero slot table lookups.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct MatTexId(u32);
+
+impl MatTexId {
+    pub(super) const NONE: Self = Self(0);
+
+    #[inline]
+    pub(super) const fn raw(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    const fn slot_index(self) -> Option<usize> {
+        if self.0 == 0 {
+            None
+        } else {
+            Some((self.0 - 1) as usize)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MaterialBindSlot {
+    key: MatTexKey,
+    bind_group: wgpu::BindGroup,
+    detail: Option<DetailKey>,
+    last_used: u64,
+}
+
+/// Dense `O(1)` slot-indexed material `@group(1)` bind-group table replacing 152-byte
+/// `MatTexKey` copies and per-draw hash lookups across [`Renderer`].
+#[derive(Debug, Default)]
+pub(super) struct MaterialBindCache {
+    slots: Vec<Option<MaterialBindSlot>>,
+    free_slots: Vec<u32>,
+    by_key: FastHashMap<MatTexKey, MatTexId>,
+}
+
+impl MaterialBindCache {
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    #[inline]
+    pub(super) fn get(&self, id: MatTexId) -> Option<&wgpu::BindGroup> {
+        let idx = id.slot_index()?;
+        Some(&self.slots.get(idx)?.as_ref()?.bind_group)
+    }
+
+    #[inline]
+    pub(super) fn detail_key(&self, id: MatTexId) -> Option<DetailKey> {
+        let idx = id.slot_index()?;
+        self.slots.get(idx)?.as_ref()?.detail
+    }
+
+    /// Content identifier of the albedo map bound at `@group(1) @binding(1)`, hashed by the
+    /// shadow-atlas cache for alpha-cutout shadow casters.
+    #[inline]
+    pub(super) fn albedo_content_id(&self, id: MatTexId) -> Option<u64> {
+        let idx = id.slot_index()?;
+        self.slots.get(idx)?.as_ref()?.key.maps[0]
+    }
+
+    #[cfg(any(feature = "skinned", feature = "vat"))]
+    #[inline]
+    pub(super) fn is_lightmapped(&self, id: MatTexId) -> bool {
+        let Some(idx) = id.slot_index() else {
+            return false;
+        };
+        self.slots
+            .get(idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|s| s.key.is_lightmapped())
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, key: &MatTexKey) -> bool {
+        self.by_key.contains_key(key)
+    }
+
+    pub(super) fn keys(&self) -> impl Iterator<Item = &MatTexKey> {
+        self.by_key.keys()
+    }
+
+    pub(super) fn touch(&mut self, key: &MatTexKey, frame: u64) -> Option<MatTexId> {
+        let id = *self.by_key.get(key)?;
+        if let Some(idx) = id.slot_index()
+            && let Some(Some(slot)) = self.slots.get_mut(idx)
+        {
+            slot.last_used = frame;
+        }
+        Some(id)
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        key: MatTexKey,
+        bind_group: wgpu::BindGroup,
+        frame: u64,
+    ) -> MatTexId {
+        let slot_val = MaterialBindSlot {
+            key,
+            bind_group,
+            detail: key.detail,
+            last_used: frame,
+        };
+        let id = if let Some(raw_idx) = self.free_slots.pop() {
+            self.slots[raw_idx as usize] = Some(slot_val);
+            MatTexId(raw_idx + 1)
+        } else {
+            let raw_idx = self.slots.len() as u32;
+            self.slots.push(Some(slot_val));
+            MatTexId(raw_idx + 1)
+        };
+        self.by_key.insert(key, id);
+        id
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.slots.clear();
+        self.free_slots.clear();
+        self.by_key.clear();
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(u64) -> bool) {
+        let slots = &mut self.slots;
+        let free_slots = &mut self.free_slots;
+        self.by_key.retain(|_, &mut id| {
+            let Some(idx) = id.slot_index() else {
+                return false;
+            };
+            let retain_entry = slots
+                .get(idx)
+                .and_then(Option::as_ref)
+                .is_some_and(|s| keep(s.last_used));
+            if !retain_entry {
+                if let Some(slot) = slots.get_mut(idx) {
+                    *slot = None;
+                }
+                free_slots.push(idx as u32);
+            }
+            retain_entry
+        });
+    }
+}
 
 /// Resolved GPU textures of one `@group(1)` material bind group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -65,8 +216,8 @@ struct DetailGroup {
 #[derive(Debug, Default)]
 pub(super) struct SurfaceDetailCache {
     /// Uniforms met in the view being prepared, per detail texture.
-    seen: HashMap<Option<u64>, Vec<[u32; 16]>>,
-    groups: HashMap<DetailKey, DetailGroup>,
+    seen: FastHashMap<Option<u64>, Vec<[u32; 16]>>,
+    groups: FastHashMap<DetailKey, DetailGroup>,
     generation: u64,
 }
 
@@ -92,16 +243,19 @@ impl SurfaceDetailCache {
         }) as u32
     }
 
-    /// The surface-detail bind group of the draws of `tex`, if they have one.
-    pub(super) fn bind_group(&self, tex: &MatTexKey) -> Option<&wgpu::BindGroup> {
-        Some(&self.groups.get(&tex.detail?)?.bind_group)
+    /// The surface-detail bind group of `detail`, if present.
+    #[inline]
+    pub(super) fn bind_group_of(&self, detail: Option<DetailKey>) -> Option<&wgpu::BindGroup> {
+        Some(&self.groups.get(&detail?)?.bind_group)
     }
 
     /// Drops the bind groups that no bind group in `live` uses any more.
-    pub(super) fn evict<T, S>(&mut self, live: &HashMap<MatTexKey, T, S>) {
+    pub(super) fn evict(&mut self, live: &MaterialBindCache) {
+        if self.groups.is_empty() {
+            return;
+        }
         let before = self.groups.len();
-        let used: std::collections::HashSet<DetailKey> =
-            live.keys().filter_map(|key| key.detail).collect();
+        let used: FastHashSet<DetailKey> = live.keys().filter_map(|key| key.detail).collect();
         self.groups.retain(|key, _| used.contains(key));
         if self.groups.len() != before {
             self.generation = self.generation.wrapping_add(1);
@@ -131,9 +285,9 @@ struct LightmapUniform {
 #[derive(Debug, Default)]
 pub(super) struct LightmapCache {
     /// Uniforms met in the view being prepared, per material maps and lightmap texture.
-    seen: HashMap<([Option<u64>; 5], u64), Vec<LightmapUniform>>,
+    seen: FastHashMap<([Option<u64>; 5], u64), Vec<LightmapUniform>>,
     /// The uniform of each lightmapped bind group and what it holds.
-    params: HashMap<MatTexKey, (LightmapParams, LightmapUniform)>,
+    params: FastHashMap<MatTexKey, (LightmapParams, LightmapUniform)>,
     /// The uniform shared by every bind group whose lightmap is switched off by its intensity.
     off: Option<LightmapParams>,
 }
@@ -150,7 +304,10 @@ impl LightmapCache {
     }
 
     /// Drops the uniforms of bind groups that are no longer in `live`.
-    pub(super) fn evict<T, S: std::hash::BuildHasher>(&mut self, live: &HashMap<MatTexKey, T, S>) {
+    pub(super) fn evict(&mut self, live: &MaterialBindCache) {
+        if self.params.is_empty() {
+            return;
+        }
         self.params.retain(|key, _| live.contains_key(key));
     }
 
@@ -173,7 +330,7 @@ impl MatTexKey {
     }
 }
 
-pub(super) const NO_TEXTURES: MatTexKey = MatTexKey {
+const NO_TEXTURES_KEY: MatTexKey = MatTexKey {
     maps: [None; 5],
     lightmap: None,
     lightmap_direction: None,
@@ -181,8 +338,16 @@ pub(super) const NO_TEXTURES: MatTexKey = MatTexKey {
     detail: None,
 };
 
+pub(super) const NO_TEXTURES: MatTexId = MatTexId::NONE;
+
 impl Renderer {
-    /// Uploads the maps of `material` on first use and returns the key of their bind group.
+    #[inline]
+    pub(super) fn detail_bind_group(&self, id: MatTexId) -> Option<&wgpu::BindGroup> {
+        self.surface_details
+            .bind_group_of(self.material_bgs.detail_key(id))
+    }
+
+    /// Uploads the maps of `material` on first use and returns the interned id of their bind group.
     pub(super) fn resolve_material_textures(
         &mut self,
         device: &wgpu::Device,
@@ -190,7 +355,7 @@ impl Renderer {
         scene: &Scene,
         material: &StandardMaterial,
         frame: u64,
-    ) -> MatTexKey {
+    ) -> MatTexId {
         self.resolve_mesh_textures(device, queue, scene, material, None, frame)
     }
 
@@ -203,7 +368,7 @@ impl Renderer {
         material: &StandardMaterial,
         lightmap: Option<Lightmap>,
         frame: u64,
-    ) -> MatTexKey {
+    ) -> MatTexId {
         if material.albedo_map.is_none()
             && material.normal_map.is_none()
             && material.roughness_map.is_none()
@@ -221,7 +386,7 @@ impl Renderer {
             material.emissive_map,
             material.ao_map,
         ];
-        let mut tex = NO_TEXTURES;
+        let mut tex = NO_TEXTURES_KEY;
         for (i, (slot, id)) in tex.maps.iter_mut().zip(ids).enumerate() {
             *slot = if i == 1 {
                 self.textures
@@ -325,61 +490,54 @@ impl Renderer {
             let off = &mut self.lightmaps.off;
             off.get_or_insert_with(|| LightmapParams::new(device, 0.0));
         }
-        if tex == NO_TEXTURES {
-            return tex;
+        if tex == NO_TEXTURES_KEY {
+            return NO_TEXTURES;
+        }
+        if let Some(existing) = self.material_bgs.touch(&tex, frame) {
+            return existing;
         }
         let textures = &self.textures;
         let lightmap_params = &self.lightmaps.params;
         let lightmap_off = self.lightmaps.off.as_ref().filter(|_| tex.lightmap_off);
         let defaults = &self.mesh_shared.resources().defaults;
-        let mut created_mat_bg = false;
-        let entry = self.material_bgs.entry(tex).or_insert_with(|| {
-            created_mat_bg = true;
-            let sampler = tex
-                .maps
-                .iter()
-                .find_map(|k| textures.get(*k))
-                .map(GpuTexture2D::sampler);
-            let maps = tex.maps.map(|k| textures.get(k).map(GpuTexture2D::view));
-            let lightmap = tex.lightmap.and_then(|(key, _)| {
-                let (params, _) = lightmap_params.get(&tex)?;
-                let binding = LightmapBinding::new(textures.get(Some(key))?, params);
-                let direction = textures.get(tex.lightmap_direction);
-                Some(direction.map_or(binding, |d| binding.with_direction(d)))
-            });
-            let off = lightmap_off.map(|p| LightmapBinding::new(&defaults.white_linear, p));
-            let lightmap = lightmap.or(off);
-            Cached::new(
-                defaults.create_lightmapped_material_bind_group(device, sampler, maps, lightmap),
-                frame,
-            )
+        let sampler = tex
+            .maps
+            .iter()
+            .find_map(|k| textures.get(*k))
+            .map(GpuTexture2D::sampler);
+        let maps = tex.maps.map(|k| textures.get(k).map(GpuTexture2D::view));
+        let lightmap = tex.lightmap.and_then(|(key, _)| {
+            let (params, _) = lightmap_params.get(&tex)?;
+            let binding = LightmapBinding::new(textures.get(Some(key))?, params);
+            let direction = textures.get(tex.lightmap_direction);
+            Some(direction.map_or(binding, |d| binding.with_direction(d)))
         });
-        entry.last_used = frame;
-        if created_mat_bg {
-            self.material_bg_generation = self.material_bg_generation.wrapping_add(1);
-        }
-        tex
+        let off = lightmap_off.map(|p| LightmapBinding::new(&defaults.white_linear, p));
+        let lightmap = lightmap.or(off);
+        let bg = defaults.create_lightmapped_material_bind_group(device, sampler, maps, lightmap);
+        self.material_bg_generation = self.material_bg_generation.wrapping_add(1);
+        self.material_bgs.insert(tex, bg, frame)
     }
 
-    /// Places `instance` in its `lightmap` and gives the batch `key` the lightmap UV stream
+    /// Places `instance` in its `lightmap` and gives the batch `batch_id` the lightmap UV stream
     /// that instance reads.
     pub(super) fn lightmapped_instance(
         &mut self,
         device: &wgpu::Device,
-        key: GeoKey,
+        batch_id: BatchId,
         instance: InstanceData,
         lightmap: Option<Lightmap>,
     ) -> InstanceData {
         let Some(lightmap) = lightmap else {
             return instance;
         };
-        if let Some(batch) = self.batches.get_mut(&key) {
+        if let Some(batch) = self.batches.get_id_mut(batch_id) {
             batch.pass.ensure_lightmap_uvs(device, &batch.mesh);
         }
         instance.with_lightmap_transform(lightmap.uv_scale, lightmap.uv_offset)
     }
 
-    /// The draw uniforms and material bind group key of the skinned mesh `entry`, uploaded as
+    /// The draw uniforms and material bind group id of the skinned mesh `entry`, uploaded as
     /// `mesh_id`. A lightmapped entry also gets its lightmap UV stream.
     #[cfg(feature = "skinned")]
     pub(super) fn skinned_surface(
@@ -391,12 +549,15 @@ impl Renderer {
         joint_matrices: &[Mat4],
         mesh_id: u64,
         frame: u64,
-    ) -> (SkinnedDrawUniforms, MatTexKey) {
+    ) -> (SkinnedDrawUniforms, MatTexId) {
         let material = &entry.material;
         let uniforms = SkinnedDrawUniforms::from_standard_material(joint_matrices, material)
             .with_receive_shadow(entry.receive_shadow);
         let tex = self.resolve_mesh_textures(device, queue, scene, material, entry.lightmap, frame);
-        let Some(lightmap) = entry.lightmap.filter(|_| tex.is_lightmapped()) else {
+        let Some(lightmap) = entry
+            .lightmap
+            .filter(|_| self.material_bgs.is_lightmapped(tex))
+        else {
             return (uniforms, tex);
         };
         if let Some(pass) = &mut self.skinned_pass {

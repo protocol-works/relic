@@ -3,7 +3,8 @@
 
 use std::ops::Range;
 
-use super::{GeoKey, LineDraw, MeshDraw, Renderer};
+use super::batch_arena::BatchId;
+use super::{LineDraw, MeshDraw, Renderer};
 use crate::line::LineBlend;
 
 impl Renderer {
@@ -43,7 +44,7 @@ impl Renderer {
             Some(last)
                 if !last.is_gpu_indirect()
                     && !draw.is_gpu_indirect()
-                    && last.key == draw.key
+                    && last.batch_id == draw.batch_id
                     && last.pipeline == draw.pipeline
                     && last.profile == draw.profile
                     && last.tex == draw.tex
@@ -62,15 +63,15 @@ impl Renderer {
     }
 
     pub(super) fn push_outline_mesh_draw(
-        list: &mut Vec<(GeoKey, Range<u32>)>,
-        key: GeoKey,
+        list: &mut Vec<(BatchId, Range<u32>)>,
+        batch_id: BatchId,
         inst_idx: u32,
     ) {
         match list.last_mut() {
-            Some((last_key, last_range)) if *last_key == key && last_range.end == inst_idx => {
+            Some((last_id, last_range)) if *last_id == batch_id && last_range.end == inst_idx => {
                 last_range.end = inst_idx + 1;
             }
-            _ => list.push((key, inst_idx..inst_idx + 1)),
+            _ => list.push((batch_id, inst_idx..inst_idx + 1)),
         }
     }
 

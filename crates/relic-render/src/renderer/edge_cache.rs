@@ -1,12 +1,11 @@
 //! Wireframe edge lists, cached per geometry so a wireframe mesh is not re-walked every frame.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use glam::Vec3;
 use relic_core::{Geometry, MeshData};
 
-use super::{GeoKey, base_mesh};
+use super::{FastHashMap, GeoKey, base_mesh};
 
 /// Unique edges of one geometry, tagged with the frame they were last drawn in.
 #[derive(Debug)]
@@ -22,7 +21,7 @@ struct Edges {
 /// Cache of [`MeshData::unique_edges`] keyed by [`GeoKey`].
 #[derive(Debug, Default)]
 pub(super) struct EdgeCache {
-    entries: HashMap<GeoKey, Edges>,
+    entries: FastHashMap<GeoKey, Edges>,
 }
 
 impl EdgeCache {
