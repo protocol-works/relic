@@ -1979,7 +1979,7 @@ impl Renderer {
         let fresh = |last_used: u64| last_used + EVICT_AFTER_FRAMES >= frame;
         let before_batches = self.batches.len();
         self.batches
-            .retain(|key, b| key.is_persistent() || fresh(b.last_used));
+            .retain(|key, b| key.is_persistent() || fresh(b.last_used) || b.pass.destroy_buffers());
         if self.batches.len() != before_batches {
             self.instanced.evict_stale(&self.batches);
         }
@@ -2301,6 +2301,81 @@ mod tests {
         assert!(GeoKey::of(&Geometry::Box(Vec3::ONE)).is_persistent());
         assert!(!GeoKey::of(&a).is_persistent());
         assert!(!GeoKey::Morphed(scene_test.id(), n1).is_persistent());
+    }
+
+    #[test]
+    fn evicted_meshes_free_their_gpu_memory_without_waiting_for_the_last_handle() {
+        use crate::GpuContext;
+        use relic_core::{Mesh, PerspectiveCamera, ShaderMaterial, StandardMaterial, box_mesh};
+
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let camera =
+            *PerspectiveCamera::new(0.8, 1.0, 0.1, 50.0).look_at(Vec3::Z * 5.0, Vec3::ZERO);
+        let mut left = Scene::new();
+        left.add_mesh(Mesh::new(
+            Geometry::custom(box_mesh(Vec3::ONE)),
+            StandardMaterial::gold(),
+        ));
+        left.add_mesh(Mesh::from_shader(
+            Geometry::custom(box_mesh(Vec3::ONE)),
+            ShaderMaterial::from_fragment(
+                "@fragment fn fs_main(in: VertOut) -> @location(0) vec4<f32> { return vec4<f32>(in.uv, 0.5, 1.0); }",
+            ),
+        ));
+        let target = OffscreenTarget::new(&gpu.device, 32, 32, TargetFormats::default());
+        let mut renderer = Renderer::new(&gpu.device, target.formats());
+        // Often enough that the opaque draws are replayed from a render bundle.
+        for _ in 0..3 {
+            renderer.render(&gpu.device, &gpu.queue, &left, &camera, &target);
+        }
+        assert!(renderer.stats().render_bundle_replays > 0);
+        let before = target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("the picture");
+
+        let mut handles: Vec<wgpu::Buffer> = renderer
+            .batches
+            .iter()
+            .filter(|(key, _)| !key.is_persistent())
+            .flat_map(|(_, batch)| batch.pass.buffers().cloned().collect::<Vec<_>>())
+            .collect();
+        let lit = handles.len();
+        assert!(lit >= 3, "vertices, indices and instances");
+        let shaders = renderer.shader_pass.as_ref().expect("the shader pass");
+        handles.extend(shaders.mesh_buffers().cloned());
+        assert_eq!(handles.len(), lit + 2, "vertices and indices");
+        // Whether the GPU still takes work that names the buffer.
+        let is_alive = |buffer: &wgpu::Buffer| {
+            let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            encoder.transition_resources(
+                std::iter::once(wgpu::BufferTransition {
+                    buffer,
+                    state: wgpu::BufferUses::empty(),
+                }),
+                std::iter::empty(),
+            );
+            gpu.queue.submit([encoder.finish()]);
+            pollster::block_on(scope.pop()).is_none()
+        };
+        assert!(handles.iter().all(is_alive));
+
+        let elsewhere = Scene::new();
+        for _ in 0..EVICT_AFTER_FRAMES + 2 {
+            renderer.render(&gpu.device, &gpu.queue, &elsewhere, &camera, &target);
+        }
+        assert!(!handles.iter().any(is_alive));
+
+        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        renderer.render(&gpu.device, &gpu.queue, &left, &camera, &target);
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "a bundle drew freed buffers: {error:?}");
+        let after = target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("the picture");
+        assert!(before == after, "a scene comes back as it was");
     }
 
     #[test]

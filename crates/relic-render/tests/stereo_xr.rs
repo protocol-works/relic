@@ -11,8 +11,9 @@
 
 use relic_core::glam::{Quat, Vec3};
 use relic_core::{
-    BoxGeometry, Camera, DirectionalLight, EnvironmentConfig, EnvironmentMap, Mesh, PlaneGeometry,
-    PointLight, Scene, SphereGeometry, StandardMaterial, XrEye, XrFov, XrPose, XrStereoViews,
+    BoxGeometry, Camera, DirectionalLight, EnvironmentConfig, EnvironmentMap, InstancedMesh, Mesh,
+    PlaneGeometry, PointLight, Scene, SphereGeometry, StandardMaterial, XrEye, XrFov, XrPose,
+    XrStereoViews,
 };
 use relic_render::{
     DEFAULT_COLOR_FORMAT, EffectComposer, GpuContext, OffscreenTarget, PostProcessConfig, Renderer,
@@ -202,6 +203,51 @@ fn stereo_encode_shares_single_shadow_pass_and_produces_horizontal_parallax() {
             lit_luma > shadow_luma + 18.0,
             "{label} eye must receive directional shadow from shared ShadowAtlas (lit={lit_luma:.1}, shadow={shadow_luma:.1})"
         );
+    }
+}
+
+/// Only the right eye sees the rightmost edge of the world: what stands there must not be culled by
+/// the view of the left one, with one shape for all instances or with coarser ones for far ones.
+#[test]
+fn instances_only_the_right_eye_sees_are_drawn() {
+    let Ok(gpu) = GpuContext::headless() else {
+        return;
+    };
+    let (w, h) = (192_u32, 144_u32);
+    let formats = TargetFormats::single_sample();
+    let head = XrPose::new(Vec3::ZERO, Quat::IDENTITY);
+    let views = XrStereoViews::from_head_pose_asymmetric(head, 0.4, 0.95, w as f32 / h as f32, 0.0)
+        .with_clip_planes(0.05, 60.0);
+    // Two metres ahead, just inside the right edge of the right eye's picture.
+    let ray = views.right.fov.angle_right.tan();
+    let at = Vec3::new(0.2 + ray * 2.0 - 0.08, 0.0, -2.0);
+    let [x, y] = (views.right_camera())
+        .project_to_screen(at, w as f32, h as f32)
+        .expect("in view of the right eye");
+    let cube = || BoxGeometry::cube(0.1);
+    let one = InstancedMesh::new(cube(), StandardMaterial::emissive_hex(0xffffff, 3.0), 1);
+    for mesh in [one.clone(), one.with_lod_level(1.0, cube())] {
+        let mut scene = Scene::new().with_background(0x000000);
+        let mut mesh = mesh;
+        mesh.set_transform_at(0, relic_core::Transform::from_translation(at));
+        scene.add_instanced_mesh(mesh);
+        let mut renderer = Renderer::new(&gpu.device, formats);
+        let targets = StereoOffscreenTargets::new(&gpu.device, w, h, formats);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.encode_stereo_into(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &scene,
+            &views,
+            &targets,
+        );
+        gpu.queue.submit([encoder.finish()]);
+        let (_, right) = targets
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("readback");
+        let luma = luma_at(&right, w, (x as u32).min(w - 1), y as u32);
+        assert!(luma > 150.0, "the cube is missing in the right eye: {luma}");
     }
 }
 

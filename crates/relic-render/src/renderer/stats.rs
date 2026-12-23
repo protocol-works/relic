@@ -64,7 +64,8 @@ impl FrameClock {
 /// [`Renderer`] and exposed via [`Renderer::stats`] and [`crate::EmbeddedViewport::stats`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenderStats {
-    /// Actual GPU `draw` / `draw_indexed` invocations across shadow and main camera passes.
+    /// Actual GPU `draw` / `draw_indexed` invocations across shadow and main camera passes. A
+    /// shadow tile served from the static shadow cache adds none.
     pub draw_calls: u32,
     /// Visible rendered mesh, skinned-mesh, custom-shader, and LOD instances in the camera pass,
     /// with every drawn instance of an [`relic_core::InstancedMesh`].
@@ -264,8 +265,11 @@ impl Renderer {
                 .map_or(0, |b| (b.mesh.indices.len() / 3) as u64)
         };
 
-        // Shadow pass draw calls & triangles.
+        // Shadow pass draw calls & triangles, of the tiles that are drawn again.
         for slot in 0..self.shadow_count {
+            if !self.shadow_cache.is_dirty(slot) {
+                continue;
+            }
             for d in &self.shadow_draws[slot] {
                 let count = d.range.len() as u64;
                 let tris = batch_tris(&d.key, &self.batches);

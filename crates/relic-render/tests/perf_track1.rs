@@ -23,6 +23,8 @@ fn csm_shadow_culling_skips_out_of_frustum_and_keeps_behind_camera_near_caster()
     let (w, h) = (160, 120);
     let target = OffscreenTarget::new(&gpu.device, w, h, TargetFormats::default());
     let mut renderer = Renderer::new(&gpu.device, target.formats());
+    // Every frame draws its shadow tiles again, so that the counts of two frames compare.
+    renderer.set_shadow_caching(false);
 
     let camera = PerspectiveCamera::new(0.8, w as f32 / h as f32, 0.5, 40.0)
         .look_at(Vec3::new(0.0, 3.0, 5.0), Vec3::new(0.0, 0.0, -4.0))
@@ -124,6 +126,8 @@ fn spot_shadow_culling_skips_out_of_cone_and_behind_light_casters() {
     let (w, h) = (128, 96);
     let target = OffscreenTarget::new(&gpu.device, w, h, TargetFormats::default());
     let mut renderer = Renderer::new(&gpu.device, target.formats());
+    // Every frame draws its shadow tiles again, so that the counts of two frames compare.
+    renderer.set_shadow_caching(false);
 
     let camera = PerspectiveCamera::new(0.8, w as f32 / h as f32, 0.2, 60.0)
         .look_at(Vec3::new(0.0, 5.0, 8.0), Vec3::new(0.0, 0.0, 0.0))

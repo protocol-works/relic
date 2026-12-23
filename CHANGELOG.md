@@ -117,6 +117,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Meshes that the renderer evicts free their GPU memory at once. In a browser it used to stay until
+  the page collected garbage. `ShaderPass::remove_mesh` and `SkinnedMeshPass::remove_mesh` do the
+  same, so call them only once the encoders that draw the mesh have been submitted.
+- A shadow tile that is kept from an earlier frame no longer adds its draws to `RenderStats`.
 - Specular antialiasing follows the paper it is named for (Tokuyoshi & Kaplanyan): the shading
   normal's screen-space variance now widens the GGX lobe in `alpha²` space rather than in
   roughness, and it includes the normal map's relief, not only the surface curvature. Glossy
