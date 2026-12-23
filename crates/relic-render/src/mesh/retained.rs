@@ -15,6 +15,9 @@ impl InstancedMeshPass {
     /// which loses what it held: write every instance again.
     pub(crate) fn retain_instances(&mut self, device: &wgpu::Device, count: usize) -> bool {
         let reallocated = !self.retained || count > self.capacity;
+        if !self.retained {
+            self.invalidate_uploaded_cache();
+        }
         self.retained = true;
         self.ensure_capacity(device, count);
         self.count = count as u32;

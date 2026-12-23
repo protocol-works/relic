@@ -9,7 +9,7 @@ use std::io::Read;
 
 use relic_core::{CompressedFormat, Texture2D, full_mip_level_count, mip_extent};
 
-use crate::{DecodeLimits, ImageError, KTX2_MAGIC as MAGIC};
+use crate::{DecodeLimits, ImageError, KTX2_MAGIC as MAGIC, expand_rgb_to_rgba};
 
 /// Byte length of the fixed header (identifier, format fields, and section index).
 const HEADER_LEN: usize = 80;
@@ -146,7 +146,8 @@ impl Codec {
                         let c0 = u16::from_le_bytes([block[0], block[1]]);
                         let c1 = u16::from_le_bytes([block[2], block[3]]);
                         let indices = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
-                        c0 <= c1 && (0..16).any(|texel| (indices >> (texel * 2)) & 3 == 3)
+                        // O(1) bit-parallel check: true iff any of the 16 2-bit pairs is `0b11`.
+                        c0 <= c1 && (indices & (indices >> 1) & 0x5555_5555) != 0
                     });
                 (!punch_through).then_some(CompressedFormat::Bc1)
             }
@@ -338,13 +339,7 @@ fn decode_level(codec: Codec, data: Cow<'_, [u8]>, width: u32, height: u32) -> O
     };
     match codec {
         Codec::Rgba8 => None,
-        Codec::Rgb8 => {
-            let mut rgba = Vec::with_capacity((data.len() / 3).checked_mul(4)?);
-            for &[r, g, b] in data.as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[r, g, b, 255]);
-            }
-            Some(rgba)
-        }
+        Codec::Rgb8 => expand_rgb_to_rgba(data),
         Codec::Astc {
             width: bw,
             height: bh,
@@ -361,41 +356,130 @@ fn decode_level(codec: Codec, data: Cow<'_, [u8]>, width: u32, height: u32) -> O
                 out.fill(ASTC_ERROR_COLOR);
             }
         }),
-        bc => decode_blocks(data, width, height, codec.block(), |block, out| {
-            let mut rgba = [0_u8; 64];
-            match bc {
-                Codec::Bc1 { alpha } => {
-                    bcdec_rs::bc1(block, &mut rgba, 16);
+        bc => decode_bc_level(bc, data, width, height),
+    }
+}
+
+/// Decodes a BC1/BC3/BC4/BC5/BC7 4×4 block grid directly into RGBA8, writing interior 4×4 blocks
+/// straight into the destination buffer with zero intermediate staging copies.
+fn decode_bc_level(codec: Codec, data: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let (_, _, block_bytes) = codec.block();
+    let blocks_x = width.div_ceil(4) as usize;
+    let blocks_y = height.div_ceil(4) as usize;
+    let (width, height) = (width as usize, height as usize);
+    let row_stride = width.checked_mul(4)?;
+    let mut out = vec![0_u8; row_stride.checked_mul(height)?];
+    let mut blocks = data.chunks_exact(block_bytes);
+
+    for by in 0..blocks_y {
+        let y0 = by * 4;
+        let visible_h = 4.min(height - y0);
+        for bx in 0..blocks_x {
+            let Some(block) = blocks.next() else {
+                return Some(out);
+            };
+            let x0 = bx * 4;
+            let visible_w = 4.min(width - x0);
+            let full_block = visible_w == 4 && visible_h == 4;
+            let dst_start = y0 * row_stride + x0 * 4;
+
+            match codec {
+                Codec::Bc1 { alpha } if full_block => {
+                    bcdec_rs::bc1(block, &mut out[dst_start..], row_stride);
                     if !alpha {
-                        // The RGB variants have no transparent texels.
-                        for texel in rgba.as_chunks_mut::<4>().0 {
-                            texel[3] = 255;
+                        for row in 0..4 {
+                            let row_off = dst_start + row * row_stride;
+                            for px in out[row_off..row_off + 16].as_chunks_mut::<4>().0 {
+                                px[3] = 255;
+                            }
                         }
                     }
                 }
-                Codec::Bc3 => bcdec_rs::bc3(block, &mut rgba, 16),
-                Codec::Bc7 => bcdec_rs::bc7(block, &mut rgba, 16),
+                Codec::Bc3 if full_block => {
+                    bcdec_rs::bc3(block, &mut out[dst_start..], row_stride);
+                }
+                Codec::Bc7 if full_block => {
+                    bcdec_rs::bc7(block, &mut out[dst_start..], row_stride);
+                }
                 Codec::Bc4 => {
                     let mut red = [0_u8; 16];
                     bcdec_rs::bc4(block, &mut red, 4, false);
-                    for (texel, r) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(red) {
-                        *texel = [r, 0, 0, 255];
+                    for row in 0..visible_h {
+                        let row_off = dst_start + row * row_stride;
+                        let src_row = &red[row * 4..row * 4 + visible_w];
+                        for (dst, &r) in out[row_off..row_off + visible_w * 4]
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip(src_row)
+                        {
+                            *dst = [r, 0, 0, 255];
+                        }
                     }
                 }
                 Codec::Bc5 => {
                     let mut rg = [0_u8; 32];
                     bcdec_rs::bc5(block, &mut rg, 8, false);
-                    let texels = rgba.as_chunks_mut::<4>().0.iter_mut();
-                    for (texel, &[r, g]) in texels.zip(rg.as_chunks::<2>().0) {
-                        *texel = [r, g, 0, 255];
+                    for row in 0..visible_h {
+                        let row_off = dst_start + row * row_stride;
+                        let src_row = &rg[row * 8..row * 8 + visible_w * 2];
+                        for (dst, &[r, g]) in out[row_off..row_off + visible_w * 4]
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip(src_row.as_chunks::<2>().0)
+                        {
+                            *dst = [r, g, 0, 255];
+                        }
                     }
+                }
+                Codec::Bc1 { alpha } => {
+                    let mut rgba = [0_u8; 64];
+                    bcdec_rs::bc1(block, &mut rgba, 16);
+                    if !alpha {
+                        for texel in rgba.as_chunks_mut::<4>().0 {
+                            texel[3] = 255;
+                        }
+                    }
+                    blit_clipped_block(
+                        &mut out, row_stride, dst_start, &rgba, visible_w, visible_h,
+                    );
+                }
+                Codec::Bc3 => {
+                    let mut rgba = [0_u8; 64];
+                    bcdec_rs::bc3(block, &mut rgba, 16);
+                    blit_clipped_block(
+                        &mut out, row_stride, dst_start, &rgba, visible_w, visible_h,
+                    );
+                }
+                Codec::Bc7 => {
+                    let mut rgba = [0_u8; 64];
+                    bcdec_rs::bc7(block, &mut rgba, 16);
+                    blit_clipped_block(
+                        &mut out, row_stride, dst_start, &rgba, visible_w, visible_h,
+                    );
                 }
                 Codec::Rgba8 | Codec::Rgb8 | Codec::Astc { .. } => {}
             }
-            for (texel, src) in out.iter_mut().zip(rgba.as_chunks::<4>().0) {
-                *texel = *src;
-            }
-        }),
+        }
+    }
+    Some(out)
+}
+
+#[inline]
+fn blit_clipped_block(
+    out: &mut [u8],
+    row_stride: usize,
+    dst_start: usize,
+    rgba: &[u8; 64],
+    visible_w: usize,
+    visible_h: usize,
+) {
+    let copy_bytes = visible_w * 4;
+    for row in 0..visible_h {
+        let dst_off = dst_start + row * row_stride;
+        let src_off = row * 16;
+        out[dst_off..dst_off + copy_bytes].copy_from_slice(&rgba[src_off..src_off + copy_bytes]);
     }
 }
 
@@ -410,30 +494,71 @@ fn decode_blocks(
     mut decode_block: impl FnMut(&[u8], &mut [[u8; 4]]),
 ) -> Option<Vec<u8>> {
     let blocks_x = width.div_ceil(block_w) as usize;
+    let blocks_y = height.div_ceil(block_h) as usize;
     let (width, height) = (width as usize, height as usize);
     let (block_w, block_h) = (block_w as usize, block_h as usize);
 
-    let mut out = vec![0_u8; width.checked_mul(height)?.checked_mul(4)?];
+    let row_stride = width.checked_mul(4)?;
+    let mut out = vec![0_u8; row_stride.checked_mul(height)?];
     let mut texels = vec![[0_u8; 4]; block_w * block_h];
-    for (index, block) in data.chunks_exact(block_bytes).enumerate() {
-        decode_block(block, &mut texels);
-        let (x0, y0) = ((index % blocks_x) * block_w, (index / blocks_x) * block_h);
-        for (row, src) in texels.chunks_exact(block_w).enumerate() {
-            let y = y0 + row;
-            if y >= height {
-                break;
-            }
-            let visible = block_w.min(width - x0);
-            let start = (y * width + x0) * 4;
-            for (dst, texel) in out[start..start + visible * 4]
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src)
-            {
-                *dst = *texel;
+    let mut blocks = data.chunks_exact(block_bytes);
+    for by in 0..blocks_y {
+        let y0 = by * block_h;
+        let visible_h = block_h.min(height - y0);
+        for bx in 0..blocks_x {
+            let Some(block) = blocks.next() else {
+                return Some(out);
+            };
+            decode_block(block, &mut texels);
+            let x0 = bx * block_w;
+            let visible_w = block_w.min(width - x0);
+            for (row, src) in texels.chunks_exact(block_w).take(visible_h).enumerate() {
+                let start = (y0 + row) * row_stride + x0 * 4;
+                for (dst, texel) in out[start..start + visible_w * 4]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src)
+                {
+                    *dst = *texel;
+                }
             }
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bc1_punch_through_bit_hack_matches_reference_loop() {
+        let reference = |indices: u32| (0..16).any(|texel| (indices >> (texel * 2)) & 3 == 3);
+        let fast = |indices: u32| (indices & (indices >> 1) & 0x5555_5555) != 0;
+
+        // Every single-texel `0b11` position and non-`0b11` patterns.
+        for texel in 0..16_u32 {
+            let only_3 = 3_u32 << (texel * 2);
+            assert!(fast(only_3));
+            assert_eq!(fast(only_3), reference(only_3));
+            for val in 0..3_u32 {
+                let p = val << (texel * 2);
+                assert!(!fast(p));
+                assert_eq!(fast(p), reference(p));
+            }
+        }
+        // Adjacent 1-bits straddling a 2-bit boundary (`0b10` followed by `0b01` -> `0b0110`)
+        // must NOT trigger a false positive.
+        for pattern in [
+            0x0000_0000_u32,
+            0x5555_5555,
+            0xaaaa_aaaa,
+            0x6666_6666,
+            0x9999_9999,
+            0x1248_1248,
+            0x2481_2481,
+            0xffff_ffff,
+        ] {
+            assert_eq!(fast(pattern), reference(pattern), "pattern={pattern:#010x}");
+        }
+    }
 }

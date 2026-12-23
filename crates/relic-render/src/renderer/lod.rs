@@ -1,10 +1,11 @@
 //! Collection of [`relic_core::LodEntry`] nodes with distance/screen-height tier evaluation
 //! and optional IGN-dithered cross-fading between adjacent tiers.
 
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use relic_core::{Camera, Frustum, Geometry, LodEntry, LodSelection, Scene, transform_aabb};
 
 use super::draw::is_node_outlined;
+use super::material_cache::{MatTexId, NO_TEXTURES};
 use super::scratch::OffscreenCasterKind;
 use super::{
     Bounds, GeoKey, MeshItem, OffscreenCaster, PrepareScratch, Renderer, SortedItem, SortedKind,
@@ -31,9 +32,16 @@ impl Renderer {
         let eye = camera.eye;
         let forward = camera.forward();
         let worlds = scene.graph().world_matrices_slice();
+        let visible_nodes = scene.graph().world_visibility_slice();
+        let has_outlines = !scene.outlined_nodes().is_empty();
 
         for (lod_index, lod) in scene.lods().iter().enumerate() {
-            if (mirror_pass && !lod.reflect_in_mirrors) || !scene.graph().world_visible(lod.node) {
+            if (mirror_pass && !lod.reflect_in_mirrors)
+                || !visible_nodes
+                    .get(lod.node.index())
+                    .copied()
+                    .unwrap_or(false)
+            {
                 continue;
             }
             let world = worlds
@@ -74,13 +82,20 @@ impl Renderer {
                             caster_bounds.add_aabb(wb);
                         }
                     }
+                    let (bounded, center, half) = match world_aabb {
+                        Some(wb) if lod.frustum_culled => {
+                            (true, (wb.min + wb.max) * 0.5, (wb.max - wb.min) * 0.5)
+                        }
+                        _ => (false, Vec3::ZERO, Vec3::ZERO),
+                    };
                     scratch.offscreen_casters.push(OffscreenCaster {
                         kind: OffscreenCasterKind::Lod {
                             lod_index: lod_index as u32,
                             primary_level: primary_level as u32,
                         },
-                        frustum_culled: lod.frustum_culled,
-                        world_aabb,
+                        bounded,
+                        center,
+                        half,
                     });
                 }
                 continue;
@@ -95,12 +110,10 @@ impl Renderer {
             }
 
             let tex = self.resolve_material_textures(device, queue, scene, material, frame);
-            let cutout = material
-                .is_alpha_masked()
-                .then_some((tex, material.double_sided));
+            let alpha_masked = material.is_alpha_masked();
             let center = world_aabb.map_or(world_pos, |b| (b.min + b.max) * 0.5);
             let depth = (center - eye).dot(forward);
-            let outlined = is_node_outlined(scene, lod.node);
+            let outlined = has_outlines && is_node_outlined(scene, lod.node);
 
             match selection {
                 LodSelection::Single { geometry, .. } => {
@@ -110,7 +123,7 @@ impl Renderer {
                         geometry,
                         world,
                         world_aabb,
-                        (tex, cutout, depth, outlined),
+                        (tex, alpha_masked, depth, outlined),
                         0.0,
                         lod.cast_shadow,
                         (caster_bounds, plane_bounds),
@@ -134,7 +147,7 @@ impl Renderer {
                         from_geometry,
                         world,
                         world_aabb,
-                        (tex, cutout, depth, outlined),
+                        (tex, alpha_masked, depth, outlined),
                         out_fade,
                         lod.cast_shadow && blend < 0.5,
                         (caster_bounds, plane_bounds),
@@ -146,7 +159,7 @@ impl Renderer {
                         to_geometry,
                         world,
                         world_aabb,
-                        (tex, cutout, depth, outlined),
+                        (tex, alpha_masked, depth, outlined),
                         in_fade,
                         lod.cast_shadow && blend >= 0.5,
                         (caster_bounds, plane_bounds),
@@ -168,12 +181,7 @@ impl Renderer {
         geometry: &Geometry,
         world: Mat4,
         world_aabb: Option<relic_core::Aabb>,
-        (tex, cutout, depth, outlined): (
-            super::MatTexKey,
-            Option<(super::MatTexKey, bool)>,
-            f32,
-            bool,
-        ),
+        (tex, alpha_masked, depth, outlined): (MatTexId, bool, f32, bool),
         lod_fade: f32,
         cast_shadow: bool,
         (caster_bounds, plane_bounds): (&mut Bounds, &mut Bounds),
@@ -192,13 +200,14 @@ impl Renderer {
             world_rot,
         )
         .with_lod_fade(lod_fade);
-        let batch_order = self.ensure_batch(device, key, geometry, frame);
+        let (batch_id, batch_order) = self.ensure_batch(device, key, geometry, frame);
         self.stats.instances += 1;
         let pipeline = mesh_pipeline_key(material);
         let profile = mesh_shading_profile(material, pipeline, tex);
         let pipe_bucket = pipeline_bucket(pipeline, profile, self.formats.samples);
         let item = MeshItem {
             node: lod.node,
+            batch_id,
             key,
             batch_order,
             instance,
@@ -208,12 +217,15 @@ impl Renderer {
             tex,
             depth_bucket: quantized_front_to_back_depth(depth),
             solid: is_solid_opaque(material, pipeline, lod_fade),
-            cutout,
+            alpha_masked,
             cast_shadow,
             frustum_culled: lod.frustum_culled,
             world_aabb,
             outlined,
         };
+        if !material.is_transmissive() && !material.is_transparent() && tex != NO_TEXTURES {
+            scratch.has_textured_opaque = true;
+        }
         if material.is_transmissive() {
             scratch.transmissive.push(TransmissiveItem {
                 depth,

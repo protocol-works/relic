@@ -8,7 +8,8 @@ use crate::vat::VatMeshPass;
 
 #[cfg(feature = "skinned")]
 use super::SkinnedItem;
-use super::{FastHashMap, GeoBatch, GeoKey, Renderer, SortedDraw, TransmissiveDraw};
+use super::batch_arena::{BatchArena, BatchId};
+use super::{Renderer, SortedDraw, TransmissiveDraw};
 
 /// Zero-allocation CPU frame-phase timings (in microseconds) and frame-level cache telemetry
 /// recorded on [`RenderStats::cpu`].
@@ -259,10 +260,8 @@ impl Renderer {
         let mut draw_calls = 0_u32;
         let mut triangles = 0_u64;
 
-        let batch_tris = |key: &GeoKey, batches: &FastHashMap<GeoKey, GeoBatch>| -> u64 {
-            batches
-                .get(key)
-                .map_or(0, |b| (b.mesh.indices.len() / 3) as u64)
+        let batch_tris = |id: BatchId, batches: &BatchArena| -> u64 {
+            batches.get_id(id).map_or(0, |b| b.tri_count)
         };
 
         // Shadow pass draw calls & triangles, of the tiles that are drawn again.
@@ -272,7 +271,7 @@ impl Renderer {
             }
             for d in &self.shadow_draws[slot] {
                 let count = d.range.len() as u64;
-                let tris = batch_tris(&d.key, &self.batches);
+                let tris = batch_tris(d.batch_id, &self.batches);
                 if count > 0 && tris > 0 {
                     draw_calls = draw_calls.saturating_add(1);
                     triangles = triangles.saturating_add(tris * count);
@@ -301,7 +300,7 @@ impl Renderer {
         // Opaque camera-pass draws.
         for d in &self.opaque_draws {
             let count = d.range.len() as u64;
-            let tris = batch_tris(&d.key, &self.batches);
+            let tris = batch_tris(d.batch_id, &self.batches);
             if count > 0 && tris > 0 {
                 draw_calls = draw_calls.saturating_add(1);
                 triangles = triangles.saturating_add(tris * count);
@@ -359,7 +358,7 @@ impl Renderer {
             match draw {
                 TransmissiveDraw::Mesh(d) => {
                     let count = d.range.len() as u64;
-                    let tris = batch_tris(&d.key, &self.batches);
+                    let tris = batch_tris(d.batch_id, &self.batches);
                     if count > 0 && tris > 0 {
                         draw_calls = draw_calls.saturating_add(1);
                         triangles = triangles.saturating_add(tris * count);
@@ -391,7 +390,7 @@ impl Renderer {
             match draw {
                 SortedDraw::Mesh(d) => {
                     let count = d.range.len() as u64;
-                    let tris = batch_tris(&d.key, &self.batches);
+                    let tris = batch_tris(d.batch_id, &self.batches);
                     if count > 0 && tris > 0 {
                         draw_calls = draw_calls.saturating_add(1);
                         triangles = triangles.saturating_add(tris * count);
@@ -456,9 +455,13 @@ impl Renderer {
         self.stats.shadow_tiles = self.shadow_count as u32;
         self.stats.cached_shadow_tiles = self.shadow_cache.cached_count() as u32;
         self.stats.render_bundle_replays = u32::from(self.opaque_bundle.is_active());
-        self.stats.particles = self.point_instances.len() as u32;
+        self.stats.particles = self
+            .retained_prims
+            .active_point_count(self.point_instances.len());
         self.stats.sprites = self.sprite_instances.len() as u32;
-        self.stats.lines = (self.line_verts.len() / 2) as u32;
+        self.stats.lines = self
+            .retained_prims
+            .active_line_segments(self.line_verts.len());
         #[cfg(feature = "wide-lines")]
         {
             self.stats.lines = self

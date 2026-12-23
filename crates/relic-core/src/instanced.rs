@@ -380,9 +380,12 @@ impl InstancedMesh {
             | Geometry::Sphere { .. }
             | Geometry::Plane(_)
             | Geometry::Custom(_) => &self.geometry,
-            parametric => self
-                .pick_geometry
-                .get_or_init(|| Geometry::Custom(Arc::new(parametric.to_mesh_data()))),
+            parametric => self.pick_geometry.get_or_init(|| {
+                let data = parametric.to_mesh_data();
+                let _ = data.local_aabb();
+                data.warm_bvh();
+                Geometry::Custom(Arc::new(data))
+            }),
         }
     }
 
@@ -425,7 +428,7 @@ fn spread_bits(v: u32) -> u32 {
 /// Stable 3-pass 10-bit LSD radix sort over `(morton_30bit << 32) | ascending_index` keys.
 /// Preserves ascending index order on equal Morton codes (identical to `sort_unstable` when input
 /// indices are `0..len`).
-fn radix_sort_morton_keys(keys: &mut Vec<u64>, scratch: &mut Vec<u64>) {
+pub(crate) fn radix_sort_morton_keys(keys: &mut Vec<u64>, scratch: &mut Vec<u64>) {
     let n = keys.len();
     if n < 256 {
         keys.sort_unstable();
@@ -524,8 +527,10 @@ const MAX_LEVELS: usize = 32;
 #[derive(Debug)]
 pub struct InstanceBvh {
     id: u64,
-    /// Local bounds of each instance.
-    bounds: Vec<Aabb>,
+    /// Scratch buffer for instance-ordered bounds during `build_reusing`.
+    raw_bounds: Vec<Aabb>,
+    /// Local bounds of each slot in contiguous Morton slot order (L1-friendly leaf tests).
+    slot_bounds: Vec<Aabb>,
     /// Sort keys of the last build, kept for their allocation.
     keys: Vec<u64>,
     /// Ping-pong scratch buffer for `O(N)` 30-bit Morton radix sort.
@@ -553,7 +558,8 @@ impl InstanceBvh {
     fn build_reusing(spare: Option<Self>, geometry_aabb: Aabb, matrices: &[Mat4]) -> Self {
         let mut bvh = spare.unwrap_or_else(|| Self {
             id: 0,
-            bounds: Vec::new(),
+            raw_bounds: Vec::new(),
+            slot_bounds: Vec::new(),
             keys: Vec::new(),
             keys_scratch: Vec::new(),
             order: Vec::new(),
@@ -564,7 +570,8 @@ impl InstanceBvh {
         });
         bvh.id = NEXT_INDEX_ID.fetch_add(1, Ordering::Relaxed);
         let Self {
-            bounds,
+            raw_bounds,
+            slot_bounds,
             keys,
             keys_scratch,
             order,
@@ -574,21 +581,22 @@ impl InstanceBvh {
             chunk_versions,
             ..
         } = &mut bvh;
-        bounds.clear();
-        bounds.extend(matrices.iter().map(|m| instance_aabb(geometry_aabb, *m)));
-
+        raw_bounds.clear();
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
-        for b in bounds.iter() {
+        raw_bounds.reserve(matrices.len());
+        for m in matrices {
+            let b = instance_aabb(geometry_aabb, *m);
             let c = (b.min + b.max) * 0.5;
             lo = lo.min(c);
             hi = hi.max(c);
+            raw_bounds.push(b);
         }
         // One scale for all three axes: a flat scatter then orders by the two axes it spreads
         // over, since its thin axis only reaches the low bits of the code.
         let inv_extent = 1023.0 / (hi - lo).max_element().max(1e-20);
         keys.clear();
-        keys.extend(bounds.iter().enumerate().map(|(i, b)| {
+        keys.extend(raw_bounds.iter().enumerate().map(|(i, b)| {
             let q =
                 (((b.min + b.max) * 0.5 - lo) * inv_extent).clamp(Vec3::ZERO, Vec3::splat(1023.0));
             let code = spread_bits(q.x as u32)
@@ -598,21 +606,24 @@ impl InstanceBvh {
         }));
         radix_sort_morton_keys(keys, keys_scratch);
         order.clear();
-        order.extend(keys.iter().map(|k| *k as u32));
+        slot_bounds.clear();
+        order.reserve(keys.len());
+        slot_bounds.reserve(keys.len());
         slot_of.clear();
         slot_of.resize(matrices.len(), 0);
-        for (slot, &instance) in order.iter().enumerate() {
+        for (slot, &key) in keys.iter().enumerate() {
+            let instance = key as u32;
+            order.push(instance);
+            slot_bounds.push(raw_bounds[instance as usize]);
             slot_of[instance as usize] = slot as u32;
         }
 
         boxes.clear();
-        boxes.extend(order.chunks(Self::CHUNK).map(|chunk| {
-            chunk
-                .iter()
-                .map(|&i| bounds[i as usize])
-                .reduce(union)
-                .unwrap_or(ZERO_AABB)
-        }));
+        boxes.extend(
+            slot_bounds
+                .chunks(Self::CHUNK)
+                .map(|chunk| chunk.iter().copied().reduce(union).unwrap_or(ZERO_AABB)),
+        );
         let chunk_count = boxes.len();
         level_starts.clear();
         if chunk_count > 0 {
@@ -713,9 +724,10 @@ impl InstanceBvh {
         let Some(slot) = self.slot_of(instance) else {
             return;
         };
-        let prev = self.bounds[instance];
-        self.bounds[instance] = aabb;
-        let mut index = slot as usize / Self::CHUNK;
+        let slot_idx = slot as usize;
+        let prev = self.slot_bounds[slot_idx];
+        self.slot_bounds[slot_idx] = aabb;
+        let mut index = slot_idx / Self::CHUNK;
         self.chunk_versions[index] = version;
         let cur_chunk = self.boxes[index];
         // If `prev` did not touch any face of `cur_chunk`, moving it cannot shrink the chunk box,
@@ -730,9 +742,9 @@ impl InstanceBvh {
             union(cur_chunk, aabb)
         } else {
             let slots = self.node_slots(0, index);
-            self.order[slots.start as usize..slots.end as usize]
+            self.slot_bounds[slots.start as usize..slots.end as usize]
                 .iter()
-                .map(|&i| self.bounds[i as usize])
+                .copied()
                 .reduce(union)
                 .unwrap_or(ZERO_AABB)
         };
@@ -761,17 +773,17 @@ impl InstanceBvh {
         if matrices.len() != self.order.len() {
             return false;
         }
-        for (dst, matrix) in self.bounds.iter_mut().zip(matrices.iter()) {
-            *dst = instance_aabb(geometry_aabb, *matrix);
+        for (slot, &instance) in self.order.iter().enumerate() {
+            self.slot_bounds[slot] = instance_aabb(geometry_aabb, matrices[instance as usize]);
         }
         let chunk_count = self.chunk_versions.len();
-        for chunk in 0..chunk_count {
-            let slots = self.node_slots(0, chunk);
-            self.boxes[chunk] = self.order[slots.start as usize..slots.end as usize]
-                .iter()
-                .map(|&i| self.bounds[i as usize])
-                .reduce(union)
-                .unwrap_or(ZERO_AABB);
+        for (chunk, slice) in self
+            .slot_bounds
+            .chunks(Self::CHUNK)
+            .enumerate()
+            .take(chunk_count)
+        {
+            self.boxes[chunk] = slice.iter().copied().reduce(union).unwrap_or(ZERO_AABB);
             self.chunk_versions[chunk] = version;
         }
         for level in 1..self.level_starts.len() {
@@ -868,13 +880,12 @@ impl InstanceBvh {
                 continue;
             }
             if level == 0 {
-                for slot in self.node_slots(0, index) {
-                    let instance = self.order[slot as usize];
-                    if ray_enters(origin, inv_dir, &self.bounds[instance as usize], nearest)
-                        .is_none()
-                    {
+                let slots = self.node_slots(0, index);
+                for slot in slots.start as usize..slots.end as usize {
+                    if ray_enters(origin, inv_dir, &self.slot_bounds[slot], nearest).is_none() {
                         continue;
                     }
+                    let instance = self.order[slot];
                     if let Some(t) = hit(instance, nearest)
                         && t < nearest
                     {

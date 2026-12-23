@@ -255,9 +255,14 @@ pub(crate) fn pack_absorption(absorption: [f32; 3]) -> [f32; 3] {
 }
 
 /// Anisotropy as `strength × (cos, sin)` of its rotation.
+#[inline]
 pub(crate) fn pack_anisotropy(anisotropy: f32, rotation: f32) -> [f32; 2] {
     let strength = anisotropy.clamp(0.0, 1.0);
-    [strength * rotation.cos(), strength * rotation.sin()]
+    if strength == 0.0 {
+        return [0.0, 0.0];
+    }
+    let (s, c) = rotation.sin_cos();
+    [strength * c, strength * s]
 }
 
 /// Thin-film `(strength, index of refraction, thickness in nanometres)` clamped to shader range.
@@ -331,6 +336,18 @@ pub(crate) fn pack_shadow_mode_and_lod_fade(shadow_mode: f32, lod_fade: f32) -> 
 }
 
 impl InstanceData {
+    /// Transform-only instance record for non-cutout off-camera shadow casters (`SHADOW_WGSL` and
+    /// `SHADOW_OCTA_WGSL` only bind `pos_emissive`, `scale_fog`, and `rotation`).
+    #[inline]
+    pub(crate) fn for_shadow_caster(pos: Vec3, scale: Vec3, rot: Quat) -> Self {
+        Self {
+            pos_emissive: [pos.x, pos.y, pos.z, 0.0],
+            scale_fog: [scale.x, scale.y, scale.z, 1.0],
+            rotation: rot.to_array(),
+            ..bytemuck::Zeroable::zeroed()
+        }
+    }
+
     /// The instance the renderer draws for a mesh with material `m` at the given world
     /// transform: every material parameter the lit shader reads.
     ///

@@ -271,7 +271,7 @@ impl ContentWatch {
         changed |= sync_keys(&mut self.outlined, scene.outlined_nodes().iter().copied());
         let primitives = scene.primitives_revision();
         changed |= std::mem::replace(&mut self.primitives, primitives) != primitives;
-        changed |= sync_keys(&mut self.placements, placements(scene));
+        changed |= sync_placements(&mut self.placements, scene);
         let first = !std::mem::replace(&mut self.seen, true);
         changed && !first
     }
@@ -283,30 +283,85 @@ impl ContentWatch {
     }
 }
 
-/// The world placement and visibility of every drawable entry's node and every skeleton joint.
-fn placements(scene: &Scene) -> impl Iterator<Item = (NodeId, Mat4, bool)> + '_ {
+/// Synchronizes the world placement and visibility of every drawable entry's node and every
+/// skeleton joint in flat per-slice loops (avoiding a 13-deep `Iterator::chain` state machine on
+/// 50,000-node scenes).
+fn sync_placements(kept: &mut Vec<(NodeId, Mat4, bool)>, scene: &Scene) -> bool {
     let graph = scene.graph();
-    let joints = scene
-        .skinned_meshes()
-        .iter()
-        .flat_map(|s| s.skeleton.joints.iter().copied());
-    scene
-        .meshes()
-        .iter()
-        .map(|e| e.node)
-        .chain(scene.skinned_meshes().iter().map(|e| e.node))
-        .chain(joints)
-        .chain(scene.vat_meshes().iter().map(|e| e.node))
-        .chain(scene.lods().iter().map(|e| e.node))
-        .chain(scene.sprites().iter().map(|e| e.node))
-        .chain(scene.lines().iter().map(|e| e.node))
-        .chain(scene.points().iter().map(|e| e.node))
-        .chain(scene.instanced_meshes().iter().map(|e| e.node))
-        .chain(scene.batched_meshes().iter().map(|e| e.node))
-        .chain(scene.reflectors().iter().map(|e| e.node))
-        .chain(scene.waters().iter().map(|e| e.node))
-        .chain(scene.decals().iter().map(|e| e.node))
-        .map(move |node| (node, graph.world_matrix(node), graph.world_visible(node)))
+    let worlds = graph.world_matrices_slice();
+    let visible = graph.world_visibility_slice();
+    let mut changed = false;
+    let mut len = 0_usize;
+    let mut push = |node: NodeId| {
+        let entry = if graph.is_live(node) {
+            let idx = node.index();
+            (
+                node,
+                worlds.get(idx).copied().unwrap_or(Mat4::IDENTITY),
+                visible.get(idx).copied().unwrap_or(false),
+            )
+        } else {
+            (node, Mat4::IDENTITY, false)
+        };
+        match kept.get_mut(len) {
+            Some(old) if *old == entry => {}
+            Some(old) => {
+                *old = entry;
+                changed = true;
+            }
+            None => {
+                kept.push(entry);
+                changed = true;
+            }
+        }
+        len += 1;
+    };
+
+    for e in scene.meshes() {
+        push(e.node);
+    }
+    for e in scene.skinned_meshes() {
+        push(e.node);
+    }
+    for s in scene.skinned_meshes() {
+        for &joint in &s.skeleton.joints {
+            push(joint);
+        }
+    }
+    for e in scene.vat_meshes() {
+        push(e.node);
+    }
+    for e in scene.lods() {
+        push(e.node);
+    }
+    for e in scene.sprites() {
+        push(e.node);
+    }
+    for e in scene.lines() {
+        push(e.node);
+    }
+    for e in scene.points() {
+        push(e.node);
+    }
+    for e in scene.instanced_meshes() {
+        push(e.node);
+    }
+    for e in scene.batched_meshes() {
+        push(e.node);
+    }
+    for e in scene.reflectors() {
+        push(e.node);
+    }
+    for e in scene.waters() {
+        push(e.node);
+    }
+    for e in scene.decals() {
+        push(e.node);
+    }
+
+    changed |= kept.len() != len;
+    kept.truncate(len);
+    changed
 }
 
 #[cfg(test)]

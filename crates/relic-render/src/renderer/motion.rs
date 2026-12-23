@@ -99,6 +99,11 @@ impl MotionHistory {
         self.cur_stamp = self.next_stamp;
     }
 
+    #[inline]
+    pub(super) const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Starts a frame: this frame's instances become the previous ones. Turning TAA off frees
     /// everything.
     pub(super) fn begin_frame(&mut self, enabled: bool) {
@@ -158,7 +163,6 @@ impl MotionHistory {
         if !self.enabled {
             return;
         }
-        let cur_inst = TaaPrevInstance::of(instance);
         let norm_bits = |v: f32| if v == 0.0 { 0 } else { v.to_bits() };
         let pos_bits = [
             norm_bits(instance.pos_emissive[0]),
@@ -172,15 +176,23 @@ impl MotionHistory {
         ];
         let rot_bits = instance.rotation.map(norm_bits);
         let node_idx = node.index();
-        let (prev, moved) = match self.prev.get(node_idx).and_then(|o| o.as_ref()) {
+        let (prev, cur_inst, moved) = match self.prev.get(node_idx).and_then(|o| o.as_ref()) {
             // Only the placement counts: the content signature sees every other edit.
             Some(last) if last.stamp == self.prev_stamp && last.node == node => {
                 let moved = last.pos_bits != pos_bits
                     || last.scale_bits != scale_bits
                     || last.rot_bits != rot_bits;
-                (last.prev_inst, moved)
+                let cur = if moved {
+                    TaaPrevInstance::of(instance)
+                } else {
+                    last.prev_inst
+                };
+                (last.prev_inst, cur, moved)
             }
-            _ => (cur_inst, false),
+            _ => {
+                let cur = TaaPrevInstance::of(instance);
+                (cur, cur, false)
+            }
         };
         self.moved |= moved;
         if self.cur.len() <= node_idx {
@@ -303,7 +315,7 @@ impl Renderer {
         // Only the instances that moved: the rest keep the camera's motion.
         for draw in &self.opaque_draws {
             let (Some(batch), Some(motion)) = (
-                self.batches.get(&draw.key),
+                self.batches.get_id(draw.batch_id),
                 self.motion.batches.get(&draw.key),
             ) else {
                 continue;

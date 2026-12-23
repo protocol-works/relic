@@ -393,6 +393,18 @@ impl LinePass {
         self.count
     }
 
+    /// Updates only camera and fog uniforms, retaining the previously uploaded GPU vertex buffer
+    /// and [`Self::count`].
+    pub(crate) fn upload_uniforms_only(
+        &mut self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+        fog: Option<Fog>,
+    ) {
+        let uniforms = LineUniforms::new(camera, fog);
+        uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+    }
+
     /// Points the pass at the scene's probe volume for this frame (`None` leaves the fog as it
     /// is) and says whether the fog over the lines takes its light.
     pub(crate) fn set_probe_light(

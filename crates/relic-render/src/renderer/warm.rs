@@ -1206,19 +1206,8 @@ impl Renderer {
                 &mesh,
                 initial_cap.max(1),
             );
-            self.batches.insert(
-                key,
-                GeoBatch {
-                    pass,
-                    geo_key,
-                    mesh,
-                    instances: Vec::new(),
-                    bevel,
-                    order: usize::MAX,
-                    uses_shared_scene_bg: false,
-                    last_used: frame,
-                },
-            );
+            self.batches
+                .insert(key, GeoBatch::new(pass, geo_key, mesh, bevel, frame));
             tracker.uploaded_meshes += 1;
             tracker.pending_meshes.remove(&key);
         } else {

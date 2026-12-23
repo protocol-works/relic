@@ -8,7 +8,7 @@ use std::io::Cursor;
 use image_webp::WebPDecoder;
 use relic_core::Texture2D;
 
-use crate::{DecodeLimits, ImageError, texture_from_rgba8};
+use crate::{DecodeLimits, ImageError, expand_rgb_to_rgba, texture_from_rgba8};
 
 /// Byte length of the RIFF header: `RIFF`, the payload size, and `WEBP`.
 const RIFF_HEADER_LEN: usize = 12;
@@ -39,11 +39,7 @@ pub(crate) fn decode(bytes: &[u8], limits: DecodeLimits) -> Result<Texture2D, Im
     let rgba = if decoder.has_alpha() {
         pixels
     } else {
-        let mut rgba = Vec::with_capacity(pixels.len() / 3 * 4);
-        for &[r, g, b] in pixels.as_chunks::<3>().0 {
-            rgba.extend_from_slice(&[r, g, b, 255]);
-        }
-        rgba
+        expand_rgb_to_rgba(&pixels).ok_or_else(|| err("image size overflows"))?
     };
     texture_from_rgba8(width, height, rgba, ImageError::WebP)
 }

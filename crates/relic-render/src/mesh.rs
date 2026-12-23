@@ -700,6 +700,8 @@ pub struct InstancedMeshPass {
     cached_lit_scene_bg: Option<(SceneBindGroupKey, wgpu::BindGroup)>,
     scene_bg_generation: u64,
     buffer_generation: u64,
+    instance_content_generation: u64,
+    uploaded_words: Vec<u32>,
     use_lit_scene_bg: bool,
     frame: LitFrameBindings,
     capacity: usize,
@@ -782,6 +784,8 @@ impl InstancedMeshPass {
             cached_lit_scene_bg: None,
             scene_bg_generation: 0,
             buffer_generation: next_buffer_generation(),
+            instance_content_generation: 1,
+            uploaded_words: Vec::new(),
             use_lit_scene_bg: false,
             frame: LitFrameBindings::default(),
             capacity,
@@ -964,6 +968,8 @@ impl InstancedMeshPass {
         });
         self.capacity = new_cap;
         self.buffer_generation = next_buffer_generation();
+        self.uploaded_words.clear();
+        self.instance_content_generation = self.instance_content_generation.wrapping_add(1);
     }
 
     /// Generation renewed whenever any GPU vertex, index, instance, or lightmap UV buffer owned by
@@ -979,6 +985,67 @@ impl InstancedMeshPass {
     #[inline]
     pub(crate) fn scene_bg_generation(&self) -> u64 {
         self.scene_bg_generation
+    }
+
+    /// Monotonic generation incremented whenever the contents of [`Self::instance_buffer`] change.
+    #[cfg_attr(
+        not(feature = "compute"),
+        expect(dead_code, reason = "read by GPU culling static-scene signatures")
+    )]
+    #[inline]
+    pub(crate) fn instance_content_generation(&self) -> u64 {
+        self.instance_content_generation
+    }
+
+    pub(super) fn invalidate_uploaded_cache(&mut self) {
+        if !self.uploaded_words.is_empty() {
+            self.uploaded_words = Vec::new();
+        }
+        self.instance_content_generation = self.instance_content_generation.wrapping_add(1);
+    }
+
+    fn sync_dynamic_instances(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        instances: &[InstanceData],
+    ) -> u32 {
+        self.ensure_capacity(device, instances.len());
+        let n = instances.len().min(self.capacity);
+        self.count = n as u32;
+        if n == 0 {
+            return 0;
+        }
+        let words: &[u32] = bytemuck::cast_slice(&instances[..n]);
+        let prev_len = self.uploaded_words.len();
+        if prev_len >= words.len() && self.uploaded_words[..words.len()] == *words {
+            return self.count;
+        }
+        let common = prev_len.min(words.len());
+        let first_word = self.uploaded_words[..common]
+            .iter()
+            .zip(&words[..common])
+            .position(|(a, b)| a != b)
+            .unwrap_or(common);
+        let end_word = if words.len() > prev_len {
+            self.uploaded_words.resize(words.len(), 0);
+            words.len()
+        } else {
+            let rel_last = self.uploaded_words[first_word..words.len()]
+                .iter()
+                .zip(&words[first_word..])
+                .rposition(|(a, b)| a != b)
+                .unwrap_or(0);
+            first_word + rel_last + 1
+        };
+        self.uploaded_words[first_word..end_word].copy_from_slice(&words[first_word..end_word]);
+        uploader.write_buffer(
+            &self.instance_buf,
+            (first_word * std::mem::size_of::<u32>()) as u64,
+            bytemuck::cast_slice(&words[first_word..end_word]),
+        );
+        self.instance_content_generation = self.instance_content_generation.wrapping_add(1);
+        self.count
     }
 
     /// Instances uploaded by the last [`Self::upload`] or [`Self::upload_lit`].
@@ -1040,6 +1107,8 @@ impl InstancedMeshPass {
         if n > 0 {
             queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&instances[..n]));
         }
+        self.uploaded_words.clear();
+        self.instance_content_generation = self.instance_content_generation.wrapping_add(1);
         self.count = n as u32;
         self.count
     }
@@ -1187,12 +1256,7 @@ impl InstancedMeshPass {
         if self.retained {
             return self.count;
         }
-        let n = instances.len().min(self.capacity);
-        if n > 0 {
-            uploader.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&instances[..n]));
-        }
-        self.count = n as u32;
-        self.count
+        self.sync_dynamic_instances(device, uploader, instances)
     }
 
     /// Uploads only the per-instance stream for a batch drawn against a [`SharedLitScene`]
@@ -1206,13 +1270,7 @@ impl InstancedMeshPass {
         if self.retained {
             return self.count;
         }
-        self.ensure_capacity(device, instances.len());
-        let n = instances.len().min(self.capacity);
-        if n > 0 {
-            uploader.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&instances[..n]));
-        }
-        self.count = n as u32;
-        self.count
+        self.sync_dynamic_instances(device, uploader, instances)
     }
 
     /// Records an opaque, untextured instanced draw of all uploaded instances (`0..self.count()`).

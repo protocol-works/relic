@@ -99,13 +99,17 @@ pub struct Scene {
     spot_lights: Vec<SpotLight>,
     rect_area_lights: Vec<RectAreaLight>,
     outlined_nodes: Vec<NodeId>,
+    pub(crate) node_outlined_gen: Vec<Option<u32>>,
     pub(crate) offscreen: offscreen::OffscreenViews,
     /// Bumped whenever line or point data may have changed: see [`Self::primitives_revision`].
     primitives_revision: u64,
+    /// Bumped whenever mesh topology/list/morph state invalidates [`Self::mesh_pick_tlas`].
+    pub(crate) meshes_tlas_revision: u64,
     /// Memoized answer to [`Self::has_transmissive_materials`].
     pub(crate) has_transmissive_materials: std::sync::OnceLock<bool>,
-    /// Lazily built top-level AABB BVH over [`Self::meshes`] for fast scene picking.
-    pub(crate) mesh_pick_tlas: std::sync::OnceLock<pick_tlas::MeshPickTlas>,
+    /// Lazily built, buffer-recycling top-level AABB BVH over [`Self::meshes`] for fast picking
+    /// and anchor occlusion.
+    pub(crate) mesh_pick_tlas: pick_tlas::MeshPickTlasSlot,
     pub(crate) key_to_node: HashMap<Key3d, NodeId>,
     pub(crate) node_to_key: Vec<Option<Key3d>>,
     pub(crate) node_attachments: Vec<Option<NodeAttachment>>,
@@ -190,10 +194,12 @@ impl Scene {
             spot_lights: Vec::new(),
             rect_area_lights: Vec::new(),
             outlined_nodes: Vec::new(),
+            node_outlined_gen: Vec::new(),
             offscreen: offscreen::OffscreenViews::default(),
             primitives_revision: 0,
+            meshes_tlas_revision: 1,
             has_transmissive_materials: std::sync::OnceLock::from(false),
-            mesh_pick_tlas: std::sync::OnceLock::new(),
+            mesh_pick_tlas: pick_tlas::MeshPickTlasSlot::new(),
             key_to_node: HashMap::new(),
             node_to_key: Vec::new(),
             node_attachments: Vec::new(),
@@ -431,7 +437,7 @@ impl Scene {
 
     #[inline]
     pub(crate) fn invalidate_mesh_pick_tlas(&mut self) {
-        let _ = self.mesh_pick_tlas.take();
+        self.meshes_tlas_revision = self.meshes_tlas_revision.wrapping_add(1);
     }
 
     pub(crate) fn attach_mesh_on_node(&mut self, node: NodeId, mut mesh: Mesh) {
@@ -916,6 +922,17 @@ impl Scene {
         self.graph.transform_mut(id)
     }
 
+    #[inline]
+    pub(crate) fn set_trs_if_changed(
+        &mut self,
+        id: NodeId,
+        position: Option<Vec3>,
+        rotation: Option<glam::Quat>,
+        scale: Option<Vec3>,
+    ) -> bool {
+        self.graph.set_trs_if_changed(id, position, rotation, scale)
+    }
+
     /// Sets `id`'s local visibility flag (hiding or showing its whole subtree).
     pub fn set_visible(&mut self, id: NodeId, visible: bool) -> bool {
         self.graph.set_visible(id, visible)
@@ -924,6 +941,11 @@ impl Scene {
     /// Mutates the [`StandardMaterial`] of the surface attached to `id` in `O(1)`.
     pub fn material_mut(&mut self, id: NodeId) -> Option<&mut StandardMaterial> {
         self.invalidate_transmissive_materials();
+        self.material_mut_unchecked(id)
+    }
+
+    #[inline]
+    pub(crate) fn material_mut_unchecked(&mut self, id: NodeId) -> Option<&mut StandardMaterial> {
         match self.node_attachment(id)? {
             NodeAttachment::Mesh(i) => self.meshes.get_mut(i).map(|m| &mut m.material),
             NodeAttachment::SkinnedMesh(i) => {
@@ -931,8 +953,32 @@ impl Scene {
             }
             NodeAttachment::VatMesh(i) => self.vat_meshes.get_mut(i).map(|v| &mut v.material),
             NodeAttachment::Lod(i) => self.lods.get_mut(i).map(|l| &mut l.material),
-            NodeAttachment::InstancedMesh(i) => self.instanced_material_mut(i),
+            NodeAttachment::InstancedMesh(i) => self
+                .instanced_meshes
+                .get_mut(i)
+                .map(|e| &mut e.mesh.material),
             _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn replace_node_material(&mut self, id: NodeId, next: StandardMaterial) {
+        let trans_changed = if let Some(dst) = self.material_mut_unchecked(id) {
+            let changed = (dst.transmission > 0.0) != (next.transmission > 0.0);
+            *dst = next;
+            changed
+        } else {
+            false
+        };
+        if trans_changed {
+            self.invalidate_transmissive_materials();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn update_node_wetness(&mut self, id: NodeId, wetness: f32) {
+        if let Some(dst) = self.material_mut_unchecked(id) {
+            *dst = dst.with_wetness(wetness);
         }
     }
 
@@ -1008,6 +1054,7 @@ impl Scene {
     /// `Cone`, `Torus`, and `Capsule` use exact Möller–Trumbore [`Collider::mesh`]).
     pub fn raycaster(&self) -> Raycaster<NodeId> {
         let worlds = self.graph.world_matrices_slice();
+        let _ = self.graph.world_visibility_slice();
         let mut caster = Raycaster::new();
         for entry in &self.meshes {
             if !entry.pickable || !self.graph.world_visible(entry.node) {
@@ -1130,6 +1177,7 @@ impl Scene {
             return None;
         }
         let worlds = self.graph.world_matrices_slice();
+        let _ = self.graph.world_visibility_slice();
         let mut best: Option<RayHit<NodeId>> = None;
 
         self.pick_meshes_within(worlds, ray, max_distance, &mut best);

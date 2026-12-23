@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::rc::Rc;
+use std::sync::LazyLock;
 
 use relic::prelude::{
     AnchorProjection, Cx3d, HitEvent, Key3d, OrbitSpec, PostProcessConfig, Ray, Vec3,
@@ -1093,24 +1094,25 @@ pub fn anchor_pin(
     )
 }
 
+/// Precomputed 256-entry sRGB-to-linear LUT matching `rune::theme::srgb_decode` for all 8-bit
+/// channel values, avoiding three `powf(2.4)` calls per [`rune_srgb_color`] invocation.
+static SRGB_U8_TO_LINEAR: LazyLock<[f32; 256]> =
+    LazyLock::new(|| std::array::from_fn(|i| srgb_decode(i as f32 / 255.0)));
+
 /// Converts an sRGB `0xRRGGBB` hex literal and `alpha` (`0.0..=1.0`) into a linearized
 /// [`rune::Color`].
 #[inline]
 pub fn rune_srgb_color(hex_srgb: u32, alpha: f32) -> Color {
-    let r = ((hex_srgb >> 16) & 0xff) as f32 / 255.0;
-    let g = ((hex_srgb >> 8) & 0xff) as f32 / 255.0;
-    let b = (hex_srgb & 0xff) as f32 / 255.0;
+    let lut = &*SRGB_U8_TO_LINEAR;
+    let r = lut[((hex_srgb >> 16) & 0xff) as usize];
+    let g = lut[((hex_srgb >> 8) & 0xff) as usize];
+    let b = lut[(hex_srgb & 0xff) as usize];
     let a = if alpha.is_finite() {
         alpha.clamp(0.0, 1.0)
     } else {
         1.0
     };
-    Color {
-        r: srgb_decode(r),
-        g: srgb_decode(g),
-        b: srgb_decode(b),
-        a,
-    }
+    Color { r, g, b, a }
 }
 
 #[cfg(test)]

@@ -30,7 +30,7 @@ pub struct InstancedMeshEntry {
 
 /// Nearest instance of `mesh` that `ray` hits closer than `max_distance`, with `world` the world
 /// matrix of `node`. [`RayHit::instance_id`] is the instance's index in `mesh`.
-fn raycast_instances(
+pub(super) fn raycast_instances(
     node: NodeId,
     mesh: &InstancedMesh,
     double_sided: bool,
@@ -38,20 +38,53 @@ fn raycast_instances(
     world: Mat4,
     max_distance: f32,
 ) -> Option<RayHit<NodeId>> {
-    if world.determinant().abs() <= 1e-12 {
-        return None;
-    }
-    let inverse = world.inverse();
+    let is_identity = world == Mat4::IDENTITY;
+    let (local_origin, local_dir) = if is_identity {
+        (ray.origin, ray.dir)
+    } else {
+        let inv_ray = crate::raycast::InverseWorldRay::new(ray, world, max_distance)?;
+        (inv_ray.local_origin, inv_ray.local_dir_unnorm)
+    };
+    raycast_instances_local(
+        node,
+        mesh,
+        double_sided,
+        ray,
+        world,
+        is_identity,
+        local_origin,
+        local_dir,
+        max_distance,
+    )
+}
+
+pub(super) fn raycast_instances_local(
+    node: NodeId,
+    mesh: &InstancedMesh,
+    double_sided: bool,
+    ray: &Ray,
+    world: Mat4,
+    is_identity: bool,
+    local_origin: glam::Vec3,
+    local_dir: glam::Vec3,
+    max_distance: f32,
+) -> Option<RayHit<NodeId>> {
     let geometry = mesh.pick_geometry();
+    let matrices = mesh.matrices();
     let mut surface = None;
     // The node's inverse is affine, so a distance along the local ray is the same distance
     // along the world ray.
     let (instance, distance) = mesh.spatial_index().raycast(
-        inverse.transform_point3(ray.origin),
-        inverse.transform_vector3(ray.dir),
+        local_origin,
+        local_dir,
         max_distance,
         |instance, nearest| {
-            let matrix = world * mesh.matrices()[instance as usize];
+            let inst_mat = matrices[instance as usize];
+            let matrix = if is_identity {
+                inst_mat
+            } else {
+                world * inst_mat
+            };
             let (distance, normal, uv, face_index) =
                 raycast_geometry_entry_within(geometry, matrix, double_sided, ray, nearest)?;
             (distance < nearest).then(|| {
@@ -141,14 +174,6 @@ impl Scene {
             }
             _ => None,
         }
-    }
-
-    /// Material of the instanced mesh stored at `index`.
-    pub(super) fn instanced_material_mut(&mut self, index: usize) -> Option<&mut StandardMaterial> {
-        self.invalidate_transmissive_materials();
-        self.instanced_meshes
-            .get_mut(index)
-            .map(|e| &mut e.mesh.material)
     }
 
     fn upsert_instanced_mesh_inner(

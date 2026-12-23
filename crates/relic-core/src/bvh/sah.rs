@@ -1,4 +1,8 @@
-//! 12-bin Surface Area Heuristic (SAH) binary tree builder for [`Bvh`].
+//! Index-indirect 12-bin Surface Area Heuristic (SAH) binary tree builder for [`Bvh`].
+//!
+//! Partitions 4-byte `u32` triangle slots over immutable SoA `(aabbs, centroids)` arrays and
+//! forwards exact child `(aabb, centroid_min, centroid_max)` bounds directly from the winning SAH
+//! bin prefix/suffix accumulators so recursive splits never re-scan triangle bounds.
 
 use glam::{Vec2, Vec3, Vec3A};
 
@@ -8,24 +12,37 @@ use crate::raycast::Aabb;
 
 const NUM_SAH_BINS: usize = 12;
 
+pub(super) struct BuildData {
+    pub(super) face_indices: Vec<u32>,
+    pub(super) aabbs: Vec<Aabb>,
+    pub(super) centroids: Vec<Vec3>,
+    pub(super) order: Vec<u32>,
+    pub(super) root_aabb: Aabb,
+    pub(super) root_cmin: Vec3,
+    pub(super) root_cmax: Vec3,
+}
+
+pub(super) struct BuildArrays<'a> {
+    pub(super) vertices: &'a [Vertex],
+    pub(super) indices: &'a [u16],
+    pub(super) face_indices: &'a [u32],
+    pub(super) aabbs: &'a [Aabb],
+    pub(super) centroids: &'a [Vec3],
+}
+
 #[derive(Clone, Copy)]
-pub(super) struct TriBuildInfo {
-    pub(super) face_index: u32,
-    pub(super) a: Vec3,
-    pub(super) e1: Vec3,
-    pub(super) e2: Vec3,
-    pub(super) normal: Vec3,
-    pub(super) uv_a: Vec2,
-    pub(super) uv_b: Vec2,
-    pub(super) uv_c: Vec2,
-    pub(super) aabb: Aabb,
-    pub(super) centroid: Vec3,
+struct ChildBounds {
+    aabb: Aabb,
+    cmin: Vec3,
+    cmax: Vec3,
 }
 
 #[derive(Clone, Copy)]
 struct SahBin {
     count: u32,
     aabb: Aabb,
+    cmin: Vec3,
+    cmax: Vec3,
 }
 
 impl SahBin {
@@ -35,13 +52,17 @@ impl SahBin {
             min: Vec3::splat(f32::INFINITY),
             max: Vec3::splat(f32::NEG_INFINITY),
         },
+        cmin: Vec3::splat(f32::INFINITY),
+        cmax: Vec3::splat(f32::NEG_INFINITY),
     };
 
     #[inline]
-    fn include(&mut self, tri_aabb: Aabb) {
+    fn include(&mut self, tri_aabb: Aabb, centroid: Vec3) {
         self.count += 1;
         self.aabb.min = self.aabb.min.min(tri_aabb.min);
         self.aabb.max = self.aabb.max.max(tri_aabb.max);
+        self.cmin = self.cmin.min(centroid);
+        self.cmax = self.cmax.max(centroid);
     }
 
     #[inline]
@@ -58,66 +79,90 @@ impl SahBin {
                 min: self.aabb.min.min(other.aabb.min),
                 max: self.aabb.max.max(other.aabb.max),
             },
+            cmin: self.cmin.min(other.cmin),
+            cmax: self.cmax.max(other.cmax),
+        }
+    }
+
+    #[inline]
+    fn into_bounds(self) -> ChildBounds {
+        ChildBounds {
+            aabb: self.aabb,
+            cmin: self.cmin,
+            cmax: self.cmax,
         }
     }
 }
 
-pub(super) fn extract_build_tris(vertices: &[Vertex], indices: &[u16]) -> Vec<TriBuildInfo> {
-    let mut build_tris = Vec::with_capacity(indices.len() / 3);
-    for (face_idx, tri) in indices.as_chunks::<3>().0.iter().enumerate() {
-        let (Some(va), Some(vb), Some(vc)) = (
-            vertices.get(tri[0] as usize),
-            vertices.get(tri[1] as usize),
-            vertices.get(tri[2] as usize),
-        ) else {
-            continue;
-        };
-        let a = Vec3::from(va.pos);
-        let b = Vec3::from(vb.pos);
-        let c = Vec3::from(vc.pos);
-        if !(a.is_finite() && b.is_finite() && c.is_finite()) {
-            continue;
+impl BuildData {
+    pub(super) fn extract(vertices: &[Vertex], indices: &[u16]) -> Option<Self> {
+        let cap = indices.len() / 3;
+        let mut face_indices = Vec::with_capacity(cap);
+        let mut aabbs = Vec::with_capacity(cap);
+        let mut centroids = Vec::with_capacity(cap);
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+        let mut cmin = Vec3::splat(f32::INFINITY);
+        let mut cmax = Vec3::splat(f32::NEG_INFINITY);
+
+        for (face_idx, tri) in indices.as_chunks::<3>().0.iter().enumerate() {
+            let (Some(va), Some(vb), Some(vc)) = (
+                vertices.get(tri[0] as usize),
+                vertices.get(tri[1] as usize),
+                vertices.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            let a = Vec3::from(va.pos);
+            let b = Vec3::from(vb.pos);
+            let c = Vec3::from(vc.pos);
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                continue;
+            }
+            let lo = a.min(b).min(c);
+            let hi = a.max(b).max(c);
+            let centroid = (a + b + c) * (1.0 / 3.0);
+            bmin = bmin.min(lo);
+            bmax = bmax.max(hi);
+            cmin = cmin.min(centroid);
+            cmax = cmax.max(centroid);
+            face_indices.push(face_idx as u32);
+            aabbs.push(Aabb { min: lo, max: hi });
+            centroids.push(centroid);
         }
-        let e1 = b - a;
-        let e2 = c - a;
-        let lo = a.min(b).min(c);
-        let hi = a.max(b).max(c);
-        build_tris.push(TriBuildInfo {
-            face_index: face_idx as u32,
-            a,
-            e1,
-            e2,
-            normal: e1.cross(e2).normalize_or(Vec3::Y),
-            uv_a: Vec2::from(va.uv),
-            uv_b: Vec2::from(vb.uv),
-            uv_c: Vec2::from(vc.uv),
-            aabb: Aabb { min: lo, max: hi },
-            centroid: (a + b + c) * (1.0 / 3.0),
-        });
+
+        if face_indices.is_empty() {
+            return None;
+        }
+        let order: Vec<u32> = (0..face_indices.len() as u32).collect();
+        Some(Self {
+            face_indices,
+            aabbs,
+            centroids,
+            order,
+            root_aabb: Aabb {
+                min: bmin,
+                max: bmax,
+            },
+            root_cmin: cmin,
+            root_cmax: cmax,
+        })
     }
-    build_tris
 }
 
 impl Bvh {
-    pub(super) fn build_recursive(&mut self, tris: &mut [TriBuildInfo], depth: u32) -> u32 {
+    pub(super) fn build_recursive(
+        &mut self,
+        ctx: &BuildArrays<'_>,
+        order: &mut [u32],
+        node_aabb: Aabb,
+        centroid_min: Vec3,
+        centroid_max: Vec3,
+        depth: u32,
+    ) -> u32 {
         if depth > self.max_depth {
             self.max_depth = depth;
         }
-
-        let mut bounds_min = Vec3::splat(f32::INFINITY);
-        let mut bounds_max = Vec3::splat(f32::NEG_INFINITY);
-        let mut centroid_min = Vec3::splat(f32::INFINITY);
-        let mut centroid_max = Vec3::splat(f32::NEG_INFINITY);
-        for t in tris.iter() {
-            bounds_min = bounds_min.min(t.aabb.min);
-            bounds_max = bounds_max.max(t.aabb.max);
-            centroid_min = centroid_min.min(t.centroid);
-            centroid_max = centroid_max.max(t.centroid);
-        }
-        let node_aabb = Aabb {
-            min: bounds_min,
-            max: bounds_max,
-        };
 
         let node_idx = self.nodes.len() as u32;
         self.nodes.push(BvhNode {
@@ -126,20 +171,36 @@ impl Bvh {
             tri_count: 0,
         });
 
-        if tris.len() <= MAX_LEAF_TRIS || depth >= MAX_TREE_DEPTH {
-            return self.make_leaf(node_idx, node_aabb, tris);
+        if order.len() <= MAX_LEAF_TRIS || depth >= MAX_TREE_DEPTH {
+            return self.make_leaf(ctx, node_idx, node_aabb, order);
         }
 
-        let mid = partition_sah_12(tris, centroid_min, centroid_max)
-            .unwrap_or_else(|| partition_median_fallback(tris, bounds_max - bounds_min));
+        let split = partition_sah_12(ctx, order, centroid_min, centroid_max).unwrap_or_else(|| {
+            partition_median_fallback(ctx, order, node_aabb.max - node_aabb.min)
+        });
+        let (mid, left_bounds, right_bounds) = split;
 
-        if mid == 0 || mid >= tris.len() {
-            return self.make_leaf(node_idx, node_aabb, tris);
+        if mid == 0 || mid >= order.len() {
+            return self.make_leaf(ctx, node_idx, node_aabb, order);
         }
 
-        let (left_tris, right_tris) = tris.split_at_mut(mid);
-        let _left_idx = self.build_recursive(left_tris, depth + 1);
-        let right_idx = self.build_recursive(right_tris, depth + 1);
+        let (left_order, right_order) = order.split_at_mut(mid);
+        let _left_idx = self.build_recursive(
+            ctx,
+            left_order,
+            left_bounds.aabb,
+            left_bounds.cmin,
+            left_bounds.cmax,
+            depth + 1,
+        );
+        let right_idx = self.build_recursive(
+            ctx,
+            right_order,
+            right_bounds.aabb,
+            right_bounds.cmin,
+            right_bounds.cmax,
+            depth + 1,
+        );
         if let Some(slot) = self.nodes.get_mut(node_idx as usize) {
             slot.right_or_first = right_idx;
             slot.tri_count = 0;
@@ -147,25 +208,40 @@ impl Bvh {
         node_idx
     }
 
-    fn make_leaf(&mut self, node_idx: u32, aabb: Aabb, tris: &[TriBuildInfo]) -> u32 {
+    fn make_leaf(
+        &mut self,
+        ctx: &BuildArrays<'_>,
+        node_idx: u32,
+        aabb: Aabb,
+        order: &[u32],
+    ) -> u32 {
         let first = self.tri_order.len() as u32;
-        for t in tris {
-            self.tri_order.push(t.face_index);
+        for &slot in order {
+            let face_index = ctx.face_indices[slot as usize];
+            let base = (face_index as usize) * 3;
+            let va = ctx.vertices[ctx.indices[base] as usize];
+            let vb = ctx.vertices[ctx.indices[base + 1] as usize];
+            let vc = ctx.vertices[ctx.indices[base + 2] as usize];
+            let a = Vec3A::from(va.pos);
+            let e1 = Vec3A::from(vb.pos) - a;
+            let e2 = Vec3A::from(vc.pos) - a;
+            let normal = Vec3::from(e1).cross(Vec3::from(e2)).normalize_or(Vec3::Y);
+            self.tri_order.push(face_index);
             self.leaf_tris.push(LeafTri {
-                a: Vec3A::from(t.a),
-                e1: Vec3A::from(t.e1),
-                e2: Vec3A::from(t.e2),
-                face_index: t.face_index,
-                normal: t.normal,
-                uv_a: t.uv_a,
-                uv_b: t.uv_b,
-                uv_c: t.uv_c,
+                a,
+                e1,
+                e2,
+                face_index,
+                normal,
+                uv_a: Vec2::from(va.uv),
+                uv_b: Vec2::from(vb.uv),
+                uv_c: Vec2::from(vc.uv),
             });
         }
         if let Some(slot) = self.nodes.get_mut(node_idx as usize) {
             slot.aabb = aabb;
             slot.right_or_first = first;
-            slot.tri_count = tris.len() as u32;
+            slot.tri_count = order.len() as u32;
         }
         self.leaf_count += 1;
         node_idx
@@ -173,13 +249,14 @@ impl Bvh {
 }
 
 fn partition_sah_12(
-    tris: &mut [TriBuildInfo],
+    ctx: &BuildArrays<'_>,
+    order: &mut [u32],
     centroid_min: Vec3,
     centroid_max: Vec3,
-) -> Option<usize> {
+) -> Option<(usize, ChildBounds, ChildBounds)> {
     let centroid_span = centroid_max - centroid_min;
     let mut best_cost = f32::INFINITY;
-    let mut best_split: Option<(usize, usize, f32, f32)> = None;
+    let mut best_split: Option<(usize, usize, f32, f32, ChildBounds, ChildBounds)> = None;
 
     for axis in 0..3 {
         let extent = centroid_span[axis];
@@ -189,17 +266,19 @@ fn partition_sah_12(
         let c_lo = centroid_min[axis];
         let scale = NUM_SAH_BINS as f32 / extent;
         let mut bins = [SahBin::EMPTY; NUM_SAH_BINS];
-        for t in tris.iter() {
-            let b = (((t.centroid[axis] - c_lo) * scale) as usize).min(NUM_SAH_BINS - 1);
-            bins[b].include(t.aabb);
+        for &slot in order.iter() {
+            let idx = slot as usize;
+            let c = ctx.centroids[idx];
+            let b = (((c[axis] - c_lo) * scale) as usize).min(NUM_SAH_BINS - 1);
+            bins[b].include(ctx.aabbs[idx], c);
         }
 
+        let mut left_prefix = [SahBin::EMPTY; NUM_SAH_BINS - 1];
         let mut left_area = [0.0_f32; NUM_SAH_BINS - 1];
-        let mut left_count = [0_u32; NUM_SAH_BINS - 1];
         let mut acc_left = SahBin::EMPTY;
         for i in 0..(NUM_SAH_BINS - 1) {
             acc_left = acc_left.merge(bins[i]);
-            left_count[i] = acc_left.count;
+            left_prefix[i] = acc_left;
             left_area[i] = if acc_left.count > 0 {
                 aabb_half_area(acc_left.aabb)
             } else {
@@ -211,7 +290,7 @@ fn partition_sah_12(
         for i in (0..(NUM_SAH_BINS - 1)).rev() {
             acc_right = acc_right.merge(bins[i + 1]);
             let rc = acc_right.count;
-            let lc = left_count[i];
+            let lc = left_prefix[i].count;
             if lc == 0 || rc == 0 {
                 continue;
             }
@@ -219,24 +298,33 @@ fn partition_sah_12(
             let cost = left_area[i] * (lc as f32) + ra * (rc as f32);
             if cost < best_cost {
                 best_cost = cost;
-                best_split = Some((axis, i, c_lo, scale));
+                best_split = Some((
+                    axis,
+                    i,
+                    c_lo,
+                    scale,
+                    left_prefix[i].into_bounds(),
+                    acc_right.into_bounds(),
+                ));
             }
         }
     }
 
-    let (axis, split_bin, c_lo, scale) = best_split?;
-    let mid = partition_in_place(tris, |t| {
-        let b = (((t.centroid[axis] - c_lo) * scale) as usize).min(NUM_SAH_BINS - 1);
+    let (axis, split_bin, c_lo, scale, left_bounds, right_bounds) = best_split?;
+    let centroids = ctx.centroids;
+    let mid = partition_u32_in_place(order, |slot| {
+        let b = (((centroids[slot as usize][axis] - c_lo) * scale) as usize).min(NUM_SAH_BINS - 1);
         b <= split_bin
     });
-    (mid > 0 && mid < tris.len()).then_some(mid)
+    (mid > 0 && mid < order.len()).then_some((mid, left_bounds, right_bounds))
 }
 
-fn partition_in_place<T>(slice: &mut [T], mut pred: impl FnMut(&T) -> bool) -> usize {
+#[inline]
+fn partition_u32_in_place(slice: &mut [u32], mut pred: impl FnMut(u32) -> bool) -> usize {
     let mut left = 0_usize;
     let mut right = slice.len();
     while left < right {
-        if pred(&slice[left]) {
+        if pred(slice[left]) {
             left += 1;
         } else {
             right -= 1;
@@ -246,7 +334,35 @@ fn partition_in_place<T>(slice: &mut [T], mut pred: impl FnMut(&T) -> bool) -> u
     left
 }
 
-fn partition_median_fallback(tris: &mut [TriBuildInfo], bounds_extent: Vec3) -> usize {
+fn scan_bounds(ctx: &BuildArrays<'_>, slice: &[u32]) -> ChildBounds {
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    let mut cmin = Vec3::splat(f32::INFINITY);
+    let mut cmax = Vec3::splat(f32::NEG_INFINITY);
+    for &slot in slice {
+        let idx = slot as usize;
+        let a = ctx.aabbs[idx];
+        let c = ctx.centroids[idx];
+        bmin = bmin.min(a.min);
+        bmax = bmax.max(a.max);
+        cmin = cmin.min(c);
+        cmax = cmax.max(c);
+    }
+    ChildBounds {
+        aabb: Aabb {
+            min: bmin,
+            max: bmax,
+        },
+        cmin,
+        cmax,
+    }
+}
+
+fn partition_median_fallback(
+    ctx: &BuildArrays<'_>,
+    order: &mut [u32],
+    bounds_extent: Vec3,
+) -> (usize, ChildBounds, ChildBounds) {
     let axis = if bounds_extent.x >= bounds_extent.y && bounds_extent.x >= bounds_extent.z {
         0
     } else if bounds_extent.y >= bounds_extent.z {
@@ -254,10 +370,17 @@ fn partition_median_fallback(tris: &mut [TriBuildInfo], bounds_extent: Vec3) -> 
     } else {
         2
     };
-    tris.sort_by(|a, b| {
-        a.centroid[axis]
-            .total_cmp(&b.centroid[axis])
-            .then_with(|| a.face_index.cmp(&b.face_index))
-    });
-    tris.len() / 2
+    let mid = order.len() / 2;
+    let centroids = ctx.centroids;
+    let face_indices = ctx.face_indices;
+    if mid > 0 && mid < order.len() {
+        let _ = order.select_nth_unstable_by(mid, |&a, &b| {
+            centroids[a as usize][axis]
+                .total_cmp(&centroids[b as usize][axis])
+                .then_with(|| face_indices[a as usize].cmp(&face_indices[b as usize]))
+        });
+    }
+    let left = scan_bounds(ctx, &order[..mid]);
+    let right = scan_bounds(ctx, &order[mid..]);
+    (mid, left, right)
 }

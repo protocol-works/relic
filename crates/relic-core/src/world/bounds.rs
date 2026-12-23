@@ -8,7 +8,7 @@ use crate::scene::NodeId;
 
 use super::Scene;
 use super::keyed::NodeAttachment;
-use super::query::{exact_geometry_world_aabb, exact_mesh_world_aabb, is_node_or_descendant};
+use super::query::{exact_geometry_world_aabb, exact_mesh_world_aabb};
 
 impl Scene {
     /// Computes the exact world-space [`Aabb`] of a [`crate::Mesh`], [`crate::SkinnedMesh`],
@@ -22,13 +22,13 @@ impl Scene {
         if let Some(aabb) = self.direct_node_world_aabb(node, worlds) {
             return Some(aabb);
         }
+        if !self.graph.has_children(node) {
+            return None;
+        }
 
         let mut union: Option<Aabb> = None;
-        for (cand_id, _) in self.graph.iter() {
-            if cand_id != node
-                && is_node_or_descendant(&self.graph, cand_id, node)
-                && let Some(child_aabb) = self.direct_node_world_aabb(cand_id, worlds)
-            {
+        self.graph.for_each_descendant(node, |cand_id| {
+            if let Some(child_aabb) = self.direct_node_world_aabb(cand_id, worlds) {
                 union = Some(match union {
                     None => child_aabb,
                     Some(acc) => {
@@ -36,7 +36,7 @@ impl Scene {
                     }
                 });
             }
-        }
+        });
         union
     }
 

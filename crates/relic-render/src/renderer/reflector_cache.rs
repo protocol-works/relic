@@ -289,18 +289,28 @@ pub(super) fn scene_reflection_signature(scene: &Scene) -> u64 {
         h.write_f32_norm(l.height);
     }
 
+    let worlds = scene.graph().world_matrices_slice();
+    let vis_slice = scene.graph().world_visibility_slice();
+    let vis_of = |node: NodeId| vis_slice.get(node.index()).copied().unwrap_or(false);
+    let world_of = |node: NodeId| {
+        worlds
+            .get(node.index())
+            .copied()
+            .unwrap_or(glam::Mat4::IDENTITY)
+    };
+
     // Meshes reflected in mirrors.
     h.mix_u64(0x4d45_5348);
     for m in scene.meshes() {
         if !m.reflect_in_mirrors {
             continue;
         }
-        let visible = scene.graph().world_visible(m.node);
+        let visible = vis_of(m.node);
         hash_node(&mut h, m.node, visible);
         if !visible {
             continue;
         }
-        h.write_mat4(scene.world_matrix(m.node));
+        h.write_mat4(world_of(m.node));
         h.mix_u64(m.morph_generation);
         hash_geometry(&mut h, &m.geometry);
         hash_material(&mut h, scene, &m.material);
@@ -316,15 +326,15 @@ pub(super) fn scene_reflection_signature(scene: &Scene) -> u64 {
         if !m.reflect_in_mirrors {
             continue;
         }
-        let visible = scene.graph().world_visible(m.node);
+        let visible = vis_of(m.node);
         hash_node(&mut h, m.node, visible);
         if !visible {
             continue;
         }
-        h.write_mat4(scene.world_matrix(m.node));
+        h.write_mat4(world_of(m.node));
         h.mix_u64(m.morph_generation);
         for &joint in &m.skeleton.joints {
-            h.write_mat4(scene.world_matrix(joint));
+            h.write_mat4(world_of(joint));
         }
         hash_material(&mut h, scene, &m.material);
     }
@@ -335,12 +345,12 @@ pub(super) fn scene_reflection_signature(scene: &Scene) -> u64 {
         if !m.reflect_in_mirrors {
             continue;
         }
-        let visible = scene.graph().world_visible(m.node);
+        let visible = vis_of(m.node);
         hash_node(&mut h, m.node, visible);
         if !visible {
             continue;
         }
-        h.write_mat4(scene.world_matrix(m.node));
+        h.write_mat4(world_of(m.node));
         match &m.source {
             relic_core::VatSource::Texture { texture, .. } => {
                 h.mix_u64(1);
@@ -363,12 +373,12 @@ pub(super) fn scene_reflection_signature(scene: &Scene) -> u64 {
     // LODs.
     h.mix_u64(0x4c4f_4453);
     for lod in scene.lods() {
-        let visible = scene.graph().world_visible(lod.node);
+        let visible = vis_of(lod.node);
         hash_node(&mut h, lod.node, visible);
         if !visible {
             continue;
         }
-        h.write_mat4(scene.world_matrix(lod.node));
+        h.write_mat4(world_of(lod.node));
         h.mix_u64(lod.levels.len() as u64);
     }
 
@@ -378,12 +388,12 @@ pub(super) fn scene_reflection_signature(scene: &Scene) -> u64 {
         if !inst.mesh.reflect_in_mirrors {
             continue;
         }
-        let visible = scene.graph().world_visible(inst.node);
+        let visible = vis_of(inst.node);
         hash_node(&mut h, inst.node, visible);
         if !visible {
             continue;
         }
-        h.write_mat4(scene.world_matrix(inst.node));
+        h.write_mat4(world_of(inst.node));
         h.mix_u64(inst.mesh.version());
         hash_material(&mut h, scene, &inst.mesh.material);
     }
@@ -392,12 +402,12 @@ pub(super) fn scene_reflection_signature(scene: &Scene) -> u64 {
         if !batch.mesh.reflect_in_mirrors {
             continue;
         }
-        let visible = scene.graph().world_visible(batch.node);
+        let visible = vis_of(batch.node);
         hash_node(&mut h, batch.node, visible);
         if !visible {
             continue;
         }
-        h.write_mat4(scene.world_matrix(batch.node));
+        h.write_mat4(world_of(batch.node));
         for draw in batch.mesh.draw_settings() {
             h.mix_u64(draw.version);
         }
@@ -406,12 +416,12 @@ pub(super) fn scene_reflection_signature(scene: &Scene) -> u64 {
     // Sprites, lines, points, ribbons, decals.
     h.mix_u64(0x5350_5254);
     for s in scene.sprites() {
-        let visible = scene.graph().world_visible(s.node);
+        let visible = vis_of(s.node);
         hash_node(&mut h, s.node, visible);
         if !visible {
             continue;
         }
-        h.write_mat4(scene.world_matrix(s.node));
+        h.write_mat4(world_of(s.node));
         h.write_f32_slice(&s.color);
         h.write_f32_slice(&s.size.to_array());
         hash_tex(&mut h, scene, s.texture);
@@ -419,17 +429,17 @@ pub(super) fn scene_reflection_signature(scene: &Scene) -> u64 {
 
     h.mix_u64(scene.primitives_revision());
     for l in scene.lines() {
-        let visible = scene.graph().world_visible(l.node);
+        let visible = vis_of(l.node);
         hash_node(&mut h, l.node, visible);
         if visible {
-            h.write_mat4(scene.world_matrix(l.node));
+            h.write_mat4(world_of(l.node));
         }
     }
     for p in scene.points() {
-        let visible = scene.graph().world_visible(p.node);
+        let visible = vis_of(p.node);
         hash_node(&mut h, p.node, visible);
         if visible {
-            h.write_mat4(scene.world_matrix(p.node));
+            h.write_mat4(world_of(p.node));
         }
     }
     h.mix_u64(scene.ribbons().len() as u64);
@@ -472,10 +482,10 @@ pub(super) fn scene_reflection_signature(scene: &Scene) -> u64 {
         }
     }
     for d in scene.decals() {
-        let visible = scene.graph().world_visible(d.node);
+        let visible = vis_of(d.node);
         hash_node(&mut h, d.node, visible);
         if visible {
-            h.write_mat4(scene.world_matrix(d.node));
+            h.write_mat4(world_of(d.node));
         }
     }
 

@@ -485,3 +485,43 @@ pub(crate) fn texture_from_rgba8(
     Texture2D::try_from_rgba8(width, height, rgba)
         .ok_or_else(|| error(String::from("decoder produced an unexpected pixel count")))
 }
+
+/// Expands tightly packed 8-bit RGB (`3` bytes/pixel) into opaque RGBA8 (`4` bytes/pixel) in an
+/// auto-vectorizable loop without per-pixel `Vec` length/capacity checks.
+pub(crate) fn expand_rgb_to_rgba(rgb: &[u8]) -> Option<Vec<u8>> {
+    let pixels = rgb.len() / 3;
+    let mut out = vec![0_u8; pixels.checked_mul(4)?];
+    for (dst, &[r, g, b]) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(rgb.as_chunks::<3>().0)
+    {
+        *dst = [r, g, b, 255];
+    }
+    Some(out)
+}
+
+/// Expands tightly packed 8-bit grayscale (`1` byte/pixel) into opaque RGBA8 (`4` bytes/pixel).
+pub(crate) fn expand_gray_to_rgba(gray: &[u8]) -> Option<Vec<u8>> {
+    let mut out = vec![0_u8; gray.len().checked_mul(4)?];
+    for (dst, &v) in out.as_chunks_mut::<4>().0.iter_mut().zip(gray) {
+        *dst = [v, v, v, 255];
+    }
+    Some(out)
+}
+
+/// Expands tightly packed 8-bit grayscale+alpha (`2` bytes/pixel) into RGBA8 (`4` bytes/pixel).
+pub(crate) fn expand_gray_alpha_to_rgba(ga: &[u8]) -> Option<Vec<u8>> {
+    let pixels = ga.len() / 2;
+    let mut out = vec![0_u8; pixels.checked_mul(4)?];
+    for (dst, &[v, a]) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(ga.as_chunks::<2>().0)
+    {
+        *dst = [v, v, v, a];
+    }
+    Some(out)
+}

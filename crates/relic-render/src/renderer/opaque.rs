@@ -21,11 +21,13 @@
 //! range.start)`, balancing front-to-back Early-Z rejection against pipeline/material state batching
 //! while preserving 100% static auto-instancing and [`wgpu::RenderBundle`] hit stability.
 
+use glam::Vec3;
 use relic_core::Aabb;
 
-use super::material_cache::{MatTexKey, NO_TEXTURES};
-use super::scratch::{AssignedCaster, MeshItem, PrepareScratch};
-use super::{GeoBatch, GeoKey, MeshDraw, Renderer};
+use super::batch_arena::BatchId;
+use super::material_cache::MatTexId;
+use super::scratch::{PrepareScratch, VisibleCaster};
+use super::{GeoBatch, MeshDraw, Renderer};
 use crate::mesh::MeshPipelineKey;
 
 /// Number of coarse logarithmic front-to-back depth zones (`0..=7`) in the opaque draw sort key.
@@ -260,7 +262,7 @@ pub struct GpuOcclusionStats {
 #[inline]
 pub(super) const fn opaque_draw_sort_key(
     draw: &MeshDraw,
-) -> (OpaqueTbdrTier, u8, u16, MatTexKey, u16, u32) {
+) -> (OpaqueTbdrTier, u8, u16, MatTexId, u16, u32) {
     (
         draw.tbdr_tier,
         draw.coarse_depth_bucket,
@@ -295,18 +297,23 @@ impl Renderer {
     /// auto-instancing across identical `(tbdr_tier, pipeline_bucket, tex, batch_order)` items
     /// while ordering instances front-to-back within each batch), then sorts and partitions
     /// [`Self::opaque_draws`] by [`opaque_draw_sort_key`].
-    pub(super) fn assign_and_sort_opaque_draws(&mut self, scratch: &mut PrepareScratch) {
+    pub(super) fn assign_and_sort_opaque_draws(
+        &mut self,
+        scratch: &mut PrepareScratch,
+        collect_shadow_casters: bool,
+    ) {
+        if scratch.opaque.is_empty() {
+            self.opaque_draws.sort_unstable_by_key(opaque_draw_sort_key);
+            self.solid_opaque_count = self
+                .opaque_draws
+                .partition_point(|d| d.tbdr_tier == OpaqueTbdrTier::Solid);
+            self.coverage_opaque_end = self
+                .opaque_draws
+                .partition_point(|d| d.tbdr_tier <= OpaqueTbdrTier::AlphaToCoverage);
+            return;
+        }
         let samples = self.formats.samples;
-        let pack_tail = |item: &MeshItem| -> u64 {
-            let tier = classify_opaque_tbdr_tier(item.solid, item.pipeline, samples) as u64;
-            (tier << 48)
-                | ((item.batch_order as u64 & 0x1fff_ffff) << 19)
-                | (u64::from(item.solid) << 18)
-                | (u64::from(item.pipeline.alpha_to_coverage) << 17)
-                | (u64::from(!item.cast_shadow) << 16)
-                | u64::from(item.depth_bucket)
-        };
-        let all_untextured = scratch.opaque.iter().all(|item| item.tex == NO_TEXTURES);
+        let all_untextured = !scratch.has_textured_opaque;
         if all_untextured {
             scratch.opaque_order_fast.clear();
             scratch
@@ -329,21 +336,29 @@ impl Renderer {
             scratch
                 .opaque_order_tex
                 .extend(scratch.opaque.iter().enumerate().map(|(i, item)| {
-                    let tier = classify_opaque_tbdr_tier(item.solid, item.pipeline, samples) as u16;
-                    let tier_pipe = (tier << 13) | (item.pipeline_bucket & 0x1fff);
-                    (tier_pipe, item.tex, pack_tail(item), i as u32)
+                    let tier = classify_opaque_tbdr_tier(item.solid, item.pipeline, samples) as u64;
+                    let hi = (tier << 48)
+                        | (u64::from(item.pipeline_bucket) << 32)
+                        | u64::from(item.tex.raw());
+                    let lo = ((item.batch_order as u64 & 0x1fff_ffff) << 19)
+                        | (u64::from(item.solid) << 18)
+                        | (u64::from(item.pipeline.alpha_to_coverage) << 17)
+                        | (u64::from(!item.cast_shadow) << 16)
+                        | u64::from(item.depth_bucket);
+                    (hi, lo, i as u32)
                 }));
             scratch
                 .opaque_order_tex
-                .sort_unstable_by_key(|&(b, t, tail, _)| (b, t, tail));
+                .sort_unstable_by_key(|&(hi, lo, _)| (hi, lo));
         }
 
         {
             let batches = &mut self.batches;
             let motion = &mut self.motion;
+            let track_motion = motion.is_enabled();
             let outline_mesh_draws = &mut self.outline_mesh_draws;
             let opaque_draws = &mut self.opaque_draws;
-            let mut active_key: Option<GeoKey> = None;
+            let mut active_id: Option<BatchId> = None;
             let mut active_batch: Option<&mut GeoBatch> = None;
             let count = if all_untextured {
                 scratch.opaque_order_fast.len()
@@ -354,30 +369,41 @@ impl Renderer {
                 let idx = if all_untextured {
                     scratch.opaque_order_fast[ord].1 as usize
                 } else {
-                    scratch.opaque_order_tex[ord].3 as usize
+                    scratch.opaque_order_tex[ord].2 as usize
                 };
                 let item = &scratch.opaque[idx];
-                if active_key != Some(item.key) {
-                    active_key = Some(item.key);
-                    active_batch = batches.get_mut(&item.key);
+                if active_id != Some(item.batch_id) {
+                    active_id = Some(item.batch_id);
+                    active_batch = batches.get_id_mut(item.batch_id);
                 }
                 let Some(batch) = active_batch.as_deref_mut() else {
                     continue;
                 };
                 let start = batch.instances.len() as u32;
                 batch.instances.push(item.instance);
-                motion.record(item.key, start, item.node, &item.instance);
-                if item.outlined {
-                    Self::push_outline_mesh_draw(outline_mesh_draws, item.key, start);
+                if track_motion {
+                    motion.record(item.key, start, item.node, &item.instance);
                 }
-                if item.cast_shadow {
-                    scratch.assigned_casters.push(AssignedCaster {
-                        key: item.key,
-                        batch_order: item.batch_order,
+                if item.outlined {
+                    Self::push_outline_mesh_draw(outline_mesh_draws, item.batch_id, start);
+                }
+                if collect_shadow_casters && item.cast_shadow {
+                    let (bounded, center, half) = match item.world_aabb {
+                        Some(wb) if item.frustum_culled => {
+                            (true, (wb.min + wb.max) * 0.5, (wb.max - wb.min) * 0.5)
+                        }
+                        _ => (false, Vec3::ZERO, Vec3::ZERO),
+                    };
+                    scratch.visible_casters.push(VisibleCaster {
+                        batch_id: item.batch_id,
+                        batch_order: item.batch_order as u32,
                         inst_idx: start,
-                        cutout: item.cutout,
-                        frustum_culled: item.frustum_culled,
-                        world_aabb: item.world_aabb,
+                        cutout: item
+                            .alpha_masked
+                            .then_some((item.tex, item.pipeline.double_sided)),
+                        bounded,
+                        center,
+                        half,
                     });
                 }
                 let tbdr_tier = classify_opaque_tbdr_tier(item.solid, item.pipeline, samples);
@@ -390,7 +416,7 @@ impl Renderer {
                     Some(last)
                         if !last.is_gpu_indirect()
                             && last.range.end == start
-                            && last.key == item.key
+                            && last.batch_id == item.batch_id
                             && last.pipeline == item.pipeline
                             && last.profile == item.profile
                             && last.tex == item.tex
@@ -403,6 +429,7 @@ impl Renderer {
                         last.world_aabb = union_opt_aabb(last.world_aabb, item_bounds);
                     }
                     _ => opaque_draws.push(MeshDraw {
+                        batch_id: item.batch_id,
                         key: item.key,
                         range: start..start + 1,
                         pipeline: item.pipeline,

@@ -357,8 +357,8 @@ impl Renderer {
         let Some(mut mask_pass) = composer.begin_outline_mask(encoder) else {
             return false;
         };
-        for (key, range) in &self.outline_mesh_draws {
-            if let Some(batch) = self.batches.get(key) {
+        for &(batch_id, ref range) in &self.outline_mesh_draws {
+            if let Some(batch) = self.batches.get_id(batch_id) {
                 outline_pipe.draw_instanced(&mut mask_pass, &batch.pass, range.clone());
             }
         }
@@ -410,9 +410,9 @@ impl Renderer {
         };
         let mut state = crate::post::ActiveSurfaceDrawState::default();
         for draw in &self.opaque_draws {
-            if let Some(batch) = self.batches.get(&draw.key) {
-                let material_bg = self.material_bgs.get(&draw.tex).map(|c| &c.value);
-                let detail_bg = self.surface_details.bind_group(&draw.tex);
+            if let Some(batch) = self.batches.get_id(draw.batch_id) {
+                let material_bg = self.material_bgs.get(draw.tex);
+                let detail_bg = self.detail_bind_group(draw.tex);
                 let double_sided = draw.pipeline.double_sided;
                 #[cfg(feature = "compute")]
                 match draw.gpu_indirect {

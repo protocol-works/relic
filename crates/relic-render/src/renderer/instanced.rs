@@ -20,10 +20,11 @@ use relic_core::{
     StandardMaterial, bounding_sphere_of_aabb, transform_aabb,
 };
 
+use super::batch_arena::{BatchArena, BatchId};
 use super::opaque::{GpuIndirectKind, classify_opaque_tbdr_tier, coarse_opaque_depth_bucket};
 use super::shadow_cache::DeterministicHasher;
 use super::{
-    Bounds, FastHashMap, GeoBatch, GeoKey, MatTexKey, MeshDraw, Renderer, ShadowBatchDraw,
+    Bounds, FastHashMap, GeoBatch, GeoKey, MatTexId, MeshDraw, Renderer, ShadowBatchDraw,
     SortedItem, SortedKind, TransmissiveItem, TransmissiveKind, base_mesh, base_scale,
     draw::is_node_outlined, is_solid_opaque, mesh_pipeline_key, mesh_shading_profile,
     pipeline_bucket, pipeline_key::quantized_front_to_back_depth,
@@ -65,7 +66,7 @@ pub(super) struct InstancedCache {
 
 impl InstancedCache {
     /// Drops cached upload state for retained batches evicted by [`Renderer::evict_stale`].
-    pub(super) fn evict_stale(&mut self, live_batches: &FastHashMap<GeoKey, GeoBatch>) {
+    pub(super) fn evict_stale(&mut self, live_batches: &BatchArena) {
         self.states.retain(|key, _| live_batches.contains_key(key));
         self.lod_geo_keys
             .retain(|key, _| live_batches.contains_key(key));
@@ -238,13 +239,24 @@ fn instances_of(scene: &Scene, key: GeoKey) -> Option<(Instances<'_>, bool)> {
 #[derive(Debug)]
 pub(super) struct InstancedCaster {
     node: NodeId,
+    batch_id: BatchId,
     key: GeoKey,
-    cutout: Option<(MatTexKey, bool)>,
+    cutout: Option<(MatTexId, bool)>,
 }
 
 impl InstancedCaster {
-    pub(super) fn new(node: NodeId, key: GeoKey, cutout: Option<(MatTexKey, bool)>) -> Self {
-        Self { node, key, cutout }
+    pub(super) fn new(
+        node: NodeId,
+        batch_id: BatchId,
+        key: GeoKey,
+        cutout: Option<(MatTexId, bool)>,
+    ) -> Self {
+        Self {
+            node,
+            batch_id,
+            key,
+            cutout,
+        }
     }
 }
 
@@ -504,6 +516,8 @@ impl Renderer {
         let frustum = *camera_frustum;
         let forward = camera.forward();
         let worlds = scene.graph().world_matrices_slice();
+        let visible_nodes = scene.graph().world_visibility_slice();
+        let has_outlines = !scene.outlined_nodes().is_empty();
         let mut ranges = std::mem::take(&mut self.instanced.ranges);
         let mut culled_ranges = std::mem::take(&mut self.instanced.culled_ranges);
 
@@ -519,7 +533,10 @@ impl Renderer {
             let (key, material) = (part.key, part.material);
             if count == 0
                 || material.wireframe
-                || !scene.graph().world_visible(part.node)
+                || !visible_nodes
+                    .get(part.node.index())
+                    .copied()
+                    .unwrap_or(false)
                 || (part.instanced_lod.is_none() && mesh.geometry.is_empty())
             {
                 continue;
@@ -551,13 +568,13 @@ impl Renderer {
             let solid = is_solid_opaque(material, pipeline, 0.0);
             let part_gpu_cull = use_gpu_cull && opaque;
             #[cfg(feature = "compute")]
-            let world_aabb = if part_gpu_cull {
+            let (batch_id, world_aabb) = if part_gpu_cull {
                 self.sync_instanced_gpu(device, queue, &part, world, solid && opaque, frame)
             } else {
                 self.sync_instanced(device, queue, &part, world, frame)
             };
             #[cfg(not(feature = "compute"))]
-            let world_aabb = {
+            let (batch_id, world_aabb) = {
                 let _ = part_gpu_cull;
                 self.sync_instanced(device, queue, &part, world, frame)
             };
@@ -616,6 +633,7 @@ impl Renderer {
                 }
                 casters.push(InstancedCaster {
                     node: part.node,
+                    batch_id,
                     key,
                     cutout: material
                         .is_alpha_masked()
@@ -623,7 +641,7 @@ impl Renderer {
                 });
             }
 
-            let outlined = is_node_outlined(scene, part.node);
+            let outlined = has_outlines && is_node_outlined(scene, part.node);
             let center = world_aabb.map_or_else(|| world.w_axis.truncate(), |b| b.center());
             let depth = (center - camera.eye).dot(forward);
             let depth_bucket = quantized_front_to_back_depth(depth);
@@ -638,7 +656,7 @@ impl Renderer {
             if part_gpu_cull {
                 if outlined {
                     for range in &ranges {
-                        self.outline_mesh_draws.push((key, range.clone()));
+                        self.outline_mesh_draws.push((batch_id, range.clone()));
                     }
                 }
                 if visible > 0 {
@@ -646,6 +664,7 @@ impl Renderer {
                         culler.mark_camera_drawn(key, solid && opaque);
                     }
                     let draw = MeshDraw {
+                        batch_id,
                         key,
                         range: 0..visible,
                         pipeline,
@@ -680,9 +699,10 @@ impl Renderer {
             }
             for range in &ranges {
                 if outlined {
-                    self.outline_mesh_draws.push((key, range.clone()));
+                    self.outline_mesh_draws.push((batch_id, range.clone()));
                 }
                 let draw = MeshDraw {
+                    batch_id,
                     key,
                     range: range.clone(),
                     pipeline,
@@ -729,7 +749,7 @@ impl Renderer {
         part: &Part<'_>,
         world: Mat4,
         frame: u64,
-    ) -> Option<Aabb> {
+    ) -> (BatchId, Option<Aabb>) {
         let mesh = part.instances;
         let geometry = mesh.geometry;
         let geo = GeoKey::of(geometry);
@@ -744,23 +764,21 @@ impl Renderer {
         }
 
         let mesh_shared = &self.mesh_shared;
-        let batch = self.batches.entry(key).or_insert_with(|| {
+        let batch = self.batches.get_or_insert_with(key, || {
             let base = base_mesh(geometry);
-            GeoBatch {
-                pass: InstancedMeshPass::with_shared(device, Arc::clone(mesh_shared), &base, count),
-                geo_key: geo,
-                mesh: base,
-                instances: Vec::new(),
-                bevel: geo == GeoKey::Box,
-                order: usize::MAX,
-                uses_shared_scene_bg: false,
-                last_used: frame,
-            }
+            GeoBatch::new(
+                InstancedMeshPass::with_shared(device, Arc::clone(mesh_shared), &base, count),
+                geo,
+                base,
+                geo == GeoKey::Box,
+                frame,
+            )
         });
+        let batch_id = batch.id;
         batch.last_used = frame;
         if batch.order == usize::MAX {
             batch.order = self.batch_order.len();
-            self.batch_order.push(key);
+            self.batch_order.push(batch_id);
         }
         let reallocated = batch.pass.retain_instances(device, count);
 
@@ -776,7 +794,7 @@ impl Renderer {
         let plan = plan_sync(previous, &current, reallocated);
         let written_from = previous.map_or(0, |state| state.version);
         if plan == Sync::Nothing {
-            return previous.and_then(|state| state.world_aabb);
+            return (batch_id, previous.and_then(|state| state.world_aabb));
         }
         if previous.is_some() {
             // Moved, edited or restyled instances, which carry no motion vectors.
@@ -838,7 +856,7 @@ impl Renderer {
                 ..current
             },
         );
-        world_aabb
+        (batch_id, world_aabb)
     }
 
     /// Queues, for every shadow slot, the slot ranges of each retained caster that the slot's
@@ -871,7 +889,7 @@ impl Renderer {
                     ranges.push(0..mesh.count() as u32);
                 }
                 self.shadow_draws[slot].extend(ranges.iter().map(|range| ShadowBatchDraw {
-                    key: caster.key,
+                    batch_id: caster.batch_id,
                     range: range.clone(),
                     cutout: caster.cutout,
                 }));

@@ -11,6 +11,7 @@ use crate::target::OffscreenTarget;
 
 #[cfg(feature = "compute")]
 use {
+    super::batch_arena::BatchId,
     super::instanced::{InstancedState, Part, Sync, plan_sync},
     super::shadow_cache::DeterministicHasher,
     super::{GeoBatch, GeoKey, MeshDraw, base_mesh, base_scale},
@@ -203,7 +204,13 @@ impl Renderer {
         world: Mat4,
         solid_opaque: bool,
         frame: u64,
-    ) -> Option<Aabb> {
+    ) -> (BatchId, Option<Aabb>) {
+        if !self.gpu_cull.enabled || !self.gpu_cull.supported {
+            return self.sync_instanced(device, queue, part, world, frame);
+        }
+        if self.gpu_cull.culler.is_none() && self.gpu_cull.ensure_culler(device).is_none() {
+            return self.sync_instanced(device, queue, part, world, frame);
+        }
         let mesh = part.instances;
         let geometry = mesh.geometry;
         let geo = GeoKey::of(geometry);
@@ -218,23 +225,21 @@ impl Renderer {
         }
 
         let mesh_shared = &self.mesh_shared;
-        let batch = self.batches.entry(key).or_insert_with(|| {
+        let batch = self.batches.get_or_insert_with(key, || {
             let base = base_mesh(geometry);
-            GeoBatch {
-                pass: InstancedMeshPass::with_shared(device, Arc::clone(mesh_shared), &base, count),
-                geo_key: geo,
-                mesh: base,
-                instances: Vec::new(),
-                bevel: geo == GeoKey::Box,
-                order: usize::MAX,
-                uses_shared_scene_bg: false,
-                last_used: frame,
-            }
+            GeoBatch::new(
+                InstancedMeshPass::with_shared(device, Arc::clone(mesh_shared), &base, count),
+                geo,
+                base,
+                geo == GeoKey::Box,
+                frame,
+            )
         });
+        let batch_id = batch.id;
         batch.last_used = frame;
         if batch.order == usize::MAX {
             batch.order = self.batch_order.len();
-            self.batch_order.push(key);
+            self.batch_order.push(batch_id);
         }
         let reallocated = batch.pass.retain_instances(device, count);
         let index_count = batch.pass.index_count();
@@ -293,7 +298,7 @@ impl Renderer {
                 },
             );
         }
-        world_aabb
+        (batch_id, world_aabb)
     }
 
     #[cfg(feature = "compute")]
@@ -314,12 +319,8 @@ impl Renderer {
             if !matches!(draw.gpu_indirect, GpuIndirectKind::RetainedCompacted) {
                 h.mix_u64(u64::from(draw.range.start));
                 h.mix_u64(u64::from(draw.range.end));
-                if let Some(batch) = self.batches.get(&draw.key) {
-                    let s = (draw.range.start as usize).min(batch.instances.len());
-                    let e = (draw.range.end as usize).min(batch.instances.len());
-                    if s < e {
-                        h.write(bytemuck::cast_slice(&batch.instances[s..e]));
-                    }
+                if let Some(batch) = self.batches.get_id(draw.batch_id) {
+                    h.mix_u64(batch.pass.instance_content_generation());
                 }
             }
         }
@@ -341,6 +342,14 @@ impl Renderer {
                 return;
             };
             if !self.use_gpu_cull_for_view(target_size) {
+                return;
+            }
+            if !self
+                .gpu_cull
+                .culler
+                .as_ref()
+                .is_some_and(GpuInstanceCuller::has_camera_drawn_batches)
+            {
                 return;
             }
             let any_solid = self.has_solid_opaque_draws();
@@ -702,7 +711,7 @@ impl Renderer {
         let mut active_double_sided: Option<bool> = None;
         let mut active_batch_ptr = 0usize;
         for draw in self.solid_opaque_draws() {
-            let Some(batch) = self.batches.get(&draw.key) else {
+            let Some(batch) = self.batches.get_id(draw.batch_id) else {
                 continue;
             };
             let ds = draw.pipeline.double_sided;
@@ -779,7 +788,7 @@ impl Renderer {
             if draw.is_gpu_indirect() {
                 continue;
             }
-            let Some(batch) = self.batches.get(&draw.key) else {
+            let Some(batch) = self.batches.get_id(draw.batch_id) else {
                 continue;
             };
             let ds = draw.pipeline.double_sided;
@@ -812,7 +821,7 @@ impl Renderer {
             if !draw.is_gpu_indirect() {
                 continue;
             }
-            let Some(batch) = self.batches.get(&draw.key) else {
+            let Some(batch) = self.batches.get_id(draw.batch_id) else {
                 continue;
             };
             let ds = draw.pipeline.double_sided;
@@ -873,7 +882,7 @@ impl Renderer {
         mode: crate::mesh::MeshColorMode,
         state: &mut crate::mesh::ActiveMeshDrawState,
     ) {
-        let Some(batch) = self.batches.get(&draw.key) else {
+        let Some(batch) = self.batches.get_id(draw.batch_id) else {
             return;
         };
         let Some(culler) = self.gpu_cull.culler.as_ref() else {
@@ -883,8 +892,8 @@ impl Renderer {
             .uses_shared_scene_bg
             .then(|| self.shared_lit_scene.bind_group())
             .flatten();
-        let material_bg = self.material_bgs.get(&draw.tex).map(|c| &c.value);
-        let detail_bg = self.surface_details.bind_group(&draw.tex);
+        let material_bg = self.material_bgs.get(draw.tex);
+        let detail_bg = self.detail_bind_group(draw.tex);
 
         match draw.gpu_indirect {
             GpuIndirectKind::Direct => {}

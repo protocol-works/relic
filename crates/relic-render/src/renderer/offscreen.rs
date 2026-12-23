@@ -860,14 +860,23 @@ impl Renderer {
             .take()
             .unwrap_or_else(|| ReflectorPass::new(device, formats));
 
+        let visible_nodes = scene.graph().world_visibility_slice();
+        let worlds = scene.graph().world_matrices_slice();
         for entry in scene.reflectors() {
             if self.offscreen.mirror_draws.len() >= MAX_REFLECTORS {
                 break;
             }
-            if !scene.graph().world_visible(entry.node) {
+            if !visible_nodes
+                .get(entry.node.index())
+                .copied()
+                .unwrap_or(false)
+            {
                 continue;
             }
-            let world = scene.world_matrix(entry.node);
+            let world = worlds
+                .get(entry.node.index())
+                .copied()
+                .unwrap_or(glam::Mat4::IDENTITY);
             let half = Vec3::new(entry.size.x * 0.5, 0.0, entry.size.y * 0.5);
             if !frustum.intersects_aabb(&transform_aabb(Aabb::new(-half, half), world)) {
                 continue;

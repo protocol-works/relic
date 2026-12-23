@@ -2,7 +2,7 @@
 
 use relic_core::{BlendMode, ShaderMaterial, StandardMaterial};
 
-use super::material_cache::{MatTexKey, NO_TEXTURES};
+use super::material_cache::{MatTexId, NO_TEXTURES};
 use crate::line::LineBlend;
 use crate::mesh::{GpuBlendMode, MeshPipelineKey, MeshShadingProfile};
 
@@ -164,7 +164,7 @@ pub(super) fn is_coated_surface_material(material: &StandardMaterial) -> bool {
 pub(super) fn mesh_shading_profile(
     material: &StandardMaterial,
     pipeline: MeshPipelineKey,
-    tex: MatTexKey,
+    tex: MatTexId,
 ) -> MeshShadingProfile {
     if is_unlit_material(material) {
         MeshShadingProfile::Unlit

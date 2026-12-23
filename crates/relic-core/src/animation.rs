@@ -3,8 +3,6 @@
 //!
 //! All evaluation is purely `dt`-driven and deterministic (no system clocks).
 
-use std::collections::HashMap;
-
 use glam::{Quat, Vec3, Vec4};
 
 use crate::scene::NodeId;
@@ -718,7 +716,9 @@ struct NodeBlendAccum {
 pub struct AnimationMixer {
     clips: Vec<AnimationClip>,
     actions: Vec<AnimationAction>,
-    blend_indices: HashMap<NodeId, usize>,
+    /// Dense `NodeId::index() -> blend_entries index` table (`u32::MAX` when unvisited), avoiding
+    /// per-track `HashMap` hashing on every animation step.
+    blend_slots: Vec<u32>,
     blend_entries: Vec<(NodeId, NodeBlendAccum)>,
     morph_accum: Vec<f32>,
     morph_scratch: Vec<f32>,
@@ -861,12 +861,20 @@ impl AnimationMixer {
         let step_dt = if dt.is_finite() { dt } else { 0.0 };
         let fade_dt = step_dt.max(0.0);
 
-        self.blend_indices.clear();
+        for &(node, _) in &self.blend_entries {
+            if let Some(slot) = self.blend_slots.get_mut(node.index()) {
+                *slot = u32::MAX;
+            }
+        }
         self.blend_entries.clear();
         self.morph_accum.clear();
         self.morph_scratch.clear();
+        let min_slots = scene.graph().slot_capacity();
+        if self.blend_slots.len() < min_slots {
+            self.blend_slots.resize(min_slots, u32::MAX);
+        }
 
-        let blend_indices = &mut self.blend_indices;
+        let blend_slots = &mut self.blend_slots;
         let blend_entries = &mut self.blend_entries;
         let morph_accum = &mut self.morph_accum;
         let morph_scratch = &mut self.morph_scratch;
@@ -965,14 +973,14 @@ impl AnimationMixer {
                     match track.target {
                         TrackTarget::Translation(node) => {
                             if let Some(v) = track.sample_vec3(sample_time) {
-                                let entry = blend_entry_mut(blend_indices, blend_entries, node);
+                                let entry = blend_entry_mut(blend_slots, blend_entries, node);
                                 entry.translation_sum += v * w;
                                 entry.translation_weight += w;
                             }
                         }
                         TrackTarget::Rotation(node) => {
                             if let Some(q) = track.sample_quat(sample_time) {
-                                let entry = blend_entry_mut(blend_indices, blend_entries, node);
+                                let entry = blend_entry_mut(blend_slots, blend_entries, node);
                                 let aligned = match entry.rotation_first {
                                     None => {
                                         entry.rotation_first = Some(q);
@@ -992,14 +1000,14 @@ impl AnimationMixer {
                         }
                         TrackTarget::Scale(node) => {
                             if let Some(v) = track.sample_vec3(sample_time) {
-                                let entry = blend_entry_mut(blend_indices, blend_entries, node);
+                                let entry = blend_entry_mut(blend_slots, blend_entries, node);
                                 entry.scale_sum += v * w;
                                 entry.scale_weight += w;
                             }
                         }
                         TrackTarget::MorphWeights(node) => {
                             if track.sample_morph_weights(sample_time, morph_scratch) {
-                                let entry = blend_entry_mut(blend_indices, blend_entries, node);
+                                let entry = blend_entry_mut(blend_slots, blend_entries, node);
                                 let needed = morph_scratch.len();
                                 if entry.morph_len < needed {
                                     let new_start = morph_accum.len();
@@ -1021,14 +1029,14 @@ impl AnimationMixer {
                         }
                         TrackTarget::MaterialOpacity(node) => {
                             if let Some(s) = track.sample_scalar(sample_time) {
-                                let entry = blend_entry_mut(blend_indices, blend_entries, node);
+                                let entry = blend_entry_mut(blend_slots, blend_entries, node);
                                 entry.opacity_sum += s * w;
                                 entry.opacity_weight += w;
                             }
                         }
                         TrackTarget::MaterialEmissive(node) => {
                             if let Some(s) = track.sample_scalar(sample_time) {
-                                let entry = blend_entry_mut(blend_indices, blend_entries, node);
+                                let entry = blend_entry_mut(blend_slots, blend_entries, node);
                                 entry.emissive_sum += s * w;
                                 entry.emissive_weight += w;
                             }
@@ -1043,20 +1051,13 @@ impl AnimationMixer {
         }
 
         for &(node, acc) in blend_entries.iter() {
-            if (acc.translation_weight > 1e-6
-                || acc.rotation_weight > 1e-6
-                || acc.scale_weight > 1e-6)
-                && let Some(tr) = scene.transform_mut(node)
-            {
-                if acc.translation_weight > 1e-6 {
-                    tr.position = acc.translation_sum / acc.translation_weight;
-                }
-                if acc.rotation_weight > 1e-6 {
-                    tr.rotation = safe_normalize_quat(Quat::from_vec4(acc.rotation_sum));
-                }
-                if acc.scale_weight > 1e-6 {
-                    tr.scale = acc.scale_sum / acc.scale_weight;
-                }
+            let pos = (acc.translation_weight > 1e-6)
+                .then(|| acc.translation_sum / acc.translation_weight);
+            let rot = (acc.rotation_weight > 1e-6)
+                .then(|| safe_normalize_quat(Quat::from_vec4(acc.rotation_sum)));
+            let scl = (acc.scale_weight > 1e-6).then(|| acc.scale_sum / acc.scale_weight);
+            if pos.is_some() || rot.is_some() || scl.is_some() {
+                let _ = scene.set_trs_if_changed(node, pos, rot, scl);
             }
 
             if acc.morph_weight > 1e-6 && acc.morph_len > 0 {
@@ -1069,7 +1070,7 @@ impl AnimationMixer {
             }
 
             if (acc.opacity_weight > 1e-6 || acc.emissive_weight > 1e-6)
-                && let Some(mat) = scene.material_mut(node)
+                && let Some(mat) = scene.material_mut_unchecked(node)
             {
                 if acc.opacity_weight > 1e-6 {
                     mat.opacity = (acc.opacity_sum / acc.opacity_weight).clamp(0.0, 1.0);
@@ -1079,21 +1080,41 @@ impl AnimationMixer {
                 }
             }
         }
+        for &(node, _) in blend_entries.iter() {
+            if let Some(slot) = blend_slots.get_mut(node.index()) {
+                *slot = u32::MAX;
+            }
+        }
     }
 }
 
 #[inline]
 fn blend_entry_mut<'a>(
-    blend_indices: &mut HashMap<NodeId, usize>,
+    blend_slots: &mut Vec<u32>,
     blend_entries: &'a mut Vec<(NodeId, NodeBlendAccum)>,
     node: NodeId,
 ) -> &'a mut NodeBlendAccum {
-    let idx = *blend_indices.entry(node).or_insert_with(|| {
+    let n_idx = node.index();
+    if n_idx >= blend_slots.len() {
+        blend_slots.resize(n_idx + 1, u32::MAX);
+    }
+    let slot = blend_slots[n_idx];
+    if slot != u32::MAX {
+        let entry_idx = slot as usize;
+        if blend_entries[entry_idx].0 == node {
+            return &mut blend_entries[entry_idx].1;
+        }
+        if let Some(found) = blend_entries.iter().position(|(id, _)| *id == node) {
+            return &mut blend_entries[found].1;
+        }
         let next = blend_entries.len();
         blend_entries.push((node, NodeBlendAccum::default()));
-        next
-    });
-    &mut blend_entries[idx].1
+        return &mut blend_entries[next].1;
+    }
+    let next = blend_entries.len();
+    blend_slots[n_idx] = next as u32;
+    blend_entries.push((node, NodeBlendAccum::default()));
+    &mut blend_entries[next].1
 }
 
 #[derive(Clone, Copy)]
@@ -1149,10 +1170,12 @@ fn hermite_weights(dt: f32, t: f32) -> (f32, f32, f32, f32) {
 fn safe_normalize_quat(q: Quat) -> Quat {
     let v = Vec4::from(q);
     let len_sq = v.length_squared();
-    if len_sq.is_finite() && len_sq > 1e-12 {
-        Quat::from_vec4(v / len_sq.sqrt())
-    } else {
+    if !len_sq.is_finite() || len_sq <= 1e-12 {
         Quat::IDENTITY
+    } else if (len_sq - 1.0).abs() <= 2e-6 {
+        q
+    } else {
+        Quat::from_vec4(v / len_sq.sqrt())
     }
 }
 
@@ -1163,7 +1186,13 @@ fn slerp_shortest(a: Quat, b: Quat, t: f32) -> Quat {
     if qa.dot(qb) < 0.0 {
         qb = -qb;
     }
-    safe_normalize_quat(qa.slerp(qb, t.clamp(0.0, 1.0)))
+    let out = Vec4::from(qa.slerp(qb, t.clamp(0.0, 1.0)));
+    let len_sq = out.length_squared();
+    if len_sq.is_finite() && len_sq > 1e-12 {
+        Quat::from_vec4(out / len_sq.sqrt())
+    } else {
+        Quat::IDENTITY
+    }
 }
 
 #[cfg(test)]

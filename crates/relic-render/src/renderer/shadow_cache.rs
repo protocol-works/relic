@@ -7,20 +7,12 @@
 //! preserves that tile via `LoadOp::Load` and skips re-rendering it; when every active tile is
 //! clean, the shadow render pass is skipped completely.
 
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
 
 use glam::{Mat4, Vec3};
-use relic_core::{Aabb, Camera, Frustum, Scene};
+use relic_core::{Aabb, Camera, Frustum};
 
 use super::Renderer;
-use super::cull::decompose_world;
-use super::geo_key::{GeoKey, base_scale};
-#[cfg(feature = "skinned")]
-use super::scratch::SkinnedItem;
-use super::scratch::{AssignedCaster, OffscreenCasterKind, PrepareScratch};
-#[cfg(feature = "skinned")]
-use crate::mesh::GpuBlendMode;
-use crate::mesh::InstanceData;
 use crate::shadow::MAX_SHADOW_MAPS;
 
 /// Controls whether [`Renderer::prepare_for_mode`] runs as a normal monocular view or shares
@@ -159,6 +151,13 @@ impl DeterministicHasher {
     }
 
     #[inline]
+    pub(super) fn write_f32_pair(&mut self, a: f32, b: f32) {
+        let lo = if a == 0.0 { 0 } else { u64::from(a.to_bits()) };
+        let hi = if b == 0.0 { 0 } else { u64::from(b.to_bits()) };
+        self.mix_u64(lo | (hi << 32));
+    }
+
+    #[inline]
     pub(super) fn write_f32_slice(&mut self, vals: &[f32]) {
         for &v in vals {
             self.write_f32_norm(v);
@@ -214,22 +213,22 @@ struct CachedCascade {
 /// Per-tile shadow-atlas cache state owned by [`Renderer`].
 #[derive(Debug)]
 pub(super) struct ShadowAtlasCache {
-    enabled: bool,
+    pub(super) enabled: bool,
     csm_far_cadence_override: Option<u8>,
-    atlas_generation: u64,
-    committed_count: usize,
-    committed_signatures: [Option<u64>; MAX_SHADOW_MAPS],
+    pub(super) atlas_generation: u64,
+    pub(super) committed_count: usize,
+    pub(super) committed_signatures: [Option<u64>; MAX_SHADOW_MAPS],
     committed_cascades: [Option<CachedCascade>; MAX_SHADOW_MAPS],
     committed_frustums: [Option<Frustum>; MAX_SHADOW_MAPS],
-    pending_atlas_generation: u64,
-    pending_count: usize,
-    pending_signatures: [u64; MAX_SHADOW_MAPS],
+    pub(super) pending_atlas_generation: u64,
+    pub(super) pending_count: usize,
+    pub(super) pending_signatures: [u64; MAX_SHADOW_MAPS],
     pending_cascades: [Option<CachedCascade>; MAX_SHADOW_MAPS],
-    pending_frustums: [Option<Frustum>; MAX_SHADOW_MAPS],
-    slot_view_projs: [Mat4; MAX_SHADOW_MAPS],
-    dirty_slots: [bool; MAX_SHADOW_MAPS],
-    dirty_count: usize,
-    cached_count: usize,
+    pub(super) pending_frustums: [Option<Frustum>; MAX_SHADOW_MAPS],
+    pub(super) slot_view_projs: [Mat4; MAX_SHADOW_MAPS],
+    pub(super) dirty_slots: [bool; MAX_SHADOW_MAPS],
+    pub(super) dirty_count: usize,
+    pub(super) cached_count: usize,
 }
 
 impl Default for ShadowAtlasCache {
@@ -475,354 +474,5 @@ impl Renderer {
     /// while preserving unaffected static tiles. Returns the number of tiles invalidated.
     pub fn invalidate_shadow_region(&mut self, world_aabb: Aabb) -> usize {
         self.shadow_cache.invalidate_aabb(world_aabb)
-    }
-
-    /// Assigns camera-visible and off-camera shadow casters to each active shadow-atlas slot and
-    /// evaluates the deterministic per-tile shadow cache.
-    pub(super) fn populate_shadow_draws_and_cache(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        scene: &Scene,
-        frame: u64,
-        shadow_frustums: &[Frustum; MAX_SHADOW_MAPS],
-        scratch: &mut PrepareScratch,
-    ) {
-        if self.shadow_count > 0 {
-            self.shadow_atlas.ensure_atlas(device);
-            self.shadow_last_used_frame = frame;
-            if !scratch.offscreen_casters.is_empty() {
-                let scene_id = scene.id();
-                let meshes = scene.meshes();
-                let lods = scene.lods();
-                let worlds = scene.graph().world_matrices_slice();
-                let mut last_batch_cache: Option<(GeoKey, usize)> = None;
-                for off in scratch.offscreen_casters.drain(..) {
-                    let any_slot = (0..self.shadow_count).any(|slot| {
-                        !off.frustum_culled
-                            || off
-                                .world_aabb
-                                .is_none_or(|b| shadow_frustums[slot].intersects_aabb(&b))
-                    });
-                    if !any_slot {
-                        continue;
-                    }
-                    let (key, batch_order, instance, cutout) = match off.kind {
-                        OffscreenCasterKind::Mesh {
-                            entry_index,
-                            probe,
-                            morphed,
-                        } => {
-                            let Some(entry) = meshes.get(entry_index as usize) else {
-                                continue;
-                            };
-                            let world = worlds
-                                .get(entry.node.index())
-                                .copied()
-                                .unwrap_or(Mat4::IDENTITY);
-                            let (raw_key, geom_scale) = match &morphed {
-                                Some(_) => (GeoKey::Morphed(scene_id, entry.node), Vec3::ONE),
-                                None => (GeoKey::of(&entry.geometry), base_scale(&entry.geometry)),
-                            };
-                            let key = self.probed_key(
-                                scene_id,
-                                entry.node,
-                                probe,
-                                raw_key,
-                                morphed.is_none(),
-                            );
-                            let (world_scale, world_rot, world_pos) =
-                                decompose_world(scene, worlds, entry.node, world);
-                            let instance = InstanceData::for_material(
-                                &entry.material,
-                                entry.receive_shadow,
-                                world_pos,
-                                (world_scale, geom_scale),
-                                world_rot,
-                            );
-                            let cutout = entry.material.is_alpha_masked().then(|| {
-                                let tex = self.resolve_material_textures(
-                                    device,
-                                    queue,
-                                    scene,
-                                    &entry.material,
-                                    frame,
-                                );
-                                (tex, entry.material.double_sided)
-                            });
-                            let batch_order = if let Some((morph_gen, ref mesh_arc)) = morphed {
-                                last_batch_cache = None;
-                                self.ensure_morphed_batch(
-                                    device, queue, key, mesh_arc, morph_gen, frame,
-                                )
-                            } else if let Some((cached_key, cached_order)) = last_batch_cache
-                                && cached_key == key
-                            {
-                                cached_order
-                            } else {
-                                let order = self.ensure_batch(device, key, &entry.geometry, frame);
-                                last_batch_cache = Some((key, order));
-                                order
-                            };
-                            (key, batch_order, instance, cutout)
-                        }
-                        OffscreenCasterKind::Lod {
-                            lod_index,
-                            primary_level,
-                        } => {
-                            let Some(lod) = lods.get(lod_index as usize) else {
-                                continue;
-                            };
-                            let Some(level) = lod.levels.get(primary_level as usize) else {
-                                continue;
-                            };
-                            let primary_geo = &level.geometry;
-                            let world = worlds
-                                .get(lod.node.index())
-                                .copied()
-                                .unwrap_or(Mat4::IDENTITY);
-                            let key = GeoKey::of(primary_geo);
-                            let geom_scale = base_scale(primary_geo);
-                            let (world_scale, world_rot, w_pos) =
-                                world.to_scale_rotation_translation();
-                            let instance = InstanceData::for_material(
-                                &lod.material,
-                                lod.receive_shadow,
-                                w_pos,
-                                (world_scale, geom_scale),
-                                world_rot,
-                            );
-                            let cutout = lod.material.is_alpha_masked().then(|| {
-                                let tex = self.resolve_material_textures(
-                                    device,
-                                    queue,
-                                    scene,
-                                    &lod.material,
-                                    frame,
-                                );
-                                (tex, lod.material.double_sided)
-                            });
-                            let batch_order = if let Some((cached_key, cached_order)) =
-                                last_batch_cache
-                                && cached_key == key
-                            {
-                                cached_order
-                            } else {
-                                let order = self.ensure_batch(device, key, primary_geo, frame);
-                                last_batch_cache = Some((key, order));
-                                order
-                            };
-                            (key, batch_order, instance, cutout)
-                        }
-                    };
-                    let Some(batch) = self.batches.get_mut(&key) else {
-                        continue;
-                    };
-                    let inst_idx = batch.instances.len() as u32;
-                    batch.instances.push(instance);
-                    scratch.assigned_casters.push(AssignedCaster {
-                        key,
-                        batch_order,
-                        inst_idx,
-                        cutout,
-                        frustum_culled: off.frustum_culled,
-                        world_aabb: off.world_aabb,
-                    });
-                }
-            }
-
-            scratch
-                .assigned_casters
-                .sort_by_key(|c| (c.batch_order, c.inst_idx));
-            for (slot, slot_frustum) in shadow_frustums.iter().enumerate().take(self.shadow_count) {
-                super::cull::append_shadow_draws_simd(
-                    &scratch.assigned_casters,
-                    slot_frustum,
-                    &mut self.shadow_draws[slot],
-                );
-            }
-
-            #[cfg(feature = "skinned")]
-            {
-                for off_skin in scratch.offscreen_skinned_casters.drain(..) {
-                    let any_slot = (0..self.shadow_count).any(|slot| {
-                        !off_skin.frustum_culled
-                            || off_skin
-                                .world_aabb
-                                .is_none_or(|b| shadow_frustums[slot].intersects_aabb(&b))
-                    });
-                    if any_slot {
-                        scratch.skinned_items.push(off_skin);
-                    }
-                }
-
-                for (slot, slot_frustum) in
-                    shadow_frustums.iter().enumerate().take(self.shadow_count)
-                {
-                    let slot_list = &mut self.skinned_shadow_draws[slot];
-                    for (idx, item) in scratch.skinned_items.iter().enumerate() {
-                        if !item.cast_shadow || item.pipeline.blend != GpuBlendMode::Opaque {
-                            continue;
-                        }
-                        let visible_in_slot = !item.frustum_culled
-                            || item
-                                .world_aabb
-                                .is_none_or(|b| slot_frustum.intersects_aabb(&b));
-                        if !visible_in_slot {
-                            continue;
-                        }
-                        match slot_list.last_mut() {
-                            Some(last) if last.end == idx => {
-                                last.end = idx + 1;
-                            }
-                            _ => slot_list.push(idx..idx + 1),
-                        }
-                    }
-                }
-            }
-        }
-        self.assign_instanced_shadow_draws(scene, shadow_frustums);
-        #[cfg(feature = "vat")]
-        self.assign_vat_shadow_draws(
-            &mut scratch.offscreen_vat_casters,
-            &mut scratch.assigned_vat_casters,
-            shadow_frustums,
-        );
-        self.evaluate_shadow_cache(
-            shadow_frustums,
-            #[cfg(feature = "skinned")]
-            &scratch.skinned_items,
-        );
-    }
-
-    /// Computes deterministic per-slot shadow signatures for the prepared frame and marks each
-    /// active tile clean or dirty against the atlas's committed state.
-    pub(super) fn evaluate_shadow_cache(
-        &mut self,
-        shadow_frustums: &[Frustum; MAX_SHADOW_MAPS],
-        #[cfg(feature = "skinned")] skinned_items: &[SkinnedItem],
-    ) {
-        let count = self.shadow_count.min(MAX_SHADOW_MAPS);
-        let atlas_gen = self.shadow_atlas.atlas_generation();
-        let atlas_size = self.shadow_atlas.size();
-        self.shadow_cache.pending_atlas_generation = atlas_gen;
-        self.shadow_cache.pending_count = count;
-        self.shadow_cache.dirty_count = 0;
-        self.shadow_cache.cached_count = 0;
-        if count == 0 {
-            return;
-        }
-        for (slot, &frustum) in shadow_frustums.iter().enumerate().take(count) {
-            self.shadow_cache.pending_frustums[slot] = Some(frustum);
-        }
-        if !self.shadow_cache.enabled {
-            for slot in 0..count {
-                self.shadow_cache.dirty_slots[slot] = true;
-            }
-            self.shadow_cache.dirty_count = count;
-            return;
-        }
-
-        let layout_matches = self.shadow_cache.atlas_generation == atlas_gen
-            && self.shadow_cache.committed_count == count;
-
-        for slot in 0..count {
-            let mut h = DeterministicHasher::default();
-            h.mix_u64(u64::from(atlas_size));
-            h.mix_u64(count as u64);
-            h.mix_u64(slot as u64);
-            h.write_mat4(self.shadow_cache.slot_view_projs[slot]);
-
-            // 1. Static / LOD / morphed / retained-instanced mesh shadow draws.
-            h.mix_u64(self.shadow_draws[slot].len() as u64);
-            for draw in &self.shadow_draws[slot] {
-                draw.key.hash(&mut h);
-                h.mix_u64(u64::from(draw.range.start));
-                h.mix_u64(u64::from(draw.range.end));
-                draw.cutout.hash(&mut h);
-
-                if let GeoKey::Morphed(scene_id, node) = draw.key {
-                    let morph_gen = self
-                        .morphed_meshes
-                        .get(&(scene_id, node))
-                        .map_or(0, |c| c.value.generation);
-                    h.mix_u64(morph_gen);
-                }
-
-                let Some(batch) = self.batches.get(&draw.key) else {
-                    continue;
-                };
-                h.mix_u64(u64::from(batch.pass.index_count()));
-                if batch.pass.is_retained() {
-                    self.instanced.hash_retained_shadow(draw.key, &mut h);
-                } else {
-                    let start = (draw.range.start as usize).min(batch.instances.len());
-                    let end = (draw.range.end as usize).min(batch.instances.len());
-                    let is_cutout = draw.cutout.is_some();
-                    for inst in &batch.instances[start..end] {
-                        h.write_f32_slice(&inst.pos_emissive[..3]);
-                        h.write_f32_slice(&inst.scale_fog[..3]);
-                        h.write_f32_slice(&inst.rotation);
-                        if is_cutout {
-                            h.write_f32_norm(inst.material_params[2]);
-                            h.write_f32_slice(&inst.uv_transform);
-                            h.write_f32_norm(inst.shadow_flags[2]);
-                        }
-                    }
-                }
-            }
-
-            // 2. Skinned mesh shadow draws.
-            #[cfg(feature = "skinned")]
-            {
-                h.mix_u64(self.skinned_shadow_draws[slot].len() as u64);
-                for range in &self.skinned_shadow_draws[slot] {
-                    h.mix_u64(range.start as u64);
-                    h.mix_u64(range.end as u64);
-                    if let Some(items) = skinned_items.get(range.clone()) {
-                        for item in items {
-                            h.mix_u64(item.mesh_id);
-                            h.mix_u64(item.revision);
-                            h.mix_u64(item.tri_count);
-                            h.write(bytemuck::bytes_of(&item.uniforms.joints));
-                        }
-                    }
-                }
-            }
-
-            // 3. VAT mesh shadow draws.
-            #[cfg(feature = "vat")]
-            {
-                h.mix_u64(self.vat_state.shadow_draws[slot].len() as u64);
-                for d in &self.vat_state.shadow_draws[slot] {
-                    // What the slot holds: slots are filled anew for every view.
-                    if let Some((source, _)) = self.vat_state.sources.get(d.source_slot) {
-                        source.hash(&mut h);
-                    }
-                    h.mix_u64(u64::from(d.carrier.sub_cols));
-                    h.mix_u64(u64::from(d.carrier.sub_rows));
-                    h.write_bool(d.double_sided);
-                    h.write_bool(d.eval_mode.is_bilinear());
-                    h.mix_u64(u64::from(d.range.start));
-                    h.mix_u64(u64::from(d.range.end));
-                    let start = (d.range.start as usize).min(self.vat_state.instances.len());
-                    let end = (d.range.end as usize).min(self.vat_state.instances.len());
-                    for inst in &self.vat_state.instances[start..end] {
-                        h.write(bytemuck::bytes_of(inst));
-                    }
-                }
-            }
-
-            let sig = h.finish();
-            self.shadow_cache.pending_signatures[slot] = sig;
-            let is_clean =
-                layout_matches && self.shadow_cache.committed_signatures[slot] == Some(sig);
-            self.shadow_cache.dirty_slots[slot] = !is_clean;
-            if is_clean {
-                self.shadow_cache.cached_count += 1;
-            } else {
-                self.shadow_cache.dirty_count += 1;
-            }
-        }
     }
 }

@@ -80,6 +80,182 @@ pub struct TriangleHit {
     pub face_index: usize,
 }
 
+/// Precomputed local-space ray and inverse-transpose normal basis for an affine (or general)
+/// `local -> world` transform `world`.
+///
+/// Avoids full `4×4` projective [`Mat4::determinant`] + [`Mat4::inverse`] + [`Mat4::transpose`]
+/// when `world` is a standard `3×4` affine transform (`[x.w, y.w, z.w, w.w] == [0, 0, 0, 1]`).
+pub(crate) struct InverseWorldRay {
+    pub(crate) local_origin: Vec3,
+    pub(crate) local_dir_unnorm: Vec3,
+    normal_col0: Vec3,
+    normal_col1: Vec3,
+    normal_col2: Vec3,
+    pub(crate) det_negative: bool,
+    max_param_t: f32,
+}
+
+impl InverseWorldRay {
+    #[inline]
+    pub(crate) fn new(ray: &Ray, world: Mat4, max_world_dist: f32) -> Option<Self> {
+        let dir_len_sq = ray.dir.length_squared();
+        if dir_len_sq < 1e-12 {
+            return None;
+        }
+        let max_param_t = if !max_world_dist.is_finite() {
+            f32::INFINITY
+        } else if (dir_len_sq - 1.0).abs() <= 1e-5 {
+            max_world_dist
+        } else {
+            max_world_dist / dir_len_sq
+        };
+
+        let is_affine = world.x_axis.w == 0.0
+            && world.y_axis.w == 0.0
+            && world.z_axis.w == 0.0
+            && world.w_axis.w.to_bits() == 1.0_f32.to_bits();
+        if is_affine {
+            let c0 = world.x_axis.truncate();
+            let c1 = world.y_axis.truncate();
+            let c2 = world.z_axis.truncate();
+            let r0 = c1.cross(c2);
+            let det = c0.dot(r0);
+            if !det.is_finite() || det.abs() <= 1e-12 {
+                return None;
+            }
+            let r1 = c2.cross(c0);
+            let r2 = c0.cross(c1);
+            let inv_det = 1.0 / det;
+            let n0 = r0 * inv_det;
+            let n1 = r1 * inv_det;
+            let n2 = r2 * inv_det;
+            let rel = ray.origin - world.w_axis.truncate();
+            let local_origin = Vec3::new(n0.dot(rel), n1.dot(rel), n2.dot(rel));
+            let local_dir_unnorm = Vec3::new(n0.dot(ray.dir), n1.dot(ray.dir), n2.dot(ray.dir));
+            if local_dir_unnorm.length_squared() <= 1e-24 {
+                return None;
+            }
+            return Some(Self {
+                local_origin,
+                local_dir_unnorm,
+                normal_col0: n0,
+                normal_col1: n1,
+                normal_col2: n2,
+                det_negative: det < 0.0,
+                max_param_t,
+            });
+        }
+
+        let det = world.determinant();
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            return None;
+        }
+        let inv = world.inverse();
+        let local_origin = inv.transform_point3(ray.origin);
+        let local_dir_unnorm = inv.transform_vector3(ray.dir);
+        if local_dir_unnorm.length_squared() <= 1e-24 {
+            return None;
+        }
+        let inv_t = inv.transpose();
+        Some(Self {
+            local_origin,
+            local_dir_unnorm,
+            normal_col0: inv_t.x_axis.truncate(),
+            normal_col1: inv_t.y_axis.truncate(),
+            normal_col2: inv_t.z_axis.truncate(),
+            det_negative: det < 0.0,
+            max_param_t,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn world_normal(&self, local_n: Vec3, ray_dir: Vec3) -> Vec3 {
+        let mut n = (self.normal_col0 * local_n.x
+            + self.normal_col1 * local_n.y
+            + self.normal_col2 * local_n.z)
+            .normalize_or(Vec3::Y);
+        if n.dot(ray_dir) > 0.0 {
+            n = -n;
+        }
+        n
+    }
+
+    /// Tests whether `(local_origin, local_dir_unnorm)` pierces `local_aabb` within `max_world_dist`
+    /// without normalizing `local_dir_unnorm` (`0` `sqrt` calls).
+    #[inline]
+    pub(crate) fn pierces_aabb(&self, local_aabb: &Aabb) -> bool {
+        let d = self.local_dir_unnorm;
+        if !d.abs().cmplt(Vec3::splat(1e-12)).any() {
+            let inv_d = Vec3::ONE / d;
+            let t0 = (local_aabb.min - self.local_origin) * inv_d;
+            let t1 = (local_aabb.max - self.local_origin) * inv_d;
+            let t_enter = t0.min(t1).max_element().max(0.0);
+            let t_exit = t0.max(t1).min_element();
+            return t_enter <= t_exit && t_enter <= self.max_param_t;
+        }
+        self.raycast_aabb_param(local_aabb).is_some()
+    }
+
+    /// Slab-test intersection of `(local_origin, local_dir_unnorm)` with `local_aabb` bounded by
+    /// `max_param_t`, returning `(t_param, entered_face_normal)`.
+    #[inline]
+    pub(crate) fn raycast_aabb_param(&self, local_aabb: &Aabb) -> Option<(f32, IVec3)> {
+        let d = self.local_dir_unnorm;
+        if !d.abs().cmplt(Vec3::splat(1e-12)).any() {
+            let inv_d = Vec3::ONE / d;
+            let t0 = (local_aabb.min - self.local_origin) * inv_d;
+            let t1 = (local_aabb.max - self.local_origin) * inv_d;
+            let near = t0.min(t1);
+            let far = t0.max(t1);
+            let raw_enter = near.max_element();
+            let t_enter = raw_enter.max(0.0);
+            let t_exit = far.min_element();
+            if t_enter > t_exit || t_enter > self.max_param_t {
+                return None;
+            }
+            let normal = if raw_enter <= 0.0 {
+                IVec3::ZERO
+            } else if near.x >= near.y && near.x >= near.z {
+                IVec3::new(if d.x > 0.0 { -1 } else { 1 }, 0, 0)
+            } else if near.y >= near.z {
+                IVec3::new(0, if d.y > 0.0 { -1 } else { 1 }, 0)
+            } else {
+                IVec3::new(0, 0, if d.z > 0.0 { -1 } else { 1 })
+            };
+            return Some((t_enter, normal));
+        }
+
+        let mut t_min = 0.0_f32;
+        let mut t_max = f32::INFINITY;
+        let mut normal = IVec3::ZERO;
+        for axis in 0..3 {
+            let o = self.local_origin[axis];
+            let da = d[axis];
+            let (lo, hi) = (local_aabb.min[axis], local_aabb.max[axis]);
+            if da.abs() < 1e-12 {
+                if o < lo || o > hi {
+                    return None;
+                }
+                continue;
+            }
+            let inv = 1.0 / da;
+            let a = (lo - o) * inv;
+            let b = (hi - o) * inv;
+            let (t1, t2) = if a <= b { (a, b) } else { (b, a) };
+            if t1 > t_min {
+                t_min = t1;
+                normal = IVec3::ZERO;
+                normal[axis] = if da > 0.0 { -1 } else { 1 };
+            }
+            t_max = t_max.min(t2);
+            if t_min > t_max || t_min > self.max_param_t {
+                return None;
+            }
+        }
+        Some((t_min, normal))
+    }
+}
+
 /// Slab-test intersection of `ray` with `aabb`.
 pub fn raycast_aabb(ray: &Ray, aabb: &Aabb) -> Option<AabbHit> {
     let mut t_min = 0.0_f32;
@@ -257,9 +433,22 @@ impl ColliderShape {
 
     /// Full `(distance, world_normal, uv, face_index)` intersection against `ray`.
     pub fn raycast_hit(&self, ray: &Ray) -> Option<(f32, Vec3, Vec2, Option<usize>)> {
+        self.raycast_hit_within(ray, f32::INFINITY)
+    }
+
+    /// Full `(distance, world_normal, uv, face_index)` intersection against `ray` up to
+    /// `max_world_dist`, skipping normal/UV work when the entry distance exceeds `max_world_dist`.
+    pub(crate) fn raycast_hit_within(
+        &self,
+        ray: &Ray,
+        max_world_dist: f32,
+    ) -> Option<(f32, Vec3, Vec2, Option<usize>)> {
         match self {
             Self::Sphere { center, radius } => {
                 let t = ray.intersect_sphere(*center, *radius)?;
+                if t > max_world_dist {
+                    return None;
+                }
                 let hit_pt = ray.at(t);
                 let outward = (hit_pt - *center).normalize_or(Vec3::Y);
                 let uv = sphere_uv(outward);
@@ -271,37 +460,32 @@ impl ColliderShape {
                 Some((t, normal, uv, None))
             }
             Self::Ellipsoid { radius, world } => {
-                if ray.dir.length_squared() < 1e-12 || world.determinant().abs() <= 1e-12 {
-                    return None;
-                }
-                let inv = world.inverse();
-                let local_origin = inv.transform_point3(ray.origin);
-                let local_dir_unnorm = inv.transform_vector3(ray.dir);
-                let local_dir_len = local_dir_unnorm.length();
+                let inv_ray = InverseWorldRay::new(ray, *world, max_world_dist)?;
+                let local_dir_len = inv_ray.local_dir_unnorm.length();
                 if local_dir_len <= 1e-12 {
                     return None;
                 }
                 let local_ray = Ray {
-                    origin: local_origin,
-                    dir: local_dir_unnorm / local_dir_len,
+                    origin: inv_ray.local_origin,
+                    dir: inv_ray.local_dir_unnorm / local_dir_len,
                 };
                 let local_t = local_ray.intersect_sphere(Vec3::ZERO, radius.abs())?;
                 let local_pt = local_ray.at(local_t);
-                let local_outward = local_pt.normalize_or(Vec3::Y);
-                let uv = sphere_uv(local_outward);
                 let world_pt = world.transform_point3(local_pt);
                 let distance = (world_pt - ray.origin).dot(ray.dir).max(0.0);
-                let mut normal = inv
-                    .transpose()
-                    .transform_vector3(local_outward)
-                    .normalize_or(Vec3::Y);
-                if normal.dot(ray.dir) > 0.0 {
-                    normal = -normal;
+                if distance > max_world_dist {
+                    return None;
                 }
+                let local_outward = local_pt.normalize_or(Vec3::Y);
+                let uv = sphere_uv(local_outward);
+                let normal = inv_ray.world_normal(local_outward, ray.dir);
                 Some((distance, normal, uv, None))
             }
             Self::Aabb(aabb) => {
                 let hit = raycast_aabb(ray, aabb)?;
+                if hit.t > max_world_dist {
+                    return None;
+                }
                 let pt = ray.at(hit.t);
                 let uv = aabb_face_uv(pt, aabb, hit.normal);
                 let normal = if hit.normal == IVec3::ZERO {
@@ -315,38 +499,23 @@ impl ColliderShape {
                 half_extents,
                 world,
             } => {
-                if ray.dir.length_squared() < 1e-12 || world.determinant().abs() <= 1e-12 {
-                    return None;
-                }
-                let inv = world.inverse();
-                let local_origin = inv.transform_point3(ray.origin);
-                let local_dir_unnorm = inv.transform_vector3(ray.dir);
-                let local_dir_len = local_dir_unnorm.length();
-                if local_dir_len <= 1e-12 {
-                    return None;
-                }
-                let local_ray = Ray {
-                    origin: local_origin,
-                    dir: local_dir_unnorm / local_dir_len,
-                };
-                let local_aabb = Aabb::from_center_half(Vec3::ZERO, half_extents.abs());
-                let hit = raycast_aabb(&local_ray, &local_aabb)?;
-                let local_pt = local_ray.at(hit.t);
-                let uv = aabb_face_uv(local_pt, &local_aabb, hit.normal);
+                let inv_ray = InverseWorldRay::new(ray, *world, max_world_dist)?;
+                let he = half_extents.abs();
+                let local_aabb = Aabb { min: -he, max: he };
+                let (t_param, hit_normal) = inv_ray.raycast_aabb_param(&local_aabb)?;
+                let local_pt = inv_ray.local_origin + inv_ray.local_dir_unnorm * t_param;
                 let world_pt = world.transform_point3(local_pt);
                 let distance = (world_pt - ray.origin).dot(ray.dir).max(0.0);
-                let local_n = if hit.normal == IVec3::ZERO {
-                    (-local_ray.dir).normalize_or(Vec3::Y)
-                } else {
-                    hit.normal.as_vec3()
-                };
-                let mut normal = inv
-                    .transpose()
-                    .transform_vector3(local_n)
-                    .normalize_or(Vec3::Y);
-                if normal.dot(ray.dir) > 0.0 {
-                    normal = -normal;
+                if distance > max_world_dist {
+                    return None;
                 }
+                let uv = aabb_face_uv(local_pt, &local_aabb, hit_normal);
+                let local_n = if hit_normal == IVec3::ZERO {
+                    (-inv_ray.local_dir_unnorm).normalize_or(Vec3::Y)
+                } else {
+                    hit_normal.as_vec3()
+                };
+                let normal = inv_ray.world_normal(local_n, ray.dir);
                 Some((distance, normal, uv, None))
             }
             Self::PlaneQuad {
@@ -354,39 +523,32 @@ impl ColliderShape {
                 world,
                 double_sided,
             } => {
-                if ray.dir.length_squared() < 1e-12 {
-                    return None;
-                }
-                let det = world.determinant();
-                if det.abs() <= 1e-12 {
-                    return None;
-                }
-                let inv = world.inverse();
-                let local_origin = inv.transform_point3(ray.origin);
-                let local_dir_unnorm = inv.transform_vector3(ray.dir);
-                let local_dir_len = local_dir_unnorm.length();
+                let inv_ray = InverseWorldRay::new(ray, *world, max_world_dist)?;
+                let local_dir_len = inv_ray.local_dir_unnorm.length();
                 if local_dir_len <= 1e-12 {
                     return None;
                 }
-                let local_ray = Ray {
-                    origin: local_origin,
-                    dir: local_dir_unnorm / local_dir_len,
-                };
-                if local_ray.dir.y.abs() <= 1e-7 {
+                let local_dir = inv_ray.local_dir_unnorm / local_dir_len;
+                if local_dir.y.abs() <= 1e-7 {
                     return None;
                 }
-                let front_sign = if det >= 0.0 { 1.0 } else { -1.0 };
-                if !*double_sided && local_ray.dir.y * front_sign >= 0.0 {
+                let front_sign = if inv_ray.det_negative { -1.0 } else { 1.0 };
+                if !*double_sided && local_dir.y * front_sign >= 0.0 {
                     return None;
                 }
-                let local_t = -local_ray.origin.y / local_ray.dir.y;
+                let local_t = -inv_ray.local_origin.y / local_dir.y;
                 if local_t < 0.0 {
                     return None;
                 }
-                let local_pt = local_ray.at(local_t);
+                let local_pt = inv_ray.local_origin + local_dir * local_t;
                 let hx = half_extents.x.abs();
                 let hz = half_extents.y.abs();
                 if local_pt.x.abs() > hx + 1e-6 || local_pt.z.abs() > hz + 1e-6 {
+                    return None;
+                }
+                let world_pt = world.transform_point3(local_pt);
+                let distance = (world_pt - ray.origin).dot(ray.dir).max(0.0);
+                if distance > max_world_dist {
                     return None;
                 }
                 let u = if hx > 1e-7 {
@@ -399,16 +561,8 @@ impl ColliderShape {
                 } else {
                     0.5
                 };
-                let world_pt = world.transform_point3(local_pt);
-                let distance = (world_pt - ray.origin).dot(ray.dir).max(0.0);
                 let local_n = Vec3::new(0.0, front_sign, 0.0);
-                let mut normal = inv
-                    .transpose()
-                    .transform_vector3(local_n)
-                    .normalize_or(Vec3::Y);
-                if normal.dot(ray.dir) > 0.0 {
-                    normal = -normal;
-                }
+                let normal = inv_ray.world_normal(local_n, ray.dir);
                 Some((distance, normal, Vec2::new(u, v), None))
             }
             Self::Mesh {
@@ -417,7 +571,13 @@ impl ColliderShape {
                 world,
                 double_sided,
             } => {
-                let hit = mesh.raycast_world_with_aabb(ray, local_aabb, *world, *double_sided)?;
+                let hit = mesh.raycast_world_within(
+                    ray,
+                    local_aabb,
+                    *world,
+                    *double_sided,
+                    max_world_dist,
+                )?;
                 Some((hit.distance, hit.normal, hit.uv, Some(hit.face_index)))
             }
         }

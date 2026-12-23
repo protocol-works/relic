@@ -743,28 +743,22 @@ impl Renderer {
         {
             return false;
         }
+        let vis = scene.graph().world_visibility_slice();
+        let vis_of = |node: relic_core::NodeId| vis.get(node.index()).copied().unwrap_or(false);
         if !scene.ribbons().is_empty()
             || scene
                 .meshes()
                 .iter()
-                .any(|m| m.shader.is_some() && scene.graph().world_visible(m.node))
+                .any(|m| m.shader.is_some() && vis_of(m.node))
         {
             return false;
         }
         #[cfg(feature = "skinned")]
-        if scene
-            .skinned_meshes()
-            .iter()
-            .any(|m| scene.graph().world_visible(m.node))
-        {
+        if scene.skinned_meshes().iter().any(|m| vis_of(m.node)) {
             return false;
         }
         #[cfg(feature = "vat")]
-        if scene
-            .vat_meshes()
-            .iter()
-            .any(|m| scene.graph().world_visible(m.node))
-        {
+        if scene.vat_meshes().iter().any(|m| vis_of(m.node)) {
             return false;
         }
         #[cfg(feature = "terrain-clipmaps")]
@@ -943,8 +937,8 @@ impl Renderer {
             let shadow_view = self.shadow_atlas.view_for_count(self.shadow_count);
             let shadow_sampler = self.shadow_atlas.sampler();
             let mut shared_scene_prepared = false;
-            for key in &self.batch_order {
-                let Some(batch) = self.batches.get_mut(key) else {
+            for &batch_id in &self.batch_order {
+                let Some(batch) = self.batches.get_id_mut(batch_id) else {
                     continue;
                 };
                 if batch.instances.is_empty() && !batch.pass.is_retained() {
@@ -967,7 +961,7 @@ impl Renderer {
                         shared_scene_prepared = true;
                     }
                 } else {
-                    let probe_env = self.offscreen.probe_env(key);
+                    let probe_env = self.offscreen.probe_env(&batch.key);
                     let needs_bevel = batch.bevel && scene.box_bevel.abs() > 1e-6;
                     let mut batch_lighting = shared_lighting.clone();
                     if needs_bevel {

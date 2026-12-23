@@ -22,8 +22,8 @@ use rune::{App, Env, Runtime};
 use crate::elements::DEFAULT_ORBIT_SENSITIVITY;
 use crate::mailbox::{
     SceneInitFn, SceneSlotSpec, SceneSyncFn, SlotInput, clear_slots_runtime_state,
-    is_retained_slot, lookup_slot_key, prune_evicted_slots, publish_slot_snapshot, pull_slot_frame,
-    pull_ui_sync_registration,
+    is_retained_slot, lookup_slot_key, prune_evicted_slots, publish_slot_snapshot,
+    pull_slot_frame_into, pull_ui_sync_registration,
 };
 
 /// Idle frame eviction horizon for unmounted GPU viewport slots (`~2` seconds at `60 FPS`).
@@ -699,6 +699,7 @@ pub struct RelicCompositor<S: 'static> {
     pool: ViewportPool,
     slots: HashMap<u32, RetainedSlotState<S>>,
     mounted_scratch: Vec<MountedSlotInfo>,
+    inputs_scratch: Vec<SlotInput>,
     hovered_chain_scratch: Vec<Key3d>,
     epoch: u64,
     active: bool,
@@ -754,6 +755,7 @@ impl<S: 'static> RelicCompositor<S> {
             pool,
             slots: HashMap::new(),
             mounted_scratch: Vec::new(),
+            inputs_scratch: Vec::new(),
             hovered_chain_scratch: Vec::new(),
             epoch: 0,
             active: false,
@@ -890,12 +892,14 @@ impl<S: 'static> RelicCompositor<S> {
         let headless = rune::is_headless();
         let mut any_ui_tracks_3d = false;
         let current_epoch = self.epoch;
+        let mut mounted_retained_count = 0_usize;
 
         for info in mounted {
             if !is_retained_slot(info.mark) {
                 continue;
             }
-            let pulled = pull_slot_frame::<S>(info.mark);
+            mounted_retained_count += 1;
+            let pulled = pull_slot_frame_into::<S>(info.mark, &mut self.inputs_scratch);
             let slot_state = self.slots.entry(info.mark).or_default();
             slot_state.last_seen_epoch = current_epoch;
 
@@ -952,7 +956,7 @@ impl<S: 'static> RelicCompositor<S> {
 
             // 2. Apply queued orbit/pan/zoom gestures and step damped `SpringCamera`.
             let mut has_pointer_events = false;
-            for ev in &pulled.inputs {
+            for ev in &self.inputs_scratch {
                 match *ev {
                     SlotInput::Orbit { dx, dy } => {
                         if let Some(rig) = &mut slot_state.orbit_rig {
@@ -980,11 +984,13 @@ impl<S: 'static> RelicCompositor<S> {
                 }
             }
 
+            let mut camera_override_updated = false;
             if let Some(rig) = &mut slot_state.orbit_rig {
                 rig.step(dt);
                 slot_state
                     .host
                     .set_camera_override(Some(rig.camera(aspect)));
+                camera_override_updated = true;
             }
 
             // 3. Process pointer events strictly gated by active hover/click observers:
@@ -994,7 +1000,7 @@ impl<S: 'static> RelicCompositor<S> {
             if has_pointer_events {
                 let hover_active = slot_state.host.observes_hover() || slot_state.ui_observes_hover;
                 let click_active = slot_state.host.has_click_handlers();
-                for ev in pulled.inputs {
+                for &ev in &self.inputs_scratch {
                     match ev {
                         SlotInput::PointerMove { x, y, w, h } => {
                             if hover_active {
@@ -1056,14 +1062,17 @@ impl<S: 'static> RelicCompositor<S> {
                             slot_state.authored_orbit = Some(spec);
                         }
                         Some(rig) => {
-                            if slot_state.authored_orbit != Some(spec) {
+                            let orbit_changed = slot_state.authored_orbit != Some(spec);
+                            if orbit_changed {
                                 rig.fov_y = spec.fov_y;
                                 rig.fly_to(spec.target, spec.yaw, spec.pitch, spec.distance);
                                 slot_state.authored_orbit = Some(spec);
                             }
-                            slot_state
-                                .host
-                                .set_camera_override(Some(rig.camera(aspect)));
+                            if orbit_changed || !camera_override_updated {
+                                slot_state
+                                    .host
+                                    .set_camera_override(Some(rig.camera(aspect)));
+                            }
                         }
                     }
                 }
@@ -1121,38 +1130,46 @@ impl<S: 'static> RelicCompositor<S> {
 
             // 7. Zero-copy publish of lent `Scene` (including native `Key3d <-> NodeId` table!).
             let camera = slot_state.host.camera();
-            let vp_cols = camera.view_proj().to_cols_array();
-            let rect_now = [ox, oy, lw, lh];
-            let projection_changed = slot_state.last_published_vp.is_none_or(|prev| {
-                prev.iter()
-                    .zip(vp_cols.iter())
-                    .any(|(a, b)| (a - b).abs() > 1e-6)
-            }) || slot_state.last_published_rect.is_none_or(|prev| {
-                prev.iter()
-                    .zip(rect_now.iter())
-                    .any(|(a, b)| (a - b).abs() > 0.25)
-            });
-            slot_state.last_published_vp = Some(vp_cols);
-            slot_state.last_published_rect = Some(rect_now);
+            if slot_state.ui_queries_3d_projection {
+                let vp_cols = camera.view_proj().to_cols_array();
+                let rect_now = [ox, oy, lw, lh];
+                let projection_changed = slot_state.last_published_vp.is_none_or(|prev| {
+                    prev.iter()
+                        .zip(vp_cols.iter())
+                        .any(|(a, b)| (a - b).abs() > 1e-6)
+                }) || slot_state.last_published_rect.is_none_or(|prev| {
+                    prev.iter()
+                        .zip(rect_now.iter())
+                        .any(|(a, b)| (a - b).abs() > 0.25)
+                });
+                slot_state.last_published_vp = Some(vp_cols);
+                slot_state.last_published_rect = Some(rect_now);
 
-            let on_tick_moved = should_sync
-                && on_tick_ran
-                && self
-                    .config
-                    .is_animating
-                    .as_ref()
-                    .is_none_or(|pred| pred(state));
-            if slot_state.ui_queries_3d_projection
-                && (projection_changed || slot_moving || on_tick_moved)
-            {
-                needs_ui_sync = true;
+                let on_tick_moved = should_sync
+                    && on_tick_ran
+                    && self
+                        .config
+                        .is_animating
+                        .as_ref()
+                        .is_none_or(|pred| pred(state));
+                if projection_changed || slot_moving || on_tick_moved {
+                    needs_ui_sync = true;
+                }
+            } else {
+                slot_state.last_published_vp = None;
+                slot_state.last_published_rect = None;
             }
 
             let hovered_any = slot_state.host.hovered_node().is_some();
             let host_observes_hover = slot_state.host.observes_hover();
-            self.hovered_chain_scratch.clear();
-            self.hovered_chain_scratch
-                .extend_from_slice(slot_state.host.hovered_chain());
+            let hovered_slice: &[Key3d] = if hovered_any {
+                self.hovered_chain_scratch.clear();
+                self.hovered_chain_scratch
+                    .extend_from_slice(slot_state.host.hovered_chain());
+                &self.hovered_chain_scratch
+            } else {
+                &[]
+            };
             publish_slot_snapshot(
                 info.mark,
                 slot_state.host.scene_mut(),
@@ -1161,22 +1178,26 @@ impl<S: 'static> RelicCompositor<S> {
                 Vec2::new(lw, lh),
                 hovered_any,
                 host_observes_hover,
-                &self.hovered_chain_scratch,
+                hovered_slice,
                 recorded_stats,
             );
         }
 
         // Evict long-unmounted retained slot hosts and prune them from the mailbox.
-        let mut evicted_marks = Vec::new();
-        self.slots.retain(|&mark, s| {
-            let keep = current_epoch.saturating_sub(s.last_seen_epoch) <= IDLE_SLOT_EVICT_FRAMES;
-            if !keep {
-                evicted_marks.push(mark);
+        // Skip the scan in the steady-state case where every tracked slot is mounted this frame.
+        if self.slots.len() > mounted_retained_count {
+            let mut evicted_marks = Vec::new();
+            self.slots.retain(|&mark, s| {
+                let keep =
+                    current_epoch.saturating_sub(s.last_seen_epoch) <= IDLE_SLOT_EVICT_FRAMES;
+                if !keep {
+                    evicted_marks.push(mark);
+                }
+                keep
+            });
+            if !evicted_marks.is_empty() {
+                prune_evicted_slots(evicted_marks);
             }
-            keep
-        });
-        if !evicted_marks.is_empty() {
-            prune_evicted_slots(evicted_marks);
         }
 
         ReconcileOutcome {

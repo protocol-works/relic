@@ -183,8 +183,7 @@ impl Bvh {
             };
         }
 
-        let mut build_tris = sah::extract_build_tris(vertices, indices);
-        if build_tris.is_empty() {
+        let Some(mut build) = sah::BuildData::extract(vertices, indices) else {
             return Self {
                 source_triangle_count,
                 source_vertex_count,
@@ -192,16 +191,20 @@ impl Bvh {
                 index_stamp,
                 ..Self::default()
             };
-        }
+        };
 
+        let tri_len = build.order.len();
+        let root_aabb = build.root_aabb;
+        let root_cmin = build.root_cmin;
+        let root_cmax = build.root_cmax;
         let mut bvh = Self {
-            nodes: Vec::with_capacity(build_tris.len() * 2),
+            nodes: Vec::with_capacity(tri_len * 2),
             wide: wide::WideTree::default(),
             root_bounds: None,
             root_min_pad: Vec3A::ZERO,
             root_max_pad: Vec3A::ZERO,
-            tri_order: Vec::with_capacity(build_tris.len()),
-            leaf_tris: Vec::with_capacity(build_tris.len()),
+            tri_order: Vec::with_capacity(tri_len),
+            leaf_tris: Vec::with_capacity(tri_len),
             source_triangle_count,
             source_vertex_count,
             vertex_stamp,
@@ -209,7 +212,14 @@ impl Bvh {
             leaf_count: 0,
             max_depth: 0,
         };
-        bvh.build_recursive(&mut build_tris, 1);
+        let ctx = sah::BuildArrays {
+            vertices,
+            indices,
+            face_indices: &build.face_indices,
+            aabbs: &build.aabbs,
+            centroids: &build.centroids,
+        };
+        bvh.build_recursive(&ctx, &mut build.order, root_aabb, root_cmin, root_cmax, 1);
         if let Some(root) = bvh.nodes.first() {
             bvh.root_bounds = Some(root.aabb);
             let pad = Vec3A::splat(SLAB_PAD_EPS);

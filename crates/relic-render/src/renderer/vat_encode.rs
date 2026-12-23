@@ -3,7 +3,6 @@
 
 mod lightmap;
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -14,8 +13,8 @@ use relic_core::{
 };
 
 use super::{
-    Bounds, EVICT_AFTER_FRAMES, MatTexKey, Renderer, SortedItem, SortedKind, TransmissiveItem,
-    TransmissiveKind, mesh_pipeline_key,
+    Bounds, EVICT_AFTER_FRAMES, FastHashMap, MatTexId, Renderer, SortedItem, SortedKind,
+    TransmissiveItem, TransmissiveKind, mesh_pipeline_key,
 };
 use crate::mesh::{InstanceData, MeshPipelineKey};
 use crate::shadow::MAX_SHADOW_MAPS;
@@ -170,7 +169,7 @@ pub(super) struct VatDraw {
     pub(super) carrier: VatCarrierKey,
     pub(super) range: Range<u32>,
     pub(super) pipeline: MeshPipelineKey,
-    pub(super) tex: MatTexKey,
+    pub(super) tex: MatTexId,
     pub(super) eval_mode: VatEvalMode,
 }
 
@@ -197,7 +196,7 @@ pub(super) struct VatItem {
     pub(super) carrier: VatCarrierKey,
     pub(super) instance: InstanceData,
     pub(super) pipeline: MeshPipelineKey,
-    pub(super) tex: MatTexKey,
+    pub(super) tex: MatTexId,
     pub(super) double_sided: bool,
     pub(super) cast_shadow: bool,
     pub(super) frustum_culled: bool,
@@ -220,7 +219,7 @@ pub(super) struct AssignedVatCaster {
 #[derive(Debug)]
 pub(super) struct VatFrameState {
     pub(super) sources: Vec<(ResolvedVatSourceKey, VatUniforms)>,
-    pub(super) source_slots: HashMap<ResolvedVatSourceKey, usize>,
+    pub(super) source_slots: FastHashMap<ResolvedVatSourceKey, usize>,
     pub(super) instances: Vec<InstanceData>,
     pub(super) opaque_draws: Vec<VatDraw>,
     pub(super) shadow_draws: [Vec<VatShadowDraw>; MAX_SHADOW_MAPS],
@@ -231,7 +230,7 @@ impl Default for VatFrameState {
     fn default() -> Self {
         Self {
             sources: Vec::new(),
-            source_slots: HashMap::new(),
+            source_slots: FastHashMap::default(),
             instances: Vec::new(),
             opaque_draws: Vec::new(),
             shadow_draws: std::array::from_fn(|_| Vec::new()),
@@ -446,10 +445,14 @@ impl Renderer {
         let view_depth = |p: glam::Vec3| (p - eye).dot(forward);
         let mirror_pass = self.offscreen.is_mirror_pass();
         let max_draw_distance = self.offscreen.max_draw_distance();
+        let visible_nodes = scene.graph().world_visibility_slice();
 
         for entry in scene.vat_meshes() {
             if (mirror_pass && !entry.reflect_in_mirrors)
-                || !scene.graph().world_visible(entry.node)
+                || !visible_nodes
+                    .get(entry.node.index())
+                    .copied()
+                    .unwrap_or(false)
             {
                 continue;
             }
@@ -550,7 +553,7 @@ impl Renderer {
             };
             let (material, lightmap) = (&entry.material, entry.lightmap);
             let tex = self.resolve_mesh_textures(device, queue, scene, material, lightmap, frame);
-            let lightmap = lightmap.filter(|_| tex.is_lightmapped());
+            let lightmap = lightmap.filter(|_| self.material_bgs.is_lightmapped(tex));
             let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
             let eval_mode = select_vat_eval_mode(
                 world_aabb,
@@ -811,7 +814,7 @@ impl Renderer {
         let Some(vat_pass) = &self.vat_pass else {
             return;
         };
-        let material_bg = self.material_bgs.get(&draw.tex).map(|c| &c.value);
+        let material_bg = self.material_bgs.get(draw.tex);
         vat_pass.draw_styled_mode(
             pass,
             draw.carrier,

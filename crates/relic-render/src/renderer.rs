@@ -23,7 +23,7 @@
 //!    (adjacent compatible draws are coalesced without changing order), followed by translucent
 //!    lines, point clouds, and ribbons.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -41,8 +41,7 @@ use crate::line::{LineBlend, LinePass, LineVertex};
 #[cfg(feature = "skinned")]
 use crate::mesh::GpuBlendMode;
 use crate::mesh::{
-    InstanceData, InstancedMeshPass, MeshPipelineKey, MeshShadingProfile, SharedLitScene,
-    SharedMeshPipelines,
+    InstancedMeshPass, MeshPipelineKey, MeshShadingProfile, SharedLitScene, SharedMeshPipelines,
 };
 use crate::points::{PointInstance, PointsPass};
 use crate::post::LightShaftLights;
@@ -57,11 +56,12 @@ use crate::texture::GpuTexture2D;
 #[cfg(feature = "vat")]
 use crate::vat::VatMeshPass;
 use atmosphere::{ActiveBackdrop, AtmosphereState, BackdropView, prepare_backdrop_and_ibl};
+pub(crate) use batch_arena::{BatchArena, BatchId, GeoBatch};
 use edge_cache::EdgeCache;
 use geo_key::{GeoKey, base_mesh, base_scale};
-use material_cache::MatTexKey;
+use material_cache::{MatTexId, MaterialBindCache};
 use pipeline_key::{
-    is_solid_opaque, line_blend, mesh_pipeline_key, mesh_shading_profile, pipeline_bucket,
+    is_solid_opaque, mesh_pipeline_key, mesh_shading_profile, pipeline_bucket,
     quantized_front_to_back_depth,
 };
 #[cfg(feature = "skinned")]
@@ -94,30 +94,12 @@ const FALLBACK_VIEWPORT: [f32; 2] = [1280.0, 720.0];
 /// Fast deterministic `HashMap` avoiding per-lookup `SipHash-1-3` overhead on internal GPU cache
 /// keys (`GeoKey`, `MatTexKey`, `(u64, NodeId)`).
 type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<shadow_cache::DeterministicHasher>>;
+type FastHashSet<K> = HashSet<K, BuildHasherDefault<shadow_cache::DeterministicHasher>>;
 
 /// Resolved GPU texture `content_id`s for custom `ShaderMaterial` slots (`tex0..tex3`).
 type ShaderTexKey = [Option<u64>; 4];
 
 const NO_SHADER_TEXTURES: ShaderTexKey = [None; 4];
-
-/// One cached instanced geometry batch.
-#[derive(Debug)]
-pub(crate) struct GeoBatch {
-    pub(crate) pass: InstancedMeshPass,
-    /// Geometry identity backing `pass`; prevents stale reuse across scenes that share a `NodeId`.
-    pub(crate) geo_key: GeoKey,
-    mesh: Arc<MeshData>,
-    instances: Vec<InstanceData>,
-    /// Bevel highlight applied to this batch (box batches only).
-    bevel: bool,
-    /// Position of this batch in [`Renderer::batch_order`] during the current view (`usize::MAX`
-    /// while untouched).
-    order: usize,
-    /// Whether this batch binds [`Renderer::shared_lit_scene`] at `@group(0)` instead of its own
-    /// uniform buffer.
-    uses_shared_scene_bg: bool,
-    last_used: u64,
-}
 
 /// Cached morph-deformed CPU mesh for an unskinned morphed [`MeshEntry`].
 #[derive(Debug)]
@@ -145,12 +127,13 @@ impl<T> Cached<T> {
 /// One instanced PBR draw (`range` into a batch's instance buffer, or indirect via GPU culling).
 #[derive(Clone, Debug, PartialEq)]
 struct MeshDraw {
+    batch_id: BatchId,
     key: GeoKey,
     range: Range<u32>,
     pipeline: MeshPipelineKey,
     profile: MeshShadingProfile,
     pipeline_bucket: u16,
-    tex: MatTexKey,
+    tex: MatTexId,
     tbdr_tier: opaque::OpaqueTbdrTier,
     coarse_depth_bucket: u8,
     depth_bucket: u16,
@@ -169,9 +152,9 @@ impl MeshDraw {
 /// One instanced shadow-caster draw (`range` into a batch's instance buffer).
 #[derive(Clone, Debug, PartialEq)]
 struct ShadowBatchDraw {
-    key: GeoKey,
+    batch_id: BatchId,
     range: Range<u32>,
-    cutout: Option<(MatTexKey, bool)>,
+    cutout: Option<(MatTexId, bool)>,
 }
 
 /// One line draw (`range` into the line vertex buffer).
@@ -246,8 +229,8 @@ pub struct Renderer {
     depth_camera_bg: wgpu::BindGroup,
     mesh_shared: Arc<SharedMeshPipelines>,
     shared_lit_scene: SharedLitScene,
-    batches: FastHashMap<GeoKey, GeoBatch>,
-    batch_order: Vec<GeoKey>,
+    batches: BatchArena,
+    batch_order: Vec<BatchId>,
     scratch: PrepareScratch,
     instanced: instanced::InstancedCache,
     morphed_meshes: FastHashMap<(u64, NodeId), Cached<CachedMorphedMesh>>,
@@ -256,7 +239,7 @@ pub struct Renderer {
     #[cfg(feature = "skinned")]
     morph_scratch: Vec<Vertex>,
     textures: TextureCache,
-    material_bgs: FastHashMap<MatTexKey, Cached<wgpu::BindGroup>>,
+    material_bgs: MaterialBindCache,
     material_bg_generation: u64,
     lightmaps: material_cache::LightmapCache,
     surface_details: material_cache::SurfaceDetailCache,
@@ -309,7 +292,7 @@ pub struct Renderer {
     opaque_shader_count: usize,
     transmissive_draws: Vec<TransmissiveDraw>,
     sorted_draws: Vec<SortedDraw>,
-    outline_mesh_draws: Vec<(GeoKey, Range<u32>)>,
+    outline_mesh_draws: Vec<(BatchId, Range<u32>)>,
     #[cfg(feature = "skinned")]
     outline_skinned_draws: Vec<Range<usize>>,
     opaque_line_draws: Vec<LineDraw>,
@@ -326,6 +309,7 @@ pub struct Renderer {
     line_verts: Vec<LineVertex>,
     sprite_instances: Vec<SpriteInstance>,
     point_instances: Vec<PointInstance>,
+    retained_prims: prims::RetainedPrims,
     ribbon_verts: Vec<RibbonVertex>,
     offscreen: offscreen::OffscreenViews,
     motion: motion::MotionHistory,
@@ -391,7 +375,7 @@ impl Renderer {
             depth_camera_bg,
             mesh_shared,
             shared_lit_scene: SharedLitScene::default(),
-            batches: FastHashMap::default(),
+            batches: BatchArena::default(),
             batch_order: Vec::new(),
             scratch: PrepareScratch::default(),
             instanced: instanced::InstancedCache::default(),
@@ -401,7 +385,7 @@ impl Renderer {
             #[cfg(feature = "skinned")]
             morph_scratch: Vec::new(),
             textures: TextureCache::default(),
-            material_bgs: FastHashMap::default(),
+            material_bgs: MaterialBindCache::default(),
             material_bg_generation: 0,
             lightmaps: material_cache::LightmapCache::default(),
             surface_details: material_cache::SurfaceDetailCache::default(),
@@ -471,6 +455,7 @@ impl Renderer {
             line_verts: Vec::new(),
             sprite_instances: Vec::new(),
             point_instances: Vec::new(),
+            retained_prims: prims::RetainedPrims::default(),
             ribbon_verts: Vec::with_capacity(1024),
             offscreen: offscreen::OffscreenViews::default(),
             motion: motion::MotionHistory::default(),
@@ -653,6 +638,7 @@ impl Renderer {
         if self.points.take().is_some() {
             self.points_bgs.clear();
         }
+        self.retained_prims.invalidate();
         self.ribbons = None;
         self.decals.ensure_formats(device, formats);
     }
@@ -848,8 +834,13 @@ impl Renderer {
         );
 
         // 2. Sprites join the sorted transparent phase (with conservative sphere frustum culling).
+        let visible_nodes = scene.graph().world_visibility_slice();
         for entry in scene.sprites() {
-            if !scene.graph().world_visible(entry.node) {
+            if !visible_nodes
+                .get(entry.node.index())
+                .copied()
+                .unwrap_or(false)
+            {
                 continue;
             }
             let world = world_of(entry.node);
@@ -882,90 +873,9 @@ impl Renderer {
             });
         }
 
-        // 3. Line segments.
-        for entry in scene.lines() {
-            if !scene.graph().world_visible(entry.node) {
-                continue;
-            }
-            let world = world_of(entry.node);
-            #[cfg(feature = "wide-lines")]
-            if entry.width > 0.0 {
-                self.wide_lines
-                    .push_entry(world, entry, line_blend(entry.blend_mode));
-                continue;
-            }
-            let start = self.line_verts.len() as u32;
-            self.line_verts.extend(
-                entry
-                    .vertices
-                    .iter()
-                    .map(|v| LineVertex::new(world.transform_point3(v.pos), v.color)),
-            );
-            let end = self.line_verts.len() as u32;
-            Self::push_line_draw(
-                &mut self.opaque_line_draws,
-                &mut self.transparent_line_draws,
-                start..end,
-                line_blend(entry.blend_mode),
-                entry.depth_write,
-            );
-        }
-
-        // 4. Point clouds.
-        for entry in scene.points() {
-            if !scene.graph().world_visible(entry.node) {
-                continue;
-            }
-            let world = world_of(entry.node);
-            let scale = world.to_scale_rotation_translation().0.abs().max_element();
-            let mat = entry.material;
-            let start = self.point_instances.len() as u32;
-            for (i, p) in entry.positions.iter().enumerate() {
-                let size_mul = entry.sizes.get(i).copied().unwrap_or(1.0);
-                let c = entry.colors.get(i).copied().unwrap_or([1.0; 4]);
-                let color = [
-                    mat.color[0] * c[0],
-                    mat.color[1] * c[1],
-                    mat.color[2] * c[2],
-                    mat.opacity * c[3],
-                ];
-                let pos = world.transform_point3(*p);
-                self.point_instances.push(if mat.size_attenuation {
-                    PointInstance::world(pos, mat.size * size_mul * scale, color)
-                } else {
-                    PointInstance::screen_px(pos, mat.size * size_mul, color)
-                });
-            }
-            let end = self.point_instances.len() as u32;
-            if start == end {
-                continue;
-            }
-            let tex = self
-                .textures
-                .resolve(device, queue, scene, mat.texture, frame);
-            if let Some(key) = tex {
-                self.ensure_prim_bind_group(device, key, false, frame);
-            }
-            let draw = PrimDraw {
-                range: start..end,
-                tex,
-                additive: mat.blend_mode == BlendMode::Additive,
-                depth_write: mat.depth_write,
-                probe_lit: mat.probe_light,
-            };
-            match self.points_draws.last_mut() {
-                Some(last)
-                    if last.range.end == start
-                        && last.tex == draw.tex
-                        && last.additive == draw.additive
-                        && last.depth_write == draw.depth_write
-                        && last.probe_lit == draw.probe_lit =>
-                {
-                    last.range.end = end;
-                }
-                _ => self.points_draws.push(draw),
-            }
-        }
+        // 3. Line segments and 4. Point clouds (with retained static GPU buffer fast paths).
+        self.collect_scene_lines(scene, worlds, visible_nodes);
+        self.collect_scene_points(device, queue, scene, worlds, visible_nodes, frame);
 
         // 4b. Instanced meshes: instances stay uploaded, only what the camera sees is drawn.
         let use_gpu_cull = gpu_cull_mode.is_some() && self.use_gpu_cull_for_view(target_size);
@@ -980,7 +890,7 @@ impl Renderer {
         // 5. Assign contiguous auto-instanced batch ranges and sort/partition `opaque_draws`
         //    strictly by TBDR tier (`Solid` -> `AlphaToCoverage` -> `AlphaMaskDiscard`) and coarse
         //    front-to-back depth buckets (`renderer/opaque.rs`).
-        self.assign_and_sort_opaque_draws(&mut scratch);
+        self.assign_and_sort_opaque_draws(&mut scratch, collect_shadow_casters);
         #[cfg(feature = "vat")]
         self.assign_opaque_vat_draws(&mut scratch.opaque_vat, &mut scratch.assigned_vat_casters);
 
@@ -1007,15 +917,20 @@ impl Renderer {
                     self.transmissive_draws.push(TransmissiveDraw::Mesh(draw));
                 }
                 TransmissiveKind::Mesh(mesh) => {
-                    let Some(batch) = self.batches.get_mut(&mesh.key) else {
+                    let Some(batch) = self.batches.get_id_mut(mesh.batch_id) else {
                         continue;
                     };
                     let start = batch.instances.len() as u32;
                     batch.instances.push(mesh.instance);
                     if mesh.outlined {
-                        Self::push_outline_mesh_draw(&mut self.outline_mesh_draws, mesh.key, start);
+                        Self::push_outline_mesh_draw(
+                            &mut self.outline_mesh_draws,
+                            mesh.batch_id,
+                            start,
+                        );
                     }
                     let draw = MeshDraw {
+                        batch_id: mesh.batch_id,
                         key: mesh.key,
                         range: start..start + 1,
                         pipeline: mesh.pipeline,
@@ -1032,7 +947,7 @@ impl Renderer {
                     match self.transmissive_draws.last_mut() {
                         Some(TransmissiveDraw::Mesh(last))
                             if !last.is_gpu_indirect()
-                                && last.key == draw.key
+                                && last.batch_id == draw.batch_id
                                 && last.pipeline == draw.pipeline
                                 && last.profile == draw.profile
                                 && last.tex == draw.tex
@@ -1115,15 +1030,20 @@ impl Renderer {
             match item.kind {
                 SortedKind::Batch(draw) => self.sorted_draws.push(SortedDraw::Mesh(draw)),
                 SortedKind::Mesh(mesh) => {
-                    let Some(batch) = self.batches.get_mut(&mesh.key) else {
+                    let Some(batch) = self.batches.get_id_mut(mesh.batch_id) else {
                         continue;
                     };
                     let start = batch.instances.len() as u32;
                     batch.instances.push(mesh.instance);
                     if mesh.outlined {
-                        Self::push_outline_mesh_draw(&mut self.outline_mesh_draws, mesh.key, start);
+                        Self::push_outline_mesh_draw(
+                            &mut self.outline_mesh_draws,
+                            mesh.batch_id,
+                            start,
+                        );
                     }
                     let draw = MeshDraw {
+                        batch_id: mesh.batch_id,
                         key: mesh.key,
                         range: start..start + 1,
                         pipeline: mesh.pipeline,
@@ -1140,7 +1060,7 @@ impl Renderer {
                     match self.sorted_draws.last_mut() {
                         Some(SortedDraw::Mesh(last))
                             if !last.is_gpu_indirect()
-                                && last.key == draw.key
+                                && last.batch_id == draw.batch_id
                                 && last.pipeline == draw.pipeline
                                 && last.profile == draw.profile
                                 && last.tex == draw.tex
@@ -1386,14 +1306,14 @@ impl Renderer {
             let shadow_view = self.shadow_atlas.view_for_count(self.shadow_count);
             let shadow_sampler = self.shadow_atlas.sampler();
             let mut shared_scene_prepared = false;
-            for key in &self.batch_order {
-                let Some(batch) = self.batches.get_mut(key) else {
+            for &batch_id in &self.batch_order {
+                let Some(batch) = self.batches.get_id_mut(batch_id) else {
                     continue;
                 };
                 if batch.instances.is_empty() && !batch.pass.is_retained() {
                     continue;
                 }
-                let probe_env = self.offscreen.probe_env(key);
+                let probe_env = self.offscreen.probe_env(&batch.key);
                 let needs_bevel = batch.bevel && scene.box_bevel.abs() > 1e-6;
                 if !needs_bevel && probe_env.is_none() {
                     if !shared_scene_prepared {
@@ -1472,8 +1392,8 @@ impl Renderer {
                             .with_cast_shadow(
                                 item.cast_shadow && item.pipeline.blend == GpuBlendMode::Opaque,
                             );
-                        if let Some(bg) = self.material_bgs.get(&item.tex) {
-                            call = call.with_material_bind_group(&bg.value);
+                        if let Some(bg) = self.material_bgs.get(item.tex) {
+                            call = call.with_material_bind_group(bg);
                         }
                         call
                     })
@@ -1706,12 +1626,14 @@ impl Renderer {
     }
 
     fn reset_frame_state(&mut self) {
-        for key in self.batch_order.drain(..) {
-            if let Some(batch) = self.batches.get_mut(&key) {
+        for batch_id in self.batch_order.drain(..) {
+            if let Some(batch) = self.batches.get_id_mut(batch_id) {
                 batch.instances.clear();
+                batch.camera_instance_len = 0;
                 batch.order = usize::MAX;
             }
         }
+        self.retained_prims.begin_view();
         self.motion.begin_view();
         self.lightmaps.begin_view();
         self.surface_details.begin_view();
@@ -1804,7 +1726,7 @@ impl Renderer {
         key: GeoKey,
         geometry: &Geometry,
         frame: u64,
-    ) -> usize {
+    ) -> (BatchId, usize) {
         let initial_cap = match key {
             GeoKey::Box => self.box_capacity,
             GeoKey::Sphere => self.sphere_capacity,
@@ -1812,31 +1734,23 @@ impl Renderer {
             _ => 64,
         };
         let mesh_shared = &self.mesh_shared;
-        let batch = self.batches.entry(key).or_insert_with(|| {
+        let batch = self.batches.get_or_insert_with(key, || {
             let geo_key = GeoKey::of(geometry);
             let mesh = base_mesh(geometry);
-            GeoBatch {
-                pass: InstancedMeshPass::with_shared(
-                    device,
-                    Arc::clone(mesh_shared),
-                    &mesh,
-                    initial_cap,
-                ),
+            GeoBatch::new(
+                InstancedMeshPass::with_shared(device, Arc::clone(mesh_shared), &mesh, initial_cap),
                 geo_key,
                 mesh,
-                instances: Vec::new(),
-                bevel: key == GeoKey::Box,
-                order: usize::MAX,
-                uses_shared_scene_bg: false,
-                last_used: frame,
-            }
+                key == GeoKey::Box,
+                frame,
+            )
         });
         batch.last_used = frame;
         if batch.order == usize::MAX {
             batch.order = self.batch_order.len();
-            self.batch_order.push(key);
+            self.batch_order.push(batch.id);
         }
-        batch.order
+        (batch.id, batch.order)
     }
 
     fn ensure_morphed_batch(
@@ -1847,49 +1761,56 @@ impl Renderer {
         morphed_mesh: &Arc<MeshData>,
         generation: u64,
         frame: u64,
-    ) -> usize {
+    ) -> (BatchId, usize) {
         let _ = generation;
         // A batch is updated in place with the index buffer it has, so one whose triangles join
         // other vertices (another scene's mesh on this node, say) has to make way.
-        if self.batches.get(&key).is_some_and(|batch| {
+        let incompatible = self.batches.get(&key).is_some_and(|batch| {
             !Arc::ptr_eq(&batch.mesh, morphed_mesh) && batch.mesh.indices != morphed_mesh.indices
-        }) {
-            self.batches.remove(&key);
+        });
+        if incompatible {
+            let pass = InstancedMeshPass::with_shared(
+                device,
+                Arc::clone(&self.mesh_shared),
+                morphed_mesh,
+                4,
+            );
+            let id = self.batches.insert(
+                key,
+                GeoBatch::new(pass, key, Arc::clone(morphed_mesh), false, frame),
+            );
+            let Some(batch) = self.batches.get_id_mut(id) else {
+                unreachable!()
+            };
+            batch.order = self.batch_order.len();
+            self.batch_order.push(batch.id);
+            return (batch.id, batch.order);
         }
         let mesh_shared = &self.mesh_shared;
         let batch = match self.batches.get_mut(&key) {
             Some(batch) => {
                 if !Arc::ptr_eq(&batch.mesh, morphed_mesh) {
                     batch.pass.update_vertices(device, queue, morphed_mesh);
-                    batch.mesh = Arc::clone(morphed_mesh);
+                    batch.set_mesh(Arc::clone(morphed_mesh));
                 }
                 batch.last_used = frame;
                 batch
             }
-            None => {
+            None => self.batches.get_or_insert_with(key, || {
                 let pass = InstancedMeshPass::with_shared(
                     device,
                     Arc::clone(mesh_shared),
                     morphed_mesh,
                     4,
                 );
-                self.batches.entry(key).or_insert(GeoBatch {
-                    pass,
-                    geo_key: key,
-                    mesh: Arc::clone(morphed_mesh),
-                    instances: Vec::new(),
-                    bevel: false,
-                    order: usize::MAX,
-                    uses_shared_scene_bg: false,
-                    last_used: frame,
-                })
-            }
+                GeoBatch::new(pass, key, Arc::clone(morphed_mesh), false, frame)
+            }),
         };
         if batch.order == usize::MAX {
             batch.order = self.batch_order.len();
-            self.batch_order.push(key);
+            self.batch_order.push(batch.id);
         }
-        batch.order
+        (batch.id, batch.order)
     }
 
     fn ensure_shader_mesh(&mut self, key: GeoKey, geometry: &Geometry, frame: u64) {
@@ -1999,7 +1920,7 @@ impl Renderer {
         #[cfg(feature = "vat")]
         self.evict_vat_caches(frame);
         let before_mat_bgs = self.material_bgs.len();
-        self.material_bgs.retain(|_, b| fresh(b.last_used));
+        self.material_bgs.retain(fresh);
         if self.material_bgs.len() != before_mat_bgs {
             self.material_bg_generation = self.material_bg_generation.wrapping_add(1);
         }
@@ -2217,6 +2138,7 @@ impl Renderer {
 }
 
 mod atmosphere;
+mod batch_arena;
 mod bundles;
 mod cull;
 mod decals;
@@ -2244,6 +2166,7 @@ mod prims;
 mod reflector_cache;
 mod scratch;
 mod shadow_cache;
+mod shadow_casters;
 #[cfg(feature = "skinned")]
 mod skin_cache;
 mod stats;

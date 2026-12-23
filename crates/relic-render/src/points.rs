@@ -695,6 +695,24 @@ impl PointsPass {
         self.count
     }
 
+    /// Updates only camera, viewport, and fog uniforms, retaining the previously uploaded GPU
+    /// point instance buffer and [`Self::count`].
+    pub(crate) fn upload_uniforms_only(
+        &mut self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        camera: &Camera,
+        right_camera: Option<&Camera>,
+        viewport: [f32; 2],
+        fog: Option<Fog>,
+    ) {
+        if !self.white_initialized {
+            write_white_pixel(uploader.queue(), &self.white_texture);
+            self.white_initialized = true;
+        }
+        let uniforms = PointsGpuUniforms::new(camera, right_camera, viewport, fog);
+        uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+    }
+
     /// Points the pass at the scene's probe volume for this frame (`None` leaves every draw as
     /// it is) and says whether the fog takes its light.
     pub(crate) fn set_probe_light(

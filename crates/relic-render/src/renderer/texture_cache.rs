@@ -3,13 +3,12 @@
 //!
 //! [`Texture2D::content_id`]: relic_core::Texture2D::content_id
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use glam::Vec3;
 use relic_core::{Scene, Texture2D, TextureFilter, TextureId, full_mip_level_count, mip_extent};
 
-use super::{Cached, Renderer};
+use super::{Cached, FastHashMap, Renderer};
 use crate::texture::{GpuTexture2D, GpuTextureDesc, MipGenerator};
 
 /// Residency budget capping the maximum uploaded dimension of 2D scene textures.
@@ -97,15 +96,15 @@ struct PendingMipWork {
 
 #[derive(Debug, Default)]
 pub(super) struct TextureCache {
-    pub(super) map: HashMap<u64, Cached<GpuTexture2D>>,
+    pub(super) map: FastHashMap<u64, Cached<GpuTexture2D>>,
     /// `content_id` of an sRGB-flagged texture → key of its linear copy in `map`.
-    linear_copies: HashMap<u64, u64>,
+    linear_copies: FastHashMap<u64, u64>,
     mips: MipGenerator,
     /// Keys in `map` that still need GPU downsampling and/or mip-chain generation encoded.
     pending_mips: Vec<PendingMipWork>,
     budget: TextureBudget,
-    targets: HashMap<u64, GpuTexture2D>,
-    bound_targets: HashMap<TextureId, u64>,
+    targets: FastHashMap<u64, GpuTexture2D>,
+    bound_targets: FastHashMap<TextureId, u64>,
     hidden_target: Option<u64>,
 }
 
@@ -198,7 +197,8 @@ impl TextureCache {
         let id = id?;
         // A target is never sampled by the view being rendered into it; that view, like one
         // drawn before the target exists, reads the scene's placeholder texel instead.
-        if let Some(&key) = self.bound_targets.get(&id)
+        if !self.bound_targets.is_empty()
+            && let Some(&key) = self.bound_targets.get(&id)
             && self.hidden_target != Some(key)
             && self.targets.contains_key(&key)
         {
@@ -237,9 +237,10 @@ impl TextureCache {
         id: Option<TextureId>,
         frame: u64,
     ) -> Option<u64> {
-        let tex = scene.texture(id?)?;
-        if !tex.srgb() || id.is_some_and(|id| self.bound_targets.contains_key(&id)) {
-            return self.resolve(device, queue, scene, id, frame);
+        let id = id?;
+        let tex = scene.texture(id)?;
+        if !tex.srgb() || (!self.bound_targets.is_empty() && self.bound_targets.contains_key(&id)) {
+            return self.resolve(device, queue, scene, Some(id), frame);
         }
         let key = tex.content_id();
         if let Some(&copy) = self.linear_copies.get(&key)
