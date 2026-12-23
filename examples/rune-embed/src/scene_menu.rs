@@ -664,7 +664,7 @@ mod tests {
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 7);
-        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 6);
+        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 7);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 6);
     }

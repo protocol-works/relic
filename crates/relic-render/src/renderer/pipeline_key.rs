@@ -90,10 +90,14 @@ pub(super) fn is_lean_translucent_material(material: &StandardMaterial) -> bool 
 /// Whether `material` uses standard metallic-roughness PBR plus refractive `transmission`
 /// (custom dielectric IOR + optional Beer–Lambert volume attenuation) without extended coating or
 /// micro-surface lobes (`clearcoat`, `sheen`, `translucency`, `anisotropy`, `iridescence`,
-/// `wetness`, `glints`, `shadow_catcher`, or `surface_detail`), qualifying for
+/// `wetness`, `glints`, `dispersion`, `shadow_catcher`, or `surface_detail`), qualifying for
 /// [`MeshShadingProfile::LeanTransmissive`].
 #[inline]
 pub(super) fn is_lean_transmissive_material(material: &StandardMaterial) -> bool {
+    #[cfg(feature = "pbr-dispersion")]
+    if material.has_dispersion() {
+        return false;
+    }
     !material.has_surface_detail()
         && !material.shadow_catcher
         && !material.is_translucent()

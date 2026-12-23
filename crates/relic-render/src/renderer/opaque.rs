@@ -234,7 +234,8 @@ impl GpuOcclusionConfig {
 }
 
 /// Diagnostic GPU indirect draw and instance occlusion-culling telemetry read back on demand via
-/// [`Renderer::read_gpu_occlusion_stats`] (normal rendering performs zero CPU readbacks).
+/// `Renderer::read_gpu_occlusion_stats` (requires `--features compute`; normal rendering performs
+/// zero CPU readbacks).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuOcclusionStats {
     /// Total GPU-indirect opaque draw commands submitted to compute culling this frame.
