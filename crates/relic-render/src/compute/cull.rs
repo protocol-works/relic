@@ -14,8 +14,9 @@ use relic_core::{
 };
 
 pub(crate) use super::cull_batch::{
-    CompactUniforms, CullUniforms, EARLY_INDIRECT_OFFSET, GpuCullMode, GpuCullReadback,
-    GpuCulledBatch, GpuLocalInstance, LATE_INDIRECT_OFFSET, RetainedInstances, SyncUniforms,
+    CompactUniforms, CullEyeUniforms, CullUniforms, EARLY_INDIRECT_OFFSET, GpuCullMode,
+    GpuCullReadback, GpuCulledBatch, GpuLocalInstance, LATE_INDIRECT_OFFSET, RetainedInstances,
+    SyncUniforms,
 };
 use super::cull_batch::{
     EARLY_COMPACT_DISPATCH_OFFSET, GpuBatchSyncState, GpuSyncPlan, LATE_COMPACT_DISPATCH_OFFSET,
@@ -37,6 +38,56 @@ const WORKGROUP_SIZE: u32 = 64;
 /// Conservative clip-depth bias subtracted from a sphere's nearest projected depth before testing
 /// against [`HiZPyramid`] so `f32` raster/projection rounding never self-occludes visible faces.
 pub(super) const HIZ_DEPTH_EPSILON: f32 = 2e-5;
+
+/// Current-frame camera(s) driving frustum tests (`secondary = Some(right_eye)` in stereo mode).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CullCameras<'a> {
+    pub(crate) primary: &'a Camera,
+    pub(crate) secondary: Option<&'a Camera>,
+}
+
+impl<'a> CullCameras<'a> {
+    #[inline]
+    pub(crate) const fn monocular(camera: &'a Camera) -> Self {
+        Self {
+            primary: camera,
+            secondary: None,
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(
+        not(feature = "xr"),
+        expect(
+            dead_code,
+            reason = "used by stereoscopic rendering behind feature `xr`"
+        )
+    )]
+    pub(crate) const fn stereo(left: &'a Camera, right: &'a Camera) -> Self {
+        Self {
+            primary: left,
+            secondary: Some(right),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn layer_count(self) -> u32 {
+        if self.secondary.is_some() { 2 } else { 1 }
+    }
+
+    #[inline]
+    pub(crate) fn has_clip_plane(self) -> bool {
+        self.primary.clip_plane.is_some() || self.secondary.is_some_and(|r| r.clip_plane.is_some())
+    }
+}
+
+/// Camera(s) whose depth rendered the bound `1`- or `2`-layer [`HiZPyramid`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HiZCameras<'a> {
+    pub(crate) primary: &'a Camera,
+    pub(crate) secondary: Option<&'a Camera>,
+    pub(crate) require_inside_screen: bool,
+}
 
 /// GPU compute pipelines, uniform ring buffers, [`HiZPyramid`], and retained per-batch state
 /// driving indirect frustum and occlusion culling on [`crate::Renderer`].
@@ -60,7 +111,7 @@ pub(crate) struct GpuInstanceCuller {
     _dummy_hiz_tex: wgpu::Texture,
     dummy_hiz_view: wgpu::TextureView,
     pub(crate) hiz: HiZPyramid,
-    prev_camera: Option<Camera>,
+    prev_cameras: Option<(Camera, Option<Camera>)>,
     prev_hiz_size: Option<(u32, u32)>,
     cur_hiz_built_this_frame: bool,
     any_synced_this_frame: bool,
@@ -147,7 +198,7 @@ impl GpuInstanceCuller {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -248,7 +299,13 @@ impl GpuInstanceCuller {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
             view_formats: &[],
         });
-        let dummy_hiz_view = dummy_hiz_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let dummy_hiz_view = dummy_hiz_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("relic-cull-dummy-hiz-array"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
 
         let whole_draws = GpuWholeDrawCuller::new(device);
         let auto_batches = GpuAutoBatchPool::new(device);
@@ -272,7 +329,7 @@ impl GpuInstanceCuller {
             _dummy_hiz_tex: dummy_hiz_tex,
             dummy_hiz_view,
             hiz,
-            prev_camera: None,
+            prev_cameras: None,
             prev_hiz_size: None,
             cur_hiz_built_this_frame: false,
             any_synced_this_frame: false,
@@ -310,7 +367,7 @@ impl GpuInstanceCuller {
     }
 
     pub(crate) fn reset_history(&mut self) {
-        self.prev_camera = None;
+        self.prev_cameras = None;
         self.prev_hiz_size = None;
         self.cur_hiz_built_this_frame = false;
         self.any_synced_this_frame = false;
@@ -323,28 +380,47 @@ impl GpuInstanceCuller {
         self.cur_scene_sig = sig;
     }
 
-    /// True when the camera, viewport size, regular solid occluders, and GPU-culled batches are
+    #[inline]
+    fn matches_exact_prev_cameras(&self, cameras: CullCameras<'_>) -> bool {
+        match (&self.prev_cameras, cameras.secondary) {
+            (Some((pl, None)), None) => pl == cameras.primary,
+            (Some((pl, Some(pr))), Some(cr)) => pl == cameras.primary && pr == cr,
+            _ => false,
+        }
+    }
+
+    /// True when camera(s), viewport size, regular solid occluders, and GPU-culled batches are
     /// all completely unchanged after a converged Hi-Z settle frame, so `early_instance_buf` and
     /// `indirect_args_buf` already hold the exact visible set with zero compute dispatches needed.
     #[inline]
-    pub(crate) fn can_reuse_static(&self, camera: &Camera, target_size: (u32, u32)) -> bool {
+    pub(crate) fn can_reuse_static(
+        &self,
+        cameras: CullCameras<'_>,
+        target_size: (u32, u32),
+    ) -> bool {
         self.settled_static
             && !self.any_synced_this_frame
-            && camera.clip_plane.is_none()
+            && !cameras.has_clip_plane()
             && self.prev_hiz_size == Some(target_size)
-            && self.prev_camera.as_ref() == Some(camera)
+            && self.hiz.layer_count() == cameras.layer_count()
+            && self.matches_exact_prev_cameras(cameras)
             && self.prev_scene_sig == Some(self.cur_scene_sig)
-            && self.hiz.view().is_some()
+            && self.hiz.array_view().is_some()
     }
 
-    /// True when the scene and camera did not move since the previous frame (making this frame the
-    /// settle frame that folds any Phase-2 instances into Phase 1).
+    /// True when the scene and camera(s) did not move since the previous frame (making this frame
+    /// the settle frame that folds any Phase-2 instances into Phase 1).
     #[inline]
-    pub(crate) fn is_unchanged_since_prev(&self, camera: &Camera, target_size: (u32, u32)) -> bool {
+    pub(crate) fn is_unchanged_since_prev(
+        &self,
+        cameras: CullCameras<'_>,
+        target_size: (u32, u32),
+    ) -> bool {
         !self.any_synced_this_frame
-            && camera.clip_plane.is_none()
+            && !cameras.has_clip_plane()
             && self.prev_hiz_size == Some(target_size)
-            && self.prev_camera.as_ref() == Some(camera)
+            && self.hiz.layer_count() == cameras.layer_count()
+            && self.matches_exact_prev_cameras(cameras)
             && self.prev_scene_sig == Some(self.cur_scene_sig)
     }
 
@@ -414,18 +490,27 @@ impl GpuInstanceCuller {
             })
     }
 
-    /// Whether prior-frame [`HiZPyramid`] history is valid for `camera` at `target_size` (no resize,
-    /// no oblique clip plane, and no camera teleport / lens cut).
-    pub(crate) fn prior_hiz_valid(&self, camera: &Camera, target_size: (u32, u32)) -> bool {
-        if camera.clip_plane.is_some()
+    /// Whether prior-frame [`HiZPyramid`] history is valid for `cameras` at `target_size` (no
+    /// resize, matching `1`- or `2`-layer mode, no oblique clip plane, and no camera teleport or
+    /// lens cut on either eye).
+    pub(crate) fn prior_hiz_valid(
+        &self,
+        cameras: CullCameras<'_>,
+        target_size: (u32, u32),
+    ) -> bool {
+        if cameras.has_clip_plane()
             || self.prev_hiz_size != Some(target_size)
-            || self.hiz.view().is_none()
+            || self.hiz.layer_count() != cameras.layer_count()
+            || self.hiz.array_view().is_none()
         {
             return false;
         }
-        match &self.prev_camera {
-            Some(prev) => !is_camera_cut(prev, camera),
-            None => false,
+        match (&self.prev_cameras, cameras.secondary) {
+            (Some((prev_l, None)), None) => !is_camera_cut(prev_l, cameras.primary),
+            (Some((prev_l, Some(prev_r))), Some(cur_r)) => {
+                !is_camera_cut(prev_l, cameras.primary) && !is_camera_cut(prev_r, cur_r)
+            }
+            _ => false,
         }
     }
 
@@ -712,9 +797,10 @@ impl GpuInstanceCuller {
         }
     }
 
-    /// Encodes compute frustum (+ optional [`HiZPyramid`]) culling and compaction for retained
-    /// batches, auto-instanced large batches, and whole-draw AABB entries matching `filter_solid`
-    /// (`Some(true)` = solid opaque only, `Some(false)` = non-solid only, `None` = all active).
+    /// Encodes compute frustum (+ optional `1`- or `2`-layer [`HiZPyramid`]) culling and compaction
+    /// for retained batches, auto-instanced large batches, and whole-draw AABB entries matching
+    /// `filter_solid` (`Some(true)` = solid opaque only, `Some(false)` = non-solid only, `None` =
+    /// all active).
     #[expect(
         clippy::too_many_arguments,
         reason = "batched GPU cull pass encodes retained, auto-batch, and whole-draw dispatches with optional timestamp timer"
@@ -725,8 +811,8 @@ impl GpuInstanceCuller {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         batches: &HashMap<GeoKey, super::super::renderer::GeoBatch, S>,
-        camera: &Camera,
-        hiz_camera: Option<(&Camera, bool)>,
+        cameras: CullCameras<'_>,
+        hiz_cameras: Option<HiZCameras<'_>>,
         mode: GpuCullMode,
         filter_solid: Option<bool>,
         pass_timer: Option<&PassTimer>,
@@ -740,9 +826,16 @@ impl GpuInstanceCuller {
             })
         });
 
-        let use_hiz = hiz_camera.is_some() && self.hiz.view().is_some() && self.hiz.mip_count() > 0;
+        let want_layers = cameras.layer_count();
+        let use_hiz = hiz_cameras.is_some()
+            && self.hiz.array_view().is_some()
+            && self.hiz.layer_count() >= want_layers
+            && self.hiz.mip_count() > 0;
         let hiz_view = if use_hiz {
-            self.hiz.view().unwrap_or(&self.dummy_hiz_view).clone()
+            self.hiz
+                .array_view()
+                .unwrap_or(&self.dummy_hiz_view)
+                .clone()
         } else {
             self.dummy_hiz_view.clone()
         };
@@ -765,7 +858,8 @@ impl GpuInstanceCuller {
             encoder,
             &hiz_view,
             (src_w, src_h, hiz_mips),
-            hiz_camera,
+            cameras,
+            hiz_cameras,
             mode,
             filter_solid,
         );
@@ -900,21 +994,7 @@ impl GpuInstanceCuller {
         });
 
         if matching_retained {
-            let frustum = Frustum::from_camera(camera);
-            let frustum_planes = frustum
-                .planes
-                .map(|p| [p.normal.x, p.normal.y, p.normal.z, p.d]);
-            let (hiz_view_mat, hiz_proj, hiz_proj_ext, hiz_clip) = match hiz_camera {
-                Some((hcam, require_inside)) if use_hiz => {
-                    pack_hiz_camera_params(hcam, require_inside)
-                }
-                _ => (
-                    Mat4::IDENTITY.to_cols_array_2d(),
-                    [0.0; 4],
-                    [0.0; 4],
-                    [0.1, HIZ_DEPTH_EPSILON, 0.0, 0.0],
-                ),
-            };
+            let (eyes, eye_count) = pack_cull_eyes(cameras, hiz_cameras, use_hiz);
 
             // 1. Visibility test & index compaction (`cs_cull`).
             pass.set_pipeline(&self.cull_pipeline);
@@ -941,17 +1021,13 @@ impl GpuInstanceCuller {
                 };
                 let batch_hiz_on = u32::from(use_hiz && cull_batch.frustum_culled);
                 let uniforms = CullUniforms {
-                    frustum_planes,
-                    hiz_view: hiz_view_mat,
-                    hiz_proj,
-                    hiz_proj_ext,
-                    hiz_clip,
+                    eyes,
                     hiz_info: [src_w, src_h, batch_hiz_on, hiz_mips],
                     counts: [
                         cull_batch.count,
                         cull_batch.capacity as u32,
                         batch_mode as u32,
-                        0,
+                        eye_count,
                     ],
                 };
                 let offset = next_cull_ring_offset(&self.cull_cursor, self.cull_stride);
@@ -1025,7 +1101,8 @@ impl GpuInstanceCuller {
                 self.compact_stride,
                 CULL_RING_SLOTS,
                 (src_w, src_h, hiz_mips),
-                hiz_camera,
+                cameras,
+                hiz_cameras,
                 mode,
                 filter_solid,
             );
@@ -1036,8 +1113,20 @@ impl GpuInstanceCuller {
         }
     }
 
-    /// Builds the current frame's [`HiZPyramid`] from `depth_view` and records `camera` as the
-    /// prior-frame Hi-Z reference for the next frame.
+    fn record_hiz_history(&mut self, cameras: CullCameras<'_>, width: u32, height: u32) {
+        if !cameras.has_clip_plane() {
+            self.prev_cameras = Some((*cameras.primary, cameras.secondary.copied()));
+            self.prev_hiz_size = Some((width.max(1), height.max(1)));
+            self.cur_hiz_built_this_frame = true;
+        } else {
+            self.prev_cameras = None;
+            self.prev_hiz_size = None;
+            self.cur_hiz_built_this_frame = false;
+        }
+    }
+
+    /// Builds the current frame's `1`-layer [`HiZPyramid`] from `depth_view` and records `camera`
+    /// as the prior-frame Hi-Z reference for the next frame.
     #[expect(
         clippy::too_many_arguments,
         reason = "Hi-Z build forwards device, queue, encoder, depth source, size, samples, camera, and optional timestamps"
@@ -1057,20 +1146,94 @@ impl GpuInstanceCuller {
         self.hiz.encode_timed(
             device, queue, encoder, depth_view, width, height, samples, timestamps,
         );
-        if camera.clip_plane.is_none() {
-            self.prev_camera = Some(*camera);
-            self.prev_hiz_size = Some((width.max(1), height.max(1)));
-            self.cur_hiz_built_this_frame = true;
-        } else {
-            self.prev_camera = None;
-            self.prev_hiz_size = None;
-            self.cur_hiz_built_this_frame = false;
-        }
+        self.record_hiz_history(CullCameras::monocular(camera), width, height);
+    }
+
+    /// Builds a `2`-layer stereoscopic [`HiZPyramid`] from a `2`-layer `D2Array` multiview depth
+    /// attachment (`1×`, `2×`, or `4×` MSAA) and records `(left_cam, right_cam)` as the prior-frame
+    /// stereo Hi-Z reference.
+    #[cfg(feature = "xr")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stereo multiview Hi-Z build forwards device, queue, encoder, depth array view, size, samples, stereo cameras, and timestamps"
+    )]
+    pub(crate) fn build_stereo_hiz_from_array(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        depth_array_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        samples: u32,
+        left_cam: &Camera,
+        right_cam: &Camera,
+        timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
+        self.hiz.encode_stereo_array_timed(
+            device,
+            queue,
+            encoder,
+            depth_array_view,
+            width,
+            height,
+            samples,
+            timestamps,
+        );
+        self.record_hiz_history(CullCameras::stereo(left_cam, right_cam), width, height);
+    }
+
+    /// Builds a `2`-layer stereoscopic [`HiZPyramid`] from separate left and right `D2` depth
+    /// attachments (`wgpu::Features::empty()`) and records `(left_cam, right_cam)` as the
+    /// prior-frame stereo Hi-Z reference.
+    #[cfg(feature = "xr")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stereo dual-eye Hi-Z build forwards device, queue, encoder, left/right depth views, size, samples, stereo cameras, and timestamps"
+    )]
+    pub(crate) fn build_stereo_hiz_from_views(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        left_depth_view: &wgpu::TextureView,
+        right_depth_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        samples: u32,
+        left_cam: &Camera,
+        right_cam: &Camera,
+        timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
+        self.hiz.encode_stereo_timed(
+            device,
+            queue,
+            encoder,
+            left_depth_view,
+            right_depth_view,
+            width,
+            height,
+            samples,
+            timestamps,
+        );
+        self.record_hiz_history(CullCameras::stereo(left_cam, right_cam), width, height);
     }
 
     #[inline]
-    pub(crate) fn prev_camera(&self) -> Option<Camera> {
-        self.prev_camera
+    pub(crate) fn prev_monocular_camera(&self) -> Option<Camera> {
+        match self.prev_cameras {
+            Some((cam, None)) => Some(cam),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "xr")]
+    #[inline]
+    pub(crate) fn prev_stereo_cameras(&self) -> Option<(Camera, Camera)> {
+        match self.prev_cameras {
+            Some((left, Some(right))) => Some((left, right)),
+            _ => None,
+        }
     }
 
     /// Reads back the last frame's indirect draw counts and compacted surviving slot indices for
@@ -1221,6 +1384,50 @@ fn create_compact_bg(
             },
         ],
     })
+}
+
+pub(super) fn pack_cull_eyes(
+    cameras: CullCameras<'_>,
+    hiz_cameras: Option<HiZCameras<'_>>,
+    use_hiz: bool,
+) -> ([CullEyeUniforms; 2], u32) {
+    let pack_one = |frustum_cam: &Camera, hiz_cam: Option<(&Camera, bool)>| -> CullEyeUniforms {
+        let frustum_planes = Frustum::from_camera(frustum_cam)
+            .planes
+            .map(|p| [p.normal.x, p.normal.y, p.normal.z, p.d]);
+        let (hiz_view, hiz_proj, hiz_proj_ext, hiz_clip) = match hiz_cam {
+            Some((hcam, require_inside)) if use_hiz => pack_hiz_camera_params(hcam, require_inside),
+            _ => (
+                Mat4::IDENTITY.to_cols_array_2d(),
+                [0.0; 4],
+                [0.0; 4],
+                [0.1, HIZ_DEPTH_EPSILON, 0.0, 0.0],
+            ),
+        };
+        CullEyeUniforms {
+            frustum_planes,
+            hiz_view,
+            hiz_proj,
+            hiz_proj_ext,
+            hiz_clip,
+        }
+    };
+    let eye0 = pack_one(
+        cameras.primary,
+        hiz_cameras.map(|hc| (hc.primary, hc.require_inside_screen)),
+    );
+    let (eye1, eye_count) = match cameras.secondary {
+        Some(right_cam) => (
+            pack_one(
+                right_cam,
+                hiz_cameras
+                    .map(|hc| (hc.secondary.unwrap_or(hc.primary), hc.require_inside_screen)),
+            ),
+            2_u32,
+        ),
+        None => (CullEyeUniforms::zeroed(), 1_u32),
+    };
+    ([eye0, eye1], eye_count)
 }
 
 pub(super) fn pack_hiz_camera_params(

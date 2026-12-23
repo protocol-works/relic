@@ -579,17 +579,17 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         }
         let cc_atten = 1.0 - clearcoat * f_cc_env;
 
-        var pre_hdr = baked_diffuse(
+        var lo = vec3<f32>(0.0);
+        lo = baked_diffuse(
             lightmap_sample, kd_env * albedo * ao * cc_atten,
             in.world_pos, n, geom_n,
         ) + in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
         let rim_factor = rim_strength * rim_global * studio_fill;
         if (rim_factor > 0.0) {
-            pre_hdr += pow(1.0 - ndotv, 3.5) * rim_factor
+            lo += pow(1.0 - ndotv, 3.5) * rim_factor
                 * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75) * ao;
         }
 
-        var lo = vec3<f32>(0.0);
         var hemi_extra = vec3<f32>(0.0);
         var primary_key_dir = normalize(vec3<f32>(-0.45, 0.78, 0.72));
         var primary_key_tint = vec3<f32>(1.0);
@@ -602,11 +602,10 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = r#"            let light = u.lights[i];
             let kind = pos_kind.w;
 
             if (kind < 0.5) {
-                let dir_range = light.dir_range;
+                let l = light.dir_range.xyz;
                 let color_int = light.color_intensity;
                 let l_color = color_int.rgb;
                 let l_intensity = color_int.w;
-                let l = normalize(dir_range.xyz);
                 if (!found_dir) {
                     primary_key_dir = l;
                     primary_key_tint = l_color;
@@ -641,21 +640,16 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = r#"            let light = u.lights[i];
                 lo += eval_coated_direct_brdf(surf, l, ndotl, rad);
             } else if (kind < 1.5) {
                 let to_light = pos_kind.xyz - in.world_pos;
-                let range = light.dir_range.w;
+                let dr = light.dir_range;
                 let dist2 = dot(to_light, to_light);
-                if (((range > 0.0) && (dist2 >= range * range)) || (dot(n, to_light) <= 0.0)) {
+                if ((dist2 >= dr.x) || (dot(n, to_light) <= 0.0)) {
                     continue;
                 }
-                let color_int = light.color_intensity;
-                let l_intensity = color_int.w;
-                if (l_intensity <= 0.0) {
-                    continue;
-                }
-                let atten = distance_attenuation_sq(dist2, range);
-                if (atten <= 0.0) {
-                    continue;
-                }
-                let l = to_light * inverseSqrt(max(dist2, 1e-8));
+                let inv_dist = inverseSqrt(max(dist2, 1e-8));
+                let r2 = dist2 * dr.y;
+                let win = 1.0 - r2 * r2;
+                let atten = min(inv_dist * inv_dist, 25.0) * (win * win);
+                let l = to_light * inv_dist;
                 let ndotl = dot(n, l);
                 let spot_shadow = light.spot_shadow;
                 var shadow = 1.0;
@@ -669,7 +663,7 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = r#"            let light = u.lights[i];
                         continue;
                     }
                 }
-                let rad = color_int.rgb * (l_intensity * 2.35 * atten * shadow);
+                let rad = light.color_intensity.rgb * (dr.z * atten * shadow);
                 lo += eval_coated_direct_brdf(surf, l, ndotl, rad);
             } else if (kind < 2.5) {
                 let to_light = pos_kind.xyz - in.world_pos;
@@ -680,9 +674,10 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = r#"            let light = u.lights[i];
                     continue;
                 }
                 let spot_shadow = light.spot_shadow;
-                let l = to_light * inverseSqrt(max(dist2, 1e-8));
+                let inv_dist = inverseSqrt(max(dist2, 1e-8));
+                let l = to_light * inv_dist;
                 let cos_outer = spot_shadow.y;
-                let cos_theta = dot(l, normalize(dir_range.xyz));
+                let cos_theta = dot(l, dir_range.xyz);
                 if (cos_theta <= cos_outer) {
                     continue;
                 }
@@ -692,7 +687,7 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = r#"            let light = u.lights[i];
                     continue;
                 }
                 let ndotl = dot(n, l);
-                let atten = distance_attenuation_sq(dist2, range);
+                let atten = point_attenuation_inv(dist2, inv_dist, range);
                 let cos_inner = spot_shadow.x;
                 let cone = smoothstep(cos_outer, max(cos_inner, cos_outer + 1e-4), cos_theta);
                 if (atten * cone <= 0.0) {
@@ -724,8 +719,7 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = r#"            let light = u.lights[i];
             } else if (kind < 3.5) {
                 let color_int = light.color_intensity;
                 if (color_int.w > 0.0) {
-                    let up = normalize(light.dir_range.xyz);
-                    let hemi_t = dot(n, up) * 0.5 + 0.5;
+                    let hemi_t = dot(n, light.dir_range.xyz) * 0.5 + 0.5;
                     hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
                 }
             } else {
@@ -743,25 +737,19 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = r#"            let light = u.lights[i];
 "#;
 
 const COATED_POINT_BODY_F32_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
-                            let range = u.lights[i].dir_range.w;
+                            let dr = u.lights[i].dir_range;
                             let dist2 = dot(to_light, to_light);
                             let n_dot_tl = dot(surf.n, to_light);
-                            if (((range > 0.0) && (dist2 >= range * range)) || (n_dot_tl <= 0.0)) {
-                                continue;
-                            }
-                            let color_int = u.lights[i].color_intensity;
-                            let l_intensity = color_int.w;
-                            if (l_intensity <= 0.0) {
+                            if ((dist2 >= dr.x) || (n_dot_tl <= 0.0)) {
                                 continue;
                             }
                             let inv_dist = inverseSqrt(max(dist2, 1e-8));
-                            let atten = point_attenuation_inv(dist2, inv_dist, range);
-                            if (atten <= 0.0) {
-                                continue;
-                            }
+                            let r2 = dist2 * dr.y;
+                            let win = 1.0 - r2 * r2;
+                            let atten = min(inv_dist * inv_dist, 25.0) * (win * win);
                             let l = to_light * inv_dist;
                             let ndotl = min(n_dot_tl * inv_dist, 1.0);
-                            let rad = color_int.rgb * (l_intensity * 2.35 * atten);
+                            let rad = u.lights[i].color_intensity.rgb * (dr.z * atten);
                             lo += eval_coated_direct_brdf(surf, l, ndotl, rad);
 "#;
 
@@ -826,8 +814,6 @@ const COATED_FRAGMENT_MID_F32_WGSL: &str = r#"
             }
         }
 
-        ambient_diff += pre_hdr;
-
         var bevel = vec3<f32>(0.0);
         if (bevel_strength > 0.0001) {
             let edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
@@ -835,12 +821,12 @@ const COATED_FRAGMENT_MID_F32_WGSL: &str = r#"
             let b = (1.0 - smoothstep(0.0, 0.07, edge)) * bevel_strength * (0.35 + 0.65 * ndl);
             bevel = mix(albedo, vec3<f32>(1.0, 0.97, 0.9), 0.45) * b;
         }
-        let non_point_hdr = ambient_diff + env_spec + bevel + post_direct;
+        lo += ambient_diff + env_spec + bevel + post_direct;
 
 "#;
 
 const COATED_FRAGMENT_TAIL_WGSL: &str = r#"
-        let hdr = non_point_hdr + lo;
+        let hdr = lo;
         if (u.fog_color.w >= 0.5) {
             shaded = hdr;
         } else {

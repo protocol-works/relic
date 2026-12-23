@@ -195,6 +195,10 @@ pub(crate) struct LitFrameBindings {
     pub(crate) fog_probe_light: bool,
     /// Mip bias material textures are sampled with (`0` unless TAA upscales).
     pub(crate) texture_lod_bias: f32,
+    /// Override for `u.ibl_params.w` (maximum active `transmission_grab` mip level, e.g. `0.0`
+    /// when all visible transmissive surfaces are clear `< 0.08` roughness so `mip 1..=4` were
+    /// skipped; `None` defaults to `4.0` when a grab texture is bound).
+    pub(crate) grab_max_mip: Option<f32>,
 }
 
 impl LitFrameBindings {

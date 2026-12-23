@@ -48,18 +48,22 @@ const _: () = assert!(std::mem::size_of::<HiZPassUniforms>() == 48);
 struct HiZPyramidAllocation {
     src_width: u32,
     src_height: u32,
+    layer_count: u32,
     mip_count: u32,
     mip_dims: [[u32; 2]; MAX_HIZ_MIPS],
     texture: wgpu::Texture,
-    full_view: wgpu::TextureView,
+    array_view: wgpu::TextureView,
+    layer_views: Vec<wgpu::TextureView>,
     mid_read_bgs: Vec<wgpu::BindGroup>,
     pass_storage_bgs: Vec<wgpu::BindGroup>,
-    cached_src_key: Option<(wgpu::TextureView, u32)>,
+    cached_src_key: Option<(wgpu::TextureView, wgpu::TextureView, u32)>,
     cached_src_bg: Option<wgpu::BindGroup>,
+    cached_array_tex: Option<(wgpu::Texture, [wgpu::TextureView; 2])>,
 }
 
-/// GPU hierarchical max-Z depth pyramid (`R32Float`, `w/2 × h/2` down to `1×1`) for conservative
-/// compute occlusion culling.
+/// GPU hierarchical max-Z depth pyramid (`R32Float`, `w/2 × h/2` down to `1×1`, `1` layer for
+/// monocular views or `2` layers for stereoscopic left/right views) for conservative compute
+/// occlusion culling.
 ///
 /// Requires only [`wgpu::Features::empty()`] and baseline compute limits ([`supports_compute`]).
 #[derive(Debug)]
@@ -100,6 +104,16 @@ impl HiZPyramid {
             return None;
         }
 
+        let depth_entry = |binding: u32, multisampled: bool| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled,
+            },
+            count: None,
+        };
         let src_single_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-hiz-src-1x-bgl"),
             entries: &[
@@ -108,16 +122,8 @@ impl HiZPyramid {
                     wgpu::ShaderStages::COMPUTE,
                     std::mem::size_of::<HiZPassUniforms>(),
                 ),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                depth_entry(1, false),
+                depth_entry(2, false),
             ],
         });
 
@@ -129,16 +135,8 @@ impl HiZPyramid {
                     wgpu::ShaderStages::COMPUTE,
                     std::mem::size_of::<HiZPassUniforms>(),
                 ),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: true,
-                    },
-                    count: None,
-                },
+                depth_entry(1, true),
+                depth_entry(2, true),
             ],
         });
 
@@ -155,7 +153,7 @@ impl HiZPyramid {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -169,7 +167,7 @@ impl HiZPyramid {
             ty: wgpu::BindingType::StorageTexture {
                 access: wgpu::StorageTextureAccess::WriteOnly,
                 format: HIZ_FORMAT,
-                view_dimension: wgpu::TextureViewDimension::D2,
+                view_dimension: wgpu::TextureViewDimension::D2Array,
             },
             count: None,
         };
@@ -227,16 +225,15 @@ impl HiZPyramid {
             mapped_at_creation: false,
         });
 
-        // Allocate a distinct 1×1 dummy tail texture per destination slot so partial tail passes
-        // never alias the same subresource across multiple `WriteOnly` storage texture bindings
-        // (a hard WebGPU validation error in Chrome/Dawn).
+        // Allocate 4 distinct 1×1×2 dummy tail textures so partial tail passes never alias the
+        // same subresource across multiple `WriteOnly` `D2Array` storage texture bindings.
         let dummy_storage_tex: [wgpu::Texture; MIPS_PER_PASS] = std::array::from_fn(|_| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("relic-hiz-dummy-tail"),
                 size: wgpu::Extent3d {
                     width: 1,
                     height: 1,
-                    depth_or_array_layers: 1,
+                    depth_or_array_layers: 2,
                 },
                 mip_level_count: 1,
                 sample_count: 1,
@@ -247,7 +244,12 @@ impl HiZPyramid {
             })
         });
         let dummy_storage_views: [wgpu::TextureView; MIPS_PER_PASS] = std::array::from_fn(|i| {
-            dummy_storage_tex[i].create_view(&wgpu::TextureViewDescriptor::default())
+            dummy_storage_tex[i].create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                base_array_layer: 0,
+                array_layer_count: Some(2),
+                ..Default::default()
+            })
         });
 
         Some(Self {
@@ -268,10 +270,17 @@ impl HiZPyramid {
     }
 
     /// Full-resolution source depth dimensions `(src_width, src_height)` this pyramid currently
-    /// matches, or `None` before the first [`Self::encode`].
+    /// matches, or `None` before the first [`Self::encode`] / [`Self::encode_stereo`].
     #[inline]
     pub fn source_dimensions(&self) -> Option<(u32, u32)> {
         self.alloc.as_ref().map(|a| (a.src_width, a.src_height))
+    }
+
+    /// Number of array layers in the allocated `R32Float` pyramid (`1` for monocular, `2` for
+    /// stereoscopic left/right eyes, or `0` before allocation).
+    #[inline]
+    pub fn layer_count(&self) -> u32 {
+        self.alloc.as_ref().map_or(0, |a| a.layer_count)
     }
 
     /// Number of mip levels in the allocated `R32Float` pyramid (`w/2 × h/2` down to `1×1`), or
@@ -292,11 +301,28 @@ impl HiZPyramid {
         Some((w, h))
     }
 
-    /// Full-mip-chain `R32Float` [`wgpu::TextureView`] suitable for `textureLoad(hiz, xy, mip)` in
-    /// compute culling shaders, or `None` before the first [`Self::encode`].
+    /// Full-mip-chain `D2` `R32Float` [`wgpu::TextureView`] of layer `0` (monocular / left eye),
+    /// suitable for `textureLoad(hiz, xy, mip)`, or `None` before allocation.
     #[inline]
     pub fn view(&self) -> Option<&wgpu::TextureView> {
-        self.alloc.as_ref().map(|a| &a.full_view)
+        self.layer_view(0)
+    }
+
+    /// Full-mip-chain `D2` `R32Float` [`wgpu::TextureView`] of `layer` (`0` = left/monocular,
+    /// `1` = right eye in stereo mode), or `None` if unallocated or out of range.
+    #[inline]
+    pub fn layer_view(&self, layer: u32) -> Option<&wgpu::TextureView> {
+        self.alloc
+            .as_ref()
+            .and_then(|a| a.layer_views.get(layer as usize))
+    }
+
+    /// Full-mip-chain `D2Array` `R32Float` [`wgpu::TextureView`] spanning all active layers (`1`
+    /// for monocular, `2` for stereo), suitable for `textureLoad(hiz, xy, layer, mip)` in unified
+    /// monocular/stereo compute culling shaders, or `None` before allocation.
+    #[inline]
+    pub fn array_view(&self) -> Option<&wgpu::TextureView> {
+        self.alloc.as_ref().map(|a| &a.array_view)
     }
 
     /// Underlying `R32Float` pyramid texture, or `None` before the first [`Self::encode`].
@@ -311,9 +337,10 @@ impl HiZPyramid {
         self.alloc = None;
     }
 
-    /// Ensures the `R32Float` mip chain matches a `(src_width, src_height)` depth attachment,
-    /// reallocating only when dimensions change, and records the SPD max-Z reduction from
-    /// `depth_view` (`sample_count` = `1` or MSAA `> 1`) onto `encoder` inside one compute pass.
+    /// Ensures the `1`-layer `R32Float` mip chain matches a `(src_width, src_height)` depth
+    /// attachment, reallocating only when dimensions or layer count change, and records the SPD
+    /// max-Z reduction from `depth_view` (`sample_count` = `1` or MSAA `> 1`) onto `encoder`
+    /// inside one compute pass.
     pub fn encode(
         &mut self,
         device: &wgpu::Device,
@@ -348,42 +375,237 @@ impl HiZPyramid {
         sample_count: u32,
         timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
+        self.encode_layers_timed(
+            device,
+            queue,
+            encoder,
+            &[depth_view],
+            src_width,
+            src_height,
+            sample_count,
+            timestamps,
+        );
+    }
+
+    /// Ensures a `2`-layer stereoscopic `R32Float` mip chain (`layer 0` = left eye, `layer 1` =
+    /// right eye) matches `(src_width, src_height)` and records conservative SPD max-Z reductions
+    /// from `(left_depth_view, right_depth_view)` (`1×` or MSAA `> 1`) inside a single compute
+    /// pass (`wgpu::Features::empty()`).
+    pub fn encode_stereo(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        left_depth_view: &wgpu::TextureView,
+        right_depth_view: &wgpu::TextureView,
+        src_width: u32,
+        src_height: u32,
+        sample_count: u32,
+    ) {
+        self.encode_stereo_timed(
+            device,
+            queue,
+            encoder,
+            left_depth_view,
+            right_depth_view,
+            src_width,
+            src_height,
+            sample_count,
+            None,
+        );
+    }
+
+    /// [`Self::encode_stereo`] with optional GPU pass timestamp writes.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stereo Hi-Z reduction takes device, queue, encoder, left/right depth views, dimensions, samples, and optional timestamps"
+    )]
+    pub(crate) fn encode_stereo_timed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        left_depth_view: &wgpu::TextureView,
+        right_depth_view: &wgpu::TextureView,
+        src_width: u32,
+        src_height: u32,
+        sample_count: u32,
+        timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
+        self.encode_layers_timed(
+            device,
+            queue,
+            encoder,
+            &[left_depth_view, right_depth_view],
+            src_width,
+            src_height,
+            sample_count,
+            timestamps,
+        );
+    }
+
+    /// Ensures a `2`-layer stereoscopic `R32Float` mip chain matches `(src_width, src_height)` and
+    /// reduces both layers of a `2`-layer `D2Array` multiview depth attachment (`1×`, `2×`, or
+    /// `4×` MSAA) inside a single compute pass, caching per-layer `D2` source views across frames.
+    pub fn encode_stereo_array(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        depth_array_view: &wgpu::TextureView,
+        src_width: u32,
+        src_height: u32,
+        sample_count: u32,
+    ) {
+        self.encode_stereo_array_timed(
+            device,
+            queue,
+            encoder,
+            depth_array_view,
+            src_width,
+            src_height,
+            sample_count,
+            None,
+        );
+    }
+
+    /// [`Self::encode_stereo_array`] with optional GPU pass timestamp writes.
+    pub(crate) fn encode_stereo_array_timed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        depth_array_view: &wgpu::TextureView,
+        src_width: u32,
+        src_height: u32,
+        sample_count: u32,
+        timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
+        let src_w = src_width.max(1);
+        let src_h = src_height.max(1);
+        self.ensure_allocation(device, src_w, src_h, 2);
+        let depth_tex = depth_array_view.texture();
+        if depth_tex.depth_or_array_layers() < 2 {
+            self.encode_layers_timed(
+                device,
+                queue,
+                encoder,
+                &[depth_array_view],
+                src_w,
+                src_h,
+                sample_count,
+                timestamps,
+            );
+            return;
+        }
+        let views = {
+            let Some(alloc) = self.alloc.as_mut() else {
+                return;
+            };
+            let hit = alloc
+                .cached_array_tex
+                .as_ref()
+                .is_some_and(|(t, _)| *t == *depth_tex);
+            if !hit {
+                let layer_view = |layer: u32| {
+                    depth_tex.create_view(&wgpu::TextureViewDescriptor {
+                        label: Some("relic-hiz-multiview-depth-layer"),
+                        dimension: Some(wgpu::TextureViewDimension::D2),
+                        aspect: wgpu::TextureAspect::DepthOnly,
+                        base_mip_level: 0,
+                        mip_level_count: Some(1),
+                        base_array_layer: layer,
+                        array_layer_count: Some(1),
+                        ..Default::default()
+                    })
+                };
+                alloc.cached_array_tex = Some((depth_tex.clone(), [layer_view(0), layer_view(1)]));
+            }
+            let Some((_, pair)) = alloc.cached_array_tex.as_ref() else {
+                return;
+            };
+            pair.clone()
+        };
+        self.encode_layers_timed(
+            device,
+            queue,
+            encoder,
+            &[&views[0], &views[1]],
+            src_w,
+            src_h,
+            sample_count,
+            timestamps,
+        );
+    }
+
+    fn encode_layers_timed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        depth_views: &[&wgpu::TextureView],
+        src_width: u32,
+        src_height: u32,
+        sample_count: u32,
+        timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) {
+        if depth_views.is_empty() {
+            return;
+        }
+        let layer_count = (depth_views.len() as u32).min(2);
         let src_w = src_width.max(1);
         let src_h = src_height.max(1);
         let samples = sample_count.max(1);
-        self.ensure_allocation(device, src_w, src_h);
+        self.ensure_allocation(device, src_w, src_h, layer_count);
 
         let Some(alloc) = self.alloc.as_mut() else {
             return;
         };
 
+        let view0 = depth_views[0];
+        let view1 = if layer_count > 1 {
+            depth_views[1]
+        } else {
+            view0
+        };
         let cache_hit = alloc
             .cached_src_key
             .as_ref()
-            .is_some_and(|(view, s)| *view == *depth_view && *s == samples);
+            .is_some_and(|(v0, v1, s)| *v0 == *view0 && *v1 == *view1 && *s == samples);
         if !cache_hit {
-            let layout = if samples > 1 {
+            let src_layout = if samples > 1 {
                 &self.src_msaa_bgl
             } else {
                 &self.src_single_bgl
             };
-            alloc.cached_src_bg = Some(create_src_bind_group(
+            alloc.cached_src_bg = Some(create_dual_src_bind_group(
                 device,
-                layout,
+                src_layout,
                 &self.uniform_buf,
                 self.uniform_stride,
-                depth_view,
+                view0,
+                view1,
             ));
-            alloc.cached_src_key = Some((depth_view.clone(), samples));
+            alloc.cached_src_key = Some((view0.clone(), view1.clone(), samples));
         }
+        let Some(first_src_bg) = alloc.cached_src_bg.as_ref() else {
+            return;
+        };
 
         let total_mips = alloc.mip_count as usize;
         let pass_count = total_mips.div_ceil(MIPS_PER_PASS);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("relic-hiz-pyramid-pass"),
+            label: Some(if layer_count > 1 {
+                "relic-hiz-stereo-pyramid-pass"
+            } else {
+                "relic-hiz-pyramid-pass"
+            }),
             timestamp_writes: timestamps,
         });
 
+        // Both eye layers execute in a single 3D workgroup grid (`wg.z = 0..layer_count`), cutting
+        // stereo SPD compute dispatches and inter-dispatch barriers in half (3 dispatches for up to
+        // 12 mip levels, vs 6 separate per-eye dispatches).
         for pass_idx in 0..pass_count {
             let first_mip = pass_idx * MIPS_PER_PASS;
             let active = (total_mips - first_mip).min(MIPS_PER_PASS);
@@ -415,32 +637,34 @@ impl HiZPyramid {
                 bytemuck::bytes_of(&uniforms),
             );
 
-            if pass_idx == 0 {
-                let pipe = if samples > 1 {
+            let (pipe, src_bg) = if pass_idx == 0 {
+                let p = if samples > 1 {
                     &self.first_msaa_pipeline
                 } else {
                     &self.first_single_pipeline
                 };
-                let Some(src_bg) = alloc.cached_src_bg.as_ref() else {
-                    continue;
-                };
-                pass.set_pipeline(pipe);
-                pass.set_bind_group(0, src_bg, &[dyn_offset]);
+                (p, first_src_bg)
             } else {
-                pass.set_pipeline(&self.downsample_pipeline);
-                pass.set_bind_group(0, &alloc.mid_read_bgs[pass_idx - 1], &[dyn_offset]);
-            }
+                (&self.downsample_pipeline, &alloc.mid_read_bgs[pass_idx - 1])
+            };
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, src_bg, &[dyn_offset]);
             pass.set_bind_group(1, &alloc.pass_storage_bgs[pass_idx], &[]);
-            pass.dispatch_workgroups(w0.div_ceil(32), h0.div_ceil(32), 1);
+            pass.dispatch_workgroups(w0.div_ceil(32), h0.div_ceil(32), layer_count);
         }
     }
 
-    fn ensure_allocation(&mut self, device: &wgpu::Device, src_w: u32, src_h: u32) {
-        if self
-            .alloc
-            .as_ref()
-            .is_some_and(|a| a.src_width == src_w && a.src_height == src_h)
-        {
+    fn ensure_allocation(
+        &mut self,
+        device: &wgpu::Device,
+        src_w: u32,
+        src_h: u32,
+        layer_count: u32,
+    ) {
+        let layers_n = layer_count.clamp(1, 2);
+        if self.alloc.as_ref().is_some_and(|a| {
+            a.src_width == src_w && a.src_height == src_h && a.layer_count == layers_n
+        }) {
             return;
         }
         let (mip_count, mip_dims) = compute_hiz_mip_chain(src_w, src_h);
@@ -450,7 +674,7 @@ impl HiZPyramid {
             size: wgpu::Extent3d {
                 width: w0,
                 height: h0,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: layers_n,
             },
             mip_level_count: mip_count,
             sample_count: 1,
@@ -461,27 +685,46 @@ impl HiZPyramid {
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let full_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let array_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("relic-hiz-array-view"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            base_array_layer: 0,
+            array_layer_count: Some(layers_n),
+            ..Default::default()
+        });
 
-        let mut mip_views = Vec::with_capacity(mip_count as usize);
-        for mip in 0..mip_count {
-            mip_views.push(texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("relic-hiz-mip-view"),
-                base_mip_level: mip,
-                mip_level_count: Some(1),
+        let mut layer_views = Vec::with_capacity(layers_n as usize);
+        for layer_idx in 0..layers_n {
+            layer_views.push(texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("relic-hiz-layer-full-view"),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: layer_idx,
+                array_layer_count: Some(1),
                 ..Default::default()
             }));
         }
 
         let total = mip_count as usize;
         let pass_count = total.div_ceil(MIPS_PER_PASS);
+        let mut mip_array_views = Vec::with_capacity(total);
+        for mip in 0..mip_count {
+            mip_array_views.push(texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("relic-hiz-mip-array-view"),
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                base_mip_level: mip,
+                mip_level_count: Some(1),
+                base_array_layer: 0,
+                array_layer_count: Some(layers_n),
+                ..Default::default()
+            }));
+        }
+
         let mut pass_storage_bgs = Vec::with_capacity(pass_count);
         let mut mid_read_bgs = Vec::with_capacity(pass_count.saturating_sub(1));
-
         for pass_idx in 0..pass_count {
             let first_mip = pass_idx * MIPS_PER_PASS;
             let view_at = |offset: usize| -> &wgpu::TextureView {
-                mip_views
+                mip_array_views
                     .get(first_mip + offset)
                     .unwrap_or(&self.dummy_storage_views[offset])
             };
@@ -508,12 +751,12 @@ impl HiZPyramid {
                 ],
             }));
             if pass_idx > 0 {
-                mid_read_bgs.push(create_src_bind_group(
+                mid_read_bgs.push(create_array_src_bind_group(
                     device,
                     &self.mid_src_bgl,
                     &self.uniform_buf,
                     self.uniform_stride,
-                    &mip_views[first_mip - 1],
+                    &mip_array_views[first_mip - 1],
                 ));
             }
         }
@@ -521,27 +764,36 @@ impl HiZPyramid {
         self.alloc = Some(HiZPyramidAllocation {
             src_width: src_w,
             src_height: src_h,
+            layer_count: layers_n,
             mip_count,
             mip_dims,
             texture,
-            full_view,
+            array_view,
+            layer_views,
             mid_read_bgs,
             pass_storage_bgs,
             cached_src_key: None,
             cached_src_bg: None,
+            cached_array_tex: None,
         });
     }
 }
 
-fn create_src_bind_group(
+fn uniform_binding_size(uniform_stride: u64) -> Option<std::num::NonZeroU64> {
+    NonZeroU32::new(std::mem::size_of::<HiZPassUniforms>() as u32)
+        .map(|n| u64::from(n.get()).min(uniform_stride))
+        .and_then(std::num::NonZeroU64::new)
+}
+
+fn create_dual_src_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     uniform_buf: &wgpu::Buffer,
     uniform_stride: u64,
-    src_view: &wgpu::TextureView,
+    src_view0: &wgpu::TextureView,
+    src_view1: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
-    let size = NonZeroU32::new(std::mem::size_of::<HiZPassUniforms>() as u32)
-        .map(|n| u64::from(n.get()).min(uniform_stride));
+    let size = uniform_binding_size(uniform_stride);
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("relic-hiz-src-bg"),
         layout,
@@ -551,12 +803,44 @@ fn create_src_bind_group(
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: uniform_buf,
                     offset: 0,
-                    size: size.and_then(std::num::NonZeroU64::new),
+                    size,
                 }),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(src_view),
+                resource: wgpu::BindingResource::TextureView(src_view0),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(src_view1),
+            },
+        ],
+    })
+}
+
+fn create_array_src_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buf: &wgpu::Buffer,
+    uniform_stride: u64,
+    src_array_view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    let size = uniform_binding_size(uniform_stride);
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("relic-hiz-mid-src-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: uniform_buf,
+                    offset: 0,
+                    size,
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(src_array_view),
             },
         ],
     })
@@ -591,46 +875,67 @@ enum HiZSourceKind {
 fn build_hiz_wgsl(kind: HiZSourceKind) -> String {
     let (src_decl, load_fn) = match kind {
         HiZSourceKind::DepthSingle => (
-            "@group(0) @binding(1) var src_tex: texture_depth_2d;",
-            r#"fn load_src(px: i32, py: i32) -> f32 {
+            "@group(0) @binding(1) var src_tex0: texture_depth_2d;\n@group(0) @binding(2) var src_tex1: texture_depth_2d;",
+            r#"fn load_src(px: i32, py: i32, layer: u32) -> f32 {
     let cx = clamp(px, 0, i32(u.src_info.x) - 1);
     let cy = clamp(py, 0, i32(u.src_info.y) - 1);
-    return textureLoad(src_tex, vec2<i32>(cx, cy), 0);
+    let coord = vec2<i32>(cx, cy);
+    if layer == 0u {
+        return textureLoad(src_tex0, coord, 0);
+    }
+    return textureLoad(src_tex1, coord, 0);
 }"#,
         ),
         HiZSourceKind::DepthMsaa => (
-            "@group(0) @binding(1) var src_tex: texture_depth_multisampled_2d;",
-            r#"fn load_src_inbounds(coord: vec2<i32>) -> f32 {
+            "@group(0) @binding(1) var src_tex0: texture_depth_multisampled_2d;\n@group(0) @binding(2) var src_tex1: texture_depth_multisampled_2d;",
+            r#"fn load_src_inbounds(coord: vec2<i32>, layer: u32) -> f32 {
     let n = u.src_info.z;
+    if layer == 0u {
+        if n == 4u {
+            let d0 = textureLoad(src_tex0, coord, 0);
+            let d1 = textureLoad(src_tex0, coord, 1);
+            let d2 = textureLoad(src_tex0, coord, 2);
+            let d3 = textureLoad(src_tex0, coord, 3);
+            return max(max(d0, d1), max(d2, d3));
+        }
+        if n == 2u {
+            return max(textureLoad(src_tex0, coord, 0), textureLoad(src_tex0, coord, 1));
+        }
+        var d = textureLoad(src_tex0, coord, 0);
+        for (var s: i32 = 1; s < i32(n); s = s + 1) {
+            d = max(d, textureLoad(src_tex0, coord, s));
+        }
+        return d;
+    }
     if n == 4u {
-        let d0 = textureLoad(src_tex, coord, 0);
-        let d1 = textureLoad(src_tex, coord, 1);
-        let d2 = textureLoad(src_tex, coord, 2);
-        let d3 = textureLoad(src_tex, coord, 3);
+        let d0 = textureLoad(src_tex1, coord, 0);
+        let d1 = textureLoad(src_tex1, coord, 1);
+        let d2 = textureLoad(src_tex1, coord, 2);
+        let d3 = textureLoad(src_tex1, coord, 3);
         return max(max(d0, d1), max(d2, d3));
     }
     if n == 2u {
-        return max(textureLoad(src_tex, coord, 0), textureLoad(src_tex, coord, 1));
+        return max(textureLoad(src_tex1, coord, 0), textureLoad(src_tex1, coord, 1));
     }
-    var d = textureLoad(src_tex, coord, 0);
+    var d = textureLoad(src_tex1, coord, 0);
     for (var s: i32 = 1; s < i32(n); s = s + 1) {
-        d = max(d, textureLoad(src_tex, coord, s));
+        d = max(d, textureLoad(src_tex1, coord, s));
     }
     return d;
 }
 
-fn load_src(px: i32, py: i32) -> f32 {
+fn load_src(px: i32, py: i32, layer: u32) -> f32 {
     let cx = clamp(px, 0, i32(u.src_info.x) - 1);
     let cy = clamp(py, 0, i32(u.src_info.y) - 1);
-    return load_src_inbounds(vec2<i32>(cx, cy));
+    return load_src_inbounds(vec2<i32>(cx, cy), layer);
 }"#,
         ),
         HiZSourceKind::R32Mip => (
-            "@group(0) @binding(1) var src_tex: texture_2d<f32>;",
-            r#"fn load_src(px: i32, py: i32) -> f32 {
+            "@group(0) @binding(1) var src_tex: texture_2d_array<f32>;",
+            r#"fn load_src(px: i32, py: i32, layer: u32) -> f32 {
     let cx = clamp(px, 0, i32(u.src_info.x) - 1);
     let cy = clamp(py, 0, i32(u.src_info.y) - 1);
-    return textureLoad(src_tex, vec2<i32>(cx, cy), 0).r;
+    return textureLoad(src_tex, vec2<i32>(cx, cy), i32(layer), 0).r;
 }"#,
         ),
     };
@@ -645,10 +950,10 @@ fn load_src(px: i32, py: i32) -> f32 {
 @group(0) @binding(0) var<uniform> u: HiZPassUniforms;
 {src_decl}
 
-@group(1) @binding(0) var dst_mip0: texture_storage_2d<r32float, write>;
-@group(1) @binding(1) var dst_mip1: texture_storage_2d<r32float, write>;
-@group(1) @binding(2) var dst_mip2: texture_storage_2d<r32float, write>;
-@group(1) @binding(3) var dst_mip3: texture_storage_2d<r32float, write>;
+@group(1) @binding(0) var dst_mip0: texture_storage_2d_array<r32float, write>;
+@group(1) @binding(1) var dst_mip1: texture_storage_2d_array<r32float, write>;
+@group(1) @binding(2) var dst_mip2: texture_storage_2d_array<r32float, write>;
+@group(1) @binding(3) var dst_mip3: texture_storage_2d_array<r32float, write>;
 
 // 40x40 L0 tile + 20x20 L1 tile + 10x10 L2 tile = 2100 f32s (8,400 B <= 16,352 B WebGPU limit),
 // holding the up-to-+7 odd-dimension border texels needed when L1/L2/L3 hit the right/bottom edge.
@@ -658,23 +963,23 @@ var<workgroup> tile2: array<f32, 100>;
 
 {load_fn}
 
-fn reduce_src_cell(x0: u32, y0: u32, src_w: u32, src_h: u32, w0: u32, h0: u32) -> f32 {{
+fn reduce_src_cell(x0: u32, y0: u32, src_w: u32, src_h: u32, w0: u32, h0: u32, layer: u32) -> f32 {{
     let sx = i32(x0 * 2u);
     let sy = i32(y0 * 2u);
     let extra_x = (x0 + 1u == w0) && ((src_w & 1u) != 0u) && (src_w > 1u);
     let extra_y = (y0 + 1u == h0) && ((src_h & 1u) != 0u) && (src_h > 1u);
     var m = max(
-        max(load_src(sx, sy), load_src(sx + 1, sy)),
-        max(load_src(sx, sy + 1), load_src(sx + 1, sy + 1)),
+        max(load_src(sx, sy, layer), load_src(sx + 1, sy, layer)),
+        max(load_src(sx, sy + 1, layer), load_src(sx + 1, sy + 1, layer)),
     );
     if extra_x {{
-        m = max(m, max(load_src(sx + 2, sy), load_src(sx + 2, sy + 1)));
+        m = max(m, max(load_src(sx + 2, sy, layer), load_src(sx + 2, sy + 1, layer)));
     }}
     if extra_y {{
-        m = max(m, max(load_src(sx, sy + 2), load_src(sx + 1, sy + 2)));
+        m = max(m, max(load_src(sx, sy + 2, layer), load_src(sx + 1, sy + 2, layer)));
     }}
     if extra_x && extra_y {{
-        m = max(m, load_src(sx + 2, sy + 2));
+        m = max(m, load_src(sx + 2, sy + 2, layer));
     }}
     return m;
 }}
@@ -684,6 +989,8 @@ fn cs_hiz_spd(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wg: vec3<u32>,
 ) {{
+    let layer = wg.z;
+    let layer_i = i32(layer);
     let num_mips = u.src_info.w;
     let src_w = u.src_info.x;
     let src_h = u.src_info.y;
@@ -701,10 +1008,10 @@ fn cs_hiz_spd(
         for (var lx: u32 = lid.x; lx < lim0_x; lx = lx + 16u) {{
             let gx = base0_x + lx;
             let gy = base0_y + ly;
-            let d = reduce_src_cell(gx, gy, src_w, src_h, w0, h0);
+            let d = reduce_src_cell(gx, gy, src_w, src_h, w0, h0, layer);
             tile0[ly * 40u + lx] = d;
             if lx < 32u && ly < 32u {{
-                textureStore(dst_mip0, vec2<i32>(i32(gx), i32(gy)), vec4<f32>(d, 0.0, 0.0, 1.0));
+                textureStore(dst_mip0, vec2<i32>(i32(gx), i32(gy)), layer_i, vec4<f32>(d, 0.0, 0.0, 1.0));
             }}
         }}
     }}
@@ -751,7 +1058,7 @@ fn cs_hiz_spd(
             }}
             tile1[ly * 20u + lx] = m;
             if lx < 16u && ly < 16u {{
-                textureStore(dst_mip1, vec2<i32>(i32(gx1), i32(gy1)), vec4<f32>(m, 0.0, 0.0, 1.0));
+                textureStore(dst_mip1, vec2<i32>(i32(gx1), i32(gy1)), layer_i, vec4<f32>(m, 0.0, 0.0, 1.0));
             }}
         }}
     }}
@@ -797,7 +1104,7 @@ fn cs_hiz_spd(
         }}
         tile2[lid.y * 10u + lid.x] = m;
         if lid.x < 8u && lid.y < 8u {{
-            textureStore(dst_mip2, vec2<i32>(i32(gx2), i32(gy2)), vec4<f32>(m, 0.0, 0.0, 1.0));
+            textureStore(dst_mip2, vec2<i32>(i32(gx2), i32(gy2)), layer_i, vec4<f32>(m, 0.0, 0.0, 1.0));
         }}
     }}
     workgroupBarrier();
@@ -840,7 +1147,7 @@ fn cs_hiz_spd(
             let sy2 = min(sy + 2u, lim2_y - 1u);
             m = max(m, tile2[sy2 * 10u + sx2]);
         }}
-        textureStore(dst_mip3, vec2<i32>(i32(gx3), i32(gy3)), vec4<f32>(m, 0.0, 0.0, 1.0));
+        textureStore(dst_mip3, vec2<i32>(i32(gx3), i32(gy3)), layer_i, vec4<f32>(m, 0.0, 0.0, 1.0));
     }}
 }}
 "#

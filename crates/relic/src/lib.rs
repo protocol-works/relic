@@ -382,6 +382,8 @@ pub mod prelude {
         TriMeshBvh, WheelSuspensionSample, arcball_point, closest_point_on_triangle,
         closest_points_segment_segment, collide_bodies, collide_shapes,
     };
+    #[cfg(feature = "weather-rain")]
+    pub use relic_render::RainConfig;
     pub use relic_render::wgpu;
     #[cfg(feature = "aerial-perspective")]
     pub use relic_render::{
@@ -427,6 +429,10 @@ pub mod prelude {
         ClothParams, ClothPins, GpuClothVertex, GpuColliderBody, GpuColliderShape, GpuCullReadback,
         GpuParticleParams, GpuParticleSystem, GpuSimParticle, GpuSpringCloth, HIZ_FORMAT,
         HiZPyramid, MAX_GPU_COLLIDER_PRIMITIVES, MAX_HIZ_MIPS, supports_compute,
+    };
+    #[cfg(feature = "pbr-sss")]
+    pub use relic_render::{
+        DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig,
     };
     #[cfg(feature = "decals")]
     pub use relic_render::{DecalGpu, DecalPass, DecalUniforms};

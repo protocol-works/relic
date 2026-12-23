@@ -479,14 +479,14 @@ impl Renderer {
     /// Brings the retained instance buffer of every visible [`relic_core::InstancedMesh`] and
     /// [`relic_core::BatchedMesh`] geometry up to date and queues the slot ranges `camera`
     /// sees: opaque ones straight into the opaque phase, translucent and refractive ones into
-    /// `sorted` and `transmissive`. `frustum` is that of `camera`, or of both eyes in stereo.
+    /// `sorted` and `transmissive`.
     ///
     /// Batches that cast shadows are kept for [`Self::assign_instanced_shadow_draws`], their
     /// bounds added to `caster_bounds`, or to `plane_bounds` for a plane, like any other mesh.
     pub(super) fn collect_instanced(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
-        (scene, camera, frustum): (&Scene, &Camera, &Frustum),
+        (scene, camera, camera_frustum): (&Scene, &Camera, &Frustum),
         use_gpu_cull: bool,
         (caster_bounds, plane_bounds): (&mut Bounds, &mut Bounds),
         (sorted, transmissive): (&mut Vec<SortedItem>, &mut Vec<TransmissiveItem>),
@@ -501,6 +501,7 @@ impl Renderer {
         let mut casters = std::mem::take(&mut self.instanced.casters);
         casters.clear();
         let frame = self.frame;
+        let frustum = *camera_frustum;
         let forward = camera.forward();
         let worlds = scene.graph().world_matrices_slice();
         let mut ranges = std::mem::take(&mut self.instanced.ranges);
@@ -530,7 +531,7 @@ impl Renderer {
             if let Some(lod_mesh) = part.instanced_lod {
                 self.collect_instanced_lod(
                     (device, queue),
-                    (scene, camera, frustum),
+                    (scene, camera, &frustum),
                     &part,
                     lod_mesh,
                     world,
@@ -581,14 +582,14 @@ impl Renderer {
                         frustum.intersects_sphere(center, radius)
                     });
                 if batch_in_frustum {
-                    index.visible_slots(frustum, world, &mut ranges);
+                    index.visible_slots(&frustum, world, &mut ranges);
                     if main_view
                         && !part_gpu_cull
                         && !ranges.is_empty()
                         && let Some(local_aabb) = mesh.geometry.local_aabb()
                     {
                         cull_instance_ranges_by_sphere(
-                            frustum,
+                            &frustum,
                             world,
                             mesh,
                             local_aabb,
@@ -662,6 +663,7 @@ impl Renderer {
                         transmissive.push(TransmissiveItem {
                             depth,
                             order: transmissive.len(),
+                            needs_mips: super::water::material_needs_transmission_mips(material),
                             kind: TransmissiveKind::Batch(draw),
                         });
                     } else if material.is_transparent() {
@@ -698,6 +700,7 @@ impl Renderer {
                     transmissive.push(TransmissiveItem {
                         depth,
                         order: transmissive.len(),
+                        needs_mips: super::water::material_needs_transmission_mips(material),
                         kind: TransmissiveKind::Batch(draw),
                     });
                 } else if material.is_transparent() {

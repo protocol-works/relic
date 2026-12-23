@@ -330,19 +330,15 @@ fn fs_grab_copy(in: FsOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_grab_downsample(in: FsOut) -> @location(0) vec4<f32> {
-    let d = u.inv_src_size.xy;
+    // 4-tap [1, 3, 3, 1]/8 cubic-binomial Gaussian downsample using hardware bilinear taps
+    // at +-0.75 source-texel offsets (covering a 4x4 texel footprint in 4 fetches instead of 9).
+    let d = u.inv_src_size.xy * 0.75;
     let uv = in.uv;
-    // 9-tap 3x3 tent filter for smooth roughness-mip refraction blur.
     let s0 = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-d.x, -d.y)).rgb;
-    let s1 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( 0.0, -d.y)).rgb * 2.0;
-    let s2 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( d.x, -d.y)).rgb;
-    let s3 = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-d.x,  0.0)).rgb * 2.0;
-    let s4 = textureSample(src_tex, lin_sampler, uv).rgb * 4.0;
-    let s5 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( d.x,  0.0)).rgb * 2.0;
-    let s6 = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-d.x,  d.y)).rgb;
-    let s7 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( 0.0,  d.y)).rgb * 2.0;
-    let s8 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( d.x,  d.y)).rgb;
-    let blurred = max((s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8) * (1.0 / 16.0), vec3<f32>(0.0));
+    let s1 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( d.x, -d.y)).rgb;
+    let s2 = textureSample(src_tex, lin_sampler, uv + vec2<f32>(-d.x,  d.y)).rgb;
+    let s3 = textureSample(src_tex, lin_sampler, uv + vec2<f32>( d.x,  d.y)).rgb;
+    let blurred = max((s0 + s1 + s2 + s3) * 0.25, vec3<f32>(0.0));
     return vec4<f32>(blurred, 1.0);
 }
 "#;

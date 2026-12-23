@@ -80,6 +80,33 @@ impl MeshUniforms {
         let light_count = scene.lights.len().min(MAX_LIGHTS);
         let mut lights = [GpuLight::zeroed(); MAX_LIGHTS];
         lights[..light_count].copy_from_slice(&scene.lights[..light_count]);
+        for l in &mut lights[..light_count] {
+            let kind = l.pos_kind[3];
+            let intensity = l.color_intensity[3];
+            if (kind - 1.0).abs() < 0.25 {
+                let r = l.dir_range[3];
+                if !intensity.is_finite() || intensity <= 0.0 {
+                    l.dir_range[0] = 0.0;
+                    l.dir_range[1] = 0.0;
+                    l.dir_range[2] = 0.0;
+                } else if r.is_finite() && r > 0.0 {
+                    let r2 = r * r;
+                    l.dir_range[0] = r2;
+                    l.dir_range[1] = 1.0 / r2;
+                    l.dir_range[2] = intensity * 2.35;
+                } else {
+                    l.dir_range[0] = 1.0e30;
+                    l.dir_range[1] = 0.0;
+                    l.dir_range[2] = intensity * 2.35;
+                }
+            } else if kind < 0.5 || (1.5..3.5).contains(&kind) {
+                let d = glam::Vec3::new(l.dir_range[0], l.dir_range[1], l.dir_range[2])
+                    .normalize_or(glam::Vec3::Y);
+                l.dir_range[0] = d.x;
+                l.dir_range[1] = d.y;
+                l.dir_range[2] = d.z;
+            }
+        }
         let mut unshadowed_point_start = light_count;
         while unshadowed_point_start > 0 {
             let l = &lights[unshadowed_point_start - 1];
@@ -226,6 +253,11 @@ impl MeshUniforms {
             self.irr_fog[0] = f32::from(u8::from(frame.fog_probe_light));
         }
         self.irr_fog[1] = frame.texture_lod_bias;
+        if self.ibl_params[3] > 0.0
+            && let Some(max_mip) = frame.grab_max_mip
+        {
+            self.ibl_params[3] = max_mip;
+        }
         self
     }
 

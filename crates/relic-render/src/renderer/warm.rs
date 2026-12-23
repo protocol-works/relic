@@ -183,6 +183,7 @@ struct WarmTracker {
     queued_pipelines: Vec<WarmPipelineTask>,
     pending_pipelines: HashSet<usize>,
     pending_extra_pipelines: usize,
+    multiview_gpu_cull: bool,
 }
 
 impl WarmTracker {
@@ -199,6 +200,7 @@ impl WarmTracker {
             queued_pipelines: Vec::new(),
             pending_pipelines: HashSet::new(),
             pending_extra_pipelines: 0,
+            multiview_gpu_cull: false,
         }
     }
 
@@ -270,6 +272,19 @@ impl Renderer {
         let frame = self.frame;
         let scene_id = scene.id();
         let mut tracker = WarmTracker::new(budget);
+        #[cfg(all(feature = "compute", feature = "xr"))]
+        if self.multiview_mask.is_some() && self.depth_prepass && self.gpu_cull.is_enabled() {
+            let cfg = self.gpu_cull.config;
+            let has_gpu_work = !scene.instanced_meshes().is_empty()
+                || !scene.batched_meshes().is_empty()
+                || (cfg.cull_opaque_batches
+                    && (scene.meshes().len() as u32 >= cfg.min_opaque_draws
+                        || scene.meshes().len() as u32 >= cfg.min_auto_batch_instances));
+            if has_gpu_work {
+                tracker.multiview_gpu_cull = true;
+                self.warm_multiview_gpu_cull(device);
+            }
+        }
 
         // 1. Regular meshes (textures, geometry batches, pipelines).
         let direct_shader = !self.hdr_output && self.direct_exposure_configured;
@@ -1255,6 +1270,13 @@ impl Renderer {
                     MeshColorMode::new(OpaqueColorMode::Solid, profile),
                     tracker,
                 );
+                if tracker.multiview_gpu_cull {
+                    self.warm_mesh_pipeline_mode(
+                        key,
+                        MeshColorMode::new(OpaqueColorMode::SolidAfterPrepass, profile),
+                        tracker,
+                    );
+                }
             }
         } else {
             self.warm_mesh_pipeline_mode(

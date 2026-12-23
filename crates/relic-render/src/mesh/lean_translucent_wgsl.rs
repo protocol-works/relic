@@ -226,20 +226,20 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let f_env = f_schlick_roughness(ndotv, f0, roughness);
         let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
 
-        var pre_hdr = baked_diffuse(
+        var lo = vec3<f32>(0.0);
+        lo = baked_diffuse(
             lightmap_sample, kd_env * (1.0 - transl_amount) * albedo * ao,
             in.world_pos, n, geom_n,
         ) + in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
         let rim_factor = rim_strength * rim_global * studio_fill;
         if (rim_factor > 0.0) {
-            pre_hdr += pow(1.0 - ndotv, 3.5) * rim_factor
+            lo += pow(1.0 - ndotv, 3.5) * rim_factor
                 * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75) * ao;
         }
 
-        var lo = vec3<f32>(0.0);
         var hemi_extra = vec3<f32>(0.0);
         var hemi_back = vec3<f32>(0.0);
-        var primary_key_dir = normalize(vec3<f32>(-0.45, 0.78, 0.72));
+        var primary_key_dir = vec3<f32>(-0.3958974, 0.6862222, 0.6334359);
         var primary_key_tint = vec3<f32>(1.0);
         var found_dir = false;
 "#;
@@ -305,21 +305,21 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let f_env_h = f_schlick_roughness_h(ndotv_h, f0_h, roughness_h);
         let kd_env = vec3<f32>((vec3<f16>(1.0h) - f_env_h) * (1.0h - metallic_h));
 
-        var pre_hdr = baked_diffuse(
+        var lo = vec3<f32>(0.0);
+        lo = baked_diffuse(
             lightmap_sample, kd_env * (1.0 - transl_amount) * albedo * ao,
             in.world_pos, n, geom_n,
         ) + in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
         let rim_factor = rim_strength * rim_global * studio_fill;
         if (rim_factor > 0.0) {
-            pre_hdr += pow(1.0 - f32(ndotv_h), 3.5) * rim_factor
+            lo += pow(1.0 - f32(ndotv_h), 3.5) * rim_factor
                 * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75) * ao;
         }
 
-        var lo = vec3<f32>(0.0);
         var hemi_extra = vec3<f32>(0.0);
         var hemi_back = vec3<f32>(0.0);
-        var primary_key_dir = normalize(vec3<f32>(-0.45, 0.78, 0.72));
-        var primary_key_tint = vec3<f32>(1.0);
+        var primary_key_dir = vec3<f16>(-0.3959h, 0.6862h, 0.6334h);
+        var primary_key_tint = vec3<f16>(1.0h);
         var found_dir = false;
 "#;
 
@@ -475,14 +475,13 @@ const LEAN_TRANSLUCENT_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.
             let kind = pos_kind.w;
 
             if (kind < 0.5) {
-                let dir_range = light.dir_range;
                 let color_int = light.color_intensity;
                 let l_color = color_int.rgb;
                 let l_intensity = color_int.w;
-                let l = normalize(dir_range.xyz);
+                let l = light.dir_range.xyz;
                 if (!found_dir) {
-                    primary_key_dir = l;
-                    primary_key_tint = l_color;
+                    primary_key_dir = vec3<f16>(l);
+                    primary_key_tint = vec3<f16>(min(l_color, vec3<f32>(65504.0)));
                     found_dir = true;
                 }
                 if (l_intensity <= 0.0) {
@@ -515,20 +514,14 @@ const LEAN_TRANSLUCENT_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.
                 lo += transl_diff * rad * translucent_lobe(ndotl);
             } else if (kind < 1.5) {
                 let to_light = pos_kind.xyz - in.world_pos;
-                let range = light.dir_range.w;
+                let dr = light.dir_range;
                 let dist2 = dot(to_light, to_light);
-                if ((range > 0.0) && (dist2 >= range * range)) {
+                if (dist2 >= dr.x) {
                     continue;
                 }
-                let color_int = light.color_intensity;
-                let l_intensity = color_int.w;
-                if (l_intensity <= 0.0) {
-                    continue;
-                }
-                let atten = distance_attenuation_sq(dist2, range);
-                if (atten <= 0.0) {
-                    continue;
-                }
+                let r2 = dist2 * dr.y;
+                let win = 1.0 - r2 * r2;
+                let atten = (win * win) / max(dist2, 0.04);
                 let l = to_light * inverseSqrt(max(dist2, 1e-8));
                 let ndotl = dot(n, l);
                 let spot_shadow = light.spot_shadow;
@@ -542,7 +535,7 @@ const LEAN_TRANSLUCENT_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.
                         continue;
                     }
                 }
-                let rad = color_int.rgb * (l_intensity * 2.35 * atten * shadow);
+                let rad = light.color_intensity.rgb * (dr.z * atten * shadow);
                 if (ndotl > 0.0) {
                     lo += eval_lean_direct_brdf_h(surf, vec3<f16>(l), f16(ndotl), rad);
                 }
@@ -558,7 +551,7 @@ const LEAN_TRANSLUCENT_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.
                 let spot_shadow = light.spot_shadow;
                 let l = to_light * inverseSqrt(max(dist2, 1e-8));
                 let cos_outer = spot_shadow.y;
-                let cos_theta = dot(l, normalize(dir_range.xyz));
+                let cos_theta = dot(l, dir_range.xyz);
                 if (cos_theta <= cos_outer) {
                     continue;
                 }
@@ -600,8 +593,7 @@ const LEAN_TRANSLUCENT_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.
             } else if (kind < 3.5) {
                 let color_int = light.color_intensity;
                 if (color_int.w > 0.0) {
-                    let up = normalize(light.dir_range.xyz);
-                    let hemi_t = dot(n, up) * 0.5 + 0.5;
+                    let hemi_t = dot(n, light.dir_range.xyz) * 0.5 + 0.5;
                     hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
                     hemi_back += mix(light.spot_shadow.rgb, color_int.rgb, 1.0 - hemi_t) * color_int.w;
                 }
@@ -618,70 +610,60 @@ const LEAN_TRANSLUCENT_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.
 "#;
 
 const LEAN_TRANSLUCENT_POINT_F32_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
-                            let range = u.lights[i].dir_range.w;
+                            let dr = u.lights[i].dir_range;
                             let dist2 = dot(to_light, to_light);
-                            if ((range > 0.0) && (dist2 >= range * range)) {
-                                continue;
-                            }
-                            let color_int = u.lights[i].color_intensity;
-                            let l_intensity = color_int.w;
-                            if (l_intensity <= 0.0) {
+                            if (dist2 >= dr.x) {
                                 continue;
                             }
                             let inv_dist = inverseSqrt(max(dist2, 1e-8));
-                            let atten = point_attenuation_inv(dist2, inv_dist, range);
-                            if (atten <= 0.0) {
-                                continue;
-                            }
+                            let r2 = dist2 * dr.y;
+                            let win = 1.0 - r2 * r2;
+                            let atten = min(inv_dist * inv_dist, 25.0) * (win * win);
                             let l = to_light * inv_dist;
                             let ndotl = dot(p_n, l);
-                            let rad = color_int.rgb * (l_intensity * 2.35 * atten);
+                            let rad = u.lights[i].color_intensity.rgb * (dr.z * atten);
                             if (ndotl > 0.0) {
                                 let h = normalize(p_v + l);
                                 let ndoth = max(dot(p_n, h), 0.0);
                                 let vdoth = max(dot(p_v, h), 0.0);
                                 let d = d_ggx_a2(ndoth, p_a2);
-                                let gl = ndotl / max(ndotl * (1.0 - p_k) + p_k, 1e-5);
-                                let f = f_schlick(vdoth, p_f0);
-                                let spec = (d * (p_gv * gl) / max(p_4nv * ndotl, 1e-4)) * f * p_ms;
-                                lo += ((vec3<f32>(1.0) - f) * p_diff + spec) * (rad * ndotl);
+                                let gl = ndotl / max(ndotl * p_omk + p_k, 1e-5);
+                                let x5 = pow5(clamp(1.0 - vdoth, 0.0, 1.0));
+                                let spec_f = p_spec0 + (p_ms - p_spec0) * x5;
+                                let spec = (d * (p_gv * gl) / max(p_4nv * ndotl, 1e-4)) * spec_f;
+                                lo += (p_diff_k * (1.0 - x5) + spec) * (rad * ndotl);
                             }
                             lo += transl_diff * rad * translucent_lobe(ndotl);
 "#;
 
 const LEAN_TRANSLUCENT_POINT_F16_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
-                            let range = u.lights[i].dir_range.w;
+                            let dr = u.lights[i].dir_range;
                             let dist2 = dot(to_light, to_light);
-                            if ((range > 0.0) && (dist2 >= range * range)) {
-                                continue;
-                            }
-                            let color_int = u.lights[i].color_intensity;
-                            let l_intensity = color_int.w;
-                            if (l_intensity <= 0.0) {
+                            if (dist2 >= dr.x) {
                                 continue;
                             }
                             let inv_dist = inverseSqrt(max(dist2, 1e-8));
-                            let atten = point_attenuation_inv(dist2, inv_dist, range);
-                            if (atten <= 0.0) {
-                                continue;
-                            }
+                            let r2 = dist2 * dr.y;
+                            let win = 1.0 - r2 * r2;
+                            let atten = min(inv_dist * inv_dist, 25.0) * (win * win);
                             let l = to_light * inv_dist;
                             let l_h = vec3<f16>(l);
                             let ndotl = dot(n, l);
-                            let rad = color_int.rgb * (l_intensity * 2.35 * atten);
+                            let rad = u.lights[i].color_intensity.rgb * (dr.z * atten);
                             if (ndotl > 0.0) {
                                 let ndotl_h = f16(ndotl);
                                 let h_h = normalize(p_v + l_h);
                                 let ndoth_h = max(dot(p_n, h_h), 0.0h);
                                 let vdoth_h = max(dot(p_v, h_h), 0.0h);
                                 let nxh_h = cross(p_n, h_h);
-                                let k_h = 0.2820948h / (dot(nxh_h, nxh_h) * p_inv_alpha + (ndoth_h * ndoth_h) * p_alpha);
-                                let vis_l_h = 1.0h / (ndotl_h * (1.0h - p_k) + p_k);
-                                let kv_h = min(k_h * p_vis_v, 180.0h);
-                                let kl_h = min(k_h * vis_l_h, 180.0h);
-                                let f_h = f_schlick_h(vdoth_h, p_f0);
-                                let spec_h = (kv_h * kl_h) * f_h * p_ms;
-                                lo += vec3<f32>((vec3<f16>(1.0h) - f_h) * p_diff + spec_h) * (rad * ndotl);
+                                let d_root = dot(nxh_h, nxh_h) * p_inv_alpha + (ndoth_h * ndoth_h) * p_alpha;
+                                let g_l = ndotl_h * p_omk + p_k;
+                                let kl_raw = 0.2820948h / (d_root * g_l);
+                                let kv_h = min(kl_raw * (g_l * p_vis_v), 180.0h);
+                                let kl_h = min(kl_raw, 180.0h);
+                                let x5 = pow5_h(clamp(1.0h - vdoth_h, 0.0h, 1.0h));
+                                let spec_f = p_spec0 + (p_ms - p_spec0) * x5;
+                                lo += vec3<f32>(p_diff_k * (1.0h - x5) + spec_f * (kv_h * kl_h)) * (rad * ndotl);
                             }
                             lo += transl_diff * rad * translucent_lobe(ndotl);
 "#;
@@ -720,7 +702,6 @@ const LEAN_TRANSLUCENT_MID_F32_WGSL: &str = r#"
         }
 
         ambient_diff += kd_env * albedo * transl_rgb * ao * translucent_ambient(n, in.world_pos, hemi_back);
-        ambient_diff += pre_hdr;
 
         var bevel = vec3<f32>(0.0);
         if (bevel_strength > 0.0001) {
@@ -729,15 +710,14 @@ const LEAN_TRANSLUCENT_MID_F32_WGSL: &str = r#"
             let b = (1.0 - smoothstep(0.0, 0.07, edge)) * bevel_strength * (0.35 + 0.65 * ndl);
             bevel = mix(albedo, vec3<f32>(1.0, 0.97, 0.9), 0.45) * b;
         }
-        let non_point_hdr = ambient_diff + env_spec + bevel + post_direct;
+        lo += ambient_diff + env_spec + bevel + post_direct;
 "#;
 
 const LEAN_TRANSLUCENT_MID_F16_WGSL: &str = r#"
         var post_direct = vec3<f32>(0.0);
         let ms_comp = vec3<f32>(vec3<f16>(1.0h) + surf.f0 * surf.ms_k);
         if ((rim_global > 0.0) && (env_scale > 0.0) && (studio_fill > 0.0)) {
-            let fill_dir = normalize(vec3<f32>(-primary_key_dir.x * 0.8, 0.35, -primary_key_dir.z * 0.9));
-            let fill_dir_h = vec3<f16>(fill_dir);
+            let fill_dir_h = normalize(vec3<f16>(-primary_key_dir.x * 0.8h, 0.35h, -primary_key_dir.z * 0.9h));
             let fill_ndotl_h = dot(surf.n, fill_dir_h);
             if (fill_ndotl_h > 0.0h) {
                 let fill_rad = vec3<f32>(0.72, 0.82, 1.0) * (rim_global * 1.45 * env_scale * studio_fill);
@@ -763,21 +743,20 @@ const LEAN_TRANSLUCENT_MID_F16_WGSL: &str = r#"
             let hemi = mix(vec3<f32>(0.32, 0.30, 0.28), vec3<f32>(0.88, 0.92, 1.0), n.y * 0.5 + 0.5);
             ambient_diff = kd_env * (1.0 - transl_amount) * albedo
                 * (hemi * u.ambient.rgb * u.ambient.w + hemi_extra) * ao;
-            env_spec = studio_env(refl, primary_key_dir, primary_key_tint, roughness)
+            env_spec = studio_env(refl, vec3<f32>(primary_key_dir), vec3<f32>(primary_key_tint), roughness)
                 * f_env * ms_comp * env_scale * ao;
         }
 
         ambient_diff += kd_env * albedo * transl_rgb * ao * translucent_ambient(n, in.world_pos, hemi_back);
-        ambient_diff += pre_hdr;
 
         var bevel = vec3<f32>(0.0);
         if (bevel_strength > 0.0001) {
             let edge = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
-            let ndl = max(dot(n, primary_key_dir), 0.0);
+            let ndl = max(f32(dot(surf.n, primary_key_dir)), 0.0);
             let b = (1.0 - smoothstep(0.0, 0.07, edge)) * bevel_strength * (0.35 + 0.65 * ndl);
             bevel = mix(albedo, vec3<f32>(1.0, 0.97, 0.9), 0.45) * b;
         }
-        let non_point_hdr = ambient_diff + env_spec + bevel + post_direct;
+        lo += ambient_diff + env_spec + bevel + post_direct;
 "#;
 
 /// Builds the complete WGSL module for [`super::MeshShadingProfile::LeanTranslucent`] with optional

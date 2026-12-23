@@ -300,6 +300,7 @@ impl Renderer {
                 scratch.transmissive.push(TransmissiveItem {
                     depth: view_depth(center),
                     order: scratch.transmissive.len(),
+                    needs_mips: super::water::material_needs_transmission_mips(&entry.material),
                     kind: TransmissiveKind::Skinned(Box::new(item)),
                 });
             } else if entry.material.is_transparent() {

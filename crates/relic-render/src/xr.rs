@@ -177,6 +177,34 @@ impl<'a> EyeTarget<'a> {
         }
     }
 
+    #[cfg(feature = "compute")]
+    pub(crate) fn begin_depth_prepass_load<'e>(
+        self,
+        encoder: &'e mut wgpu::CommandEncoder,
+    ) -> Option<wgpu::RenderPass<'e>> {
+        match self {
+            Self::Offscreen(t) => t.begin_depth_prepass_load(encoder),
+            Self::External { depth_view, .. } => {
+                let view = depth_view?;
+                Some(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("relic-xr-depth-prepass-late"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                }))
+            }
+        }
+    }
+
     pub(crate) fn begin_clear_pass<'e>(
         self,
         encoder: &'e mut wgpu::CommandEncoder,

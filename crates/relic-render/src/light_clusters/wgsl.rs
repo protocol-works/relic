@@ -163,12 +163,13 @@ pub(crate) fn lean_light_point_tail_loop_wgsl_with(plain_body: &str, shader_f16:
             r"        if (pt_start < light_count) {{
             let p_n = surf.n;
             let p_v = surf.v;
-            let p_diff = surf.albedo_diff;
-            let p_f0 = surf.f0;
             let p_ms = vec3<f16>(1.0h) + surf.f0 * surf.ms_k;
+            let p_spec0 = surf.f0 * p_ms;
+            let p_diff_k = (vec3<f16>(1.0h) - surf.f0) * surf.albedo_diff;
             let p_alpha = surf.alpha;
             let p_inv_alpha = surf.inv_alpha;
             let p_k = surf.k_direct;
+            let p_omk = 1.0h - p_k;
             let p_vis_v = surf.vis_v;
 {plain_loop}
         }}
@@ -179,11 +180,12 @@ pub(crate) fn lean_light_point_tail_loop_wgsl_with(plain_body: &str, shader_f16:
             r"        if (pt_start < light_count) {{
             let p_n = surf.n;
             let p_v = surf.v;
-            let p_diff = surf.albedo_diff;
-            let p_f0 = surf.f0;
             let p_ms = vec3<f32>(1.0) + surf.f0 * surf.ms_k;
+            let p_spec0 = surf.f0 * p_ms;
+            let p_diff_k = (vec3<f32>(1.0) - surf.f0) * surf.albedo_diff;
             let p_a2 = surf.a2;
             let p_k = surf.k_direct;
+            let p_omk = 1.0 - p_k;
             let p_gv = surf.gv;
             let p_4nv = 4.0 * surf.ndotv;
 {plain_loop}
@@ -238,12 +240,13 @@ pub(crate) fn coated_light_point_tail_loop_wgsl(
             if (plain_pbr) {{
                 let p_n = surf.n;
                 let p_v = surf.v;
-                let p_diff = surf.albedo_diff;
-                let p_f0 = surf.f0;
                 let p_ms = vec3<f16>(1.0h) + surf.f0 * surf.ms_k;
+                let p_spec0 = surf.f0 * p_ms;
+                let p_diff_k = (vec3<f16>(1.0h) - surf.f0) * surf.albedo_diff;
                 let p_alpha = surf.alpha;
                 let p_inv_alpha = surf.inv_alpha;
                 let p_k = surf.k_direct;
+                let p_omk = 1.0h - p_k;
                 let p_vis_v = surf.vis_v;
 {plain_loop}
             }} else {{
@@ -259,11 +262,12 @@ pub(crate) fn coated_light_point_tail_loop_wgsl(
             if (plain_pbr) {{
                 let p_n = surf.n;
                 let p_v = surf.v;
-                let p_diff = surf.albedo_diff;
-                let p_f0 = surf.f0;
                 let p_ms = vec3<f32>(1.0) + surf.f0 * surf.ms_k;
+                let p_spec0 = surf.f0 * p_ms;
+                let p_diff_k = (vec3<f32>(1.0) - surf.f0) * surf.albedo_diff;
                 let p_a2 = surf.a2;
                 let p_k = surf.k_direct;
+                let p_omk = 1.0 - p_k;
                 let p_gv = surf.gv;
                 let p_4nv = 4.0 * surf.ndotv;
 {plain_loop}
@@ -303,12 +307,13 @@ pub(crate) fn light_point_tail_loop_wgsl_with(
             if (plain_pbr) {{
                 let p_n = surf.n;
                 let p_v = surf.v;
-                let p_diff = surf.albedo_diff;
-                let p_f0 = surf.f0;
                 let p_ms = vec3<f16>(1.0h) + surf.f0 * surf.ms_k;
+                let p_spec0 = surf.f0 * p_ms;
+                let p_diff_k = (vec3<f16>(1.0h) - surf.f0) * surf.albedo_diff;
                 let p_alpha = surf.aniso_ab;
                 let p_inv_alpha = 1.0h / surf.aniso_ab;
                 let p_k = surf.k_direct;
+                let p_omk = 1.0h - p_k;
                 let p_vis_v = surf.vis_v;
 {plain_loop}
             }} else {{
@@ -327,11 +332,12 @@ pub(crate) fn light_point_tail_loop_wgsl_with(
             if (plain_pbr) {{
                 let p_n = surf.n;
                 let p_v = surf.v;
-                let p_diff = surf.albedo_diff;
-                let p_f0 = surf.f0;
                 let p_ms = vec3<f32>(1.0) + surf.f0 * surf.ms_k;
+                let p_spec0 = surf.f0 * p_ms;
+                let p_diff_k = (vec3<f32>(1.0) - surf.f0) * surf.albedo_diff;
                 let p_a2 = surf.aniso_iso;
                 let p_k = surf.k_direct;
+                let p_omk = 1.0 - p_k;
                 let p_gv = surf.gv;
                 let p_4nv = 4.0 * surf.ndotv;
 {plain_loop}

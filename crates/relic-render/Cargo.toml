@@ -97,6 +97,13 @@ aerial-perspective = ["atmosphere", "relic-core/aerial-perspective"]
 # the transmissive PBR shader. Default OFF so slim default/WASM builds pay zero code size when
 # unused.
 pbr-dispersion = ["relic-core/pbr-dispersion"]
+# Opt-in separable 2-pass (H + V) Jiménez / Burley screen-space subsurface scattering stage in
+# `EffectComposer` (`SubsurfaceConfig`). Default OFF so slim default/WASM builds pay zero code
+# size when unused.
+pbr-sss = ["relic-core/pbr-sss"]
+# Opt-in single-pass HDR weather rain streaks and world-space dynamic wetness ripples
+# (`RainConfig`). Default OFF so slim default/WASM builds pay zero code size when unused.
+weather-rain = ["relic-core/weather-rain"]
 
 [dependencies]
 bytemuck.workspace = true
