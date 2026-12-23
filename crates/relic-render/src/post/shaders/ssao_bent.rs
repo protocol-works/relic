@@ -167,7 +167,12 @@ fn fs_ssao_bent(in: FsOut) -> SsaoBentOut {
 
     let radius = max(u.params.x, 0.01);
     let bias = max(u.params.y, 0.0);
-    let eff_bias = bias + 5e-4 * abs(p_c.z);
+    let ndotv_trace = clamp(dot(n, view_dir), 0.0, 1.0);
+    let om_nv_trace = 1.0 - ndotv_trace;
+    // Grazing surfaces suffer quantized depth-derivative and pyramid-mip stair-stepping;
+    // scale self-occlusion bias smoothly with `(1 - NdotV)^2` while leaving front-facing crevices untouched.
+    let grazing_bias = om_nv_trace * om_nv_trace * (0.045 * radius + 0.006 * abs(p_c.z));
+    let eff_bias = bias + 5e-4 * abs(p_c.z) + grazing_bias;
     let intensity = max(u.params.z, 0.0);
     let t_r = (t0 * ca + b0 * sa) * radius;
     let b_r = (-t0 * sa + b0 * ca) * radius;
@@ -239,40 +244,54 @@ fn fs_ssao_bent(in: FsOut) -> SsaoBentOut {
             if s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0 {
                 let d_uv = abs(s_uv - ao_uv) * u.ao_dims.xy;
                 let dist_ao_px = max(d_uv.x, d_uv.y);
-                let raw_mip = select(
-                    select(0, 1, dist_ao_px >= 18.0),
-                    select(2, 3, dist_ao_px >= 78.0),
-                    dist_ao_px >= 38.0,
-                );
-                let mip = min(raw_mip, max_pyr_mip);
-                let shift = vec2<u32>(u32(mip));
-                let mip_dims = max(pyr0_dims >> shift, vec2<i32>(1));
-                let step_ao = f32(2u << u32(mip));
-                let s_mip_px = clamp(
-                    vec2<i32>(floor((s_uv * u.ao_dims.xy - vec2<f32>(0.5)) / step_ao + vec2<f32>(0.5))),
-                    vec2<i32>(0),
-                    mip_dims - vec2<i32>(1),
-                );
-                let orig_ao_px = min((s_mip_px << shift) * 2, max_ao_i);
-                let s_px = clamp_px(vec2<i32>(((vec2<f32>(orig_ao_px) + vec2<f32>(0.5)) * inv_ao_dims) * u.viewport.xy));
-                if !all(s_px == px) {
-                    let actual_z = textureLoad(depth_pyr_tex, s_mip_px, mip).r;
-                    if actual_z < 0.0 {
-                        let s_uv_exact = px_to_uv(s_px);
-                        let cw_s = actual_z * p23 + p33;
-                        let p_s = vec3<f32>(
-                            ((s_uv_exact.x * 2.0 - 1.0) * cw_s - actual_z * p20 - p30) * inv_p00,
-                            ((1.0 - s_uv_exact.y * 2.0) * cw_s - actual_z * p21 - p31) * inv_p11,
-                            actual_z,
-                        );
-                        let v = p_s - p_c;
-                        if dot(v, n) >= k.z * radius + eff_bias {
-                            let inv_len = inverseSqrt(max(dot(v, v), 1e-12));
-                            let ratio = clamp(radius * inv_len, 0.0, 1.0);
-                            let w = ratio * ratio * (3.0 - 2.0 * ratio);
-                            occlusion += w;
-                            occ_dir += (v * inv_len) * w;
+                var s_px: vec2<i32>;
+                var actual_z = 0.0;
+                if i < 3u || dist_ao_px < 10.0 {
+                    // Sample full-resolution depth directly for near-field taps to avoid the 4x-coarser
+                    // pyramid quantization grid causing moire on grazing walls and un-occluded moats at seams.
+                    s_px = clamp_px(vec2<i32>(s_uv * u.viewport.xy));
+                    if !all(s_px == px) {
+                        let s_d = load_depth(s_px);
+                        if s_d < 0.99999 {
+                            actual_z = reconstruct_view_z_uv(px_to_uv(s_px), s_d);
                         }
+                    }
+                } else {
+                    let raw_mip = select(
+                        select(0, 1, dist_ao_px >= 18.0),
+                        select(2, 3, dist_ao_px >= 78.0),
+                        dist_ao_px >= 38.0,
+                    );
+                    let mip = min(raw_mip, max_pyr_mip);
+                    let shift = vec2<u32>(u32(mip));
+                    let mip_dims = max(pyr0_dims >> shift, vec2<i32>(1));
+                    let step_ao = f32(2u << u32(mip));
+                    let s_mip_px = clamp(
+                        vec2<i32>(floor((s_uv * u.ao_dims.xy - vec2<f32>(0.5)) / step_ao + vec2<f32>(0.5))),
+                        vec2<i32>(0),
+                        mip_dims - vec2<i32>(1),
+                    );
+                    let orig_ao_px = min((s_mip_px << shift) * 2, max_ao_i);
+                    s_px = clamp_px(vec2<i32>(((vec2<f32>(orig_ao_px) + vec2<f32>(0.5)) * inv_ao_dims) * u.viewport.xy));
+                    if !all(s_px == px) {
+                        actual_z = textureLoad(depth_pyr_tex, s_mip_px, mip).r;
+                    }
+                }
+                if actual_z < 0.0 {
+                    let s_uv_exact = px_to_uv(s_px);
+                    let cw_s = actual_z * p23 + p33;
+                    let p_s = vec3<f32>(
+                        ((s_uv_exact.x * 2.0 - 1.0) * cw_s - actual_z * p20 - p30) * inv_p00,
+                        ((1.0 - s_uv_exact.y * 2.0) * cw_s - actual_z * p21 - p31) * inv_p11,
+                        actual_z,
+                    );
+                    let v = p_s - p_c;
+                    if dot(v, n) >= k.z * radius + eff_bias {
+                        let inv_len = inverseSqrt(max(dot(v, v), 1e-12));
+                        let ratio = clamp(radius * inv_len, 0.0, 1.0);
+                        let w = ratio * ratio * (3.0 - 2.0 * ratio);
+                        occlusion += w;
+                        occ_dir += (v * inv_len) * w;
                     }
                 }
             }
@@ -588,7 +607,7 @@ fn specular_occlusion(ndotv: f32, ao: f32, roughness: f32) -> f32 {
 fn bent_cone_specular_occlusion(refl: vec3<f32>, bent_n: vec3<f32>, ao: f32, roughness: f32) -> f32 {
     let v = clamp(ao, 0.0, 1.0);
     let cos_v = sqrt(max(1.0 - v, 0.0));
-    let lobe_soft = max(roughness * roughness, 0.06) + 0.14;
+    let lobe_soft = max(roughness * roughness, 0.06) + 0.18;
     let cos_rb = dot(refl, bent_n);
     return smoothstep(cos_v - lobe_soft, cos_v, cos_rb);
 }
@@ -683,7 +702,8 @@ fn bilateral_upsample_ao_bent_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32) -> 
     let wx0 = 1.0 - frac.x;
     let wy0 = 1.0 - frac.y;
     let bilin4 = vec4<f32>(wx0 * wy0, frac.x * wy0, wx0 * frac.y, frac.x * frac.y);
-    let dz_log2 = max(-abs(z4 - vec4<f32>(z_full)) * (inv_sigma * LOG2_E_OCC), vec4<f32>(-24.0));
+    let dz4 = abs(z4 - vec4<f32>(z_full));
+    let dz_log2 = max(-dz4 * (inv_sigma * LOG2_E_OCC), vec4<f32>(-24.0));
     let w4 = select(vec4<f32>(0.0), bilin4 * exp2(dz_log2), d4 < vec4<f32>(0.99999));
     let sum_w = dot(w4, vec4<f32>(1.0));
     if sum_w > 1e-5 {
@@ -696,8 +716,15 @@ fn bilateral_upsample_ao_bent_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32) -> 
         let b_unit = select(vec3<f32>(0.0, 0.0, 1.0), b_sum * inverseSqrt(b_len2), b_len2 > 1e-12);
         return vec4<f32>(ao, b_unit);
     }
-    let fb = textureSampleLevel(ao_tex, lin_sampler, uv, 0.0);
-    return vec4<f32>(fb.r, oct_decode_bent(fb.gb));
+    // At steep depth discontinuities where all 4 bilateral weights underflow, pick the
+    // nearest-depth valid half-res sample instead of unfiltered bilinear across the seam.
+    var best_dz = 1e30;
+    var best_s = s00;
+    if d4.x < 0.99999 && dz4.x < best_dz { best_dz = dz4.x; best_s = s00; }
+    if d4.y < 0.99999 && dz4.y < best_dz { best_dz = dz4.y; best_s = s10; }
+    if d4.z < 0.99999 && dz4.z < best_dz { best_dz = dz4.z; best_s = s01; }
+    if d4.w < 0.99999 && dz4.w < best_dz { best_s = s11; }
+    return vec4<f32>(best_s.r, oct_decode_bent(best_s.gb));
 }
 
 fn apply_gtso_and_bent_ibl(
@@ -758,7 +785,7 @@ fn apply_gtso_and_bent_ibl(
         pref_b = mix(vec3<f32>(0.03), vec3<f32>(0.38, 0.42, 0.50), smoothstep(-0.2, 0.9, r_bent.y)) * env_s;
     }
 
-    let gtso = specular_occlusion(ndotv, ao, est_rough);
+    let gtso = specular_occlusion(max(ndotv, 0.06), ao, est_rough);
     let cone_vis = bent_cone_specular_occlusion(r_unbent, b_w, ao, est_rough);
     let spec_vis = mix(ao, gtso * cone_vis, gtso_strength);
 
