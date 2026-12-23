@@ -19,6 +19,21 @@ use crate::mesh::GpuBlendMode;
 use crate::mesh::InstanceData;
 use crate::shadow::MAX_SHADOW_MAPS;
 
+/// The signature of the casters in a shadow tile, whatever order they are drawn in.
+#[derive(Clone, Copy, Debug, Default)]
+struct CasterSet {
+    count: u64,
+    sum: u64,
+}
+
+impl CasterSet {
+    #[inline]
+    fn add(&mut self, caster: DeterministicHasher) {
+        self.count += 1;
+        self.sum = self.sum.wrapping_add(caster.finish());
+    }
+}
+
 impl Renderer {
     /// Assigns camera-visible and off-camera shadow casters to each active shadow-atlas slot and
     /// evaluates the deterministic per-tile shadow cache.
@@ -455,16 +470,20 @@ impl Renderer {
             h.mix_u64(slot as u64);
             h.write_mat4(self.shadow_cache.slot_view_projs[slot]);
 
+            // The casters count as a set. What the camera sees comes first in the instance buffers,
+            // so a viewer who turns round changes their order and their ranges, but not the tile.
+            // VAT meshes are the exception: they are hashed as they are drawn, below.
+            let mut casters = CasterSet::default();
+
             // 1. Static / LOD / morphed / retained-instanced mesh shadow draws.
-            h.mix_u64(self.shadow_draws[slot].len() as u64);
             for draw in &self.shadow_draws[slot] {
                 let Some(batch) = self.batches.get_id(draw.batch_id) else {
                     continue;
                 };
                 let draw_key = batch.key;
+                let mut h = DeterministicHasher::default();
+                h.mix_u64(1);
                 draw_key.hash(&mut h);
-                h.mix_u64(u64::from(draw.range.start));
-                h.mix_u64(u64::from(draw.range.end));
                 match draw.cutout {
                     None => h.mix_u64(0),
                     Some((tex_id, double_sided)) => {
@@ -483,12 +502,16 @@ impl Renderer {
 
                 h.mix_u64(u64::from(batch.pass.index_count()));
                 if batch.pass.is_retained() {
+                    h.mix_u64(u64::from(draw.range.start));
+                    h.mix_u64(u64::from(draw.range.end));
                     self.instanced.hash_retained_shadow(draw_key, &mut h);
+                    casters.add(h);
                 } else {
                     let start = (draw.range.start as usize).min(batch.instances.len());
                     let end = (draw.range.end as usize).min(batch.instances.len());
                     let is_cutout = draw.cutout.is_some();
                     for inst in &batch.instances[start..end] {
+                        let mut h = h;
                         h.write_f32_pair(inst.pos_emissive[0], inst.pos_emissive[1]);
                         h.write_f32_pair(inst.pos_emissive[2], inst.scale_fog[0]);
                         h.write_f32_pair(inst.scale_fog[1], inst.scale_fog[2]);
@@ -499,6 +522,7 @@ impl Renderer {
                             h.write_f32_pair(inst.uv_transform[0], inst.uv_transform[1]);
                             h.write_f32_pair(inst.uv_transform[2], inst.uv_transform[3]);
                         }
+                        casters.add(h);
                     }
                 }
             }
@@ -506,16 +530,16 @@ impl Renderer {
             // 2. Skinned mesh shadow draws.
             #[cfg(feature = "skinned")]
             {
-                h.mix_u64(self.skinned_shadow_draws[slot].len() as u64);
                 for range in &self.skinned_shadow_draws[slot] {
-                    h.mix_u64(range.start as u64);
-                    h.mix_u64(range.end as u64);
                     if let Some(items) = skinned_items.get(range.clone()) {
                         for item in items {
+                            let mut h = DeterministicHasher::default();
+                            h.mix_u64(2);
                             h.mix_u64(item.mesh_id);
                             h.mix_u64(item.revision);
                             h.mix_u64(item.tri_count);
                             h.write(bytemuck::bytes_of(&item.uniforms.joints));
+                            casters.add(h);
                         }
                     }
                 }
@@ -544,6 +568,8 @@ impl Renderer {
                 }
             }
 
+            h.mix_u64(casters.count);
+            h.mix_u64(casters.sum);
             let sig = h.finish();
             self.shadow_cache.pending_signatures[slot] = sig;
             let is_clean =
