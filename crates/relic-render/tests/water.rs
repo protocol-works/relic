@@ -9,10 +9,12 @@
 use relic_core::glam::{Quat, Vec2, Vec3};
 use relic_core::{
     AmbientLight, BoxGeometry, Camera, DirectionalLight, EnvPreset, Mesh, OrthographicCamera,
-    PerspectiveCamera, PlaneGeometry, RenderTarget, Scene, StandardMaterial, Water, WaterSurface,
-    WaveLayer,
+    PerspectiveCamera, PhysicalMaterial, PlaneGeometry, RenderTarget, Scene, StandardMaterial,
+    Water, WaterSurface, WaveLayer,
 };
-use relic_render::{GpuContext, MAX_WATER_REFLECTIONS, OffscreenTarget, Renderer, TargetFormats};
+use relic_render::{
+    GpuContext, GpuContextOptions, MAX_WATER_REFLECTIONS, OffscreenTarget, Renderer, TargetFormats,
+};
 
 const SIZE: u32 = 96;
 
@@ -692,4 +694,113 @@ fn shallow_water_ripple_impulse_visibly_perturbs_rendered_water() {
         diff_pixels > 40 && max_delta > 25.0,
         "expanding ripple ring must visibly perturb rendered water (diff_pixels={diff_pixels}, max_delta={max_delta:.1})"
     );
+}
+
+#[test]
+fn water_with_a_clock_of_its_own_stands_still_and_runs_backwards() {
+    let Some(gpu) = gpu() else { return };
+    let camera = low_camera();
+    let lake = WaterSurface::lake();
+    let at = |surface, time| Frame::render(&gpu, &post_scene(surface, time), &camera);
+    let early = at(lake, 0.5);
+    let late = at(lake, 2.0);
+    assert!(early.water_difference(&late) > 1.0);
+    assert_eq!(early.0, at(lake.with_clock(0.5), 9.0).0, "it stands still");
+    assert_eq!(late.0, at(lake.with_clock(2.0), 9.0).0);
+    assert_eq!(lake.with_clock(f32::NAN).time(3.0), 0.0);
+}
+
+#[test]
+fn glass_shows_the_water_behind_it_only_where_asked() {
+    let Some(gpu) = gpu() else { return };
+    let water = still()
+        .with_reflectivity(0.0)
+        .with_colors_hex(0x0000ff, 0x0000ff)
+        .with_clarity(0.05)
+        .with_shore_softness(0.0);
+    let scene = |surface, roughness| {
+        let mut scene = sloping_bed(Some(surface));
+        scene.add(
+            Mesh::new(
+                BoxGeometry::new(0.6, 0.1, 0.6),
+                PhysicalMaterial::refractive_glass(0xffffff, 1.0, roughness)
+                    .with_thickness(0.1)
+                    .with_clearcoat(0.0, 0.08)
+                    .with_rim(0.0),
+            )
+            .with_xyz(-0.6, 2.0, 0.0),
+        );
+        scene
+    };
+    // Clear glass reads the sharp copy of the picture and frosted glass the blurred ones.
+    for (samples, roughness) in [(1, 0.04), (4, 0.04), (1, 0.2), (4, 0.2)] {
+        let formats = TargetFormats {
+            samples,
+            ..TargetFormats::default()
+        };
+        let render = |s: &Scene| Frame::draw(&gpu, s, &top_down(), formats, false);
+        let dry = render(&scene(water, roughness)).at(-0.6, 0.0);
+        let wet = render(&scene(water.with_behind_glass(true), roughness));
+        let (through, beside) = (wet.at(-0.6, 0.0), wet.at(-0.6, 0.7));
+        let blue = |c: [f32; 3]| c[2] > c[0] * 1.5;
+        assert!(
+            dry[0] > 60.0 && !blue(dry),
+            "the bed without its water: {dry:?}"
+        );
+        assert!(blue(beside), "the water itself: {beside:?}");
+        assert!(
+            blue(through),
+            "{samples}x, roughness {roughness}: blue water through the glass: {through:?}, was {dry:?}"
+        );
+    }
+}
+
+#[test]
+fn glass_does_not_smear_the_last_row_of_the_picture() {
+    let Some(gpu) = gpu() else { return };
+    let options = GpuContextOptions::default().with_shader_f16(true);
+    let half =
+        GpuContext::headless_with(options).expect("a device with half floats if it has them");
+    let camera = PerspectiveCamera::new(0.6, 1.0, 0.1, 60.0)
+        .look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO)
+        .into_camera();
+    // Plain glass has a shader of its own; a clear coat takes the full one.
+    let every = [-0.6_f32, 0.6].map(|tilt| [0.0, 0.01].map(|coat| (tilt, coat)));
+    for ((tilt, coat), gpu) in
+        (every.as_flattened().iter()).flat_map(|&glass| [(glass, &gpu), (glass, &half)])
+    {
+        let mut scene = dark_scene();
+        for i in -12..=12 {
+            let hex = if i % 2 == 0 { 0xff0000 } else { 0x0000ff };
+            scene.add(
+                Mesh::new(
+                    BoxGeometry::new(6.0, 0.2, 0.1),
+                    StandardMaterial::emissive_hex(hex, 1.0),
+                )
+                .with_xyz(0.0, i as f32 * 0.2, -2.0),
+            );
+        }
+        scene.add(
+            Mesh::new(
+                PlaneGeometry::new(6.0, 6.0),
+                PhysicalMaterial::refractive_glass(0xffffff, 1.8, 0.04)
+                    .with_thickness(1.5)
+                    .with_clearcoat(coat, 0.08)
+                    .with_rim(0.0),
+            )
+            .with_xyz(0.0, 0.0, 1.0)
+            .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2 + tilt)),
+        );
+        let frame = Frame::render(gpu, &scene, &camera);
+        let red: Vec<bool> = (0..SIZE)
+            .map(|y| frame.pixel(SIZE / 2, y))
+            .map(|c| c[0] > c[2])
+            .collect();
+        let stripes = red.chunk_by(|a, b| a == b).map(<[bool]>::len);
+        let (count, longest) = stripes.fold((0, 0), |(n, l), run| (n + 1, l.max(run)));
+        assert!(
+            count > 8 && longest < 12,
+            "tilt {tilt}, coat {coat}: {count} stripes, the longest {longest} px"
+        );
+    }
 }

@@ -128,6 +128,13 @@ pub struct WaterSurface {
     /// Drift of both layers in world units per second on the local `XZ` plane: the current of
     /// a river or a stream (default zero, still water).
     pub flow: Vec2,
+    /// Seconds at which the water stands, instead of [`crate::Scene::time`] (`None`, the default). Water that is given
+    /// the same time in every frame stands still, and runs backwards when that time does.
+    pub clock: Option<f32>,
+    /// Whether refractive meshes show this water behind them (default `false`). They refract the opaque scene alone
+    /// otherwise, and a drop over a pool shows its dry bed. It costs a second copy of the picture in frames that have
+    /// both in view; mirrored and stereo views do without it.
+    pub behind_glass: bool,
     /// How far the ripples bend what the water reflects and what is seen through it: the
     /// distance in world units at which reflected things are taken to stand, and the deepest
     /// water whose bed the ripples still shift (`0.0` = a flat mirror with a rippled highlight).
@@ -207,6 +214,8 @@ impl WaterSurface {
                 WaveLayer::new(Vec2::new(-0.45, 1.0), 2.6, 0.22).with_strength(0.7),
             ],
             flow: Vec2::ZERO,
+            clock: None,
+            behind_glass: false,
             distortion: 1.0,
             normal_map: None,
             shallow_color: srgb_to_linear(hex_rgb(0x7fd6c8)),
@@ -247,6 +256,26 @@ impl WaterSurface {
             roughness: 0.18,
             ..Self::lake().with_flow(flow)
         }
+    }
+
+    /// Sets the seconds at which the water stands, instead of [`crate::Scene::time`] (see [`Self::clock`]).
+    #[must_use]
+    pub fn with_clock(mut self, seconds: f32) -> Self {
+        self.clock = Some(seconds);
+        self
+    }
+
+    /// Sets whether refractive meshes show this water behind them (see [`Self::behind_glass`]).
+    #[must_use]
+    pub fn with_behind_glass(mut self, behind_glass: bool) -> Self {
+        self.behind_glass = behind_glass;
+        self
+    }
+
+    /// The seconds this water is drawn at in a scene whose clock says `scene_time`; `0.0` if that is no number.
+    pub fn time(&self, scene_time: f32) -> f32 {
+        let time = self.clock.unwrap_or(scene_time);
+        if time.is_finite() { time } else { 0.0 }
     }
 
     /// Replaces ripple layer `index` (`0` or `1`; other indices are ignored).

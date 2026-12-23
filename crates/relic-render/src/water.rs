@@ -119,7 +119,7 @@ impl WaterUniforms {
         };
         let layer = |i: usize| {
             let layer = surface.layers[i];
-            let offset = layer.offset_at(scene.time, surface.flow);
+            let offset = layer.offset_at(surface.time(scene.time), surface.flow);
             [
                 offset.x,
                 offset.y,
@@ -164,11 +164,7 @@ impl WaterUniforms {
         let rgb = |c: [f32; 3], w: f32| [c[0], c[1], c[2], w];
         #[cfg(feature = "water-caustics")]
         let (caustics_time, caustics_intensity, foam_intensity) = (
-            if scene.time.is_finite() {
-                scene.time.rem_euclid(1000.0)
-            } else {
-                0.0
-            },
+            surface.time(scene.time).rem_euclid(1000.0),
             if surface.caustics.is_finite() {
                 surface.caustics.max(0.0)
             } else {

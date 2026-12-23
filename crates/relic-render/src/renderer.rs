@@ -1040,6 +1040,8 @@ impl Renderer {
                 false
             }
         };
+        let water_first =
+            self.offscreen.water.is_behind_glass() && !self.transmissive_draws.is_empty();
         if self.scene_capture.any() || self.decals.has_draws() || has_dust_motes {
             {
                 let ts = self.pass_timestamps("scene opaque");
@@ -1053,13 +1055,9 @@ impl Renderer {
             if self.scene_capture.any()
                 && let Some(grab) = &mut self.transmission_grab
             {
-                let mips = self.scene_capture.needs_mips();
-                let timer = self
-                    .offscreen
-                    .pass
-                    .is_none()
-                    .then(|| self.gpu_timer.as_ref().map(crate::timing::GpuTimer::passes))
-                    .flatten();
+                // Water reads the sharp copy alone, and what refracts gets another with the water in it.
+                let mips = self.scene_capture.needs_mips() && !water_first;
+                let timer = gpu_timings::grab_timer(&self.offscreen, self.gpu_timer.as_ref());
                 grab.capture_target_levels(device, queue, encoder, target, mips, timer);
             }
             self.offscreen.water.capture_depth(device, encoder, target);
@@ -1068,11 +1066,27 @@ impl Renderer {
             if let Some(dust_motes) = &mut self.dust_motes {
                 dust_motes.capture_depth(device, encoder, target);
             }
+            if water_first {
+                let ts = self.pass_timestamps("scene water");
+                let mut pass = target.begin_load_pass(encoder, true, true, ts);
+                self.decals.draw(&mut pass);
+                self.offscreen.water.draw(&mut pass);
+                drop(pass);
+                if let Some(grab) = &mut self.transmission_grab {
+                    let mips = self.scene_capture.needs_mips();
+                    let timer = gpu_timings::grab_timer(&self.offscreen, self.gpu_timer.as_ref());
+                    grab.capture_target_levels(device, queue, encoder, target, mips, timer);
+                }
+            }
             {
                 let ts = self.pass_timestamps("scene transparent");
-                let mut pass = target.begin_load_pass(encoder, keep_depth, ts);
-                self.decals.draw(&mut pass);
-                self.draw_transmissive_and_transparent_phase(&mut pass);
+                let mut pass = target.begin_load_pass(encoder, false, keep_depth, ts);
+                if water_first {
+                    self.draw_over_water(&mut pass);
+                } else {
+                    self.decals.draw(&mut pass);
+                    self.draw_transmissive_and_transparent_phase(&mut pass);
+                }
                 custom_draws(self, &mut pass);
             }
         } else {
