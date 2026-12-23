@@ -130,7 +130,7 @@ fn accum_pyr_tap_h(
         );
         let v = p_s - p_c;
         if dot(v, n_f) >= f32(k.z) * radius + eff_bias {
-            let _ = inv_radius;
+            _ = inv_radius;
             let ratio = f16(clamp(radius * inverseSqrt(max(dot(v, v), 1e-12)), 0.0, 1.0));
             return ratio * ratio * (3.0h - 2.0h * ratio);
         }
