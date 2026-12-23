@@ -113,8 +113,8 @@ impl Renderer {
         let eye = stereo_views.center_camera().eye;
         let mut runs = std::mem::take(&mut self.space_warp.runs);
         runs.clear();
-        for draw in &self.opaque_draws {
-            if !draw.solid || draw.range.start >= draw.range.end {
+        for draw in self.solid_opaque_draws() {
+            if draw.range.start >= draw.range.end {
                 continue;
             }
             let Some(batch) = self.batches.get(&draw.key) else {
@@ -123,7 +123,7 @@ impl Renderer {
             let Ok(order) = u32::try_from(batch.order) else {
                 continue;
             };
-            if !draw.gpu_indirect
+            if !draw.is_gpu_indirect()
                 && draw.range.end - draw.range.start == 1
                 && sub_texel_instance(batch, draw.range.start, eye)
             {
@@ -170,10 +170,7 @@ impl Renderer {
                 if has_moved && let Some(dyn_p) = dyn_pipes {
                     let mut dyn_ds: Option<bool> = None;
                     let mut dyn_batch_ptr: usize = 0;
-                    for draw in &self.opaque_draws {
-                        if !draw.solid {
-                            continue;
-                        }
+                    for draw in self.solid_opaque_draws() {
                         let (Some(batch), Some((prev_buf, moved))) = (
                             self.batches.get(&draw.key),
                             self.motion.moved_batch(&draw.key),

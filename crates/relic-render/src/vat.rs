@@ -130,7 +130,35 @@ struct PooledVatSourceSlot {
     cached_bg: Option<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
-/// Hardware-instanced, zero-compute Catmull-Rom bicubic Vertex Animation Texture pass.
+/// Surface interpolation mode for [`VatMeshPass`] vertex evaluation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum VatEvalMode {
+    /// Full 16-tap separable Catmull-Rom bicubic interpolation with analytical tangent
+    /// derivatives (`32` texture loads per vertex).
+    #[default]
+    Bicubic,
+    /// Fast 4-tap bilinear interpolation with analytical tangent derivatives (`8` texture loads
+    /// per vertex), selected automatically for distant VAT instances.
+    Bilinear,
+}
+
+impl VatEvalMode {
+    #[inline]
+    pub(crate) const fn is_bilinear(self) -> bool {
+        matches!(self, Self::Bilinear)
+    }
+
+    #[inline]
+    const fn index(self) -> usize {
+        match self {
+            Self::Bicubic => 0,
+            Self::Bilinear => 1,
+        }
+    }
+}
+
+/// Hardware-instanced, zero-compute Catmull-Rom bicubic / distance-adaptive bilinear Vertex
+/// Animation Texture pass.
 #[derive(Debug)]
 pub struct VatMeshPass {
     device: wgpu::Device,
@@ -138,14 +166,13 @@ pub struct VatMeshPass {
     pbr_layout: wgpu::PipelineLayout,
     aux_layout: wgpu::PipelineLayout,
     octa_layout: wgpu::PipelineLayout,
-    pbr_shaders: [OnceLock<wgpu::ShaderModule>; 2],
-    aux_shader: OnceLock<wgpu::ShaderModule>,
-    octa_shader: OnceLock<wgpu::ShaderModule>,
-    pipelines: [OnceLock<wgpu::RenderPipeline>; 24],
-    shadow_cull_pipeline: OnceLock<wgpu::RenderPipeline>,
-    shadow_double_sided_pipeline: OnceLock<wgpu::RenderPipeline>,
-    octa_shadow_pipelines: [OnceLock<wgpu::RenderPipeline>; 2],
-    outline_mask_pipeline: OnceLock<wgpu::RenderPipeline>,
+    pbr_shaders: [OnceLock<wgpu::ShaderModule>; 4],
+    aux_shaders: [OnceLock<wgpu::ShaderModule>; 2],
+    octa_shaders: [OnceLock<wgpu::ShaderModule>; 2],
+    pipelines: [OnceLock<wgpu::RenderPipeline>; 48],
+    shadow_pipelines: [OnceLock<wgpu::RenderPipeline>; 4],
+    octa_shadow_pipelines: [OnceLock<wgpu::RenderPipeline>; 4],
+    outline_mask_pipelines: [OnceLock<wgpu::RenderPipeline>; 2],
     shared: Arc<SharedMeshResources>,
     vat_bgl: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
@@ -307,14 +334,13 @@ impl VatMeshPass {
             pbr_layout,
             aux_layout,
             octa_layout,
-            pbr_shaders: [OnceLock::new(), OnceLock::new()],
-            aux_shader: OnceLock::new(),
-            octa_shader: OnceLock::new(),
+            pbr_shaders: std::array::from_fn(|_| OnceLock::new()),
+            aux_shaders: [OnceLock::new(), OnceLock::new()],
+            octa_shaders: [OnceLock::new(), OnceLock::new()],
             pipelines: std::array::from_fn(|_| OnceLock::new()),
-            shadow_cull_pipeline: OnceLock::new(),
-            shadow_double_sided_pipeline: OnceLock::new(),
-            octa_shadow_pipelines: [OnceLock::new(), OnceLock::new()],
-            outline_mask_pipeline: OnceLock::new(),
+            shadow_pipelines: std::array::from_fn(|_| OnceLock::new()),
+            octa_shadow_pipelines: std::array::from_fn(|_| OnceLock::new()),
+            outline_mask_pipelines: [OnceLock::new(), OnceLock::new()],
             shared,
             vat_bgl,
             uniform_buf,
@@ -344,13 +370,20 @@ impl VatMeshPass {
         })
     }
 
-    /// Number of lazily-compiled render pipelines (out of 24 PBR/coverage + 2 shadow + 1 outline).
+    /// Number of lazily-compiled render pipelines (PBR, shadow, and outline permutations).
     #[inline]
     pub fn compiled_pipeline_count(&self) -> usize {
         self.pipelines.iter().filter(|p| p.get().is_some()).count()
-            + usize::from(self.shadow_cull_pipeline.get().is_some())
-            + usize::from(self.shadow_double_sided_pipeline.get().is_some())
-            + usize::from(self.outline_mask_pipeline.get().is_some())
+            + self
+                .shadow_pipelines
+                .iter()
+                .filter(|p| p.get().is_some())
+                .count()
+            + self
+                .outline_mask_pipelines
+                .iter()
+                .filter(|p| p.get().is_some())
+                .count()
     }
 
     fn pbr_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 3] {
@@ -388,14 +421,17 @@ impl VatMeshPass {
         ]
     }
 
-    fn pbr_shader(&self, coverage: bool) -> &wgpu::ShaderModule {
-        let label = if coverage {
-            "relic-vat-pbr-coverage-shader"
-        } else {
-            "relic-vat-pbr-shader"
+    fn pbr_shader(&self, coverage: bool, eval_mode: VatEvalMode) -> &wgpu::ShaderModule {
+        let bilinear = eval_mode.is_bilinear();
+        let label = match (coverage, bilinear) {
+            (false, false) => "relic-vat-pbr-shader",
+            (true, false) => "relic-vat-pbr-coverage-shader",
+            (false, true) => "relic-vat-pbr-bilinear-shader",
+            (true, true) => "relic-vat-pbr-bilinear-coverage-shader",
         };
-        self.pbr_shaders[usize::from(coverage)].get_or_init(|| {
-            let pbr_wgsl = wgsl::build_vat_pbr_wgsl(coverage);
+        let idx = usize::from(coverage) + eval_mode.index() * 2;
+        self.pbr_shaders[idx].get_or_init(|| {
+            let pbr_wgsl = wgsl::build_vat_pbr_wgsl(coverage, bilinear);
             self.device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some(label),
@@ -404,22 +440,30 @@ impl VatMeshPass {
         })
     }
 
-    fn aux_shader(&self) -> &wgpu::ShaderModule {
-        self.aux_shader.get_or_init(|| {
-            let aux_wgsl = wgsl::build_vat_aux_wgsl();
+    fn aux_shader(&self, eval_mode: VatEvalMode) -> &wgpu::ShaderModule {
+        let bilinear = eval_mode.is_bilinear();
+        let label = if bilinear {
+            "relic-vat-aux-bilinear-shader"
+        } else {
+            "relic-vat-aux-shader"
+        };
+        self.aux_shaders[eval_mode.index()].get_or_init(|| {
+            let aux_wgsl = wgsl::build_vat_aux_wgsl(bilinear);
             self.device
                 .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("relic-vat-aux-shader"),
+                    label: Some(label),
                     source: wgpu::ShaderSource::Wgsl(aux_wgsl.into()),
                 })
         })
     }
 
-    fn pipeline(&self, key: MeshPipelineKey) -> &wgpu::RenderPipeline {
+    fn pipeline(&self, key: MeshPipelineKey, eval_mode: VatEvalMode) -> &wgpu::RenderPipeline {
         let coverage = key.covers(self.formats.samples);
-        let slot = key.index() + usize::from(coverage) * MeshPipelineKey::KEY_COUNT;
+        let slot = key.index()
+            + usize::from(coverage) * MeshPipelineKey::KEY_COUNT
+            + eval_mode.index() * (MeshPipelineKey::KEY_COUNT * 2);
         self.pipelines[slot].get_or_init(|| {
-            let pbr_shader = self.pbr_shader(coverage);
+            let pbr_shader = self.pbr_shader(coverage, eval_mode);
             let pbr_buffers = Self::pbr_buffers();
             let compare = wgpu::CompareFunction::LessEqual;
             let cull_mode = if key.double_sided {
@@ -462,22 +506,21 @@ impl VatMeshPass {
         })
     }
 
-    fn shadow_pipeline(&self, double_sided: bool) -> &wgpu::RenderPipeline {
-        let (slot, cull_mode, label) = if double_sided {
-            (
-                &self.shadow_double_sided_pipeline,
-                None,
-                "relic-vat-shadow-2s-pipeline",
-            )
+    fn shadow_pipeline(&self, double_sided: bool, eval_mode: VatEvalMode) -> &wgpu::RenderPipeline {
+        let idx = usize::from(double_sided) + eval_mode.index() * 2;
+        let cull_mode = if double_sided {
+            None
         } else {
-            (
-                &self.shadow_cull_pipeline,
-                Some(wgpu::Face::Back),
-                "relic-vat-shadow-cull-pipeline",
-            )
+            Some(wgpu::Face::Back)
         };
-        slot.get_or_init(|| {
-            let aux_shader = self.aux_shader();
+        let label = match (double_sided, eval_mode.is_bilinear()) {
+            (false, false) => "relic-vat-shadow-cull-pipeline",
+            (true, false) => "relic-vat-shadow-2s-pipeline",
+            (false, true) => "relic-vat-shadow-bilinear-cull-pipeline",
+            (true, true) => "relic-vat-shadow-bilinear-2s-pipeline",
+        };
+        self.shadow_pipelines[idx].get_or_init(|| {
+            let aux_shader = self.aux_shader(eval_mode);
             let aux_buffers = Self::aux_buffers();
             self.device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -514,8 +557,12 @@ impl VatMeshPass {
         })
     }
 
-    fn octa_shadow_pipeline(&self, double_sided: bool) -> &wgpu::RenderPipeline {
-        let idx = usize::from(double_sided);
+    fn octa_shadow_pipeline(
+        &self,
+        double_sided: bool,
+        eval_mode: VatEvalMode,
+    ) -> &wgpu::RenderPipeline {
+        let idx = usize::from(double_sided) + eval_mode.index() * 2;
         let cull_mode = if double_sided {
             None
         } else {
@@ -527,8 +574,8 @@ impl VatMeshPass {
             "relic-vat-octa-shadow-cull-pipeline"
         };
         self.octa_shadow_pipelines[idx].get_or_init(|| {
-            let shader = self.octa_shader.get_or_init(|| {
-                let src = wgsl::build_vat_octa_wgsl();
+            let shader = self.octa_shaders[eval_mode.index()].get_or_init(|| {
+                let src = wgsl::build_vat_octa_wgsl(eval_mode.is_bilinear());
                 self.device
                     .create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some("relic-vat-octa-shader"),
@@ -576,9 +623,9 @@ impl VatMeshPass {
         })
     }
 
-    fn outline_mask_pipeline(&self) -> &wgpu::RenderPipeline {
-        self.outline_mask_pipeline.get_or_init(|| {
-            let aux_shader = self.aux_shader();
+    fn outline_mask_pipeline(&self, eval_mode: VatEvalMode) -> &wgpu::RenderPipeline {
+        self.outline_mask_pipelines[eval_mode.index()].get_or_init(|| {
+            let aux_shader = self.aux_shader(eval_mode);
             let aux_buffers = Self::aux_buffers();
             self.device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -971,6 +1018,29 @@ impl VatMeshPass {
         material_bg: Option<&wgpu::BindGroup>,
         instance_range: Range<u32>,
     ) {
+        self.draw_styled_mode(
+            pass,
+            carrier,
+            source_slot,
+            key,
+            material_bg,
+            instance_range,
+            VatEvalMode::Bicubic,
+        );
+    }
+
+    /// Records a hardware-instanced PBR VAT draw using `eval_mode` ([`VatEvalMode::Bicubic`] or
+    /// [`VatEvalMode::Bilinear`]).
+    pub fn draw_styled_mode(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        carrier: VatCarrierKey,
+        source_slot: usize,
+        key: MeshPipelineKey,
+        material_bg: Option<&wgpu::BindGroup>,
+        instance_range: Range<u32>,
+        eval_mode: VatEvalMode,
+    ) {
         let start = instance_range.start.min(self.instance_count);
         let end = instance_range.end.min(self.instance_count);
         if start >= end {
@@ -999,7 +1069,7 @@ impl VatMeshPass {
         };
         let mat_bg = material_bg.unwrap_or_else(|| self.shared.defaults.bind_group());
 
-        pass.set_pipeline(self.pipeline(key));
+        pass.set_pipeline(self.pipeline(key, eval_mode));
         pass.set_bind_group(0, scene_bg, &[]);
         pass.set_bind_group(1, mat_bg, &[]);
         pass.set_bind_group(2, vat_bg, &[]);
@@ -1023,46 +1093,27 @@ impl VatMeshPass {
         source_slot: usize,
         instance_range: Range<u32>,
     ) {
-        let start = instance_range.start.min(self.instance_count);
-        let end = instance_range.end.min(self.instance_count);
-        if start >= end || shadow_slot >= MAX_SHADOW_MAPS {
-            return;
-        }
-        let Some(grid) = self.carriers.get(&carrier.grid()) else {
-            return;
-        };
-        let Some((_, vat_bg)) = self
-            .source_pool
-            .get(source_slot)
-            .and_then(|s| s.cached_bg.as_ref())
-        else {
-            return;
-        };
-        if grid.index_count == 0 {
-            return;
-        }
-
-        let pipe = self.shadow_pipeline(double_sided);
-        pass.set_pipeline(pipe);
-        pass.set_bind_group(0, &self.shadow_slot_bgs[shadow_slot], &[]);
-        pass.set_bind_group(1, vat_bg, &[]);
-        pass.set_vertex_buffer(0, grid.vertex_buf.slice(..));
-        pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-        pass.set_index_buffer(grid.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..grid.index_count, 0, start..end);
+        self.draw_shadow_mode(
+            pass,
+            shadow_slot,
+            double_sided,
+            carrier,
+            source_slot,
+            instance_range,
+            VatEvalMode::Bicubic,
+        );
     }
 
-    /// Records a hardware-instanced octahedral point-light shadow draw for `(shadow_slot,
-    /// hemisphere)` into an active [`crate::ShadowAtlas`] pass.
-    pub(crate) fn draw_octa_shadow(
+    /// Records a hardware-instanced depth-only shadow-caster draw using `eval_mode`.
+    pub fn draw_shadow_mode(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         shadow_slot: usize,
-        hemisphere: usize,
         double_sided: bool,
         carrier: VatCarrierKey,
         source_slot: usize,
         instance_range: Range<u32>,
+        eval_mode: VatEvalMode,
     ) {
         let start = instance_range.start.min(self.instance_count);
         let end = instance_range.end.min(self.instance_count);
@@ -1083,7 +1134,49 @@ impl VatMeshPass {
             return;
         }
 
-        let pipe = self.octa_shadow_pipeline(double_sided);
+        let pipe = self.shadow_pipeline(double_sided, eval_mode);
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, &self.shadow_slot_bgs[shadow_slot], &[]);
+        pass.set_bind_group(1, vat_bg, &[]);
+        pass.set_vertex_buffer(0, grid.vertex_buf.slice(..));
+        pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+        pass.set_index_buffer(grid.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..grid.index_count, 0, start..end);
+    }
+
+    /// Records a hardware-instanced octahedral point-light shadow draw for `(shadow_slot,
+    /// hemisphere)` into an active [`crate::ShadowAtlas`] pass.
+    pub(crate) fn draw_octa_shadow(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        shadow_slot: usize,
+        hemisphere: usize,
+        double_sided: bool,
+        carrier: VatCarrierKey,
+        source_slot: usize,
+        instance_range: Range<u32>,
+        eval_mode: VatEvalMode,
+    ) {
+        let start = instance_range.start.min(self.instance_count);
+        let end = instance_range.end.min(self.instance_count);
+        if start >= end || shadow_slot >= MAX_SHADOW_MAPS {
+            return;
+        }
+        let Some(grid) = self.carriers.get(&carrier.grid()) else {
+            return;
+        };
+        let Some((_, vat_bg)) = self
+            .source_pool
+            .get(source_slot)
+            .and_then(|s| s.cached_bg.as_ref())
+        else {
+            return;
+        };
+        if grid.index_count == 0 {
+            return;
+        }
+
+        let pipe = self.octa_shadow_pipeline(double_sided, eval_mode);
         pass.set_pipeline(pipe);
         pass.set_bind_group(
             0,
@@ -1106,6 +1199,24 @@ impl VatMeshPass {
         source_slot: usize,
         instance_range: Range<u32>,
     ) {
+        self.draw_outline_mask_mode(
+            pass,
+            carrier,
+            source_slot,
+            instance_range,
+            VatEvalMode::Bicubic,
+        );
+    }
+
+    /// Records a hardware-instanced silhouette mask stamp using `eval_mode`.
+    pub fn draw_outline_mask_mode(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        carrier: VatCarrierKey,
+        source_slot: usize,
+        instance_range: Range<u32>,
+        eval_mode: VatEvalMode,
+    ) {
         let start = instance_range.start.min(self.instance_count);
         let end = instance_range.end.min(self.instance_count);
         if start >= end {
@@ -1125,7 +1236,7 @@ impl VatMeshPass {
             return;
         }
 
-        pass.set_pipeline(self.outline_mask_pipeline());
+        pass.set_pipeline(self.outline_mask_pipeline(eval_mode));
         pass.set_bind_group(0, &self.outline_cam_bg, &[]);
         pass.set_bind_group(1, vat_bg, &[]);
         pass.set_vertex_buffer(0, grid.vertex_buf.slice(..));

@@ -600,16 +600,29 @@ fn build_hiz_wgsl(kind: HiZSourceKind) -> String {
         ),
         HiZSourceKind::DepthMsaa => (
             "@group(0) @binding(1) var src_tex: texture_depth_multisampled_2d;",
-            r#"fn load_src(px: i32, py: i32) -> f32 {
-    let cx = clamp(px, 0, i32(u.src_info.x) - 1);
-    let cy = clamp(py, 0, i32(u.src_info.y) - 1);
-    let coord = vec2<i32>(cx, cy);
-    let n = i32(u.src_info.z);
+            r#"fn load_src_inbounds(coord: vec2<i32>) -> f32 {
+    let n = u.src_info.z;
+    if n == 4u {
+        let d0 = textureLoad(src_tex, coord, 0);
+        let d1 = textureLoad(src_tex, coord, 1);
+        let d2 = textureLoad(src_tex, coord, 2);
+        let d3 = textureLoad(src_tex, coord, 3);
+        return max(max(d0, d1), max(d2, d3));
+    }
+    if n == 2u {
+        return max(textureLoad(src_tex, coord, 0), textureLoad(src_tex, coord, 1));
+    }
     var d = textureLoad(src_tex, coord, 0);
-    for (var s: i32 = 1; s < n; s = s + 1) {
+    for (var s: i32 = 1; s < i32(n); s = s + 1) {
         d = max(d, textureLoad(src_tex, coord, s));
     }
     return d;
+}
+
+fn load_src(px: i32, py: i32) -> f32 {
+    let cx = clamp(px, 0, i32(u.src_info.x) - 1);
+    let cy = clamp(py, 0, i32(u.src_info.y) - 1);
+    return load_src_inbounds(vec2<i32>(cx, cy));
 }"#,
         ),
         HiZSourceKind::R32Mip => (

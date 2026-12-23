@@ -142,4 +142,33 @@ impl InstancedMeshPass {
         *active_batch_ptr = 0;
         pass.draw_indexed_indirect(indirect_args, indirect_offset);
     }
+
+    /// Records a whole-draw GPU-culled indirect depth draw over `instance_range` inside
+    /// `self.instance_buf` (`first_instance = 0` via buffer sub-slicing, requiring only
+    /// [`wgpu::Features::empty()`]).
+    #[cfg(feature = "compute")]
+    pub(crate) fn draw_depth_prepass_indirect_slice(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        instance_range: Range<u32>,
+        indirect_args: &wgpu::Buffer,
+        indirect_offset: wgpu::BufferAddress,
+        active_batch_ptr: &mut usize,
+    ) {
+        let start = instance_range.start.min(self.count);
+        let end = instance_range.end.min(self.count);
+        if start >= end || self.index_count == 0 {
+            return;
+        }
+        let stride = std::mem::size_of::<super::InstanceData>() as u64;
+        pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+        pass.set_vertex_buffer(
+            1,
+            self.instance_buf
+                .slice(u64::from(start) * stride..u64::from(end) * stride),
+        );
+        pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+        *active_batch_ptr = 0;
+        pass.draw_indexed_indirect(indirect_args, indirect_offset);
+    }
 }

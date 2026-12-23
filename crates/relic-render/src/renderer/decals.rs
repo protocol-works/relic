@@ -36,7 +36,7 @@ pub(super) struct DecalState {
     pass: Option<DecalPass>,
     depth: Option<SceneDepthCopy>,
     slots: HashMap<NodeId, DecalSlot>,
-    draws: Vec<(NodeId, Option<u64>)>,
+    draws: Vec<(NodeId, Option<u64>, Option<u64>)>,
     last_used: u64,
 }
 
@@ -98,7 +98,7 @@ impl DecalState {
         let Some(decal_pass) = &self.pass else {
             return;
         };
-        for (node, _) in &self.draws {
+        for (node, _, _) in &self.draws {
             if let Some(slot) = self.slots.get(node) {
                 decal_pass.draw(pass, &slot.gpu);
             }
@@ -131,7 +131,7 @@ impl DecalState {
         if self.draws.is_empty() {
             return;
         }
-        for &(node, tex_key) in &self.draws {
+        for &(node, tex_key, nrm_key) in &self.draws {
             let Some(entry) = scene.decals().iter().find(|d| d.node == node) else {
                 continue;
             };
@@ -140,6 +140,10 @@ impl DecalState {
             let (albedo_view, albedo_sampler) = match textures.get(tex_key) {
                 Some(gpu_tex) => (gpu_tex.view(), gpu_tex.sampler()),
                 None => (defaults.white_srgb.view(), defaults.white_srgb.sampler()),
+            };
+            let normal_view = match textures.get(nrm_key) {
+                Some(gpu_tex) => gpu_tex.view(),
+                None => defaults.flat_normal.view(),
             };
             let slot = self.slots.entry(node).or_insert_with(|| DecalSlot {
                 gpu: pass.create_decal(device),
@@ -153,6 +157,7 @@ impl DecalState {
                 &uniforms,
                 depth_view,
                 albedo_view,
+                normal_view,
                 albedo_sampler,
             );
         }
@@ -235,7 +240,10 @@ impl Renderer {
             let tex_key =
                 self.textures
                     .resolve(device, queue, scene, Some(entry.albedo_map), frame);
-            self.decals.draws.push((entry.node, tex_key));
+            let nrm_key = self
+                .textures
+                .resolve(device, queue, scene, entry.normal_map, frame);
+            self.decals.draws.push((entry.node, tex_key, nrm_key));
         }
 
         if self.decals.draws.is_empty() {

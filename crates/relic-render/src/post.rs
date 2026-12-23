@@ -56,11 +56,12 @@ mod shafts_config;
 mod shafts_wgsl;
 mod smaa;
 mod ssao;
+mod ssao_bent;
 mod ssr;
 mod ssr_surface;
 mod ssr_surface_wgsl;
 mod ssr_wgsl;
-mod stage;
+pub(crate) mod stage;
 mod taa;
 mod taa_stage;
 mod taa_velocity;
@@ -80,7 +81,7 @@ pub use config::{
     BloomConfig, FroxelFogConfig, MAX_RADIANCE_CASCADES, MIN_RADIANCE_CASCADES, OutlineConfig,
     PostProcessConfig, RadianceCascadesConfig, SsaoConfig, ToneMapping,
 };
-pub use contact::{ContactShadowConfig, MAX_CONTACT_SHADOW_STEPS};
+pub use contact::{ContactShadowConfig, MAX_CONTACT_SHADOW_STEPS, OcclusionIblSources};
 pub use film::{FilmGrainConfig, VignetteConfig};
 pub use froxel::{
     FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z, FroxelFogLights, FroxelFogSources,
@@ -99,6 +100,7 @@ pub use shafts::{
     MAX_LIGHT_SHAFT_STEPS,
 };
 pub use smaa::{MAX_SMAA_SEARCH_STEPS, SmaaConfig};
+pub use ssao_bent::{bent_specular_occlusion, specular_occlusion};
 pub use ssr::{MAX_SSR_STEPS, SsrConfig};
 pub(crate) use ssr_surface::ActiveSurfaceDrawState;
 pub use ssr_surface::SsrSurfacePipeline;
@@ -113,6 +115,7 @@ use composite::{CompositePipelines, CompositeUniforms};
 use outline::{OutlineAttachments, OutlineOverlayPipelines, OutlineOverlayUniforms};
 use shaders::{BLOOM_F16_WGSL, BLOOM_WGSL, CompositeKey, FXAA_WGSL};
 use ssao::{SsaoAttachments, SsaoPipelines, SsaoUniforms};
+use ssao_bent::SsaoBentPipelines;
 use vbgi::{VbgiAttachments, VbgiPipelines};
 
 /// Maximum number of progressive half-resolution mip levels in [`EffectComposer`]'s HDR bloom chain.
@@ -241,6 +244,8 @@ pub struct EffectComposer {
     linear_sampler: wgpu::Sampler,
     ssao_1x: OnceLock<SsaoPipelines>,
     ssao_msaa: OnceLock<SsaoPipelines>,
+    ssao_bent_1x: OnceLock<SsaoBentPipelines>,
+    ssao_bent_msaa: OnceLock<SsaoBentPipelines>,
     ssao_uniform_buf: wgpu::Buffer,
     vbgi_1x: OnceLock<VbgiPipelines>,
     vbgi_msaa: OnceLock<VbgiPipelines>,
@@ -519,6 +524,8 @@ impl EffectComposer {
             linear_sampler,
             ssao_1x: OnceLock::new(),
             ssao_msaa: OnceLock::new(),
+            ssao_bent_1x: OnceLock::new(),
+            ssao_bent_msaa: OnceLock::new(),
             ssao_uniform_buf,
             vbgi_1x: OnceLock::new(),
             vbgi_msaa: OnceLock::new(),

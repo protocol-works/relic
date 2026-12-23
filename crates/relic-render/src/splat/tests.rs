@@ -508,7 +508,8 @@ fn the_cpu_order_is_rebuilt_only_when_it_can_have_changed() {
     let mut mesh = pass
         .upload(&gpu.device, &gpu.queue, &random_cloud(64))
         .unwrap()
-        .with_sort_mode(SplatSortMode::Cpu);
+        .with_sort_mode(SplatSortMode::Cpu)
+        .with_frustum_cull(false);
     let prepare = |mesh: &mut SplatMesh, camera: &Camera| {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let sort = pass.prepare(&gpu.queue, &mut encoder, mesh, camera, VIEWPORT.to_array());
@@ -851,4 +852,87 @@ fn gpu_sort_keeps_its_precision_when_stray_splats_lie_far_away_or_behind_the_cam
         .look_at(eye - ahead, -ahead)
         .into();
     assert_eq!(prepare(&mut gpu_mesh, &shorter), SplatSort::Gpu);
+}
+
+#[test]
+fn frustum_and_min_opacity_pre_cull_matches_unculled_pixels() {
+    let Ok(gpu) = GpuContext::headless() else {
+        return;
+    };
+    let target = OffscreenTarget::new(&gpu.device, SIZE.0, SIZE.1, TargetFormats::default());
+    let pass = SplatPass::new(&gpu.device, target.formats());
+
+    // Mix of visible splats, sub-threshold opacity splats, behind-camera splats, and far off-axis
+    // splats outside the view frustum.
+    let mut cloud = random_cloud(256);
+    for i in 0..128 {
+        cloud.splats.push(
+            GaussianSplat::new(
+                Vec3::new(0.0, 0.0, (i as f32) * 0.01 - 0.6),
+                Vec3::splat(0.1),
+                Quat::IDENTITY,
+            )
+            .with_color([1.0, 0.2, 0.2])
+            .with_opacity(0.001),
+        );
+        cloud.splats.push(
+            GaussianSplat::new(
+                Vec3::new(0.0, 0.0, 12.0 + i as f32 * 0.1),
+                Vec3::splat(0.1),
+                Quat::IDENTITY,
+            )
+            .with_color([0.2, 1.0, 0.2])
+            .with_opacity(0.8),
+        );
+        cloud.splats.push(
+            GaussianSplat::new(
+                Vec3::new(25.0 + i as f32 * 0.2, 0.0, 0.0),
+                Vec3::splat(0.1),
+                Quat::IDENTITY,
+            )
+            .with_color([0.2, 0.2, 1.0])
+            .with_opacity(0.8),
+        );
+    }
+
+    let camera = camera_at(Vec3::new(0.0, 0.0, 4.0));
+    let mut culled_cpu = pass
+        .upload(&gpu.device, &gpu.queue, &cloud)
+        .unwrap()
+        .with_sort_mode(SplatSortMode::Cpu);
+    let mut unculled_cpu = pass
+        .upload(&gpu.device, &gpu.queue, &cloud)
+        .unwrap()
+        .with_sort_mode(SplatSortMode::Cpu)
+        .with_frustum_cull(false)
+        .with_min_opacity(0.0);
+
+    let img_culled = render(&gpu, &pass, &target, &mut [&mut culled_cpu], &camera);
+    let img_unculled = render(&gpu, &pass, &target, &mut [&mut unculled_cpu], &camera);
+    assert_eq!(
+        img_culled, img_unculled,
+        "CPU frustum + min-opacity pre-cull must be bit-identical to unculled render"
+    );
+    let visible = culled_cpu.visible_count().expect("CPU visible count");
+    assert!(
+        visible <= 256 && visible > 0,
+        "expected <= 256 visible splats out of {}, got {visible}",
+        cloud.len()
+    );
+
+    #[cfg(feature = "compute")]
+    if pass.supports_gpu_sort() {
+        let mut culled_gpu = pass.upload(&gpu.device, &gpu.queue, &cloud).unwrap();
+        let img_gpu = render(&gpu, &pass, &target, &mut [&mut culled_gpu], &camera);
+        let max_diff = img_gpu
+            .iter()
+            .zip(&img_unculled)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 2,
+            "GPU pre-culled indirect draw must match unculled render (max channel diff={max_diff})"
+        );
+    }
 }

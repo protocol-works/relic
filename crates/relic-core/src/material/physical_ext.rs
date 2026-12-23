@@ -162,6 +162,47 @@ impl StandardMaterial {
         self
     }
 
+    /// Sets the spectral glass dispersion strength (`KHR_materials_dispersion`, defined as
+    /// `20 / V_d` where `V_d` is the Abbe number; clamped to `0.0..=10.0`, default `0.0`).
+    ///
+    /// Only active on transmissive materials (`transmission > 0.0`): separates RGB refracted rays
+    /// symmetrically around [`Self::ior`] by `±(ior - 1.0) * 0.025 * dispersion`. Typical values
+    /// are `~0.33` for crown glass, `~0.55` for flint glass, and `~0.36..=1.5` for diamond /
+    /// crystal prisms.
+    #[cfg(feature = "pbr-dispersion")]
+    #[inline]
+    #[must_use]
+    pub const fn with_dispersion(mut self, dispersion: f32) -> Self {
+        self.dispersion = if dispersion.is_finite() {
+            dispersion.clamp(0.0, 10.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Whether spectral chromatic dispersion is active (`dispersion > 1e-4`).
+    #[cfg(feature = "pbr-dispersion")]
+    #[inline]
+    pub fn has_dispersion(&self) -> bool {
+        self.dispersion > 1e-4
+    }
+
+    /// Computes the `(red, green, blue)` indices of refraction specified by
+    /// `KHR_materials_dispersion` around [`Self::ior`].
+    #[cfg(feature = "pbr-dispersion")]
+    #[inline]
+    pub const fn dispersion_iors(&self) -> [f32; 3] {
+        let ior = if self.ior > 1.0 { self.ior } else { 1.0 };
+        let half_spread = (ior - 1.0) * 0.025 * self.dispersion;
+        let ior_r = if ior - half_spread > 1.0 {
+            ior - half_spread
+        } else {
+            1.0
+        };
+        [ior_r, ior, ior + half_spread]
+    }
+
     /// Beer–Lambert absorption coefficient `σₐ = -ln(attenuation_color) / attenuation_distance`
     /// per world unit and colour channel, so light that travels a distance `d` through the volume
     /// keeps `exp(-σₐ · d)` of its energy. All zero when the volume does not absorb.
@@ -271,5 +312,38 @@ mod tests {
         assert!(bubble.has_iridescence() && bubble.is_transmissive());
         assert!(bubble.double_sided);
         assert_eq!(bubble.thickness, 0.0);
+    }
+
+    #[cfg(feature = "pbr-dispersion")]
+    #[test]
+    fn dispersion_builder_clamps_and_computes_abbe_rgb_iors() {
+        let plain = StandardMaterial::default();
+        assert_eq!(plain.dispersion, 0.0);
+        assert!(!plain.has_dispersion());
+        assert_eq!(plain.dispersion_iors(), [1.5, 1.5, 1.5]);
+
+        let flint = StandardMaterial::refractive_glass(0xffffff, 1.62, 0.04).with_dispersion(0.55);
+        assert!(flint.has_dispersion());
+        let [r, g, b] = flint.dispersion_iors();
+        let expected_half = (1.62 - 1.0) * 0.025 * 0.55;
+        assert!((g - 1.62).abs() < 1e-6);
+        assert!((r - (1.62 - expected_half)).abs() < 1e-6);
+        assert!((b - (1.62 + expected_half)).abs() < 1e-6);
+        assert!(r < g && g < b);
+
+        assert_eq!(
+            StandardMaterial::default().with_dispersion(-2.0).dispersion,
+            0.0
+        );
+        assert_eq!(
+            StandardMaterial::default()
+                .with_dispersion(f32::NAN)
+                .dispersion,
+            0.0
+        );
+        assert_eq!(
+            StandardMaterial::default().with_dispersion(25.0).dispersion,
+            10.0
+        );
     }
 }

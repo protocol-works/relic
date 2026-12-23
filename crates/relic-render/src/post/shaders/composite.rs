@@ -92,6 +92,7 @@ impl CompositeKey {
     ) -> Self {
         let run_ssao = config.ssao.active();
         let hdr_folds_ao = config.contact_shadows.active()
+            || config.ssao.bent_normals_active()
             || rc_active
             || config.ssr.active()
             || config.light_shafts.active()

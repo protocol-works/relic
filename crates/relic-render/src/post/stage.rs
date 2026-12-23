@@ -12,38 +12,38 @@ use crate::timing::sub_compute_pass_writes;
 use crate::timing::{PassTimer, pass_writes, sub_pass_writes};
 
 /// Per-frame inputs shared by every lazy stage.
-pub(super) struct StageCx<'a> {
-    pub(super) device: &'a wgpu::Device,
-    pub(super) queue: &'a wgpu::Queue,
-    pub(super) camera: &'a Camera,
+pub(crate) struct StageCx<'a> {
+    pub(crate) device: &'a wgpu::Device,
+    pub(crate) queue: &'a wgpu::Queue,
+    pub(crate) camera: &'a Camera,
     /// HDR scene size in pixels: the size every stage before the TAA resolve works at.
-    pub(super) width: u32,
-    pub(super) height: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
     /// Size the TAA resolve writes: the HDR size, or the output size while TAA upscales.
-    pub(super) taa_output: (u32, u32),
+    pub(crate) taa_output: (u32, u32),
     /// Whether [`Self::depth`] is a `4×` multisampled depth view.
-    pub(super) msaa: bool,
+    pub(crate) msaa: bool,
     /// HDR color attachment format (`Rgba16Float` or opt-in `Rg11b10Ufloat`).
-    pub(super) hdr_format: wgpu::TextureFormat,
+    pub(crate) hdr_format: wgpu::TextureFormat,
     /// Scene `Depth32Float` view (`1×` or multisampled).
-    pub(super) depth: &'a wgpu::TextureView,
+    pub(crate) depth: &'a wgpu::TextureView,
     /// Clamp-to-edge bilinear sampler.
-    pub(super) sampler: &'a wgpu::Sampler,
+    pub(crate) sampler: &'a wgpu::Sampler,
     /// `true` when an upstream view changed identity and cached bind groups must be rebuilt.
-    pub(super) rebuild: bool,
+    pub(crate) rebuild: bool,
     /// GPU timer of the frame being drawn, or `None` while timings are off.
-    pub(super) timer: Option<&'a PassTimer>,
+    pub(crate) timer: Option<&'a PassTimer>,
 }
 
 impl StageCx<'_> {
     /// `[width, height, 1 / width, 1 / height]` of the full-resolution HDR scene target.
-    pub(super) fn viewport(&self) -> [f32; 4] {
+    pub(crate) fn viewport(&self) -> [f32; 4] {
         let (w, h) = (self.width.max(1) as f32, self.height.max(1) as f32);
         [w, h, 1.0 / w, 1.0 / h]
     }
 
     /// Timestamp writes for a render pass of the stage named `name` (GPU timings).
-    pub(super) fn timestamps(
+    pub(crate) fn timestamps(
         &self,
         name: &'static str,
     ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
@@ -53,7 +53,7 @@ impl StageCx<'_> {
     /// Timestamp writes for a render sub-pass, recording `coarse` in
     /// [`crate::GpuTimingDetail::Coarse`] mode and `detailed` in
     /// [`crate::GpuTimingDetail::Detailed`] mode.
-    pub(super) fn sub_timestamps(
+    pub(crate) fn sub_timestamps(
         &self,
         coarse: &'static str,
         detailed: &'static str,
@@ -65,7 +65,7 @@ impl StageCx<'_> {
     /// [`crate::GpuTimingDetail::Coarse`] mode and `detailed` in
     /// [`crate::GpuTimingDetail::Detailed`] mode.
     #[cfg(feature = "compute")]
-    pub(super) fn sub_compute_timestamps(
+    pub(crate) fn sub_compute_timestamps(
         &self,
         coarse: &'static str,
         detailed: &'static str,
@@ -76,16 +76,16 @@ impl StageCx<'_> {
 
 /// A screen-sized color attachment owned by a lazy stage.
 #[derive(Debug)]
-pub(super) struct Attachment {
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) format: wgpu::TextureFormat,
-    pub(super) view: wgpu::TextureView,
+pub(crate) struct Attachment {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: wgpu::TextureFormat,
+    pub(crate) view: wgpu::TextureView,
     _texture: wgpu::Texture,
 }
 
 impl Attachment {
-    pub(super) fn new(
+    pub(crate) fn new(
         device: &wgpu::Device,
         label: &str,
         width: u32,
@@ -104,13 +104,13 @@ impl Attachment {
     }
 
     /// Estimated GPU bytes of this single-mip attachment.
-    pub(super) fn bytes(&self) -> u64 {
+    pub(crate) fn bytes(&self) -> u64 {
         u64::from(self.width) * u64::from(self.height) * bytes_per_pixel(self.format)
     }
 }
 
 /// Bytes per pixel of the attachment formats used by the lazy stages.
-pub(super) fn bytes_per_pixel(format: wgpu::TextureFormat) -> u64 {
+pub(crate) fn bytes_per_pixel(format: wgpu::TextureFormat) -> u64 {
     match format {
         wgpu::TextureFormat::R8Unorm => 1,
         wgpu::TextureFormat::Rg8Unorm => 2,
@@ -120,7 +120,7 @@ pub(super) fn bytes_per_pixel(format: wgpu::TextureFormat) -> u64 {
 }
 
 /// Zero-initialized uniform buffer for a `Pod` uniform struct.
-pub(super) fn uniform_buffer<T: Pod + Zeroable>(
+pub(crate) fn uniform_buffer<T: Pod + Zeroable>(
     device: &wgpu::Device,
     label: &str,
 ) -> wgpu::Buffer {
@@ -132,7 +132,7 @@ pub(super) fn uniform_buffer<T: Pod + Zeroable>(
 }
 
 /// Bind-group layout entry for the scene depth texture (`1×` or multisampled).
-pub(super) fn depth_entry(binding: u32, multisampled: bool) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn depth_entry(binding: u32, multisampled: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -146,7 +146,7 @@ pub(super) fn depth_entry(binding: u32, multisampled: bool) -> wgpu::BindGroupLa
 }
 
 /// Bind-group layout entry for a filtering sampler.
-pub(super) fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -156,7 +156,7 @@ pub(super) fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 /// Texture-view bind-group entry.
-pub(super) fn view_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+pub(crate) fn view_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
         resource: wgpu::BindingResource::TextureView(view),
@@ -164,7 +164,7 @@ pub(super) fn view_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGr
 }
 
 /// Uniform-buffer bind-group entry.
-pub(super) fn buffer_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+pub(crate) fn buffer_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
         resource: buffer.as_entire_binding(),
@@ -172,7 +172,7 @@ pub(super) fn buffer_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGro
 }
 
 /// Sampler bind-group entry.
-pub(super) fn sampler_bind(binding: u32, sampler: &wgpu::Sampler) -> wgpu::BindGroupEntry<'_> {
+pub(crate) fn sampler_bind(binding: u32, sampler: &wgpu::Sampler) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
         resource: wgpu::BindingResource::Sampler(sampler),
@@ -181,7 +181,7 @@ pub(super) fn sampler_bind(binding: u32, sampler: &wgpu::Sampler) -> wgpu::BindG
 
 /// Compiles `body` behind the shared fullscreen vertex stage. `depth_msaa` selects the scene
 /// depth declaration (`@group(0) @binding(1)` + `load_depth`) when the body reads scene depth.
-pub(super) fn fullscreen_shader(
+pub(crate) fn fullscreen_shader(
     device: &wgpu::Device,
     label: &str,
     depth_msaa: Option<bool>,
@@ -192,7 +192,7 @@ pub(super) fn fullscreen_shader(
 
 /// Compiles `body` behind the shared fullscreen vertex stage, prepending `enable f16;` at the
 /// top of the WGSL translation unit when `f16_enabled` is `true`.
-pub(super) fn fullscreen_shader_maybe_f16(
+pub(crate) fn fullscreen_shader_maybe_f16(
     device: &wgpu::Device,
     label: &str,
     depth_msaa: Option<bool>,
@@ -213,7 +213,7 @@ pub(super) fn fullscreen_shader_maybe_f16(
 }
 
 /// Bind-group layout plus a fullscreen pipeline writing one color target.
-pub(super) fn fullscreen_pipeline(
+pub(crate) fn fullscreen_pipeline(
     device: &wgpu::Device,
     label: &str,
     bgl: &wgpu::BindGroupLayout,
@@ -230,7 +230,7 @@ pub(super) fn fullscreen_pipeline(
 }
 
 /// Records one fullscreen triangle into `view` (cleared to black first), writing `timestamps`.
-pub(super) fn fullscreen_pass(
+pub(crate) fn fullscreen_pass(
     encoder: &mut wgpu::CommandEncoder,
     label: &str,
     view: &wgpu::TextureView,
@@ -261,6 +261,6 @@ pub(super) fn fullscreen_pass(
 
 /// Near-plane distance of `camera`'s projection.
 #[cfg(feature = "postfx-extended")]
-pub(super) fn camera_near(camera: &Camera) -> f32 {
+pub(crate) fn camera_near(camera: &Camera) -> f32 {
     camera.projection.near()
 }

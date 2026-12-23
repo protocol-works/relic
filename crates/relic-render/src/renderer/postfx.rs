@@ -5,9 +5,11 @@
 use relic_core::{Camera, Scene};
 
 use super::Renderer;
+#[cfg(feature = "compute")]
+use super::opaque::GpuIndirectKind;
 #[cfg(feature = "volumetric-clouds")]
 use crate::post::VolumetricCloudSources;
-use crate::post::{EffectComposer, FroxelFogSources, LightShaftSources};
+use crate::post::{EffectComposer, FroxelFogSources, LightShaftSources, OcclusionIblSources};
 use crate::target::OffscreenTarget;
 
 /// Direction toward the light that casts contact shadows: the scene's directional light, or
@@ -118,6 +120,8 @@ impl Renderer {
         composer.set_contact_shadow_light(contact_shadow_light(scene));
         #[cfg(feature = "volumetric-clouds")]
         composer.set_volumetric_clouds(VolumetricCloudSources::from_scene(scene));
+        #[cfg(feature = "aerial-perspective")]
+        self.feed_aerial_perspective(composer, device, queue, encoder, scene);
         let depth_reader = composer.needs_scene_depth();
         let prev_hdr = self.hdr_output;
         self.hdr_output = true;
@@ -148,6 +152,7 @@ impl Renderer {
         }
         self.feed_light_shafts(composer);
         self.feed_froxel_fog(composer);
+        self.feed_occlusion_ibl(composer, scene);
         self.encode_taa_velocity(composer, device, queue, encoder, scene, &jittered);
         self.encode_ssr_surface_if_needed(composer, device, queue, encoder, &jittered);
 
@@ -243,6 +248,85 @@ impl Renderer {
         }));
     }
 
+    /// Hands `composer` this frame's active IBL cubemaps and ambient terms when bent-normal GTSO
+    /// and IBL steering are active.
+    pub(super) fn feed_occlusion_ibl(&self, composer: &mut EffectComposer, scene: &Scene) {
+        if !composer.config().ssao.bent_normals_active() {
+            composer.set_occlusion_ibl_sources(None);
+            return;
+        }
+        let ambient_i = scene.ambient_light.intensity.max(0.0);
+        let ambient_rgb = scene.ambient_light.color.map(|c| c.max(0.0) * ambient_i);
+        let env_scale = scene.environment_intensity.max(0.0);
+        let resolved = if let Some(cfg) = scene.environment() {
+            self.ibl_cache
+                .get()
+                .and_then(|c| c.peek_cached(cfg.map.content_id()))
+                .map(|env| (env, (cfg.intensity * env_scale).max(0.0), cfg.rotation_yaw))
+        } else {
+            #[cfg(feature = "atmosphere")]
+            {
+                scene.atmosphere().and_then(|atmo| {
+                    self.atmosphere
+                        .peek_cached_ibl(atmo, scene.directional_light.direction)
+                        .map(|env| (env, env_scale, 0.0))
+                })
+            }
+            #[cfg(not(feature = "atmosphere"))]
+            {
+                None
+            }
+        };
+        let sources = match resolved {
+            Some((env, ibl_intensity, rotation_yaw)) => OcclusionIblSources {
+                irradiance_view: Some(env.irradiance_view().clone()),
+                prefiltered_view: Some(env.prefiltered_view().clone()),
+                ibl_intensity,
+                rotation_yaw,
+                ambient_rgb,
+                environment_intensity: env_scale,
+            },
+            None => OcclusionIblSources {
+                irradiance_view: None,
+                prefiltered_view: None,
+                ibl_intensity: 0.0,
+                rotation_yaw: 0.0,
+                ambient_rgb,
+                environment_intensity: env_scale,
+            },
+        };
+        composer.set_occlusion_ibl_sources(Some(sources));
+    }
+
+    /// Rebuilds (only on cache miss) and binds the `32 × 32 × 32` `Rgba16Float` Hillaire 2020
+    /// Aerial Perspective Volume LUT paired with [`Scene::atmosphere`].
+    #[cfg(feature = "aerial-perspective")]
+    pub(super) fn feed_aerial_perspective(
+        &mut self,
+        composer: &mut EffectComposer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+    ) {
+        let sources = if scene.environment().is_none()
+            && let Some(atmo) = scene.atmosphere()
+        {
+            let timer = self.gpu_timer.as_ref().map(|t| t.passes());
+            self.atmosphere.resolve_aerial_perspective(
+                device,
+                queue,
+                Some(encoder),
+                timer,
+                atmo,
+                scene.directional_light.direction,
+            )
+        } else {
+            None
+        };
+        composer.set_aerial_perspective(sources);
+    }
+
     pub(super) fn encode_outline_mask_if_needed(
         &mut self,
         composer: &mut EffectComposer,
@@ -287,11 +371,12 @@ impl Renderer {
         #[cfg(feature = "vat")]
         if let Some(vat_pass) = &self.vat_pass {
             for d in &self.vat_state.outline_draws {
-                vat_pass.draw_outline_mask(
+                vat_pass.draw_outline_mask_mode(
                     &mut mask_pass,
                     d.carrier,
                     d.source_slot,
                     d.range.clone(),
+                    d.eval_mode,
                 );
             }
         }
@@ -330,27 +415,76 @@ impl Renderer {
                 let detail_bg = self.surface_details.bind_group(&draw.tex);
                 let double_sided = draw.pipeline.double_sided;
                 #[cfg(feature = "compute")]
-                if draw.gpu_indirect {
-                    if let Some(cull_batch) = self.gpu_culled_batch(&draw.key) {
-                        let late_buf = cull_batch
-                            .two_phase_this_frame
-                            .then_some(cull_batch.late_instance_buf.as_ref())
-                            .flatten();
-                        surface_pipe.draw_instanced_detailed_indirect(
-                            &mut pass,
-                            &batch.pass,
-                            material_bg,
-                            detail_bg,
-                            double_sided,
-                            &cull_batch.early_instance_buf,
-                            late_buf,
-                            &cull_batch.indirect_args_buf,
-                            crate::compute::cull::EARLY_INDIRECT_OFFSET,
-                            crate::compute::cull::LATE_INDIRECT_OFFSET,
-                            &mut state,
-                        );
+                match draw.gpu_indirect {
+                    GpuIndirectKind::Direct => {}
+                    GpuIndirectKind::RetainedCompacted => {
+                        if let Some(cull_batch) = self.gpu_culled_batch(&draw.key) {
+                            let late_buf = cull_batch
+                                .two_phase_this_frame
+                                .then_some(cull_batch.late_instance_buf.as_ref())
+                                .flatten();
+                            surface_pipe.draw_instanced_detailed_indirect(
+                                &mut pass,
+                                &batch.pass,
+                                material_bg,
+                                detail_bg,
+                                double_sided,
+                                &cull_batch.early_instance_buf,
+                                late_buf,
+                                &cull_batch.indirect_args_buf,
+                                crate::compute::cull::EARLY_INDIRECT_OFFSET,
+                                crate::compute::cull::LATE_INDIRECT_OFFSET,
+                                &mut state,
+                            );
+                        }
+                        continue;
                     }
-                    continue;
+                    GpuIndirectKind::AutoBatchCompacted(slot) => {
+                        if let Some(auto_slot) = self
+                            .gpu_cull
+                            .culler
+                            .as_ref()
+                            .and_then(|c| c.auto_batches.slot(slot))
+                        {
+                            let late_buf = auto_slot
+                                .two_phase_this_frame
+                                .then_some(auto_slot.late_instance_buf.as_ref())
+                                .flatten();
+                            surface_pipe.draw_instanced_detailed_indirect(
+                                &mut pass,
+                                &batch.pass,
+                                material_bg,
+                                detail_bg,
+                                double_sided,
+                                &auto_slot.early_instance_buf,
+                                late_buf,
+                                &auto_slot.indirect_args_buf,
+                                crate::compute::cull::EARLY_INDIRECT_OFFSET,
+                                crate::compute::cull::LATE_INDIRECT_OFFSET,
+                                &mut state,
+                            );
+                        }
+                        continue;
+                    }
+                    GpuIndirectKind::WholeDrawIndirect(slot) => {
+                        if let Some(culler) = self.gpu_cull.culler.as_ref() {
+                            let (early_off, late_off) =
+                                self.whole_draw_indirect_offsets(slot, draw.solid);
+                            surface_pipe.draw_instanced_detailed_indirect_slice(
+                                &mut pass,
+                                &batch.pass,
+                                material_bg,
+                                detail_bg,
+                                double_sided,
+                                draw.range.clone(),
+                                &culler.whole_draws.indirect_args_buf,
+                                early_off,
+                                late_off,
+                                &mut state,
+                            );
+                        }
+                        continue;
+                    }
                 }
                 surface_pipe.draw_instanced_detailed(
                     &mut pass,
