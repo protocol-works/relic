@@ -160,6 +160,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Implemented volume-preserving GPU Dual-Quaternion Skinning in `relic-render` (`SkinnedMeshPass` + `SkinnedShadowPass` + `SkinnedDepthPass`), halving bone-palette storage bandwidth (`32 B` per joint vs `64 B` `Mat4`, `50%` reduction) with `-10.1%` median / `-27.4%` p90 frame time on a 24×64-bone Metal benchmark while preserving `wgpu::Features::empty()` and `Limits::downlevel_defaults()`.
 - **`character-rig` (`"Character Rig"`) Interactive Showcase (`examples/scenes/src/feature/character_rig/`, `examples/rune-embed`):**
   - Added a multi-material 24-bone stylized Astral Wayfarer patrolling a closed twilight courtyard loop (`Walk` across flagstones, `Climb` up a 3-step stone-and-brass staircase with grounded Two-Bone Foot IK & damped pelvis tracking, `Idle` on an upper overlook gazing at an orbiting golden astrolabe wisp, and `Run` down a sloped return ramp with a 5-bone spring-physics crimson velvet cloak) driven by `AnimStateMachine` with live Inspector state-machine & Foot IK readouts, `Patrol`/`Idle`/`Walk`/`Climb`/`Run` mode selector, `DQS` vs `LBS`, Foot IK, Motion Matching, Speed, Wind, and Animate controls.
+### Fixed — Instances in Stereo Without a Depth Pre-Pass
+
+- Instanced and batched meshes were missing in stereo on an Adreno 740 (Quest 3): with
+  `--features compute` they were drawn from counts the GPU writes in the same frame, and those draws
+  showed nothing there. Without the depth pre-pass (`Renderer::set_depth_prepass(false)`) the GPU has
+  no occlusion to test in stereo, only the frustum, so `encode_stereo_multiview_into` and
+  `encode_stereo_into` now cull such meshes on the CPU and draw them directly. With the pre-pass
+  nothing changes: on such a device turn GPU culling off with `Renderer::set_gpu_culling(false)`.
+
 ### Features — Compositor Sharpening by Choice (`relic-xr`)
 
 - Added `XrLayerSharpening` (`Off`, `Normal`, `Quality`) and `XrConfig::with_layer_sharpening_mode`:

@@ -845,7 +845,8 @@ impl Renderer {
         self.collect_scene_points(device, queue, scene, worlds, visible_nodes, frame);
 
         // 4b. Instanced meshes: instances stay uploaded, only what the camera sees is drawn.
-        let use_gpu_cull = gpu_cull_mode.is_some() && self.use_gpu_cull_for_view(target_size);
+        let use_gpu_cull = gpu_cull_mode
+            .is_some_and(|right| self.use_gpu_cull_for_instances(target_size, right.is_some()));
         self.collect_instanced(
             (device, queue),
             (scene, camera, &camera_frustum),
