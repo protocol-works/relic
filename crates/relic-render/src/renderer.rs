@@ -1268,6 +1268,7 @@ impl Renderer {
                 let lit = self.rebind_shared_lighting_for_right_eye(
                     device,
                     queue,
+                    encoder.as_deref_mut(),
                     camera,
                     target_size,
                     shared_lighting,

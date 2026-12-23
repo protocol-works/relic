@@ -157,7 +157,7 @@ fn fs_lean_solid(in: VertOut, @builtin(front_facing) front_facing: bool) -> @loc
     let base_raw_roughness = clamp(in.mat_params.x * roughness_sample.g, 0.04, 1.0);
     let rim_strength = max(in.mat_params.y, 0.0);
     let normal_scale = in.mat_params.w;
-    let receive_shadow = in.emissive_fog_shadow.z >= 0.5;
+    let receive_shadow = (in.emissive_fog_shadow.z >= 0.5) && (u.counts.y > 0.0);
     let ao_intensity = clamp(skin.extra_params.x, 0.0, 1.0);
     let ao = clamp(mix(1.0, ao_sample.r, ao_intensity), 0.0, 1.0);
     let ior = clamp(skin.physical_params.w, 1.0, 2.5);
@@ -174,9 +174,13 @@ fn fs_lean_solid(in: VertOut, @builtin(front_facing) front_facing: bool) -> @loc
     let v = normalize(u.camera_pos.xyz - in.world_pos);
     let ndotv = max(dot(n, v), 1e-4);
     let f0 = mix(vec3<f32>(dielec_f0), albedo, metallic);
-    let brdf_lut = sample_brdf_lut(vec2<f32>(ndotv, roughness)).xyz;
-    let e_ss = max(brdf_lut.x + brdf_lut.y, 0.05);
-    let ms_k = select(0.0, 1.0 / e_ss - 1.0, u.irr_fog.w > 0.5);
+    var brdf_lut = vec2<f32>(1.0, 0.0);
+    var ms_k = 0.0;
+    if ((u.ibl_params.x > 0.0) || (u.irr_fog.w > 0.5)) {
+        brdf_lut = sample_brdf_lut(vec2<f32>(ndotv, roughness)).xy;
+        let e_ss = max(brdf_lut.x + brdf_lut.y, 0.05);
+        ms_k = select(0.0, 1.0 / e_ss - 1.0, u.irr_fog.w > 0.5);
+    }
     let ms_comp = vec3<f32>(1.0) + f0 * ms_k;
     let surf = build_lean_brdf_surface(n, v, ndotv, albedo, f0, metallic, roughness, ms_k);
 

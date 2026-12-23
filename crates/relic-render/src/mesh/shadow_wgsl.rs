@@ -86,10 +86,12 @@ fn sample_shadow_projected_pcf(
     let sa = sin(angle);
     if pcss_radius < -0.5 {
         let rx = 1.2 * inv_atlas;
-        let tap1 = clamp(base_uv + vec2<f32>((-0.7071 * ca -  0.2929 * sa) * rx, (-0.7071 * sa +  0.2929 * ca) * rx), uv_min, uv_max);
-        let tap2 = clamp(base_uv + vec2<f32>(( 0.2588 * ca -  0.9659 * sa) * rx, ( 0.2588 * sa +  0.9659 * ca) * rx), uv_min, uv_max);
-        let tap3 = clamp(base_uv + vec2<f32>(( 0.8660 * ca - -0.1500 * sa) * rx, ( 0.8660 * sa + -0.1500 * ca) * rx), uv_min, uv_max);
-        let tap4 = clamp(base_uv + vec2<f32>((-0.2929 * ca - -0.8485 * sa) * rx, (-0.2929 * sa + -0.8485 * ca) * rx), uv_min, uv_max);
+        let ux = vec2<f32>(ca * rx, sa * rx);
+        let uy = vec2<f32>(-sa * rx, ca * rx);
+        let tap1 = clamp(base_uv - 0.7071 * ux + 0.2929 * uy, uv_min, uv_max);
+        let tap2 = clamp(base_uv + 0.2588 * ux + 0.9659 * uy, uv_min, uv_max);
+        let tap3 = clamp(base_uv + 0.8660 * ux - 0.1500 * uy, uv_min, uv_max);
+        let tap4 = clamp(base_uv - 0.2929 * ux - 0.8485 * uy, uv_min, uv_max);
         let sum = textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap1, ref_depth)
             + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap2, ref_depth)
             + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap3, ref_depth)
@@ -130,23 +132,27 @@ fn sample_shadow_projected_pcf(
         pcf_radius = max(pcf_radius, search_uv * penumbra);
     }
 
-    let rx = pcf_radius.x;
-    let ry = pcf_radius.y;
+    let ux = vec2<f32>(ca * pcf_radius.x, sa * pcf_radius.y);
+    let uy = vec2<f32>(-sa * pcf_radius.x, ca * pcf_radius.y);
     let tap0 = clamp(base_uv, uv_min, uv_max);
-    let tap1 = clamp(base_uv + vec2<f32>((-0.7071 * ca -  0.2929 * sa) * rx, (-0.7071 * sa +  0.2929 * ca) * ry), uv_min, uv_max);
-    let tap2 = clamp(base_uv + vec2<f32>(( 0.2588 * ca -  0.9659 * sa) * rx, ( 0.2588 * sa +  0.9659 * ca) * ry), uv_min, uv_max);
-    let tap3 = clamp(base_uv + vec2<f32>(( 0.8660 * ca - -0.1500 * sa) * rx, ( 0.8660 * sa + -0.1500 * ca) * ry), uv_min, uv_max);
-    let tap4 = clamp(base_uv + vec2<f32>((-0.2929 * ca - -0.8485 * sa) * rx, (-0.2929 * sa + -0.8485 * ca) * ry), uv_min, uv_max);
-    let tap5 = clamp(base_uv + vec2<f32>((-0.3827 * ca -  0.7239 * sa) * rx, (-0.3827 * sa +  0.7239 * ca) * ry), uv_min, uv_max);
-    let tap6 = clamp(base_uv + vec2<f32>(( 0.5412 * ca -  0.3827 * sa) * rx, ( 0.5412 * sa +  0.3827 * ca) * ry), uv_min, uv_max);
-    let tap7 = clamp(base_uv + vec2<f32>(( 0.3536 * ca - -0.6830 * sa) * rx, ( 0.3536 * sa + -0.6830 * ca) * ry), uv_min, uv_max);
-    let tap8 = clamp(base_uv + vec2<f32>((-0.8365 * ca - -0.3536 * sa) * rx, (-0.8365 * sa + -0.3536 * ca) * ry), uv_min, uv_max);
-
-    let sum = textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap0, ref_depth)
+    let tap1 = clamp(base_uv - 0.7071 * ux + 0.2929 * uy, uv_min, uv_max);
+    let tap2 = clamp(base_uv + 0.2588 * ux + 0.9659 * uy, uv_min, uv_max);
+    let tap3 = clamp(base_uv + 0.8660 * ux - 0.1500 * uy, uv_min, uv_max);
+    let tap4 = clamp(base_uv - 0.2929 * ux - 0.8485 * uy, uv_min, uv_max);
+    let sum5 = textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap0, ref_depth)
         + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap1, ref_depth)
         + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap2, ref_depth)
         + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap3, ref_depth)
-        + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap4, ref_depth)
+        + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap4, ref_depth);
+    if ((pcss_radius <= 0.0) && ((sum5 <= 0.0) || (sum5 >= 5.0))) {
+        return sum5 * 0.2;
+    }
+    let tap5 = clamp(base_uv - 0.3827 * ux + 0.7239 * uy, uv_min, uv_max);
+    let tap6 = clamp(base_uv + 0.5412 * ux + 0.3827 * uy, uv_min, uv_max);
+    let tap7 = clamp(base_uv + 0.3536 * ux - 0.6830 * uy, uv_min, uv_max);
+    let tap8 = clamp(base_uv - 0.8365 * ux - 0.3536 * uy, uv_min, uv_max);
+
+    let sum = sum5
         + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap5, ref_depth)
         + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap6, ref_depth)
         + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap7, ref_depth)

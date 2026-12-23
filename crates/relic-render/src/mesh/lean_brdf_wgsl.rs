@@ -37,6 +37,16 @@ fn distance_attenuation_sq(dist2: f32, cutoff_range: f32) -> f32 {
     return inv_sq * window * window;
 }
 
+fn point_attenuation_inv(dist2: f32, inv_dist: f32, cutoff_range: f32) -> f32 {
+    let inv_sq = min(inv_dist * inv_dist, 25.0);
+    if (cutoff_range <= 0.0) {
+        return inv_sq;
+    }
+    let r2 = dist2 / (cutoff_range * cutoff_range);
+    let window = clamp(1.0 - r2 * r2, 0.0, 1.0);
+    return inv_sq * window * window;
+}
+
 fn ltc_edge(v1: vec3<f32>, v2: vec3<f32>) -> vec3<f32> {
     let x = dot(v1, v2);
     let y = abs(x);
@@ -716,27 +726,26 @@ pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.l
 /// Keeps `to_light`, `dist2`, and `distance_attenuation_sq` in `f32`, evaluates `l_h`, `h`, `nxh`,
 /// `ndotl`, `ndoth`, `vdoth`, GGX NDF/visibility, Schlick Fresnel, and diffuse+specular BRDF in
 /// `f16` / `vec3<f16>`, and accumulates outgoing radiance into `lo: vec3<f32>`.
-pub(crate) const MESH_PLAIN_POINT_BODY_F16_WGSL: &str = r#"                            let light = u.lights[i];
-                            let to_light = light.pos_kind.xyz - in.world_pos;
-                            let range = light.dir_range.w;
+pub(crate) const MESH_PLAIN_POINT_BODY_F16_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
+                            let range = u.lights[i].dir_range.w;
                             let dist2 = dot(to_light, to_light);
-                            if (((range > 0.0) && (dist2 >= range * range)) || (dot(vec3<f32>(p_n), to_light) <= 0.0)) {
+                            let n_dot_tl = dot(vec3<f32>(p_n), to_light);
+                            if (((range > 0.0) && (dist2 >= range * range)) || (n_dot_tl <= 0.0)) {
                                 continue;
                             }
-                            let color_int = light.color_intensity;
+                            let color_int = u.lights[i].color_intensity;
                             let l_intensity = color_int.w;
                             if (l_intensity <= 0.0) {
                                 continue;
                             }
-                            let atten = distance_attenuation_sq(dist2, range);
+                            let inv_dist = inverseSqrt(max(dist2, 1e-8));
+                            let atten = point_attenuation_inv(dist2, inv_dist, range);
                             if (atten <= 0.0) {
                                 continue;
                             }
-                            let l_h = vec3<f16>(to_light * inverseSqrt(max(dist2, 1e-8)));
-                            let ndotl = dot(p_n, l_h);
-                            if (ndotl <= 0.0h) {
-                                continue;
-                            }
+                            let l_h = vec3<f16>(to_light * inv_dist);
+                            let ndotl_f = min(n_dot_tl * inv_dist, 1.0);
+                            let ndotl = f16(ndotl_f);
                             let h = normalize(p_v + l_h);
                             let ndoth = max(dot(p_n, h), 0.0h);
                             let vdoth = max(dot(p_v, h), 0.0h);
@@ -747,6 +756,6 @@ pub(crate) const MESH_PLAIN_POINT_BODY_F16_WGSL: &str = r#"                     
                             let kl = min(k * vis_l, 180.0h);
                             let f = f_schlick_h(vdoth, p_f0);
                             let spec = (kv * kl) * f * p_ms;
-                            let rad = color_int.rgb * (l_intensity * 2.35 * atten * f32(ndotl));
+                            let rad = color_int.rgb * (l_intensity * 2.35 * atten * ndotl_f);
                             lo += vec3<f32>((vec3<f16>(1.0h) - f) * p_diff + spec) * rad;
 "#;

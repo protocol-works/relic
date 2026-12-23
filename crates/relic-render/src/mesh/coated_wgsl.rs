@@ -554,9 +554,13 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let ndotv = max(dot(n, v), 1e-4);
         let f0 = mix(vec3<f32>(dielec_f0), albedo, metallic);
 
-        let brdf_lut = sample_brdf_lut(vec2<f32>(ndotv, roughness)).xyz;
-        let e_ss = max(brdf_lut.x + brdf_lut.y, 0.05);
-        let ms_k = select(0.0, 1.0 / e_ss - 1.0, u.irr_fog.w > 0.5);
+        var brdf_lut = vec2<f32>(1.0, 0.0);
+        var ms_k = 0.0;
+        if ((u.ibl_params.x > 0.0) || (u.irr_fog.w > 0.5)) {
+            brdf_lut = sample_brdf_lut(vec2<f32>(ndotv, roughness)).xy;
+            let e_ss = max(brdf_lut.x + brdf_lut.y, 0.05);
+            ms_k = select(0.0, 1.0 / e_ss - 1.0, u.irr_fog.w > 0.5);
+        }
         let surf = build_coated_brdf_surface(
             n, v, ndotv, albedo, f0, metallic, roughness,
             clearcoat, cc_rough, sheen_rgb, sheen_rough, ms_k,
@@ -738,27 +742,25 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = r#"            let light = u.lights[i];
             }
 "#;
 
-const COATED_POINT_BODY_F32_WGSL: &str = r#"                            let light = u.lights[i];
-                            let to_light = light.pos_kind.xyz - in.world_pos;
-                            let range = light.dir_range.w;
+const COATED_POINT_BODY_F32_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
+                            let range = u.lights[i].dir_range.w;
                             let dist2 = dot(to_light, to_light);
-                            if (((range > 0.0) && (dist2 >= range * range)) || (dot(surf.n, to_light) <= 0.0)) {
+                            let n_dot_tl = dot(surf.n, to_light);
+                            if (((range > 0.0) && (dist2 >= range * range)) || (n_dot_tl <= 0.0)) {
                                 continue;
                             }
-                            let color_int = light.color_intensity;
+                            let color_int = u.lights[i].color_intensity;
                             let l_intensity = color_int.w;
                             if (l_intensity <= 0.0) {
                                 continue;
                             }
-                            let atten = distance_attenuation_sq(dist2, range);
+                            let inv_dist = inverseSqrt(max(dist2, 1e-8));
+                            let atten = point_attenuation_inv(dist2, inv_dist, range);
                             if (atten <= 0.0) {
                                 continue;
                             }
-                            let l = to_light * inverseSqrt(max(dist2, 1e-8));
-                            let ndotl = dot(surf.n, l);
-                            if (ndotl <= 0.0) {
-                                continue;
-                            }
+                            let l = to_light * inv_dist;
+                            let ndotl = min(n_dot_tl * inv_dist, 1.0);
                             let rad = color_int.rgb * (l_intensity * 2.35 * atten);
                             lo += eval_coated_direct_brdf(surf, l, ndotl, rad);
 "#;
