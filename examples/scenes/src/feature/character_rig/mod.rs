@@ -1,13 +1,15 @@
-//! Feature scene `character-rig`: stylized multi-material Astral Wayfarer walking across a
-//! stepped twilight courtyard dais while tracking an orbiting golden astrolabe wisp, showcasing
-//! `relic-anim` (`BlendSpace1D`, Bollo/Holden `Inertializer`, `MotionDatabase` matching, analytic
-//! Two-Bone Foot IK, distributed Look-At IK, swing-twist forearm bones, and deterministic
-//! `SpringBoneChain` velvet cloak) alongside GPU Dual-Quaternion Skinning
-//! (`SkinningMode::DualQuaternion` vs `LinearBlend`).
+//! Feature scene `character-rig`: stylized multi-material Astral Wayfarer patrolling a closed
+//! twilight courtyard path, climbing a 3-step stone-and-brass staircase, pausing on an upper
+//! overlook, and running down a sloped stone ramp while tracking an orbiting golden astrolabe wisp.
+//! Showcases `relic-anim` (`AnimStateMachine`, `BlendSpace1D`, Bollo/Holden `Inertializer`,
+//! `MotionDatabase` matching, `StrideWarpConfig`, analytic Two-Bone Foot IK, distributed Look-At
+//! IK, swing-twist forearm bones, and deterministic `SpringBoneChain` velvet cloak) alongside GPU
+//! Dual-Quaternion Skinning (`SkinningMode::DualQuaternion` vs `LinearBlend`).
 
 #[cfg(feature = "anim")]
 mod anim;
 mod mesh;
+mod path;
 mod stage;
 
 use std::f32::consts::FRAC_PI_2;
@@ -26,15 +28,16 @@ use super::{
 use crate::perf::CameraPreset;
 
 #[cfg(feature = "anim")]
-use anim::{AnimRuntime, StepParams};
-#[cfg(feature = "anim")]
-use stage::{stage_height, stage_normal};
+use anim::{AnimRuntime, StepParams, wisp_world_pos};
+use path::LocomotionState;
 
 const BACKGROUND_HEX: u32 = 0x161e2e;
 const SPEED_RANGE: (f32, f32) = (0.0, 3.8);
 const WIND_RANGE: (f32, f32) = (0.0, 1.5);
-const DEFAULT_SPEED: f32 = 1.65;
+pub(super) const DEFAULT_SPEED: f32 = 1.65;
 const DEFAULT_WIND: f32 = 0.55;
+
+const STATE_MODE_OPTIONS: &[&str] = &["Patrol", "Idle", "Walk", "Climb", "Run"];
 
 /// Vertical distance from ankle bone (`B_L_FOOT` / `B_R_FOOT`) down to the flat boot sole.
 pub(super) const ANKLE_HEIGHT: f32 = 0.09;
@@ -93,6 +96,37 @@ pub(super) const BONE_SPECS: [(&str, Option<usize>, [f32; 3]); BONE_COUNT] = [
     ("cape_4", Some(B_CAPE_3), [0.0, -0.24, -0.035]),
 ];
 
+/// Patrol vs manual state-machine override mode exposed in the Inspector panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PatrolMode {
+    #[default]
+    AutoPatrol,
+    Manual(LocomotionState),
+}
+
+impl PatrolMode {
+    const fn index(self) -> usize {
+        match self {
+            Self::AutoPatrol => 0,
+            Self::Manual(LocomotionState::Idle) => 1,
+            Self::Manual(LocomotionState::Walk) => 2,
+            Self::Manual(LocomotionState::Climb) => 3,
+            Self::Manual(LocomotionState::Run) => 4,
+        }
+    }
+
+    const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::AutoPatrol),
+            1 => Some(Self::Manual(LocomotionState::Idle)),
+            2 => Some(Self::Manual(LocomotionState::Walk)),
+            3 => Some(Self::Manual(LocomotionState::Climb)),
+            4 => Some(Self::Manual(LocomotionState::Run)),
+            _ => None,
+        }
+    }
+}
+
 /// Bind-pose world position of every bone in [`BONE_SPECS`].
 pub(super) fn bind_world_positions() -> [Vec3; BONE_COUNT] {
     let mut pos = [Vec3::ZERO; BONE_COUNT];
@@ -107,7 +141,8 @@ pub(super) fn bind_world_positions() -> [Vec3; BONE_COUNT] {
     pos
 }
 
-/// Interactive Wave 13 showcase for `relic-anim` + GPU Dual-Quaternion Skinning (`DQS`).
+/// Interactive Wave 13 showcase for `relic-anim` (`AnimStateMachine`, Two-Bone Foot IK on stone
+/// steps, inertialization, spring cloak) + GPU Dual-Quaternion Skinning (`DQS`).
 pub struct CharacterRig {
     scene: Scene,
     skeleton: Skeleton,
@@ -118,6 +153,7 @@ pub struct CharacterRig {
     orb_light: usize,
     #[cfg(feature = "anim")]
     anim: Option<AnimRuntime>,
+    patrol_mode: PatrolMode,
     dqs: bool,
     foot_ik: bool,
     motion_match: bool,
@@ -132,19 +168,19 @@ impl CharacterRig {
     pub const INFO: FeatureInfo = FeatureInfo {
         id: "character-rig",
         title: "Character Rig",
-        summary: "relic-anim IK, inertialization, spring cape & GPU Dual-Quaternion Skinning",
+        summary: "Courtyard patrol & stair-climb: AnimStateMachine, Foot IK, spring cape & DQS",
         background_hex: BACKGROUND_HEX,
         home: CameraPreset {
-            focus: Vec3::new(0.0, 0.96, 0.0),
-            distance: 3.30,
-            yaw: 0.50,
-            pitch: 0.18,
-            fov_y: 41.0_f32.to_radians(),
+            focus: Vec3::new(0.08, 0.92, -0.06),
+            distance: 4.55,
+            yaw: 0.36,
+            pitch: 0.25,
+            fov_y: 42.0_f32.to_radians(),
         },
     };
 
-    /// Builds the stylized multi-material character, twilight courtyard stage, astrolabe wisp,
-    /// and animation runtime.
+    /// Builds the stylized multi-material character, stepped twilight courtyard stage, astrolabe
+    /// wisp, and `AnimStateMachine` runtime.
     pub fn new() -> Self {
         let twilight_sky = AtmosphereConfig::golden_hour()
             .with_turbidity(3.8)
@@ -156,11 +192,11 @@ impl CharacterRig {
         let mut scene = Scene::new()
             .with_background(BACKGROUND_HEX)
             .with_atmosphere(twilight_sky)
-            .with_fog(Fog::new(0x1b2436, 13.0, 38.0))
-            .with_ambient_light(AmbientLight::new(0x273148, 0.30))
-            .with_hemisphere_light(HemisphereLight::new(0x8cb4ec, 0x2c221c, 0.42))
+            .with_fog(Fog::new(0x1b2436, 14.0, 40.0))
+            .with_ambient_light(AmbientLight::new(0x273148, 0.32))
+            .with_hemisphere_light(HemisphereLight::new(0x8cb4ec, 0x2c221c, 0.44))
             .with_directional_light(
-                DirectionalLight::new(Vec3::new(-0.56, 0.66, 0.50).normalize(), 2.35)
+                DirectionalLight::new(Vec3::new(0.54, 0.68, 0.49).normalize(), 2.40)
                     .with_color_hex(0xffe8c8)
                     .with_cast_shadow(true),
             );
@@ -168,17 +204,17 @@ impl CharacterRig {
 
         // Cool sapphire rim light from back-left to ignite the crimson velvet cloak & indigo folds.
         scene.add_point_light(PointLight::new(
-            Vec3::new(-2.6, 2.35, -2.0),
+            Vec3::new(-2.8, 2.55, -2.1),
             0x6eaaff,
-            8.5,
-            10.5,
+            9.0,
+            11.5,
         ));
-        // Warm amber courtyard rim/fill from back-right catching the burnished gold armor & arch.
+        // Warm amber courtyard rim/fill from back-right catching the burnished gold armor & steps.
         scene.add_point_light(PointLight::new(
-            Vec3::new(2.5, 2.05, -2.3),
+            Vec3::new(2.7, 2.25, -2.2),
             0xffb468,
-            6.0,
-            10.5,
+            6.5,
+            11.5,
         ));
 
         stage::build_courtyard_stage(&mut scene);
@@ -219,7 +255,7 @@ impl CharacterRig {
         }
 
         // Sleek orbiting golden astrolabe wisp (`radius ~0.072`) for Look-At IK tracking.
-        let orb_start = Self::orb_position(0.0);
+        let orb_start = Vec3::new(1.55, 1.58, 0.85);
         let orb_node = scene.add_group("look-at-wisp", Transform::from_translation(orb_start));
         scene.add_mesh_to(
             orb_node,
@@ -258,6 +294,7 @@ impl CharacterRig {
             orb_light,
             #[cfg(feature = "anim")]
             anim,
+            patrol_mode: PatrolMode::AutoPatrol,
             dqs: true,
             foot_ik: true,
             motion_match: false,
@@ -266,20 +303,8 @@ impl CharacterRig {
             animate: true,
             time: 0.0,
         };
-        this.advance_pose(1.0 / 60.0);
+        this.advance_pose(1.0 / 60.0, false);
         this
-    }
-
-    /// Frontal-arc wisp trajectory keeping the wisp clearly separated from the character's
-    /// silhouette while ensuring his face and glowing amber eyes remain visible to the camera
-    /// across the entire orbit (`t = 0.0` front-left 3/4 view, `t = 2.5` front-right view).
-    fn orb_position(time: f32) -> Vec3 {
-        let ph = time * 1.08;
-        let x = -0.46 * ph.cos() + 0.48 * (1.0 - ph.cos()) * 0.5;
-        let center_lift = 1.0 - ph.cos().abs();
-        let y = 1.54 + 0.26 * center_lift + (time * 1.7).sin() * 0.04;
-        let z = 0.92 + 0.20 * ph.cos();
-        Vec3::new(x, y, z)
     }
 
     fn sync_skinning_mode(&mut self) {
@@ -295,8 +320,33 @@ impl CharacterRig {
         }
     }
 
-    fn advance_pose(&mut self, dt: f32) {
-        let orb_pos = Self::orb_position(self.time);
+    fn advance_pose(&mut self, dt: f32, advance_patrol: bool) {
+        #[cfg(feature = "anim")]
+        let orb_pos = if let Some(anim) = &mut self.anim {
+            anim.step(
+                StepParams {
+                    dt,
+                    advance_patrol,
+                    time: self.time,
+                    speed: self.speed,
+                    wind: self.wind,
+                    foot_ik: self.foot_ik,
+                    motion_match: self.motion_match,
+                    patrol_mode: self.patrol_mode,
+                },
+                &self.skeleton,
+                &mut self.scene,
+            );
+            anim.telemetry().orb_pos
+        } else {
+            wisp_world_pos(Vec3::ZERO, 0.0, self.time)
+        };
+        #[cfg(not(feature = "anim"))]
+        let orb_pos = {
+            let _ = (dt, advance_patrol, &self.skeleton);
+            Vec3::new((self.time * 1.1).sin() * 0.45, 1.58, 0.92)
+        };
+
         if let Some(tf) = self.scene.graph_mut().transform_mut(self.orb_node) {
             tf.position = orb_pos;
         }
@@ -315,27 +365,6 @@ impl CharacterRig {
         }
         if let Some(light) = self.scene.point_lights_mut().get_mut(self.orb_light) {
             light.position = orb_pos;
-        }
-
-        #[cfg(feature = "anim")]
-        if let Some(anim) = &mut self.anim {
-            anim.step(
-                StepParams {
-                    dt,
-                    time: self.time,
-                    speed: self.speed,
-                    wind: self.wind,
-                    foot_ik: self.foot_ik,
-                    motion_match: self.motion_match,
-                    orb_pos,
-                },
-                &self.skeleton,
-                &mut self.scene,
-            );
-        }
-        #[cfg(not(feature = "anim"))]
-        {
-            let _ = (dt, &self.skeleton);
         }
     }
 }
@@ -375,7 +404,7 @@ impl FeatureScene for CharacterRig {
         }
         let step_dt = dt.min(0.05);
         self.time += step_dt;
-        self.advance_pose(step_dt);
+        self.advance_pose(step_dt, true);
     }
 
     fn is_animating(&self) -> bool {
@@ -384,6 +413,12 @@ impl FeatureScene for CharacterRig {
 
     fn controls(&self) -> Vec<Control> {
         vec![
+            Control::choice(
+                "state-mode",
+                "State Machine",
+                STATE_MODE_OPTIONS,
+                self.patrol_mode.index(),
+            ),
             Control::toggle("dqs", "Dual-Quaternion Skinning", self.dqs),
             Control::toggle("foot-ik", "Foot IK", self.foot_ik),
             Control::toggle("motion-match", "Motion Matching", self.motion_match),
@@ -401,25 +436,31 @@ impl FeatureScene for CharacterRig {
 
     fn apply(&mut self, id: &str, input: ControlInput<'_>) {
         match (id, input) {
+            ("state-mode", ControlInput::Choice(idx)) => {
+                if let Some(mode) = PatrolMode::from_index(idx) {
+                    self.patrol_mode = mode;
+                    self.advance_pose(1.0 / 60.0, false);
+                }
+            }
             ("dqs", ControlInput::Toggle(on)) => {
                 self.dqs = on;
                 self.sync_skinning_mode();
             }
             ("foot-ik", ControlInput::Toggle(on)) => {
                 self.foot_ik = on;
-                self.advance_pose(1.0 / 60.0);
+                self.advance_pose(1.0 / 60.0, false);
             }
             ("motion-match", ControlInput::Toggle(on)) => {
                 self.motion_match = on;
-                self.advance_pose(1.0 / 60.0);
+                self.advance_pose(1.0 / 60.0, false);
             }
             ("speed", ControlInput::Slider(v)) if v.is_finite() => {
                 self.speed = v.clamp(SPEED_RANGE.0, SPEED_RANGE.1);
-                self.advance_pose(1.0 / 60.0);
+                self.advance_pose(1.0 / 60.0, false);
             }
             ("wind", ControlInput::Slider(v)) if v.is_finite() => {
                 self.wind = v.clamp(WIND_RANGE.0, WIND_RANGE.1);
-                self.advance_pose(1.0 / 60.0);
+                self.advance_pose(1.0 / 60.0, false);
             }
             ("animate", ControlInput::Toggle(on)) => {
                 self.animate = on;
@@ -429,20 +470,54 @@ impl FeatureScene for CharacterRig {
     }
 
     fn readouts(&self) -> Vec<Readout> {
-        let skin = if self.dqs {
-            "DQS (32 B/bone)"
+        let skin_rig = if self.dqs {
+            format!("DQS (32 B/bone) · {BONE_COUNT} bones")
         } else {
-            "LBS (64 B/bone)"
+            format!("LBS (64 B/bone) · {BONE_COUNT} bones")
         };
-        let driver = if self.motion_match {
-            "Motion Match + Inertial"
-        } else {
-            "BlendSpace1D + Inertial"
-        };
+
+        #[cfg(feature = "anim")]
+        if let Some(anim) = &self.anim {
+            let t = anim.telemetry();
+            let transition = if t.transitioning {
+                format!(
+                    "{} → {} · Inertial {:>2.0}%",
+                    t.prev_state.label(),
+                    t.active_state.label(),
+                    t.inertial_pct
+                )
+            } else if self.motion_match {
+                format!(
+                    "Motion Match · {} ({:.2} m/s)",
+                    t.active_state.label(),
+                    t.ground_speed
+                )
+            } else {
+                format!(
+                    "Steady · {} ({:.2} m/s)",
+                    t.active_state.label(),
+                    t.ground_speed
+                )
+            };
+            let ik = if self.foot_ik {
+                format!(
+                    "y {:+.2}m · IK L {:.2} / R {:.2}m",
+                    t.terrain_y, t.left_sole_y, t.right_sole_y
+                )
+            } else {
+                format!("y {:+.2}m · Foot IK Off", t.terrain_y)
+            };
+            return vec![
+                Readout::new("State Machine", t.active_state.diagram()),
+                Readout::new("FSM Transition", transition),
+                Readout::new("Step & Foot IK", ik),
+                Readout::new("Skinning & Rig", skin_rig),
+            ];
+        }
+
         vec![
-            Readout::new("Skinning", skin),
-            Readout::new("Driver", driver),
-            Readout::new("Rig", format!("{BONE_COUNT} bones")),
+            Readout::new("State Machine", LocomotionState::Idle.diagram()),
+            Readout::new("Skinning & Rig", skin_rig),
         ]
     }
 }
@@ -465,6 +540,11 @@ mod tests {
         for entry in s.scene().skinned_meshes() {
             assert_eq!(entry.skinning_mode(), SkinningMode::DualQuaternion);
         }
+        s.apply("state-mode", ControlInput::Choice(3));
+        assert_eq!(s.patrol_mode, PatrolMode::Manual(LocomotionState::Climb));
+        s.apply("state-mode", ControlInput::Choice(0));
+        assert_eq!(s.patrol_mode, PatrolMode::AutoPatrol);
+
         s.apply("motion-match", ControlInput::Toggle(true));
         s.apply("speed", ControlInput::Slider(3.2));
         s.apply("wind", ControlInput::Slider(1.1));
@@ -472,6 +552,61 @@ mod tests {
             s.step(1.0 / 60.0);
         }
         assert!(s.time > 0.15);
+    }
+
+    #[cfg(feature = "anim")]
+    #[test]
+    fn auto_patrol_traverses_walk_climb_idle_and_run_with_grounded_step_ik() {
+        let mut s = CharacterRig::new();
+        let mut seen = [false; 4];
+        let mut saw_split_step_boots = false;
+        let dt = 1.0 / 60.0;
+        let total_steps = (path::PATROL_PERIOD / dt).ceil() as usize + 10;
+
+        let hips_node = s.skeleton.joints[B_HIPS];
+        let start_hips = s
+            .scene()
+            .graph()
+            .node(hips_node)
+            .map(|n| n.transform.position)
+            .unwrap_or(Vec3::ZERO);
+        let mut max_disp = 0.0_f32;
+
+        for _ in 0..total_steps {
+            s.step(dt);
+            let t = s.anim.as_ref().expect("anim runtime").telemetry();
+            match t.active_state {
+                LocomotionState::Idle => seen[0] = true,
+                LocomotionState::Walk => seen[1] = true,
+                LocomotionState::Climb => {
+                    seen[2] = true;
+                    if (t.left_sole_y - t.right_sole_y).abs() > 0.10 {
+                        saw_split_step_boots = true;
+                    }
+                }
+                LocomotionState::Run => seen[3] = true,
+            }
+            let cur_hips = s
+                .scene()
+                .graph()
+                .node(hips_node)
+                .map(|n| n.transform.position)
+                .unwrap_or(Vec3::ZERO);
+            max_disp = max_disp.max(cur_hips.distance(start_hips));
+        }
+
+        assert!(
+            seen.into_iter().all(|v| v),
+            "patrol loop must visit Idle, Walk, Climb, and Run: {seen:?}"
+        );
+        assert!(
+            saw_split_step_boots,
+            "Climb must plant boots across distinct stone step elevations"
+        );
+        assert!(
+            max_disp > 2.2,
+            "character must physically traverse the courtyard loop (max_disp={max_disp})"
+        );
     }
 
     #[test]

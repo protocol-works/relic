@@ -1,223 +1,121 @@
-//! Organic procedural locomotion clips, inertialized `BlendSpace1D` / `MotionDatabase` evaluation,
-//! forearm twist redistribution, analytic Two-Bone Foot IK, distributed Look-At IK, and
-//! deterministic 5-bone spring cloak simulation for `character-rig`.
+//! Inertialized `AnimStateMachine<LocomotionState>` + `BlendSpace1D` / `MotionDatabase`
+//! evaluation, stride warping, forearm twist redistribution, analytic Two-Bone Foot IK onto stone
+//! steps, distributed Look-At IK, and deterministic 5-bone spring cloak simulation.
 
-use std::f32::consts::TAU;
+mod clips;
 
+use relic_anim::math::{decay_spring_damper_exact_f32, wrap_angle_pi};
 use relic_anim::{
-    BlendSpace1D, BoneTrack, Inertializer, LocalPose, LookAtBone, LookAtConfig, ModelPose,
-    MotionDatabase, MotionQuery, PoseClip, Rig, SpringBoneChain, SpringBoneCollider,
-    SpringBoneConfig, TrajectoryPredictor, TwoBoneIkConfig, apply_twist_bone, solve_look_at_chain,
+    AnimParams, AnimStateMachine, AnimStateSource, BlendSpace1D, Inertializer, LocalPose,
+    LookAtBone, LookAtConfig, ModelPose, MotionDatabase, MotionQuery, PoseClip, Rig,
+    SpringBoneChain, SpringBoneCollider, SpringBoneConfig, StrideWarpConfig, TrajectoryPredictor,
+    TransitionKind, TwoBoneIkConfig, apply_stride_warp, apply_twist_bone, solve_look_at_chain,
     solve_two_bone_ik,
 };
-use relic_core::glam::{EulerRot, Quat, Vec2, Vec3};
+use relic_core::glam::{Quat, Vec2, Vec3};
 use relic_core::{LoopMode, Scene, Skeleton, Transform};
 
+use self::clips::{CLIP_CLIMB, CLIP_IDLE, CLIP_RUN, CLIP_WALK, build_locomotion_clips};
+use super::path::{LocomotionState, PatrolPath, stage_height, stage_normal};
 use super::{
     ANKLE_HEIGHT, B_CAPE_0, B_CAPE_1, B_CAPE_2, B_CAPE_3, B_CAPE_4, B_CHEST, B_HEAD, B_HIPS,
-    B_L_CALF, B_L_FOOT, B_L_FOREARM, B_L_THIGH, B_L_TWIST, B_L_UPPER_ARM, B_NECK, B_R_CALF,
-    B_R_FOOT, B_R_FOREARM, B_R_THIGH, B_R_TWIST, B_R_UPPER_ARM, B_SPINE, BONE_COUNT, BONE_SPECS,
-    stage_height, stage_normal,
+    B_L_CALF, B_L_FOOT, B_L_FOREARM, B_L_THIGH, B_L_TWIST, B_NECK, B_R_CALF, B_R_FOOT, B_R_FOREARM,
+    B_R_THIGH, B_R_TWIST, B_SPINE, BONE_COUNT, BONE_SPECS, DEFAULT_SPEED, PatrolMode,
 };
 
-#[derive(Clone, Copy)]
-struct GaitSpec {
-    duration: f32,
-    stride_rad: f32,
-    knee_lift_rad: f32,
-    stance_knee_rad: f32,
-    arm_swing_rad: f32,
-    elbow_base_rad: f32,
-    elbow_swing_rad: f32,
-    bob_m: f32,
-    sway_m: f32,
-    lean_rad: f32,
-    breath_rad: f32,
-}
+const NOMINAL_WALK_SPEED: f32 = 0.96;
+const NOMINAL_CLIMB_SPEED: f32 = 0.61;
+const NOMINAL_RUN_SPEED: f32 = 2.05;
+const MAX_COMFORT_LEG_REACH: f32 = 0.834;
 
-/// Builds a natural contra-lateral humanoid gait clip (`idle`, `walk`, or `run`).
-///
-/// Right-handed convention (`+X` right, `+Y` up, `+Z` forward, limbs pointing `-Y` in bind pose):
-/// * `rot_x < 0` swings a downward limb forward (`+Z`); `rot_x > 0` swings it backward (`-Z`).
-/// * Knee flexion (`calf`) folds the lower leg `-Z` (`rot_x > 0`).
-/// * Elbow flexion (`forearm`) bends the forearm `+Z` (`rot_x < 0`).
-/// * Upper-arm abduction (`rot_z < 0` on `-X` arm, `rot_z > 0` on `+X` arm) holds elbows clear of
-///   the tunic waist for a natural athletic silhouette.
-fn build_gait_clip(name: &str, rig: &Rig, spec: GaitSpec) -> PoseClip {
-    const STEPS: usize = 24;
-    let mut times = Vec::with_capacity(STEPS + 1);
-    let mut hips_p = Vec::with_capacity(STEPS + 1);
-    let mut hips_r = Vec::with_capacity(STEPS + 1);
-    let mut spine_r = Vec::with_capacity(STEPS + 1);
-    let mut chest_r = Vec::with_capacity(STEPS + 1);
-    let mut l_thigh_r = Vec::with_capacity(STEPS + 1);
-    let mut l_calf_r = Vec::with_capacity(STEPS + 1);
-    let mut l_foot_r = Vec::with_capacity(STEPS + 1);
-    let mut r_thigh_r = Vec::with_capacity(STEPS + 1);
-    let mut r_calf_r = Vec::with_capacity(STEPS + 1);
-    let mut r_foot_r = Vec::with_capacity(STEPS + 1);
-    let mut l_arm_r = Vec::with_capacity(STEPS + 1);
-    let mut l_fore_r = Vec::with_capacity(STEPS + 1);
-    let mut r_arm_r = Vec::with_capacity(STEPS + 1);
-    let mut r_fore_r = Vec::with_capacity(STEPS + 1);
-
-    let hips_bind = rig.bind_transform(B_HIPS).position;
-    // Offset initial phase by `-0.55 rad` so `t = 0.0` starts in a dynamic mid-stride pose rather
-    // than feet side-by-side.
-    let phase0 = -0.55_f32;
-
-    for k in 0..=STEPS {
-        let frac = k as f32 / STEPS as f32;
-        let cyc = frac * TAU;
-        let phase = cyc + phase0;
-        times.push(frac * spec.duration);
-
-        let s = phase.sin();
-        let c = phase.cos();
-        // Double-frequency vertical pelvis bounce: lowest at double-support (`|s| = 1`), highest
-        // passing through single-leg mid-stance (`s = 0`).
-        let bob = (phase * 2.0).cos() * spec.bob_m;
-        // Weight shifts gently over the planted stance leg (`-X` leg is in stance when `c < 0`).
-        let lateral_sway = c * spec.sway_m;
-        hips_p.push(hips_bind + Vec3::new(lateral_sway, bob, 0.0));
-
-        // Pelvis advances swinging hip (`+yaw` when `-X` thigh swings forward `s > 0`) plus subtle
-        // Trendelenburg hip roll (`rot_z`).
-        let pel_yaw = s * spec.stride_rad * 0.14;
-        let pel_roll = -c * spec.stride_rad * 0.055;
-        hips_r.push(Quat::from_euler(
-            EulerRot::YXZ,
-            pel_yaw,
-            spec.lean_rad * 0.25,
-            pel_roll,
-        ));
-
-        // Spine and chest counter-rotate smoothly against the pelvis + subtle breathing expansion.
-        let breath = cyc.sin() * spec.breath_rad;
-        spine_r.push(Quat::from_euler(
-            EulerRot::YXZ,
-            -pel_yaw * 0.65,
-            spec.lean_rad * 0.45 + breath * 0.4,
-            -pel_roll * 0.55,
-        ));
-        chest_r.push(Quat::from_euler(
-            EulerRot::YXZ,
-            -pel_yaw * 0.85,
-            spec.lean_rad * 0.40 - breath * 0.6,
-            -pel_roll * 0.45,
-        ));
-
-        // Leg helper: `u = sin(p)` (`+1` = front stride, `-1` = rear toe-off), `v = cos(p)`
-        // (`> 0` = forward swing lifting off the floor, `< 0` = planted stance pushing back).
-        let leg_angles = |u: f32, v: f32| -> (f32, f32, f32) {
-            let swing = v.max(0.0);
-            let stance = (-v).max(0.0);
-            // Asymmetric thigh arc: slightly higher knee lift in front than hip extension behind,
-            // plus extra thigh lift during mid-swing so the knee leads cleanly.
-            let thigh_pitch = -u * spec.stride_rad - swing * swing * (spec.knee_lift_rad * 0.28);
-            let knee_flex =
-                spec.stance_knee_rad + swing.powf(1.35) * spec.knee_lift_rad + stance * 0.04;
-            // Ankle pitch cancels residual leg inclination during stance and dorsiflexes on heel
-            // strike (`u > 0`).
-            let ankle_pitch = -(thigh_pitch + knee_flex) * 0.55 - u * spec.stride_rad * 0.16;
-            (thigh_pitch, knee_flex, ankle_pitch)
-        };
-
-        let (lt_x, lc_x, lf_x) = leg_angles(s, c);
-        let (rt_x, rc_x, rf_x) = leg_angles(-s, -c);
-
-        l_thigh_r.push(Quat::from_euler(EulerRot::XYZ, lt_x, 0.0, -0.02));
-        l_calf_r.push(Quat::from_rotation_x(lc_x));
-        l_foot_r.push(Quat::from_rotation_x(lf_x));
-
-        r_thigh_r.push(Quat::from_euler(EulerRot::XYZ, rt_x, 0.0, 0.02));
-        r_calf_r.push(Quat::from_rotation_x(rc_x));
-        r_foot_r.push(Quat::from_rotation_x(rf_x));
-
-        // Contra-lateral arms: `-X` arm swings backward (`+rot_x`) when `-X` leg swings forward
-        // (`s > 0`), abducted outward (`rot_z = -0.17` on `-X`, `+0.17` on `+X`) with natural
-        // bent elbows and forearm twist (`rot_y`) to showcase DQS volume preservation!
-        let l_fwd = (-s).max(0.0);
-        let r_fwd = s.max(0.0);
-        l_arm_r.push(Quat::from_euler(
-            EulerRot::XYZ,
-            s * spec.arm_swing_rad + 0.04,
-            -0.06,
-            -0.17 - breath * 0.25,
-        ));
-        l_fore_r.push(Quat::from_euler(
-            EulerRot::XYZ,
-            -(spec.elbow_base_rad + l_fwd * spec.elbow_swing_rad),
-            0.22 + s * 0.72,
-            0.05,
-        ));
-
-        r_arm_r.push(Quat::from_euler(
-            EulerRot::XYZ,
-            -s * spec.arm_swing_rad + 0.04,
-            0.06,
-            0.17 + breath * 0.25,
-        ));
-        r_fore_r.push(Quat::from_euler(
-            EulerRot::XYZ,
-            -(spec.elbow_base_rad + r_fwd * spec.elbow_swing_rad),
-            -0.22 + s * 0.72,
-            -0.05,
-        ));
-    }
-
-    PoseClip::from_tracks(
-        name,
-        vec![
-            BoneTrack::new(B_HIPS)
-                .with_translations(times.clone(), hips_p)
-                .with_rotations(times.clone(), hips_r),
-            BoneTrack::new(B_SPINE).with_rotations(times.clone(), spine_r),
-            BoneTrack::new(B_CHEST).with_rotations(times.clone(), chest_r),
-            BoneTrack::new(B_L_THIGH).with_rotations(times.clone(), l_thigh_r),
-            BoneTrack::new(B_L_CALF).with_rotations(times.clone(), l_calf_r),
-            BoneTrack::new(B_L_FOOT).with_rotations(times.clone(), l_foot_r),
-            BoneTrack::new(B_R_THIGH).with_rotations(times.clone(), r_thigh_r),
-            BoneTrack::new(B_R_CALF).with_rotations(times.clone(), r_calf_r),
-            BoneTrack::new(B_R_FOOT).with_rotations(times.clone(), r_foot_r),
-            BoneTrack::new(B_L_UPPER_ARM).with_rotations(times.clone(), l_arm_r),
-            BoneTrack::new(B_L_FOREARM).with_rotations(times.clone(), l_fore_r),
-            BoneTrack::new(B_R_UPPER_ARM).with_rotations(times.clone(), r_arm_r),
-            BoneTrack::new(B_R_FOREARM).with_rotations(times, r_fore_r),
-        ],
-    )
+/// Computes the world-space position of the guiding golden astrolabe wisp slightly ahead, inward
+/// toward the courtyard center, and cameraward of the character so Look-At IK frames his glowing
+/// eyes naturally without ever occluding his shoulder pauldron or chest.
+pub(super) fn wisp_world_pos(char_pos: Vec3, char_yaw: f32, time: f32) -> Vec3 {
+    let fwd = Vec3::new(char_yaw.sin(), 0.0, char_yaw.cos());
+    let inward = Vec3::new(-char_pos.x * 0.42, 0.0, 0.55);
+    let lead_dir = (fwd * 0.72 + inward).try_normalize().unwrap_or(Vec3::Z);
+    let orbit = Vec3::new(
+        (time * 1.12).sin() * 0.18,
+        0.14 + (time * 1.75).sin() * 0.06,
+        (time * 0.92).cos() * 0.12,
+    );
+    char_pos + Vec3::new(0.0, 1.48, 0.0) + lead_dir * 0.96 + orbit
 }
 
 pub(super) struct StepParams {
     pub(super) dt: f32,
+    pub(super) advance_patrol: bool,
     pub(super) time: f32,
     pub(super) speed: f32,
     pub(super) wind: f32,
     pub(super) foot_ik: bool,
     pub(super) motion_match: bool,
+    pub(super) patrol_mode: PatrolMode,
+}
+
+/// Live telemetry surfaced directly in the Inspector readouts.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AnimTelemetry {
+    pub(super) active_state: LocomotionState,
+    pub(super) prev_state: LocomotionState,
+    pub(super) transitioning: bool,
+    pub(super) inertial_pct: f32,
+    pub(super) ground_speed: f32,
+    pub(super) terrain_y: f32,
+    pub(super) left_sole_y: f32,
+    pub(super) right_sole_y: f32,
     pub(super) orb_pos: Vec3,
+}
+
+impl Default for AnimTelemetry {
+    fn default() -> Self {
+        Self {
+            active_state: LocomotionState::Walk,
+            prev_state: LocomotionState::Idle,
+            transitioning: false,
+            inertial_pct: 0.0,
+            ground_speed: NOMINAL_WALK_SPEED,
+            terrain_y: 0.0,
+            left_sole_y: 0.0,
+            right_sole_y: 0.0,
+            orb_pos: Vec3::new(0.8, 1.6, 0.9),
+        }
+    }
 }
 
 pub(super) struct AnimRuntime {
     rig: Rig,
     clips: Vec<PoseClip>,
-    blend_space: BlendSpace1D,
+    fsm: AnimStateMachine<LocomotionState>,
     motion_db: MotionDatabase,
     trajectory: TrajectoryPredictor,
-    inertial: Inertializer,
+    mm_inertial: Inertializer,
     cape: SpringBoneChain,
+    path: PatrolPath,
+    patrol_u: f32,
+    manual_s: f32,
+    character_pos: Vec3,
+    character_yaw: f32,
+    character_yaw_vel: f32,
+    hips_y: f32,
+    hips_y_vel: f32,
+    last_from_state: LocomotionState,
+    peak_transition_angle: f32,
     scratch_pose: LocalPose,
     raw_pose: LocalPose,
     prev_pose: LocalPose,
     prev_prev_pose: LocalPose,
     local_pose: LocalPose,
-    prev_model: ModelPose,
+    prev_char_model: ModelPose,
+    char_model: ModelPose,
     model_pose: ModelPose,
     mm_clip: usize,
     mm_time: f32,
     mm_search_accum: f32,
     last_motion_match: bool,
     last_dt: f32,
+    telemetry: AnimTelemetry,
 }
 
 impl AnimRuntime {
@@ -234,64 +132,30 @@ impl AnimRuntime {
             }
         }
         let rig = builder.build().ok()?;
+        let clips = build_locomotion_clips(&rig);
 
-        let idle = build_gait_clip(
-            "idle",
-            &rig,
-            GaitSpec {
-                duration: 2.4,
-                stride_rad: 0.025,
-                knee_lift_rad: 0.04,
-                stance_knee_rad: 0.06,
-                arm_swing_rad: 0.035,
-                elbow_base_rad: 0.34,
-                elbow_swing_rad: 0.04,
-                bob_m: 0.008,
-                sway_m: 0.012,
-                lean_rad: 0.018,
-                breath_rad: 0.032,
-            },
-        );
-        let walk = build_gait_clip(
-            "walk",
-            &rig,
-            GaitSpec {
-                duration: 1.04,
-                stride_rad: 0.38,
-                knee_lift_rad: 0.62,
-                stance_knee_rad: 0.08,
-                arm_swing_rad: 0.38,
-                elbow_base_rad: 0.36,
-                elbow_swing_rad: 0.28,
-                bob_m: 0.026,
-                sway_m: 0.022,
-                lean_rad: 0.055,
-                breath_rad: 0.018,
-            },
-        );
-        let run = build_gait_clip(
-            "run",
-            &rig,
-            GaitSpec {
-                duration: 0.66,
-                stride_rad: 0.68,
-                knee_lift_rad: 1.05,
-                stance_knee_rad: 0.14,
-                arm_swing_rad: 0.72,
-                elbow_base_rad: 0.68,
-                elbow_swing_rad: 0.42,
-                bob_m: 0.048,
-                sway_m: 0.024,
-                lean_rad: 0.145,
-                breath_rad: 0.024,
-            },
-        );
-        let clips = vec![idle, walk, run];
+        let walk_blend = BlendSpace1D::new()
+            .with_sample(0.0, CLIP_IDLE)
+            .with_sample(NOMINAL_WALK_SPEED, CLIP_WALK)
+            .with_sample(NOMINAL_RUN_SPEED, CLIP_RUN);
+        let run_blend = BlendSpace1D::new()
+            .with_sample(NOMINAL_WALK_SPEED * 0.7, CLIP_WALK)
+            .with_sample(NOMINAL_RUN_SPEED, CLIP_RUN);
 
-        let blend_space = BlendSpace1D::new()
-            .with_sample(0.0, 0)
-            .with_sample(1.65, 1)
-            .with_sample(3.8, 2);
+        let fsm = AnimStateMachine::new(
+            &rig,
+            LocomotionState::Walk,
+            AnimStateSource::Blend1D(walk_blend),
+        )
+        .with_state(
+            LocomotionState::Idle,
+            AnimStateSource::looping_clip(CLIP_IDLE),
+        )
+        .with_state(
+            LocomotionState::Climb,
+            AnimStateSource::looping_clip(CLIP_CLIMB),
+        )
+        .with_state(LocomotionState::Run, AnimStateSource::Blend1D(run_blend));
 
         let mut db_builder =
             MotionDatabase::builder(B_HIPS, B_L_FOOT, B_R_FOOT).with_sample_fps(20.0);
@@ -303,12 +167,17 @@ impl AnimRuntime {
         let cape = SpringBoneChain::new(
             vec![B_CAPE_0, B_CAPE_1, B_CAPE_2, B_CAPE_3, B_CAPE_4],
             SpringBoneConfig::new()
-                .with_stiffness(24.0)
-                .with_damping(7.5)
-                .with_gravity(Vec3::new(0.0, -9.2, -1.4))
+                .with_stiffness(25.0)
+                .with_damping(7.6)
+                .with_gravity(Vec3::new(0.0, -9.2, 0.0))
                 .with_max_cone_angle(1.05)
                 .with_hit_radius(0.055),
         );
+
+        let path = PatrolPath::new();
+        let start = path.sample_schedule(0.0);
+        let start_y = stage_height(start.xz.x, start.xz.y);
+        let start_yaw = start.tangent.x.atan2(start.tangent.y);
 
         let local_pose = LocalPose::from_rig(&rig);
         let mut model_pose = ModelPose::from_rig(&rig);
@@ -320,21 +189,37 @@ impl AnimRuntime {
             prev_pose: local_pose.clone(),
             prev_prev_pose: local_pose.clone(),
             local_pose,
-            prev_model: model_pose.clone(),
+            prev_char_model: model_pose.clone(),
+            char_model: model_pose.clone(),
             model_pose,
             rig,
             clips,
-            blend_space,
+            fsm,
             motion_db,
-            trajectory: TrajectoryPredictor::new().with_half_lives(0.22, 0.14),
-            inertial: Inertializer::new(BONE_COUNT, 0.10),
+            trajectory: TrajectoryPredictor::new().with_half_lives(0.20, 0.14),
+            mm_inertial: Inertializer::new(BONE_COUNT, 0.11),
             cape,
-            mm_clip: 1,
+            path,
+            patrol_u: 0.0,
+            manual_s: 0.0,
+            character_pos: Vec3::new(start.xz.x, start_y, start.xz.y),
+            character_yaw: start_yaw,
+            character_yaw_vel: 0.0,
+            hips_y: start_y,
+            hips_y_vel: 0.0,
+            last_from_state: LocomotionState::Idle,
+            peak_transition_angle: 0.25,
+            mm_clip: CLIP_WALK,
             mm_time: 0.0,
             mm_search_accum: 0.0,
             last_motion_match: false,
             last_dt: 1.0 / 60.0,
+            telemetry: AnimTelemetry::default(),
         })
+    }
+
+    pub(super) fn telemetry(&self) -> AnimTelemetry {
+        self.telemetry
     }
 
     pub(super) fn step(&mut self, p: StepParams, skeleton: &Skeleton, scene: &mut Scene) {
@@ -343,73 +228,117 @@ impl AnimRuntime {
         } else {
             1.0 / 60.0
         };
+        let speed_scale = (p.speed / DEFAULT_SPEED).max(0.0);
+        let patrol_dt = if p.advance_patrol { safe_dt } else { 0.0 };
+
+        // 1. Advance closed courtyard patrol cursor & determine target LocomotionState.
+        let (target_xz, target_tan, ground_speed, desired_state) = match p.patrol_mode {
+            PatrolMode::AutoPatrol => {
+                if speed_scale <= 0.03 {
+                    let cur = self.path.sample_schedule(self.patrol_u);
+                    (cur.xz, cur.tangent, 0.0, LocomotionState::Idle)
+                } else {
+                    self.patrol_u += patrol_dt * speed_scale;
+                    let cur = self.path.sample_schedule(self.patrol_u);
+                    (
+                        cur.xz,
+                        cur.tangent,
+                        cur.ground_speed * speed_scale,
+                        cur.state,
+                    )
+                }
+            }
+            PatrolMode::Manual(manual_state) => {
+                let nominal = match manual_state {
+                    LocomotionState::Idle => 0.0,
+                    LocomotionState::Walk => NOMINAL_WALK_SPEED,
+                    LocomotionState::Climb => NOMINAL_CLIMB_SPEED,
+                    LocomotionState::Run => NOMINAL_RUN_SPEED,
+                };
+                let min_scale = if manual_state == LocomotionState::Idle {
+                    0.0
+                } else {
+                    0.25
+                };
+                let spd = nominal * speed_scale.max(min_scale);
+                self.manual_s = (self.manual_s + patrol_dt * spd).rem_euclid(self.path.total_len());
+                let (xz, tan) = self.path.position_and_tangent(self.manual_s);
+                (xz, tan, spd, manual_state)
+            }
+        };
+
+        let goal_yaw = target_tan.x.atan2(target_tan.y);
+        if patrol_dt > 0.0 {
+            let yaw_err = wrap_angle_pi(self.character_yaw - goal_yaw);
+            let (off, vel) =
+                decay_spring_damper_exact_f32(yaw_err, self.character_yaw_vel, 0.085, patrol_dt);
+            self.character_yaw = wrap_angle_pi(goal_yaw + off);
+            self.character_yaw_vel = vel;
+        } else if p.patrol_mode != PatrolMode::AutoPatrol {
+            let (_, tan) = self.path.position_and_tangent(self.manual_s);
+            self.character_yaw = tan.x.atan2(tan.y);
+        }
+
+        let base_terrain_y = stage_height(target_xz.x, target_xz.y);
+        self.character_pos = Vec3::new(target_xz.x, base_terrain_y, target_xz.y);
+
+        if p.patrol_mode == PatrolMode::AutoPatrol {
+            self.manual_s = self.nearest_arc_s(target_xz);
+        }
+
+        // 2. Evaluate AnimStateMachine<LocomotionState> (or MotionDatabase + Inertializer).
+        if desired_state != self.fsm.current_state() {
+            self.last_from_state = self.fsm.current_state();
+            let hl = match desired_state {
+                LocomotionState::Idle => 0.14,
+                LocomotionState::Climb => 0.12,
+                LocomotionState::Walk | LocomotionState::Run => 0.11,
+            };
+            let _ = self.fsm.transition_to(
+                desired_state,
+                TransitionKind::Inertialized { half_life: hl },
+            );
+            self.peak_transition_angle = 0.05;
+        }
 
         if p.motion_match != self.last_motion_match {
             self.last_motion_match = p.motion_match;
             self.mm_search_accum = 1.0;
         }
 
-        // 1. Base locomotion pose (BlendSpace1D or Motion Matching + Inertializer).
-        if p.motion_match {
-            let desired_vel = Vec2::new(0.0, p.speed);
-            self.trajectory.step(safe_dt, desired_vel, 0.0);
-            self.mm_search_accum += safe_dt;
-            if self.mm_search_accum >= 0.18 {
-                self.mm_search_accum = 0.0;
-                let query = MotionQuery::from_poses_and_predictor(
-                    &self.motion_db,
-                    &self.rig,
-                    &self.prev_model,
-                    &self.model_pose,
-                    self.last_dt,
-                    &self.trajectory,
-                    desired_vel,
-                    0.0,
-                );
-                if let Some(hit) = self.motion_db.search(&query)
-                    && (hit.clip_index != self.mm_clip || (hit.time - self.mm_time).abs() > 0.18)
-                {
-                    if let Some(clip) = self.clips.get(hit.clip_index) {
-                        clip.sample_into(
-                            &self.rig,
-                            hit.time,
-                            LoopMode::Loop,
-                            &mut self.scratch_pose,
-                        );
-                        self.inertial.transition(
-                            &self.prev_pose,
-                            &self.prev_prev_pose,
-                            self.last_dt,
-                            &self.scratch_pose,
-                        );
-                    }
-                    self.mm_clip = hit.clip_index;
-                    self.mm_time = hit.time;
-                }
-            }
-            if let Some(clip) = self.clips.get(self.mm_clip) {
-                self.mm_time = (self.mm_time + safe_dt).rem_euclid(clip.duration.max(1e-4));
-                clip.sample_into(&self.rig, self.mm_time, LoopMode::Loop, &mut self.raw_pose);
-            }
+        let anim_dt = if p.advance_patrol {
+            safe_dt * speed_scale.clamp(0.45, 1.85)
         } else {
-            self.blend_space.evaluate(
-                safe_dt,
-                p.speed,
+            0.0
+        };
+
+        let displayed_state = if p.motion_match {
+            self.evaluate_motion_matching(safe_dt, anim_dt, ground_speed, desired_state)
+        } else {
+            let step_dt = anim_dt.max(if self.fsm.is_transitioning() {
+                safe_dt
+            } else {
+                0.0
+            });
+            self.fsm.step(
+                step_dt,
+                AnimParams::from_scalar(ground_speed),
                 &self.rig,
                 &self.clips,
-                &mut self.scratch_pose,
-                &mut self.raw_pose,
+                &mut self.local_pose,
             );
-        }
+            let cur_ang = max_inertial_angle(self.fsm.inertializer());
+            if cur_ang > self.peak_transition_angle {
+                self.peak_transition_angle = cur_ang;
+            }
+            self.fsm.current_state()
+        };
 
-        self.local_pose.copy_from(&self.raw_pose);
-        self.inertial
-            .update_and_apply(safe_dt, &mut self.local_pose);
         self.prev_prev_pose.copy_from(&self.prev_pose);
         self.prev_pose.copy_from(&self.local_pose);
         self.last_dt = safe_dt;
 
-        // 2. Forearm twist-bone redistribution (swing-twist).
+        // 3. Forearm twist-bone redistribution (swing-twist) + character-local Stride Warping.
         apply_twist_bone(
             &self.rig,
             &mut self.local_pose,
@@ -427,104 +356,264 @@ impl AnimRuntime {
             0.55,
         );
 
-        // 3. Forward kinematics.
-        self.prev_model.clone_from(&self.model_pose);
-        self.model_pose.compute_from(&self.rig, &self.local_pose);
+        self.prev_char_model.copy_from(&self.char_model);
+        self.char_model.compute_from(&self.rig, &self.local_pose);
 
-        // 4. Analytic Two-Bone Foot IK onto the stepped/sloped stage floor with forward knee poles.
-        if p.foot_ik {
-            let l_tf = self.model_pose.transform(B_L_FOOT);
-            let r_tf = self.model_pose.transform(B_R_FOOT);
-            let l_pos = l_tf.position;
-            let r_pos = r_tf.position;
-
-            let l_terr = stage_height(l_pos.x, l_pos.z);
-            let r_terr = stage_height(r_pos.x, r_pos.z);
-            let l_clear = (l_pos.y - ANKLE_HEIGHT).max(0.0);
-            let r_clear = (r_pos.y - ANKLE_HEIGHT).max(0.0);
-
-            // Lift pelvis gently by the average terrain elevation minus a slight natural stance
-            // cushion so the lower leg extends comfortably while the upper leg flexes cleanly onto
-            // the terrace step.
-            let hip_tf = self
-                .local_pose
-                .get(B_HIPS)
-                .copied()
-                .unwrap_or(Transform::IDENTITY);
-            let hip_adj = (0.50 * (l_terr + r_terr) - 0.015).clamp(-0.04, 0.07);
-            self.local_pose.set(
+        if ground_speed > 0.06 {
+            let nominal_spd = match displayed_state {
+                LocomotionState::Idle | LocomotionState::Walk => NOMINAL_WALK_SPEED,
+                LocomotionState::Climb => NOMINAL_CLIMB_SPEED,
+                LocomotionState::Run => NOMINAL_RUN_SPEED,
+            };
+            let rate = speed_scale.clamp(0.45, 1.85);
+            let stride_scale = (ground_speed / (nominal_spd * rate)).clamp(0.45, 1.30);
+            let warp = StrideWarpConfig::new(
                 B_HIPS,
-                Transform {
-                    position: hip_tf.position + Vec3::new(0.0, hip_adj, 0.0),
-                    ..hip_tf
-                },
+                [B_L_THIGH, B_L_CALF, B_L_FOOT],
+                [B_R_THIGH, B_R_CALF, B_R_FOOT],
+                stride_scale,
             );
-            self.model_pose.compute_from(&self.rig, &self.local_pose);
-
-            let l_target = Vec3::new(l_pos.x, l_terr + ANKLE_HEIGHT + l_clear, l_pos.z);
-            let r_target = Vec3::new(r_pos.x, r_terr + ANKLE_HEIGHT + r_clear, r_pos.z);
-
-            let l_hip = self.model_pose.transform(B_L_THIGH).position;
-            let r_hip = self.model_pose.transform(B_R_THIGH).position;
-
-            let l_slope = Quat::from_rotation_arc(Vec3::Y, stage_normal(l_pos.x, l_pos.z));
-            let r_slope = Quat::from_rotation_arc(Vec3::Y, stage_normal(r_pos.x, r_pos.z));
-            let l_plant_w = (1.0 - l_clear / 0.06).clamp(0.0, 1.0);
-            let r_plant_w = (1.0 - r_clear / 0.06).clamp(0.0, 1.0);
-            let l_rot = l_tf.rotation.slerp(l_slope, l_plant_w * 0.75);
-            let r_rot = r_tf.rotation.slerp(r_slope, r_plant_w * 0.75);
-
-            // Pole targets strictly in front (`+Z`) of each hip so knees never splay sideways.
-            let l_ik = TwoBoneIkConfig::new(
-                B_L_THIGH,
-                B_L_CALF,
-                B_L_FOOT,
-                l_target,
-                l_hip + Vec3::new(-0.01, -0.36, 1.25),
-            )
-            .with_target_rotation(l_rot)
-            .with_soft_extension(0.024);
-
-            let r_ik = TwoBoneIkConfig::new(
-                B_R_THIGH,
-                B_R_CALF,
-                B_R_FOOT,
-                r_target,
-                r_hip + Vec3::new(0.01, -0.36, 1.25),
-            )
-            .with_target_rotation(r_rot)
-            .with_soft_extension(0.024);
-
-            solve_two_bone_ik(&self.rig, &mut self.local_pose, &mut self.model_pose, &l_ik);
-            solve_two_bone_ik(&self.rig, &mut self.local_pose, &mut self.model_pose, &r_ik);
+            apply_stride_warp(&self.rig, &mut self.local_pose, &mut self.char_model, &warp);
         }
 
+        // 4. World-space root placement, damped `hips_y` pelvis tracking & Two-Bone Foot IK.
+        let (left_sole_y, right_sole_y) =
+            self.solve_world_placement_and_foot_ik(safe_dt, base_terrain_y, p.foot_ik);
+
         // 5. Distributed Look-At IK across spine -> chest -> neck -> head tracking the wisp.
+        let orb_pos = wisp_world_pos(self.character_pos, self.character_yaw, p.time);
         let look_chain = [
             LookAtBone::new(B_SPINE, 0.14, 0.22, 0.14),
             LookAtBone::new(B_CHEST, 0.20, 0.28, 0.18),
             LookAtBone::new(B_NECK, 0.30, 0.42, 0.28),
             LookAtBone::new(B_HEAD, 0.36, 0.68, 0.44),
         ];
-        let look_cfg = LookAtConfig::new().with_axes(Vec3::Z, Vec3::Y);
         solve_look_at_chain(
             &self.rig,
             &mut self.local_pose,
             &mut self.model_pose,
             &look_chain,
-            p.orb_pos,
-            &look_cfg,
+            orb_pos,
+            &LookAtConfig::new().with_axes(Vec3::Z, Vec3::Y),
         );
 
-        // 6. Deterministic Spring Bones for the 5-bone pleated velvet cloak against torso & leg
-        //    capsules so the cloak billows back without penetrating the tunic skirt or thighs.
-        let gust = (p.time * 2.1).sin() * 0.32 + (p.time * 3.7).cos() * 0.18;
-        let wind_vec = Vec3::new(
-            p.wind * 2.8 * gust,
-            p.wind * 0.85,
-            -(0.9 + p.wind * (4.6 + p.speed * 1.15)),
+        // 6. World-space deterministic Spring Bones for the 5-bone pleated velvet cloak.
+        self.step_cloak_springs(safe_dt, p.time, p.wind, ground_speed);
+
+        // 7. Write final solved world-space pose into Scene's Skeleton nodes & update telemetry.
+        self.model_pose.apply_to_scene(&self.rig, skeleton, scene);
+
+        let active_inertial = if p.motion_match {
+            &self.mm_inertial
+        } else {
+            self.fsm.inertializer()
+        };
+        let cur_angle = max_inertial_angle(active_inertial);
+        let inertial_pct = if active_inertial.is_settled() || self.peak_transition_angle <= 1e-4 {
+            0.0
+        } else {
+            ((cur_angle / self.peak_transition_angle) * 100.0).clamp(0.0, 100.0)
+        };
+
+        self.telemetry = AnimTelemetry {
+            active_state: displayed_state,
+            prev_state: self.last_from_state,
+            transitioning: inertial_pct >= 2.0,
+            inertial_pct,
+            ground_speed,
+            terrain_y: base_terrain_y,
+            left_sole_y,
+            right_sole_y,
+            orb_pos,
+        };
+    }
+
+    fn evaluate_motion_matching(
+        &mut self,
+        safe_dt: f32,
+        anim_dt: f32,
+        ground_speed: f32,
+        desired_state: LocomotionState,
+    ) -> LocomotionState {
+        let desired_vel = Vec2::new(0.0, ground_speed);
+        self.trajectory.step(safe_dt, desired_vel, 0.0);
+        self.mm_search_accum += safe_dt;
+        if self.mm_search_accum >= 0.16 {
+            self.mm_search_accum = 0.0;
+            let query = MotionQuery::from_poses_and_predictor(
+                &self.motion_db,
+                &self.rig,
+                &self.prev_char_model,
+                &self.char_model,
+                self.last_dt,
+                &self.trajectory,
+                desired_vel,
+                0.0,
+            );
+            let target_hit = self.motion_db.search(&query).map(|mut h| {
+                if desired_state == LocomotionState::Climb && ground_speed > 0.15 {
+                    h.clip_index = CLIP_CLIMB;
+                }
+                h
+            });
+            if let Some(hit) = target_hit
+                && (hit.clip_index != self.mm_clip || (hit.time - self.mm_time).abs() > 0.18)
+            {
+                self.last_from_state = state_for_clip(self.mm_clip);
+                if let Some(clip) = self.clips.get(hit.clip_index) {
+                    clip.sample_into(&self.rig, hit.time, LoopMode::Loop, &mut self.scratch_pose);
+                    self.mm_inertial.transition(
+                        &self.prev_pose,
+                        &self.prev_prev_pose,
+                        self.last_dt,
+                        &self.scratch_pose,
+                    );
+                    self.peak_transition_angle = max_inertial_angle(&self.mm_inertial).max(0.05);
+                }
+                self.mm_clip = hit.clip_index;
+                self.mm_time = hit.time;
+            }
+        }
+        if let Some(clip) = self.clips.get(self.mm_clip) {
+            self.mm_time = (self.mm_time + anim_dt).rem_euclid(clip.duration.max(1e-4));
+            clip.sample_into(&self.rig, self.mm_time, LoopMode::Loop, &mut self.raw_pose);
+        }
+        self.local_pose.copy_from(&self.raw_pose);
+        self.mm_inertial
+            .update_and_apply(safe_dt, &mut self.local_pose);
+        state_for_clip(self.mm_clip)
+    }
+
+    fn solve_world_placement_and_foot_ik(
+        &mut self,
+        safe_dt: f32,
+        base_terrain_y: f32,
+        foot_ik: bool,
+    ) -> (f32, f32) {
+        let root_rot = Quat::from_rotation_y(self.character_yaw);
+        let fwd_world = root_rot * Vec3::Z;
+
+        let l_local_foot = self.char_model.transform(B_L_FOOT).position;
+        let r_local_foot = self.char_model.transform(B_R_FOOT).position;
+        let l_clear = (l_local_foot.y - ANKLE_HEIGHT).max(0.0);
+        let r_clear = (r_local_foot.y - ANKLE_HEIGHT).max(0.0);
+
+        let root_xz = Vec3::new(self.character_pos.x, 0.0, self.character_pos.z);
+        let l_world_xz = root_xz + root_rot * Vec3::new(l_local_foot.x, 0.0, l_local_foot.z);
+        let r_world_xz = root_xz + root_rot * Vec3::new(r_local_foot.x, 0.0, r_local_foot.z);
+
+        let l_terr = boot_support_height(l_world_xz, fwd_world, l_clear);
+        let r_terr = boot_support_height(r_world_xz, fwd_world, r_clear);
+
+        let l_stance = (1.0 - l_clear / 0.055).clamp(0.0, 1.0);
+        let r_stance = (1.0 - r_clear / 0.055).clamp(0.0, 1.0);
+
+        let target_hips_y = if foot_ik {
+            let (low_t, low_w, high_t, high_w) = if l_terr <= r_terr {
+                (l_terr, l_stance, r_terr, r_stance)
+            } else {
+                (r_terr, r_stance, l_terr, l_stance)
+            };
+            let step_diff = high_t - low_t;
+            let climb_blend = if low_w > 0.08 {
+                0.22 * high_w * (1.0 - 0.65 * low_w)
+            } else {
+                1.0 - low_w * 8.0
+            }
+            .clamp(0.0, 1.0);
+            let stance_crouch = 0.018 + (step_diff * 0.22).min(0.036);
+            low_t + step_diff * climb_blend - stance_crouch
+        } else {
+            base_terrain_y
+        };
+
+        let (off_y, vel_y) = decay_spring_damper_exact_f32(
+            self.hips_y - target_hips_y,
+            self.hips_y_vel,
+            0.075,
+            safe_dt,
         );
-        self.cape.config_mut().wind = wind_vec;
+        self.hips_y = target_hips_y + off_y;
+        self.hips_y_vel = vel_y;
+
+        let hip_local = self
+            .local_pose
+            .get(B_HIPS)
+            .copied()
+            .unwrap_or(Transform::IDENTITY);
+        self.local_pose.set(
+            B_HIPS,
+            Transform {
+                position: Vec3::new(self.character_pos.x, self.hips_y, self.character_pos.z)
+                    + root_rot * hip_local.position,
+                rotation: (root_rot * hip_local.rotation).normalize(),
+                ..hip_local
+            },
+        );
+        self.model_pose.compute_from(&self.rig, &self.local_pose);
+
+        if !foot_ik {
+            return (
+                self.model_pose.transform(B_L_FOOT).position.y - ANKLE_HEIGHT,
+                self.model_pose.transform(B_R_FOOT).position.y - ANKLE_HEIGHT,
+            );
+        }
+
+        let l_target = Vec3::new(l_world_xz.x, l_terr + ANKLE_HEIGHT + l_clear, l_world_xz.z);
+        let r_target = Vec3::new(r_world_xz.x, r_terr + ANKLE_HEIGHT + r_clear, r_world_xz.z);
+
+        let l_hip_pre = self.model_pose.transform(B_L_THIGH).position;
+        let r_hip_pre = self.model_pose.transform(B_R_THIGH).position;
+        let l_excess = ((l_hip_pre.distance(l_target) - MAX_COMFORT_LEG_REACH) * l_stance).max(0.0);
+        let r_excess = ((r_hip_pre.distance(r_target) - MAX_COMFORT_LEG_REACH) * r_stance).max(0.0);
+        let drop = l_excess.max(r_excess);
+        if drop > 1e-4
+            && let Some(hip_slot) = self.local_pose.get_mut(B_HIPS)
+        {
+            hip_slot.position.y -= drop;
+            self.hips_y -= drop * 0.65;
+            self.model_pose.compute_from(&self.rig, &self.local_pose);
+        }
+
+        let l_tf = self.model_pose.transform(B_L_FOOT);
+        let r_tf = self.model_pose.transform(B_R_FOOT);
+        let l_hip = self.model_pose.transform(B_L_THIGH).position;
+        let r_hip = self.model_pose.transform(B_R_THIGH).position;
+
+        let l_slope = Quat::from_rotation_arc(Vec3::Y, stage_normal(l_world_xz.x, l_world_xz.z));
+        let r_slope = Quat::from_rotation_arc(Vec3::Y, stage_normal(r_world_xz.x, r_world_xz.z));
+        let l_rot = l_tf.rotation.slerp(l_slope * root_rot, l_stance * 0.80);
+        let r_rot = r_tf.rotation.slerp(r_slope * root_rot, r_stance * 0.80);
+
+        let l_pole = l_hip + root_rot * Vec3::new(-0.02, -0.34, 1.25);
+        let r_pole = r_hip + root_rot * Vec3::new(0.02, -0.34, 1.25);
+
+        let l_ik = TwoBoneIkConfig::new(B_L_THIGH, B_L_CALF, B_L_FOOT, l_target, l_pole)
+            .with_target_rotation(l_rot)
+            .with_soft_extension(0.020);
+        let r_ik = TwoBoneIkConfig::new(B_R_THIGH, B_R_CALF, B_R_FOOT, r_target, r_pole)
+            .with_target_rotation(r_rot)
+            .with_soft_extension(0.020);
+
+        let _ = solve_two_bone_ik(&self.rig, &mut self.local_pose, &mut self.model_pose, &l_ik);
+        let _ = solve_two_bone_ik(&self.rig, &mut self.local_pose, &mut self.model_pose, &r_ik);
+
+        (
+            self.model_pose.transform(B_L_FOOT).position.y - ANKLE_HEIGHT,
+            self.model_pose.transform(B_R_FOOT).position.y - ANKLE_HEIGHT,
+        )
+    }
+
+    fn step_cloak_springs(&mut self, safe_dt: f32, time: f32, wind: f32, ground_speed: f32) {
+        let root_rot = Quat::from_rotation_y(self.character_yaw);
+        let fwd_world = root_rot * Vec3::Z;
+        let right_world = root_rot * Vec3::X;
+        let gust = (time * 2.1).sin() * 0.32 + (time * 3.7).cos() * 0.18;
+        let ambient_breeze = Vec3::new(-0.35, 0.18, -0.55) * wind;
+        let trail_wind = -fwd_world * (0.75 + wind * 3.8 + ground_speed * 1.55)
+            + right_world * (wind * 2.2 * gust);
+        self.cape.config_mut().wind =
+            ambient_breeze + trail_wind + Vec3::Y * (wind * 0.55 + ground_speed * 0.22);
 
         let torso_a = self.model_pose.transform(B_HIPS).position - Vec3::new(0.0, 0.08, 0.0);
         let torso_b = self.model_pose.transform(B_CHEST).position + Vec3::new(0.0, 0.10, 0.0);
@@ -544,8 +633,55 @@ impl AnimRuntime {
             &mut self.model_pose,
             &colliders,
         );
-
-        // 7. Write final solved pose into Scene's Skeleton nodes.
-        self.model_pose.apply_to_scene(&self.rig, skeleton, scene);
     }
+
+    fn nearest_arc_s(&self, target_xz: Vec2) -> f32 {
+        let mut best_s = 0.0_f32;
+        let mut best_d2 = f32::MAX;
+        let steps = 96usize;
+        let total = self.path.total_len();
+        for i in 0..steps {
+            let s = (i as f32 / steps as f32) * total;
+            let (p, _) = self.path.position_and_tangent(s);
+            let d2 = p.distance_squared(target_xz);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_s = s;
+            }
+        }
+        best_s
+    }
+}
+
+#[inline]
+fn boot_support_height(ankle_xz: Vec3, fwd_world: Vec3, swing_clear: f32) -> f32 {
+    let h_ankle = stage_height(ankle_xz.x, ankle_xz.z);
+    if swing_clear > 0.045 {
+        let toe = ankle_xz + fwd_world * 0.085;
+        let h_toe = stage_height(toe.x, toe.z);
+        let w = ((swing_clear - 0.045) / 0.040).clamp(0.0, 1.0);
+        h_ankle + (h_toe.max(h_ankle) - h_ankle) * w
+    } else {
+        h_ankle
+    }
+}
+
+#[inline]
+const fn state_for_clip(clip_index: usize) -> LocomotionState {
+    match clip_index {
+        CLIP_IDLE => LocomotionState::Idle,
+        CLIP_CLIMB => LocomotionState::Climb,
+        CLIP_RUN => LocomotionState::Run,
+        _ => LocomotionState::Walk,
+    }
+}
+
+#[inline]
+fn max_inertial_angle(inertial: &Inertializer) -> f32 {
+    let mut max_sq = 0.0_f32;
+    for b in inertial.bone_states() {
+        max_sq = max_sq
+            .max(b.rot_offset_axis_angle.length_squared() + b.pos_offset.length_squared() * 4.0);
+    }
+    max_sq.sqrt()
 }
