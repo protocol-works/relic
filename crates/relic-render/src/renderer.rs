@@ -50,7 +50,7 @@ use crate::ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon}
 use crate::shader_pass::{RelicScene, ShaderDrawCall, ShaderPass};
 use crate::shadow::{MAX_SHADOW_MAPS, ShadowAtlas, ShadowPass, ShadowQuality};
 #[cfg(feature = "skinned")]
-use crate::skinned::{SkinnedDrawCall, SkinnedMeshPass};
+use crate::skinned::{SkinnedBatchDraw, SkinnedMeshPass};
 use crate::sprite::{SpriteInstance, SpritePass};
 use crate::target::OffscreenTarget;
 use crate::texture::GpuTexture2D;
@@ -1349,19 +1349,16 @@ impl Renderer {
             // Upload SkinnedMeshPass scene lighting & per-character joint palettes.
             #[cfg(feature = "skinned")]
             if !scratch.skinned_items.is_empty() {
-                let skin_calls: Vec<SkinnedDrawCall<'_>> = scratch
+                let skin_calls: Vec<SkinnedBatchDraw<'_>> = scratch
                     .skinned_items
                     .iter()
-                    .map(|item| {
-                        let mut call = SkinnedDrawCall::new(item.mesh_id, item.uniforms)
-                            .with_key(item.pipeline)
-                            .with_cast_shadow(
-                                item.cast_shadow && item.pipeline.blend == GpuBlendMode::Opaque,
-                            );
-                        if let Some(bg) = self.material_bgs.get(item.tex) {
-                            call = call.with_material_bind_group(bg);
-                        }
-                        call
+                    .map(|item| SkinnedBatchDraw {
+                        mesh_id: item.mesh_id,
+                        uniforms: item.uniforms.as_ref(),
+                        key: item.pipeline,
+                        material_bg: self.material_bgs.get(item.tex),
+                        cast_shadow: item.cast_shadow
+                            && item.pipeline.blend == GpuBlendMode::Opaque,
                     })
                     .collect();
                 let shared = Arc::clone(self.mesh_shared.resources());
@@ -1376,7 +1373,7 @@ impl Renderer {
                 });
                 skinned_pass.ensure_formats_with_multiview(formats, multiview_mask);
                 skinned_pass.set_frame_bindings(&lit);
-                skinned_pass.prepare_lit_ibl_with_right(
+                skinned_pass.prepare_batch_lit_ibl_with_right(
                     device,
                     &mut uploader,
                     camera,
@@ -1389,7 +1386,7 @@ impl Renderer {
                     &skin_calls,
                 );
             } else if let Some(skinned_pass) = &mut self.skinned_pass {
-                skinned_pass.prepare_lit_ibl_with_right(
+                skinned_pass.prepare_batch_lit_ibl_with_right(
                     device,
                     &mut uploader,
                     camera,

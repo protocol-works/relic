@@ -1,0 +1,21 @@
+[package]
+name = "relic-character"
+description = "Procedural SDF character & creature synthesis, Dual Surface Nets extraction, Geodesic Voxel Binding skin weights, and morphology-agnostic IK locomotion for Relic."
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+glam.workspace = true
+relic-anim.workspace = true
+relic-core.workspace = true
+
+[lints]
+workspace = true

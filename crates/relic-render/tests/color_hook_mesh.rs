@@ -9,7 +9,7 @@ use relic_core::glam::Vec3;
 use relic_core::{
     AmbientLight, Camera, ColorHookValues, DirectionalLight, Fog, Geometry, GeometryVideo,
     GeometryVideoConfig, Mesh, OrthographicCamera, PlaneGeometry, Scene, ShadowMaterial, Skeleton,
-    SkinnedMesh, StandardMaterial, Texture2D, VatMesh, box_mesh,
+    SkinnedMesh, SkinningMode, StandardMaterial, Texture2D, VatMesh, box_mesh,
 };
 use relic_render::{
     ColorHook, EffectComposer, GpuContext, GpuContextOptions, OffscreenTarget, PostProcessConfig,
@@ -231,6 +231,13 @@ fn slabs_of(material: StandardMaterial) -> Add {
     })
 }
 
+fn dual_quaternion_slabs_of(material: StandardMaterial) -> Add {
+    Box::new(move |scene, at| {
+        let slab = slab_at(at, material).with_skinning_mode(SkinningMode::DualQuaternion);
+        scene.add_skinned_mesh(slab);
+    })
+}
+
 /// What single-pass stereo draws as well.
 fn opaque_kinds() -> Vec<(&'static str, Add)> {
     vec![
@@ -264,6 +271,19 @@ fn opaque_kinds() -> Vec<(&'static str, Add)> {
         (
             "skinned unlit cutout",
             slabs_of(unlit(red()).with_alpha_cutoff(0.5)),
+        ),
+        ("dual quaternion", dual_quaternion_slabs_of(red())),
+        (
+            "dual quaternion full",
+            dual_quaternion_slabs_of(red().with_clearcoat(0.6, 0.3)),
+        ),
+        (
+            "dual quaternion cutout",
+            dual_quaternion_slabs_of(red().with_alpha_cutoff(0.5)),
+        ),
+        (
+            "dual quaternion unlit",
+            dual_quaternion_slabs_of(unlit(red())),
         ),
     ]
 }
@@ -345,6 +365,9 @@ fn scenes() -> Vec<(&'static str, Scene)> {
             "skinned full" => "fog over skinned full",
             "skinned unlit" => "fog over skinned unlit",
             "skinned unlit cutout" => "fog over skinned unlit cutout",
+            "dual quaternion" => "fog over dual quaternion",
+            "dual quaternion full" => "fog over dual quaternion full",
+            "dual quaternion unlit" => "fog over dual quaternion unlit",
             _ => continue,
         };
         scenes.push((what, both(&add).with_fog(fog)));
@@ -410,6 +433,31 @@ fn a_hook_that_changes_nothing_or_has_no_values_leaves_every_kind_of_mesh_alone(
                 let most = identity.draw(&scene, &camera).most_difference(&plain);
                 assert!(most <= 1, "{what}: {most} with an identity");
             }
+        }
+    }
+}
+
+/// A renderer that has drawn a scene takes a hook, or gives it up, in all that it has compiled.
+#[test]
+fn a_hook_set_between_frames_reaches_both_skinning_modes() {
+    let camera = camera();
+    let hook = || Some(ColorHook::new(REGION).expect("a valid hook"));
+    for (f16, gpu) in &gpus() {
+        for (what, add) in [
+            ("linear", slabs_of(red())),
+            ("dual quaternion", dual_quaternion_slabs_of(red())),
+        ] {
+            let what = format!("{what}, f16: {f16}");
+            let scene = both(&add).with_color_hook_values(region());
+            let mut painter = Painter::new(gpu, Output::Display, 0.9, None);
+            let plain = painter.draw(&scene, &camera);
+            assert!(is_coloured(plain.at(&camera, GREY)), "{what}: plain");
+            painter.renderer.set_color_hook(hook());
+            let hooked = painter.draw(&scene, &camera).at(&camera, GREY);
+            assert!(is_grey(hooked), "{what}: {hooked:?} with a hook");
+            painter.renderer.set_color_hook(None);
+            let most = painter.draw(&scene, &camera).most_difference(&plain);
+            assert_eq!(most, 0, "{what}: without it again");
         }
     }
 }

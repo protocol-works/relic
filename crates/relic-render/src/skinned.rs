@@ -7,6 +7,9 @@
 //! pooled at `@group(2)`) stay strictly within the `16 KiB` portable uniform-buffer limit with zero
 //! storage buffers.
 
+mod dqs;
+mod dqs_pass;
+mod dqs_shaders;
 mod lightmap;
 mod shaders;
 mod shadow_shader;
@@ -21,6 +24,8 @@ use glam::{Mat4, Vec3};
 use relic_core::{Camera, MeshData};
 use wgpu::util::DeviceExt;
 
+pub(crate) use dqs::{SkinnedBatchDraw, SkinnedUniformsRef};
+pub use dqs::{SkinnedDqsDrawCall, SkinnedDqsDrawUniforms};
 pub use uniforms::SkinnedDrawUniforms;
 pub(crate) use uniforms::SkinnedFragmentProfile;
 
@@ -253,25 +258,31 @@ struct CachedSkinnedMesh {
 }
 
 #[derive(Debug)]
-struct PooledSkinSlot {
-    buffer: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+pub(super) struct PooledSkinSlot {
+    pub(super) buffer: wgpu::Buffer,
+    pub(super) bind_group: wgpu::BindGroup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PreparedSkinPalette {
+    LinearBlend(usize),
+    DualQuaternion(usize),
 }
 
 #[derive(Debug)]
-struct PreparedSkinDraw {
-    mesh_id: u64,
-    key: MeshPipelineKey,
-    profile: SkinnedFragmentProfile,
-    pool_slot: usize,
-    material_bg: Option<wgpu::BindGroup>,
-    cast_shadow: bool,
+pub(super) struct PreparedSkinDraw {
+    pub(super) mesh_id: u64,
+    pub(super) key: MeshPipelineKey,
+    pub(super) profile: SkinnedFragmentProfile,
+    pub(super) palette: PreparedSkinPalette,
+    pub(super) material_bg: Option<wgpu::BindGroup>,
+    pub(super) cast_shadow: bool,
 }
 
-/// Renders 4-bone linear-blend skeletal [`GpuSkinVertex`] meshes with full Cook-Torrance GGX PBR
-/// shading, 128 dynamic lights, 9-tap PCF shadow receiving, pooled per-character joint uniform
-/// buffers, dynamic vertex updates (for morph targets), and live animated PCF shadow casting into
-/// [`crate::ShadowAtlas`] tiles.
+/// Renders 4-bone linear-blend or dual-quaternion skeletal [`GpuSkinVertex`] meshes with full
+/// Cook-Torrance GGX PBR shading, 128 dynamic lights, 9-tap PCF shadow receiving, pooled
+/// per-character joint uniform buffers (`4,256` B LBS / `2,208` B DQS), dynamic vertex updates
+/// (for morph targets), and live animated PCF shadow casting into [`crate::ShadowAtlas`] tiles.
 #[derive(Debug)]
 pub struct SkinnedMeshPass {
     device: wgpu::Device,
@@ -281,11 +292,18 @@ pub struct SkinnedMeshPass {
     shadow_pl: wgpu::PipelineLayout,
     octa_shadow_pl: wgpu::PipelineLayout,
     shader: OnceLock<wgpu::ShaderModule>,
+    dqs_shader: OnceLock<wgpu::ShaderModule>,
     shadow_shader: OnceLock<wgpu::ShaderModule>,
+    dqs_shadow_shader: OnceLock<wgpu::ShaderModule>,
     octa_shadow_shader: OnceLock<wgpu::ShaderModule>,
+    dqs_octa_shadow_shader: OnceLock<wgpu::ShaderModule>,
     pipelines: [[OnceLock<wgpu::RenderPipeline>; 12]; SkinnedFragmentProfile::COUNT],
+    dqs_pipelines: [[OnceLock<wgpu::RenderPipeline>; 12]; SkinnedFragmentProfile::COUNT],
     shadow_pipeline: OnceLock<wgpu::RenderPipeline>,
+    dqs_shadow_pipeline: OnceLock<wgpu::RenderPipeline>,
     octa_shadow_pipeline: OnceLock<wgpu::RenderPipeline>,
+    dqs_octa_shadow_pipeline: OnceLock<wgpu::RenderPipeline>,
+    dqs_outline_pipeline: OnceLock<wgpu::RenderPipeline>,
     shared: Arc<SharedMeshResources>,
     skin_bgl: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
@@ -299,6 +317,7 @@ pub struct SkinnedMeshPass {
     octa_shadow_slot_bgs: [[wgpu::BindGroup; 2]; MAX_SHADOW_MAPS],
     meshes: HashMap<u64, CachedSkinnedMesh>,
     draw_pool: Vec<PooledSkinSlot>,
+    dqs_draw_pool: Vec<PooledSkinSlot>,
     prepared: Vec<PreparedSkinDraw>,
 }
 
@@ -406,11 +425,18 @@ impl SkinnedMeshPass {
             shadow_pl,
             octa_shadow_pl,
             shader: OnceLock::new(),
+            dqs_shader: OnceLock::new(),
             shadow_shader: OnceLock::new(),
+            dqs_shadow_shader: OnceLock::new(),
             octa_shadow_shader: OnceLock::new(),
+            dqs_octa_shadow_shader: OnceLock::new(),
             pipelines: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
+            dqs_pipelines: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
             shadow_pipeline: OnceLock::new(),
+            dqs_shadow_pipeline: OnceLock::new(),
             octa_shadow_pipeline: OnceLock::new(),
+            dqs_octa_shadow_pipeline: OnceLock::new(),
+            dqs_outline_pipeline: OnceLock::new(),
             shared,
             skin_bgl,
             uniform_buf,
@@ -424,6 +450,7 @@ impl SkinnedMeshPass {
             octa_shadow_slot_bgs,
             meshes: HashMap::new(),
             draw_pool: Vec::new(),
+            dqs_draw_pool: Vec::new(),
             prepared: Vec::new(),
         }
     }
@@ -433,7 +460,9 @@ impl SkinnedMeshPass {
     pub(crate) fn set_shared(&mut self, shared: Arc<SharedMeshResources>) {
         self.pipeline_layout = create_pipeline_layout(&self.device, &shared, &self.skin_bgl);
         self.shader = OnceLock::new();
+        self.dqs_shader = OnceLock::new();
         self.pipelines = std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new()));
+        self.dqs_pipelines = std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new()));
         self.default_scene_bg = OnceLock::new();
         self.cached_lit_scene_bg = None;
         self.shared = shared;
@@ -446,7 +475,7 @@ impl SkinnedMeshPass {
         })
     }
 
-    /// Number of lazily-compiled render pipelines (across PBR/lean/unlit permutations + shadow).
+    /// Number of lazily-compiled render pipelines (across PBR/lean/unlit LBS + DQS permutations + shadow).
     #[inline]
     pub fn compiled_pipeline_count(&self) -> usize {
         self.pipelines
@@ -454,7 +483,14 @@ impl SkinnedMeshPass {
             .flat_map(|row| row.iter())
             .filter(|p| p.get().is_some())
             .count()
+            + self
+                .dqs_pipelines
+                .iter()
+                .flat_map(|row| row.iter())
+                .filter(|p| p.get().is_some())
+                .count()
             + usize::from(self.shadow_pipeline.get().is_some())
+            + usize::from(self.dqs_shadow_pipeline.get().is_some())
     }
 
     fn vertex_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 1] {
@@ -481,25 +517,28 @@ impl SkinnedMeshPass {
         self.multiview_mask = multiview_mask;
         if multiview_changed {
             self.shader = OnceLock::new();
+            self.dqs_shader = OnceLock::new();
         }
         self.pipelines = std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new()));
+        self.dqs_pipelines = std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new()));
     }
 
     fn pbr_shader(&self) -> &wgpu::ShaderModule {
         self.shader.get_or_init(|| {
             let shader_f16 = crate::context::supports_shader_f16(&self.device);
             let wgsl = shaders::build_skinned_wgsl(shader_f16);
-            let patch: Option<crate::shader_module::Patch<'_>> = self
-                .multiview_mask
-                .map(|_| &shaders::patch_skinned_wgsl_for_multiview as _);
-            crate::shader_module::create(
-                &self.device,
-                "relic-skinned-mesh-shader",
-                &wgsl,
-                self.shared.hook_shader(),
-                patch,
-            )
+            self.lit_shader("relic-skinned-mesh-shader", &wgsl)
         })
+    }
+
+    /// Compiles a lit skinned shader of either skinning mode with the colour hook, for one view or
+    /// for both eyes.
+    fn lit_shader(&self, label: &str, wgsl: &str) -> wgpu::ShaderModule {
+        let patch: Option<crate::shader_module::Patch<'_>> = self
+            .multiview_mask
+            .map(|_| &shaders::patch_skinned_wgsl_for_multiview as _);
+        let hook = self.shared.hook_shader();
+        crate::shader_module::create(&self.device, label, wgsl, hook, patch)
     }
 
     /// Whether the skinned pipeline permutation for `(key, profile)` has already been compiled.
@@ -663,10 +702,16 @@ impl SkinnedMeshPass {
         self.meshes.contains_key(&mesh_id)
     }
 
-    /// Number of pooled per-character [`SkinnedDrawUniforms`] buffers currently allocated.
+    /// Number of pooled per-character [`SkinnedDrawUniforms`] (`4,256` B LBS) buffers currently allocated.
     #[inline]
     pub fn pool_capacity(&self) -> usize {
         self.draw_pool.len()
+    }
+
+    /// Number of pooled per-character [`SkinnedDqsDrawUniforms`] (`2,208` B DQS) buffers currently allocated.
+    #[inline]
+    pub fn dqs_pool_capacity(&self) -> usize {
+        self.dqs_draw_pool.len()
     }
 
     /// Number of skinned draws prepared for the current frame.
@@ -847,7 +892,7 @@ impl SkinnedMeshPass {
                 profile: call
                     .uniforms
                     .fragment_profile_for(call.key, self.formats.samples),
-                pool_slot: slot_idx,
+                palette: PreparedSkinPalette::LinearBlend(slot_idx),
                 material_bg: call.material_bg.cloned(),
                 cast_shadow: call.cast_shadow,
             });
@@ -1085,10 +1130,20 @@ impl SkinnedMeshPass {
                 .as_ref()
                 .unwrap_or_else(|| self.shared.defaults.bind_group());
 
-            pass.set_pipeline(self.pipeline_for(item.key, item.profile));
+            let (pipeline, draw_bg) = match item.palette {
+                PreparedSkinPalette::LinearBlend(slot) => (
+                    self.pipeline_for(item.key, item.profile),
+                    &self.draw_pool[slot].bind_group,
+                ),
+                PreparedSkinPalette::DualQuaternion(slot) => (
+                    self.dqs_pipeline_for(item.key, item.profile),
+                    &self.dqs_draw_pool[slot].bind_group,
+                ),
+            };
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, scene_bg, &[]);
             pass.set_bind_group(1, mat_bg, &[]);
-            pass.set_bind_group(2, &self.draw_pool[item.pool_slot].bind_group, &[]);
+            pass.set_bind_group(2, draw_bg, &[]);
             pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
             let lightmap_uvs = mesh.lightmap_uv_buf.as_ref();
             let lightmap_uvs = lightmap_uvs.unwrap_or_else(|| self.shared.no_lightmap_uvs());
@@ -1125,7 +1180,7 @@ impl SkinnedMeshPass {
             return;
         }
         let light_bg = &self.shadow_slot_bgs[slot.min(MAX_SHADOW_MAPS - 1)];
-        let mut bound_pipeline = false;
+        let mut bound_dqs: Option<bool> = None;
 
         for item in &self.prepared[start..end] {
             if !item.cast_shadow {
@@ -1137,12 +1192,20 @@ impl SkinnedMeshPass {
             if mesh.index_count == 0 {
                 continue;
             }
-            if !bound_pipeline {
-                pass.set_pipeline(self.shadow_pipeline());
+            let (is_dqs, draw_bg) = match item.palette {
+                PreparedSkinPalette::LinearBlend(s) => (false, &self.draw_pool[s].bind_group),
+                PreparedSkinPalette::DualQuaternion(s) => (true, &self.dqs_draw_pool[s].bind_group),
+            };
+            if bound_dqs != Some(is_dqs) {
+                pass.set_pipeline(if is_dqs {
+                    self.dqs_shadow_pipeline()
+                } else {
+                    self.shadow_pipeline()
+                });
                 pass.set_bind_group(0, light_bg, &[]);
-                bound_pipeline = true;
+                bound_dqs = Some(is_dqs);
             }
-            pass.set_bind_group(1, &self.draw_pool[item.pool_slot].bind_group, &[]);
+            pass.set_bind_group(1, draw_bg, &[]);
             pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
             pass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint16);
             pass.draw_indexed(0..mesh.index_count, 0, 0..1);
@@ -1164,7 +1227,7 @@ impl SkinnedMeshPass {
             return;
         }
         let light_bg = &self.octa_shadow_slot_bgs[slot.min(MAX_SHADOW_MAPS - 1)][hemisphere.min(1)];
-        let mut bound_pipeline = false;
+        let mut bound_dqs: Option<bool> = None;
 
         for item in &self.prepared[start..end] {
             if !item.cast_shadow {
@@ -1176,12 +1239,20 @@ impl SkinnedMeshPass {
             if mesh.index_count == 0 {
                 continue;
             }
-            if !bound_pipeline {
-                pass.set_pipeline(self.octa_shadow_pipeline());
+            let (is_dqs, draw_bg) = match item.palette {
+                PreparedSkinPalette::LinearBlend(s) => (false, &self.draw_pool[s].bind_group),
+                PreparedSkinPalette::DualQuaternion(s) => (true, &self.dqs_draw_pool[s].bind_group),
+            };
+            if bound_dqs != Some(is_dqs) {
+                pass.set_pipeline(if is_dqs {
+                    self.dqs_octa_shadow_pipeline()
+                } else {
+                    self.octa_shadow_pipeline()
+                });
                 pass.set_bind_group(0, light_bg, &[]);
-                bound_pipeline = true;
+                bound_dqs = Some(is_dqs);
             }
-            pass.set_bind_group(1, &self.draw_pool[item.pool_slot].bind_group, &[]);
+            pass.set_bind_group(1, draw_bg, &[]);
             pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
             pass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint16);
             pass.draw_indexed(0..mesh.index_count, 0, 0..1);
@@ -1211,13 +1282,26 @@ impl SkinnedMeshPass {
             if mesh.index_count == 0 {
                 continue;
             }
-            outline_pipeline.draw_skinned_buffers(
-                pass,
-                &self.draw_pool[item.pool_slot].bind_group,
-                &mesh.vertex_buf,
-                &mesh.index_buf,
-                mesh.index_count,
-            );
+            match item.palette {
+                PreparedSkinPalette::LinearBlend(slot) => {
+                    outline_pipeline.draw_skinned_buffers(
+                        pass,
+                        &self.draw_pool[slot].bind_group,
+                        &mesh.vertex_buf,
+                        &mesh.index_buf,
+                        mesh.index_count,
+                    );
+                }
+                PreparedSkinPalette::DualQuaternion(slot) => {
+                    let (cam_bg, cam_bgl) = outline_pipeline.camera_bind_group_and_layout();
+                    pass.set_pipeline(self.dqs_outline_pipeline(cam_bgl));
+                    pass.set_bind_group(0, cam_bg, &[]);
+                    pass.set_bind_group(1, &self.dqs_draw_pool[slot].bind_group, &[]);
+                    pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
+                    pass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                }
+            }
         }
     }
 

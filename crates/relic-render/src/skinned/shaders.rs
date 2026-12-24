@@ -925,3 +925,65 @@ pub(super) fn build_skinned_wgsl(shader_f16: bool) -> String {
         lit_irradiance_volume_wgsl()
     )
 }
+
+/// Builds the Dual-Quaternion Skinning variant of the lit skinned WGSL module, swapping only the
+/// `@group(2)` joint-palette uniform layout (`64 × GpuDualQuat`, `2,208` B) and `vs_main` while
+/// sharing every PBR/lean/unlit/cutout/coverage fragment entry point, multiview patch and colour
+/// hook.
+pub(super) fn build_skinned_dqs_wgsl(shader_f16: bool) -> String {
+    use super::dqs_shaders::{
+        SKINNED_DQS_EVAL_WGSL, SKINNED_DQS_UNIFORM_STRUCT_WGSL, SKINNED_DQS_VS_MAIN_WGSL,
+    };
+
+    const LBS_UNIFORM_STRUCT: &str = r#"struct SkinnedDrawUniforms {
+    joints: array<mat4x4<f32>, 64>,
+    color_metallic: vec4<f32>,
+    material_params: vec4<f32>,
+    emissive_fog_shadow: vec4<f32>,
+    uv_transform: vec4<f32>,
+    physical_params: vec4<f32>,
+    sheen_params: vec4<f32>,
+    extra_params: vec4<f32>,
+    volume_iridescence: vec4<f32>,
+    aniso_film: vec4<f32>,
+    lightmap_transform: vec4<f32>,
+};"#;
+
+    const LBS_VS_MAIN: &str = r#"@vertex
+fn vs_main(v: VertIn) -> VertOut {
+    let j = min(v.joints, vec4<u32>(63u));
+    let w_sum = v.weights.x + v.weights.y + v.weights.z + v.weights.w;
+    let w = select(vec4<f32>(1.0, 0.0, 0.0, 0.0), v.weights / w_sum, w_sum > 1e-6);
+    let skin_mat = w.x * skin.joints[j.x]
+        + w.y * skin.joints[j.y]
+        + w.z * skin.joints[j.z]
+        + w.w * skin.joints[j.w];
+
+    let world_pos = (skin_mat * vec4<f32>(v.pos, 1.0)).xyz;
+
+    let c0 = skin_mat[0].xyz;
+    let c1 = skin_mat[1].xyz;
+    let c2 = skin_mat[2].xyz;
+    let det_sign = select(-1.0, 1.0, dot(c0, cross(c1, c2)) >= 0.0);
+    let cof_n = (cross(c1, c2) * v.normal.x + cross(c2, c0) * v.normal.y + cross(c0, c1) * v.normal.z) * det_sign;
+    let fallback_n = (skin_mat * vec4<f32>(v.normal, 0.0)).xyz;
+    let raw_n = select(fallback_n, cof_n, dot(cof_n, cof_n) > 1e-12);
+    let world_normal = normalize(select(vec3<f32>(0.0, 1.0, 0.0), raw_n, dot(raw_n, raw_n) > 1e-12));
+
+    var out: VertOut;
+    out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.world_normal = world_normal;
+    out.color_metallic = skin.color_metallic;
+    out.uv = v.uv * skin.uv_transform.xy + skin.uv_transform.zw;
+    out.emissive_fog_shadow = skin.emissive_fog_shadow.xyz;
+    out.mat_params = skin.material_params;
+    out.lightmap_uv = lightmap_atlas_uv(v.lightmap_uv, skin.lightmap_transform);
+    return out;
+}"#;
+
+    let dqs_vs_block = format!("{SKINNED_DQS_EVAL_WGSL}\n{SKINNED_DQS_VS_MAIN_WGSL}");
+    build_skinned_wgsl(shader_f16)
+        .replacen(LBS_UNIFORM_STRUCT, SKINNED_DQS_UNIFORM_STRUCT_WGSL, 1)
+        .replacen(LBS_VS_MAIN, &dqs_vs_block, 1)
+}

@@ -97,6 +97,7 @@ impl SkinnedMeshEntry {
             morph_generation,
             skeleton,
             material,
+            skinning_mode,
             cast_shadow,
             receive_shadow,
             pickable,
@@ -117,6 +118,7 @@ impl SkinnedMeshEntry {
             && *morph_generation == other.morph_generation
             && *skeleton == other.skeleton
             && *material == other.material
+            && *skinning_mode == other.skinning_mode
             && [
                 *pickable,
                 *cast_shadow,
@@ -416,6 +418,7 @@ impl SkinnedMeshEntry {
             morph_generation,
             skeleton,
             material,
+            skinning_mode,
             cast_shadow,
             receive_shadow,
             pickable,
@@ -440,6 +443,7 @@ impl SkinnedMeshEntry {
         bones.clone_from(&other.skeleton.joints);
         inverse_bind_matrices.clone_from(&other.skeleton.inverse_bind_matrices);
         *material = other.material;
+        *skinning_mode = other.skinning_mode;
         *cast_shadow = other.cast_shadow;
         *receive_shadow = other.receive_shadow;
         *pickable = other.pickable;
