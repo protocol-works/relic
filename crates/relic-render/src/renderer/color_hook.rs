@@ -155,3 +155,55 @@ impl Renderer {
         }
     }
 }
+
+#[cfg(all(test, feature = "xr", feature = "postfx-extended"))]
+mod tests {
+    use relic_core::glam::{Quat, Vec3};
+    use relic_core::{ColorHookValues, Scene, XrPose, XrStereoViews};
+
+    use crate::{
+        ColorHook, EffectComposer, GpuContext, PostProcessConfig, Renderer, StereoComposer,
+        StereoOffscreenTargets, TargetFormats,
+    };
+
+    const PLAIN: &str = "fn color_hook(rgb: vec3<f32>, at: vec4<f32>) -> vec3<f32> { return rgb; }";
+
+    /// Every stereo entry point that takes a composer has to hand the hook over.
+    #[test]
+    fn stereo_composers_get_the_hook() {
+        let gpu = match GpuContext::headless() {
+            Ok(gpu) => gpu,
+            Err(e) => {
+                eprintln!("skipping GPU test: {e}");
+                return;
+            }
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let formats = TargetFormats::single_sample();
+        let scene = Scene::new().with_color_hook_values(ColorHookValues::EMPTY);
+        let head = XrPose::new(Vec3::ZERO, Quat::IDENTITY);
+        let views = XrStereoViews::from_head_pose_asymmetric(head, 0.06, 0.9, 1.0, 0.0);
+        let targets = StereoOffscreenTargets::new(device, 32, 32, formats);
+        let mut renderer = Renderer::new(device, formats);
+        let mut one = EffectComposer::new(device, 32, 32, 1);
+        let mut two = StereoComposer::with_config(device, 32, 32, 1, PostProcessConfig::new());
+        for hook in [Some(ColorHook::new(PLAIN).expect("a valid hook")), None] {
+            renderer.set_color_hook(hook.clone());
+            renderer.render_stereo_with_composer(&mut one, device, queue, &scene, &views, &targets);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.encode_stereo_with_stereo_composer(
+                &mut two,
+                device,
+                queue,
+                &mut encoder,
+                &scene,
+                &views,
+                &targets,
+            );
+            queue.submit([encoder.finish()]);
+            for composer in [&one, &two.left, &two.right] {
+                assert_eq!(composer.color_hook(), hook.as_ref());
+            }
+        }
+    }
+}

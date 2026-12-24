@@ -4,10 +4,10 @@
 
 use relic_core::glam::{Quat, Vec2, Vec3};
 use relic_core::{
-    AmbientLight, AtmosphereConfig, Camera, ColorHookValues, Decal, DirectionalLight, Geometry,
-    LineSegments, Mesh, PerspectiveCamera, PlaneGeometry, Points, PointsMaterial, Reflector,
-    RibbonCurve, Scene, ShaderMaterial, Skeleton, SkinnedMesh, Sprite, StandardMaterial, Texture2D,
-    Water, box_mesh,
+    AmbientLight, AtmosphereConfig, Camera, ColorHookValues, Decal, DirectionalLight,
+    EnvironmentConfig, EnvironmentMap, Geometry, LineSegments, Mesh, PerspectiveCamera,
+    PlaneGeometry, Points, PointsMaterial, RectAreaLight, Reflector, RibbonCurve, Scene,
+    ShaderMaterial, Skeleton, SkinnedMesh, Sprite, StandardMaterial, Texture2D, Water, box_mesh,
 };
 use relic_render::{
     ColorHook, GpuContext, OffscreenTarget, PostProcessConfig, Renderer, TargetFormats,
@@ -183,6 +183,46 @@ fn a_hook_that_changes_nothing_shows_the_same_picture_wherever_it_is_installed()
     renderer.set_color_hook(hook(IDENTITY));
     let hooked = draw(&gpu, &mut renderer, &scene);
     assert!(most_difference(&hooked, &plain) <= 1, "installed first");
+}
+
+/// The lookup tables and fallback textures behind area lights and image-based light are filled once
+/// per renderer, and an installed hook must not lose them.
+#[test]
+fn the_first_frame_after_a_hook_has_its_area_lights_and_environment() {
+    let Some(gpu) = gpu() else { return };
+    let mut lit = Scene::new().with_color_hook_values(ColorHookValues::EMPTY);
+    let gold = StandardMaterial::new([0.9, 0.6, 0.2], 0.8, 0.3);
+    lit.add_mesh(Mesh::new(PlaneGeometry::new(8.0, 8.0), gold));
+    lit.add_mesh(Mesh::new(Geometry::Box(Vec3::ONE), gold).with_position(Vec3::Y));
+    lit.add_rect_area_light(RectAreaLight::new(
+        Vec3::new(0.0, 3.0, 2.0),
+        0xffffff,
+        6.0,
+        2.0,
+        1.0,
+    ));
+    let sky = EnvironmentMap::sunset_sky(32, 16, Vec3::new(-0.4, 0.75, 0.5));
+    let under_a_sky = lit.clone().with_environment(EnvironmentConfig::new(sky));
+
+    let first_frame = |scene: &Scene, warm: bool, code: Option<ColorHook>| {
+        let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+        if warm {
+            let budget = relic_render::WarmBudget::unlimited();
+            renderer.warm_scene(&gpu.device, &gpu.queue, scene, budget);
+        }
+        renderer.set_color_hook(code);
+        let target = OffscreenTarget::new(&gpu.device, SIZE, SIZE, renderer.formats());
+        renderer.render(&gpu.device, &gpu.queue, scene, &camera(), &target);
+        target.read_rgba(&gpu.device, &gpu.queue).expect("readback")
+    };
+    for scene in [&lit, &under_a_sky] {
+        for warm in [false, true] {
+            let plain = first_frame(scene, warm, None);
+            assert!(sums(&plain).iter().all(|sum| *sum > 0));
+            let hooked = first_frame(scene, warm, hook(IDENTITY));
+            assert!(most_difference(&hooked, &plain) <= 1, "warm: {warm}");
+        }
+    }
 }
 
 #[test]

@@ -396,6 +396,7 @@ impl Renderer {
         let center_cam = stereo_views.center_camera();
 
         self.begin_timed_frame(encoder, Some(composer));
+        self.feed_color_hook(composer, scene);
         let prev_hdr = self.hdr_output;
         self.hdr_output = true;
 

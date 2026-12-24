@@ -49,6 +49,11 @@ impl LazyStages {
 }
 
 impl EffectComposer {
+    #[cfg(all(test, feature = "xr", feature = "postfx-extended"))]
+    pub(crate) fn color_hook(&self) -> Option<&crate::ColorHook> {
+        self.lazy.hook_binding().map(ColorHookBinding::hook)
+    }
+
     /// Sets the colour hook of the renderer that draws this composer's scenes
     /// ([`crate::Renderer::color_hook_binding`]).
     ///
