@@ -262,6 +262,7 @@ pub(crate) struct WaterViews {
 /// Pipeline that draws water surfaces into a color + depth target.
 #[derive(Debug)]
 pub(crate) struct WaterPass {
+    hook: Option<ColorHookBinding>,
     formats: TargetFormats,
     multiview_mask: Option<NonZeroU32>,
     bgl: wgpu::BindGroupLayout,
@@ -374,26 +375,29 @@ impl WaterPass {
         );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-water-bgl"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                sampler_entry(1),
-                sampled_texture_entry(2),
-                sampled_texture_entry(3),
-                texture_entry(
-                    4,
-                    wgpu::TextureSampleType::Depth,
-                    wgpu::TextureViewDimension::D2,
-                ),
-                sampled_texture_entry(5),
-                sampler_entry(6),
-                texture_entry(
-                    7,
-                    wgpu::TextureSampleType::Float { filterable: true },
-                    wgpu::TextureViewDimension::Cube,
-                ),
-                #[cfg(feature = "water-ripples")]
-                sampled_texture_entry(8),
-            ],
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[
+                    uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                    sampler_entry(1),
+                    sampled_texture_entry(2),
+                    sampled_texture_entry(3),
+                    texture_entry(
+                        4,
+                        wgpu::TextureSampleType::Depth,
+                        wgpu::TextureViewDimension::D2,
+                    ),
+                    sampled_texture_entry(5),
+                    sampler_entry(6),
+                    texture_entry(
+                        7,
+                        wgpu::TextureSampleType::Float { filterable: true },
+                        wgpu::TextureViewDimension::Cube,
+                    ),
+                    #[cfg(feature = "water-ripples")]
+                    sampled_texture_entry(8),
+                ],
+            ),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-water-pl"),
@@ -445,6 +449,7 @@ impl WaterPass {
             ..Default::default()
         });
         Self {
+            hook: hook.cloned(),
             formats,
             multiview_mask,
             bgl,
@@ -556,21 +561,24 @@ impl WaterSurfaceGpu {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-water-bg"),
             layout: &pass.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniforms.as_entire_binding(),
-                },
-                sampler(1, &pass.sampler),
-                view(2, &views.reflection),
-                view(3, &views.scene_color),
-                view(4, &views.scene_depth),
-                view(5, &views.ripples),
-                sampler(6, ripple_sampler),
-                view(7, &views.environment),
-                #[cfg(feature = "water-ripples")]
-                view(8, &views.sim_ripples),
-            ],
+            entries: &ColorHookBinding::with_entry(
+                pass.hook.as_ref(),
+                &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniforms.as_entire_binding(),
+                    },
+                    sampler(1, &pass.sampler),
+                    view(2, &views.reflection),
+                    view(3, &views.scene_color),
+                    view(4, &views.scene_depth),
+                    view(5, &views.ripples),
+                    sampler(6, ripple_sampler),
+                    view(7, &views.environment),
+                    #[cfg(feature = "water-ripples")]
+                    view(8, &views.sim_ripples),
+                ],
+            ),
         });
         // Replace the set the previous upload did not use.
         self.current = 1 - self.current;

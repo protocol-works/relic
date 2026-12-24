@@ -276,6 +276,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         color = mix(color, haze_base, aerial_t);
     }
 
+    //@hook:    color = _relic_hook(color, in.world_pos);
     if (u.sun_color_hdr.w < 0.5) {
         color = color / (color + vec3<f32>(1.0));
     }

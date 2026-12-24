@@ -185,6 +185,9 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     let roughness = clamp(u.axis_y.w, 0.0, 1.0);
     let f0 = clamp(u.sun_dir_f0.w, 0.0, 1.0);
     let sun_dir = u.sun_dir_f0.xyz;
+    //@hook:    // The hook already recoloured the images of the scene (`scene_color`, `reflection`), but not
+    //@hook:    // the water's own light and tints.
+    //@hook:    let hook_here = _relic_hook_at(in.world_pos);
 
     // Depth of the water under this fragment, and the shoreline fade it gives (above-water view).
     var shore = 1.0;
@@ -240,6 +243,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
                     sky_elev,
                 );
             }
+    //@hook:            sky_fallback = _relic_hook_sky(sky_fallback, air_dir);
 
             var scene_weight = 0.0;
             var scene_sky = vec3<f32>(0.0);
@@ -276,7 +280,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
             let sun_align = max(dot(air_dir, sun_dir), 0.0);
             let sun_glow = (pow(sun_align, 96.0) * 1.4 + pow(sun_align, 12.0) * 0.14)
                 * smoothstep(0.0, 0.08, dot(sun_dir, up));
-            window_lit += u.sun_flags.rgb * sun_glow;
+    //@hook:            window_lit += _relic_hook_sky(u.sun_flags.rgb * sun_glow, air_dir);
+            window_lit += u.sun_flags.rgb * sun_glow; //@nohook
         }
 
         // Total Internal Reflection (TIR): mirror the underwater bed & water column downward.
@@ -302,7 +307,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
                         let hit_path = distance(in.world_pos, tir_hit.xyz) * u.shallow_clarity.w;
                         let hit_clear = exp(-hit_path * 0.85);
                         let hit_tint = mix(u.shallow_clarity.rgb, vec3<f32>(1.0), exp(-hit_path * 2.5));
-                        tir_seen = floor_col * hit_tint * hit_clear;
+    //@hook:                        tir_seen = floor_col * _relic_hook_filter(hit_tint, hook_here) * hit_clear;
+                        tir_seen = floor_col * hit_tint * hit_clear; //@nohook
                         tir_screen_weight = smoothstep(0.005, 0.12, tir_edge);
                     }
                 }
@@ -311,7 +317,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let tir_clear = exp(-tir_travel * u.shallow_clarity.w * 0.85);
         let tir_floor_base = u.shallow_clarity.rgb * body_light * 0.45;
         let tir_analytic = mix(u.deep_shore.rgb * body_light, tir_floor_base, tir_clear * 0.72);
-        let tir_lit = tir_analytic * (1.0 - tir_screen_weight);
+    //@hook:        let tir_lit = _relic_hook_grade(tir_analytic, hook_here) * (1.0 - tir_screen_weight);
+        let tir_lit = tir_analytic * (1.0 - tir_screen_weight); //@nohook
         tir_seen *= tir_screen_weight;
 
         var lit_uw = window_lit * (1.0 - fresnel_uw) + tir_lit * fresnel_uw;
@@ -325,12 +332,14 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let eye_path = dist * u.shallow_clarity.w;
         let eye_clear = exp(-eye_path * 0.55);
         let eye_tint = mix(u.shallow_clarity.rgb, vec3<f32>(1.0), exp(-eye_path * 2.2));
-        var uw_scatter = u.deep_shore.rgb * body_light;
+    //@hook:        var uw_scatter = _relic_hook_grade(u.deep_shore.rgb * body_light, hook_here);
+        var uw_scatter = u.deep_shore.rgb * body_light; //@nohook
         if u.fog_hdr.w < 0.5 {
             let exp_s = select(-u.fog_hdr.w, 1.0, u.fog_hdr.w > -1e-4);
             uw_scatter = tonemap_agx(max(uw_scatter * exp_s, vec3<f32>(0.0)));
         }
-        rgb = mix(uw_scatter, rgb * eye_tint, eye_clear);
+    //@hook:        rgb = mix(uw_scatter, rgb * _relic_hook_filter(eye_tint, hook_here), eye_clear);
+        rgb = mix(uw_scatter, rgb * eye_tint, eye_clear); //@nohook
         return vec4<f32>(rgb, 1.0);
     }
 
@@ -361,7 +370,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let dir = rotate_env_y(refl, u.env.y, u.env.z);
         lit_reflection = textureSampleLevel(environment, clamp_sampler, dir, roughness * 5.0).rgb * u.env.x;
     } else {
-        seen_reflection = u.background.rgb;
+    //@hook:        seen_reflection = _relic_hook_sky(u.background.rgb, refl);
+        seen_reflection = u.background.rgb; //@nohook
     }
 
     // The sun's glitter on the rippled surface.
@@ -418,7 +428,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
             let clear = exp(-path);
             let tint = mix(u.shallow_clarity.rgb, vec3<f32>(1.0), exp(-path * 4.0));
             let behind = max(textureSampleLevel(scene_color, clamp_sampler, uv, 0.0).rgb, vec3<f32>(0.0));
-            seen_through = behind * tint * clear;
+    //@hook:            seen_through = behind * _relic_hook_filter(tint, hook_here) * clear;
+            seen_through = behind * tint * clear; //@nohook
             scattered *= 1.0 - clear;
         }
     }
@@ -426,6 +437,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     // Radiance the water adds takes the target's highlight roll-off; what it shows of the
     // scene already has.
     var lit = lit_reflection * fresnel + glitter + scattered * (1.0 - fresnel);
+    //@hook:    lit = _relic_hook_grade(lit, hook_here);
     if u.fog_hdr.w < 0.5 {
         let exp_s = select(-u.fog_hdr.w, 1.0, u.fog_hdr.w > -1e-4);
         lit = tonemap_agx(max(lit * exp_s, vec3<f32>(0.0)));
@@ -435,7 +447,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     let fog_range = u.size_fog.w;
     if fog_range > 0.0001 {
         let fog = clamp((dist - u.size_fog.z) / fog_range, 0.0, 1.0);
-        rgb = mix(rgb, u.fog_hdr.rgb, fog);
+    //@hook:        rgb = mix(rgb, _relic_hook_grade(u.fog_hdr.rgb, hook_here), fog);
+        rgb = mix(rgb, u.fog_hdr.rgb, fog); //@nohook
     }
     if has_scene && (shore < 1.0) {
         let dry = textureSampleLevel(scene_color, clamp_sampler, pixel_uv, 0.0).rgb;
