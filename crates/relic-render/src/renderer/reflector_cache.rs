@@ -11,7 +11,7 @@ use std::hash::Hasher;
 use std::sync::Arc;
 
 use glam::Vec3;
-use relic_core::{Camera, Geometry, NodeId, Scene, StandardMaterial, TextureId};
+use relic_core::{Camera, ColorHookValues, Geometry, NodeId, Scene, StandardMaterial, TextureId};
 
 use super::shadow_cache::DeterministicHasher;
 use crate::context::TargetFormats;
@@ -194,15 +194,27 @@ impl ReflectionCacheState {
 }
 
 /// Computes a fast, deterministic 64-bit signature of the scene state visible to planar reflection
-/// passes (transforms, visibility, geometry/material edits, morphs, animations, lights, fog, sky).
+/// passes (transforms, visibility, geometry/material edits, morphs, animations, lights, fog, sky)
+/// and of the `hook_values` that the renderer's colour hook reads.
 ///
 /// Deliberately omits `scene.time` unless time-driven scene content (such as VAT meshes) is
 /// present, so advancing `scene.time` for surface ripples does not defeat stationary-camera
 /// reflection caching.
-pub(super) fn scene_reflection_signature(scene: &Scene) -> u64 {
+pub(super) fn scene_reflection_signature(
+    scene: &Scene,
+    hook_values: Option<&ColorHookValues>,
+) -> u64 {
     let mut h = DeterministicHasher::default();
     h.mix_u64(scene.offscreen_views_id());
     h.write_f32_slice(&scene.background);
+    h.write_bool(scene.clear_color.is_some());
+    h.write_f32_slice(&scene.clear_color.unwrap_or_default());
+    h.write_bool(hook_values.is_some());
+    let values = hook_values.map_or(&[][..], ColorHookValues::as_slice);
+    h.mix_u64(values.len() as u64);
+    for bits in values.iter().flatten().map(|v| v.to_bits()) {
+        h.mix_u64(u64::from(bits));
+    }
     h.write_f32_norm(scene.environment_intensity);
     h.write_f32_norm(scene.studio_fill_intensity);
 
@@ -662,13 +674,37 @@ mod tests {
             Mesh::new(BoxGeometry::new(1.0, 1.0, 1.0), StandardMaterial::default())
                 .with_transform(Transform::from_xyz(0.0, 1.0, 0.0)),
         );
-        let sig0 = scene_reflection_signature(&scene);
+        let sig0 = scene_reflection_signature(&scene, None);
         scene.time = 12.5;
-        assert_eq!(scene_reflection_signature(&scene), sig0);
+        assert_eq!(scene_reflection_signature(&scene, None), sig0);
 
         if let Some(t) = scene.transform_mut(box_node) {
             t.position = Vec3::new(1.0, 1.0, 0.0);
         }
-        assert_ne!(scene_reflection_signature(&scene), sig0);
+        assert_ne!(scene_reflection_signature(&scene, None), sig0);
+    }
+    #[test]
+    fn scene_signature_sees_the_values_a_hook_reads_and_the_clear_colour() {
+        let mut scene = Scene::new();
+        let signature = |values: Option<ColorHookValues>| {
+            scene_reflection_signature(&Scene::new(), values.as_ref())
+        };
+        let values = [
+            None,
+            Some(ColorHookValues::EMPTY),
+            Some(ColorHookValues::new([[0.0; 4]])),
+            Some(ColorHookValues::new([[0.0; 4]; 2])),
+            Some(ColorHookValues::new([[0.0, 0.0, 0.0, 1.0]])),
+        ];
+        for (i, a) in values.iter().enumerate() {
+            for (j, b) in values.iter().enumerate() {
+                assert_eq!(signature(*a) == signature(*b), i == j, "{a:?} and {b:?}");
+            }
+        }
+        let plain = scene_reflection_signature(&scene, None);
+        scene.set_color_hook_values(Some(ColorHookValues::EMPTY));
+        assert_eq!(scene_reflection_signature(&scene, None), plain, "no hook");
+        scene.set_clear_color(Some([0.0; 3]));
+        assert_ne!(scene_reflection_signature(&scene, None), plain);
     }
 }

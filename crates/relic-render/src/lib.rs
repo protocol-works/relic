@@ -58,6 +58,7 @@ pub mod atmosphere_lut;
 #[cfg(feature = "audio-reactive")]
 pub mod audio_spectrum;
 pub mod blit;
+pub mod color_hook;
 #[cfg(feature = "compute")]
 pub mod compute;
 pub mod context;
@@ -81,6 +82,9 @@ pub mod post;
 pub mod reflector;
 pub mod renderer;
 pub mod ribbon;
+#[cfg(test)]
+mod shader_census;
+mod shader_module;
 pub mod shader_pass;
 pub mod shadow;
 #[cfg(feature = "skinned")]
@@ -98,6 +102,7 @@ mod upload;
 pub mod vat;
 #[cfg(feature = "water")]
 mod water;
+mod wgsl_tokens;
 #[cfg(feature = "wide-lines")]
 pub mod wide_lines;
 #[cfg(feature = "xr")]
@@ -108,6 +113,7 @@ pub use atmosphere_lut::AerialPerspectiveSources;
 #[cfg(feature = "audio-reactive")]
 pub use audio_spectrum::{GpuAudioSpectrum, RelicAudioUniform, SHADER_AUDIO_WGSL};
 pub use blit::{BlitPass, BlitSource};
+pub use color_hook::{ColorHook, ColorHookBinding, ColorHookError};
 #[cfg(feature = "compute")]
 pub use compute::{
     ClothParams, ClothPins, GpuClothVertex, GpuColliderBody, GpuColliderShape, GpuCullReadback,
@@ -158,7 +164,8 @@ pub use post::{
     MAX_FROXEL_LIGHTS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS, MAX_RADIANCE_CASCADES,
     MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS, MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES,
     MIN_RADIANCE_CASCADES, OUTLINE_MASK_FORMAT, OcclusionIblSources, OutlineConfig,
-    OutlineMaskPipeline, PostProcessConfig, RadianceCascadesConfig, SmaaConfig, SpatialUpscalePass,
+    OutlineMaskPipeline, PostProcessConfig, RadianceCascadesConfig, RenderPassFrame,
+    RenderPassHook, RenderPassId, RenderPassSetup, RenderPassStage, SmaaConfig, SpatialUpscalePass,
     SsaoConfig, SsrConfig, SsrSurfacePipeline, TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping,
     UpscaleConfig, UpscaleFilter, VignetteConfig, bent_specular_occlusion, specular_occlusion,
 };

@@ -17,11 +17,12 @@ use glam::{Mat4, Vec2, Vec3};
 use relic_core::{AERIAL_PERSPECTIVE_LUT_SIZE, AerialPerspectiveConfig, AtmosphereConfig};
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::{color_target, uniform_entry};
 use crate::ibl::create_trilinear_clamp_sampler;
 use crate::post::stage::{
     Attachment, StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline,
-    fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer, view_entry,
+    hooked_fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer, view_entry,
 };
 use crate::texture::sampled_texture_entry;
 use crate::timing::{PassTimer, pass_writes};
@@ -378,60 +379,77 @@ impl AerialPerspectiveStage {
         }
     }
 
+    /// Whether the pipeline for this output is compiled.
+    pub(crate) fn is_warm(&self, hdr_format: wgpu::TextureFormat, msaa: bool) -> bool {
+        self.pipeline
+            .as_ref()
+            .is_some_and(|p| p.msaa == msaa && p.hdr_format == hdr_format)
+    }
+
+    /// Compiles the pipeline unless [`Self::is_warm`].
+    pub(crate) fn ensure_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        hdr_format: wgpu::TextureFormat,
+        msaa: bool,
+        hook: Option<&ColorHookBinding>,
+    ) {
+        if self.is_warm(hdr_format, msaa) {
+            return;
+        }
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-aerial-apply-bgl"),
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[
+                    uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                    depth_entry(1, msaa),
+                    sampled_texture_entry(2),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D3,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    sampler_entry(4),
+                ],
+            ),
+        });
+        let shader = hooked_fullscreen_shader(
+            device,
+            "relic-aerial-apply-shader",
+            Some(msaa),
+            AERIAL_APPLY_BODY_WGSL,
+            hook.map(|hook| hook.shader(0)),
+        );
+        let pipeline = fullscreen_pipeline(
+            device,
+            "relic-aerial-apply-pipeline",
+            &bgl,
+            &shader,
+            "fs_aerial_apply",
+            hdr_format,
+        );
+        self.pipeline = Some(AerialApplyPipeline {
+            msaa,
+            hdr_format,
+            bgl,
+            pipeline,
+        });
+        self.bind_group = None;
+    }
+
     pub(crate) fn prepare(
         &mut self,
         cx: &StageCx<'_>,
         color: &wgpu::TextureView,
         sources: &AerialPerspectiveSources,
     ) -> wgpu::TextureView {
-        if self
-            .pipeline
-            .as_ref()
-            .is_none_or(|p| p.msaa != cx.msaa || p.hdr_format != cx.hdr_format)
-        {
-            let bgl = cx
-                .device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("relic-aerial-apply-bgl"),
-                    entries: &[
-                        uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
-                        depth_entry(1, cx.msaa),
-                        sampled_texture_entry(2),
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 3,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                                view_dimension: wgpu::TextureViewDimension::D3,
-                                multisampled: false,
-                            },
-                            count: None,
-                        },
-                        sampler_entry(4),
-                    ],
-                });
-            let shader = fullscreen_shader(
-                cx.device,
-                "relic-aerial-apply-shader",
-                Some(cx.msaa),
-                AERIAL_APPLY_BODY_WGSL,
-            );
-            let pipeline = fullscreen_pipeline(
-                cx.device,
-                "relic-aerial-apply-pipeline",
-                &bgl,
-                &shader,
-                "fs_aerial_apply",
-                cx.hdr_format,
-            );
-            self.pipeline = Some(AerialApplyPipeline {
-                msaa: cx.msaa,
-                hdr_format: cx.hdr_format,
-                bgl,
-                pipeline,
-            });
-            self.bind_group = None;
-        }
+        self.ensure_pipeline(cx.device, cx.hdr_format, cx.msaa, cx.hook_binding());
         let out = self.out.get_or_insert_with(|| {
             Attachment::new(
                 cx.device,
@@ -451,13 +469,16 @@ impl AerialPerspectiveStage {
             let bg = cx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-aerial-apply-bg"),
                 layout: &pipe.bgl,
-                entries: &[
-                    buffer_entry(0, &self.ubo),
-                    view_entry(1, cx.depth),
-                    view_entry(2, color),
-                    view_entry(3, &sources.lut_view),
-                    sampler_bind(4, &sources.sampler),
-                ],
+                entries: &ColorHookBinding::with_entry(
+                    cx.hook_binding(),
+                    &[
+                        buffer_entry(0, &self.ubo),
+                        view_entry(1, cx.depth),
+                        view_entry(2, color),
+                        view_entry(3, &sources.lut_view),
+                        sampler_bind(4, &sources.sampler),
+                    ],
+                ),
             });
             self.bind_group = Some((sources.lut_view.clone(), bg));
         }
@@ -769,7 +790,12 @@ fn fs_aerial_apply(in: FsOut) -> @location(0) vec4<f32> {
 
     let uvw = vec3<f32>(t_u, t_v, t_w) * u.sun_lut_scale.z + vec3<f32>(u.sun_lut_scale.w);
     let ap = textureSampleLevel(ap_lut_tex, ap_sampler, uvw, 0.0);
-    let out_rgb = max(color.rgb, vec3<f32>(0.0)) * clamp(ap.a, 0.0, 1.0) + max(ap.rgb, vec3<f32>(0.0));
+    let out_rgb = max(color.rgb, vec3<f32>(0.0)) * clamp(ap.a, 0.0, 1.0) + max(ap.rgb, vec3<f32>(0.0)); //@nohook
+//@hook:    // The surface is recoloured already. The air in front of it takes the colour of the sky it
+//@hook:    // fades into, wherever the surface stands.
+//@hook:    let seen = clamp(ap.a, 0.0, 1.0);
+//@hook:    let veil = _relic_hook_veil(max(ap.rgb, vec3<f32>(0.0)), 1.0 - seen, ray_dir);
+//@hook:    let out_rgb = max(color.rgb, vec3<f32>(0.0)) * seen + veil;
     return vec4<f32>(out_rgb, color.a);
 }
 "#;

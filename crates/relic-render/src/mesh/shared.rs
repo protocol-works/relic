@@ -5,32 +5,23 @@
 
 #[path = "shared_scene.rs"]
 mod shared_scene;
+#[path = "statics.rs"]
+mod statics;
 pub(crate) use shared_scene::{ActiveMeshDrawState, MeshDrawEncoder, SharedLitScene};
+use statics::SharedMeshStatics;
 
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
-use crate::area_light::{LtcLut, brdf_ltc_lut_entry};
-use crate::context::{
-    COVERAGE_BLEND, TargetFormats, color_target, supports_shader_f16, supports_subgroups,
-    uniform_entry,
-};
-use crate::ibl::{DummyIbl, sampled_cube_entry};
+use crate::area_light::brdf_ltc_lut_entry;
+use crate::color_hook::{ColorHookBinding, HookShader};
+use crate::context::{COVERAGE_BLEND, TargetFormats, color_target, uniform_entry};
+use crate::ibl::sampled_cube_entry;
 use crate::irradiance_volume::{IRRADIANCE_VOLUME_BINDING, irradiance_volume_entry};
-use crate::light_clusters::{
-    LIGHT_CLUSTER_BINDING, MeshShaderCaps, cluster_texture_entry, create_cluster_texture,
-};
-use crate::shadow::{
-    create_depth_texture, create_shadow_comparison_sampler, record_depth_clear_pass,
-};
-use crate::texture::{
-    DefaultTextures, SurfaceDetailBinding, SurfaceDetailParams, SurfaceDetailUniform,
-    create_surface_detail_bind_group, create_surface_detail_layout, sampled_texture_entry,
-};
+use crate::light_clusters::{LIGHT_CLUSTER_BINDING, cluster_texture_entry};
+use crate::texture::sampled_texture_entry;
 
-use super::depth_wgsl::{
-    DEPTH_INSTANCE_ATTRS, DEPTH_PREPASS_WGSL, DEPTH_VERTEX_ATTRS, MeshColorMode, OpaqueColorMode,
-};
+use super::depth_wgsl::{DEPTH_INSTANCE_ATTRS, DEPTH_VERTEX_ATTRS, MeshColorMode, OpaqueColorMode};
 use super::lean_wgsl::coated::{
     COATED_SURFACE_INSTANCE_ATTRS, build_coated_surface_mesh_wgsl_with,
 };
@@ -45,7 +36,7 @@ use super::lean_wgsl::{
     LEAN_TEXTURED_INSTANCE_ATTRS, LEAN_UNTEXTURED_INSTANCE_ATTRS, MeshShadingProfile,
     build_lean_textured_mesh_wgsl_with, build_lean_untextured_mesh_wgsl_with,
 };
-use super::lightmap_uv::{self, LIGHTMAP_UV_STRIDE};
+use super::lightmap_uv::LIGHTMAP_UV_STRIDE;
 #[cfg(feature = "xr")]
 use super::multiview_wgsl::patch_mesh_wgsl_for_multiview;
 use super::{
@@ -88,32 +79,16 @@ pub(crate) const fn lit_layout_kind(
 #[derive(Debug)]
 pub(crate) struct SharedMeshResources {
     pub(crate) device: wgpu::Device,
+    /// What no colour hook changes; its fields and methods are read through this struct.
+    statics: Arc<SharedMeshStatics>,
+    /// The renderer's colour hook, which every lit shader is woven with.
+    pub(crate) hook: Option<ColorHookBinding>,
     pub(crate) scene_bgl: wgpu::BindGroupLayout,
-    pub(crate) defaults: DefaultTextures,
-    dummy_ibl: OnceLock<DummyIbl>,
-    ltc_lut: LtcLut,
-    gobo_nearest_sampler: wgpu::Sampler,
-    _dummy_shadow_texture: wgpu::Texture,
-    dummy_shadow_view: wgpu::TextureView,
-    dummy_shadow_sampler: wgpu::Sampler,
-    dummy_shadow_init_cmd: Mutex<Option<wgpu::CommandBuffer>>,
-    _dummy_clusters_texture: wgpu::Texture,
-    dummy_clusters_view: wgpu::TextureView,
-    no_lightmap_uvs: wgpu::Buffer,
     /// `@group(0)`-only pipeline layout used by [`MeshShadingProfile::LeanUntextured`].
     lean_untextured_layout: wgpu::PipelineLayout,
     layout: wgpu::PipelineLayout,
-    /// `@group(2)` layout of a material's surface detail, read only by the surface-detail
-    /// shader variants.
-    pub(crate) detail_bgl: wgpu::BindGroupLayout,
-    /// [`Self::layout`] plus [`Self::detail_bgl`].
+    /// [`Self::layout`] plus [`SharedMeshStatics::detail_bgl`].
     detail_layout: wgpu::PipelineLayout,
-    /// Surface-detail bind group with both layers off, for a surface-detail draw given none.
-    no_detail_bg: wgpu::BindGroup,
-    /// `@group(0)` layout of the vertex-only camera depth pre-pass (`view_proj` uniform).
-    depth_bgl: wgpu::BindGroupLayout,
-    depth_layout: wgpu::PipelineLayout,
-    depth_shader: OnceLock<wgpu::ShaderModule>,
     /// The full physical lit shader variants, indexed by [`shader_index`]: cutouts that discard
     /// or write coverage, and pure-solid opaque shaders with zero `discard`, each without and
     /// with detail.
@@ -167,50 +142,76 @@ const fn multiview_shader_slot(
     }
 }
 
+impl std::ops::Deref for SharedMeshResources {
+    type Target = SharedMeshStatics;
+
+    fn deref(&self) -> &SharedMeshStatics {
+        &self.statics
+    }
+}
+
 impl SharedMeshResources {
+    /// The hook for [`crate::shader_module::create`]: its block is part of the scene bind group.
+    pub(crate) fn hook_shader(&self) -> Option<HookShader<'_>> {
+        self.hook.as_ref().map(|hook| hook.shader(0))
+    }
+
     pub(crate) fn new(device: &wgpu::Device) -> Self {
+        Self::with_statics(Arc::new(SharedMeshStatics::new(device)), None)
+    }
+
+    /// The same fallback textures and one-time uploads with everything that depends on the colour
+    /// hook made anew.
+    pub(crate) fn rehooked(&self, hook: Option<ColorHookBinding>) -> Self {
+        Self::with_statics(Arc::clone(&self.statics), hook)
+    }
+
+    fn with_statics(statics: Arc<SharedMeshStatics>, hook: Option<ColorHookBinding>) -> Self {
+        let device = &statics.device.clone();
         let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-mesh-scene-bgl"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+            entries: &ColorHookBinding::with_layout_entry(
+                hook.as_ref(),
+                &[
+                    uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                sampled_cube_entry(4),
-                sampled_cube_entry(5),
-                brdf_ltc_lut_entry(),
-                sampled_texture_entry(7),
-                cluster_texture_entry(),
-                sampled_texture_entry(SPOT_GOBO_BINDING),
-                irradiance_volume_entry(),
-                wgpu::BindGroupLayoutEntry {
-                    binding: SPOT_GOBO_SAMPLER_BINDING,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    sampled_cube_entry(4),
+                    sampled_cube_entry(5),
+                    brdf_ltc_lut_entry(),
+                    sampled_texture_entry(7),
+                    cluster_texture_entry(),
+                    sampled_texture_entry(SPOT_GOBO_BINDING),
+                    irradiance_volume_entry(),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: SPOT_GOBO_SAMPLER_BINDING,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            ),
         });
-        let defaults = DefaultTextures::from_device(device);
         let lean_untextured_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("relic-mesh-lean-untextured-pl"),
@@ -219,80 +220,26 @@ impl SharedMeshResources {
             });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-mesh-pl"),
-            bind_group_layouts: &[Some(&scene_bgl), Some(&defaults.layout)],
+            bind_group_layouts: &[Some(&scene_bgl), Some(&statics.defaults.layout)],
             immediate_size: 0,
         });
-        let detail_bgl = create_surface_detail_layout(device);
         let detail_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-mesh-detail-pl"),
-            bind_group_layouts: &[Some(&scene_bgl), Some(&defaults.layout), Some(&detail_bgl)],
+            bind_group_layouts: &[
+                Some(&scene_bgl),
+                Some(&statics.defaults.layout),
+                Some(&statics.detail_bgl),
+            ],
             immediate_size: 0,
         });
-        let no_detail = SurfaceDetailParams::new(device, &SurfaceDetailUniform::default());
-        let no_detail_bg = create_surface_detail_bind_group(
-            device,
-            &detail_bgl,
-            SurfaceDetailBinding {
-                detail: None,
-                placeholder: &defaults.white_linear,
-                params: &no_detail,
-            },
-        );
-        let depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-mesh-depth-prepass-bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
-        });
-        let depth_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-mesh-depth-prepass-pl"),
-            bind_group_layouts: &[Some(&depth_bgl)],
-            immediate_size: 0,
-        });
-        let (dummy_shadow_texture, dummy_shadow_view) =
-            create_depth_texture(device, "relic-mesh-dummy-shadow", 1);
-        let dummy_shadow_sampler = create_shadow_comparison_sampler(device);
-        let mut init_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("relic-mesh-dummy-shadow-init"),
-        });
-        record_depth_clear_pass(
-            &mut init_enc,
-            &dummy_shadow_view,
-            "relic-mesh-dummy-shadow-clear",
-        );
-
-        let (dummy_clusters_texture, dummy_clusters_view) = create_cluster_texture(device, 1, 1);
-        let gobo_nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("relic-spot-gobo-nearest-sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-
         Self {
             device: device.clone(),
+            statics,
+            hook,
             scene_bgl,
-            defaults,
-            dummy_ibl: OnceLock::new(),
-            ltc_lut: LtcLut::new(device),
-            gobo_nearest_sampler,
-            _dummy_shadow_texture: dummy_shadow_texture,
-            dummy_shadow_view,
-            dummy_shadow_sampler,
-            dummy_shadow_init_cmd: Mutex::new(Some(init_enc.finish())),
-            _dummy_clusters_texture: dummy_clusters_texture,
-            dummy_clusters_view,
-            no_lightmap_uvs: lightmap_uv::create_empty_buffer(device),
             lean_untextured_layout,
             layout,
-            detail_bgl,
             detail_layout,
-            no_detail_bg,
-            depth_bgl,
-            depth_layout,
-            depth_shader: OnceLock::new(),
             shaders: std::array::from_fn(|_| OnceLock::new()),
             coated_shaders: std::array::from_fn(|_| OnceLock::new()),
             lean_untextured_shaders: std::array::from_fn(|_| OnceLock::new()),
@@ -305,61 +252,6 @@ impl SharedMeshResources {
         }
     }
 
-    /// Creates the `@group(0)` bind group for the vertex-only camera depth pre-pass reading
-    /// `view_proj` from `camera_uniform_buf` ([`crate::CameraBinding::buffer`]).
-    pub(crate) fn create_depth_bind_group(
-        &self,
-        camera_uniform_buf: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("relic-mesh-depth-prepass-bg"),
-            layout: &self.depth_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_uniform_buf.as_entire_binding(),
-            }],
-        })
-    }
-
-    fn depth_shader(&self) -> &wgpu::ShaderModule {
-        self.depth_shader.get_or_init(|| {
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("relic-mesh-depth-prepass-shader"),
-                    source: wgpu::ShaderSource::Wgsl(DEPTH_PREPASS_WGSL.into()),
-                })
-        })
-    }
-
-    /// The surface-detail bind group with both layers off.
-    pub(crate) fn no_detail_bind_group(&self) -> &wgpu::BindGroup {
-        &self.no_detail_bg
-    }
-
-    pub(crate) fn dummy_ibl(&self) -> &DummyIbl {
-        self.dummy_ibl.get_or_init(|| DummyIbl::new(&self.device))
-    }
-
-    /// Zeroed lightmap UV stream for batches whose mesh has none.
-    #[inline]
-    pub(crate) fn no_lightmap_uvs(&self) -> &wgpu::Buffer {
-        &self.no_lightmap_uvs
-    }
-
-    /// Placeholder cluster-mask view for passes that visit every light.
-    pub(crate) fn dummy_clusters_view(&self) -> &wgpu::TextureView {
-        &self.dummy_clusters_view
-    }
-
-    /// `ClampToEdge` sampler for spotlight gobo projection (`Nearest` or trilinear `Linear`).
-    pub(crate) fn gobo_sampler(&self, nearest: bool) -> &wgpu::Sampler {
-        if nearest {
-            &self.gobo_nearest_sampler
-        } else {
-            self.dummy_ibl().sampler()
-        }
-    }
-
     pub(crate) fn create_default_scene_bg(
         &self,
         label: &str,
@@ -369,84 +261,62 @@ impl SharedMeshResources {
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label),
             layout: &self.scene_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.dummy_shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.dummy_shadow_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(dummy_ibl.sampler()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.irradiance_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.prefiltered_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(self.ltc_lut.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.grab_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: LIGHT_CLUSTER_BINDING,
-                    resource: wgpu::BindingResource::TextureView(&self.dummy_clusters_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: SPOT_GOBO_BINDING,
-                    resource: wgpu::BindingResource::TextureView(self.defaults.white_linear.view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: IRRADIANCE_VOLUME_BINDING,
-                    resource: wgpu::BindingResource::TextureView(dummy_ibl.grab_view()),
-                },
-                wgpu::BindGroupEntry {
-                    binding: SPOT_GOBO_SAMPLER_BINDING,
-                    resource: wgpu::BindingResource::Sampler(dummy_ibl.sampler()),
-                },
-            ],
+            entries: &ColorHookBinding::with_entry(
+                self.hook.as_ref(),
+                &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.dummy_shadow_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.dummy_shadow_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(dummy_ibl.sampler()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(dummy_ibl.irradiance_view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(dummy_ibl.prefiltered_view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(self.ltc_lut.view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(dummy_ibl.grab_view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: LIGHT_CLUSTER_BINDING,
+                        resource: wgpu::BindingResource::TextureView(&self.dummy_clusters_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: SPOT_GOBO_BINDING,
+                        resource: wgpu::BindingResource::TextureView(
+                            self.defaults.white_linear.view(),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: IRRADIANCE_VOLUME_BINDING,
+                        resource: wgpu::BindingResource::TextureView(dummy_ibl.grab_view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: SPOT_GOBO_SAMPLER_BINDING,
+                        resource: wgpu::BindingResource::Sampler(dummy_ibl.sampler()),
+                    },
+                ],
+            ),
         })
-    }
-
-    #[inline]
-    fn shader_caps(&self) -> MeshShaderCaps {
-        MeshShaderCaps {
-            shader_f16: supports_shader_f16(&self.device),
-            subgroups: supports_subgroups(&self.device),
-        }
-    }
-
-    #[cfg(feature = "xr")]
-    fn create_shader_source(
-        &self,
-        label: &str,
-        src: String,
-        multiview: bool,
-    ) -> wgpu::ShaderModule {
-        let src = if multiview {
-            patch_mesh_wgsl_for_multiview(&src)
-        } else {
-            src
-        };
-        self.device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(src.into()),
-            })
     }
 
     #[cfg(feature = "xr")]
@@ -481,7 +351,13 @@ impl SharedMeshResources {
                 }
                 MeshShadingProfile::Unlit => build_unlit_mesh_wgsl(solid, coverage),
             };
-            self.create_shader_source("relic-mesh-multiview-shader", src, true)
+            crate::shader_module::create(
+                &self.device,
+                "relic-mesh-multiview-shader",
+                &src,
+                self.hook_shader(),
+                Some(&patch_mesh_wgsl_for_multiview),
+            )
         })
     }
 
@@ -518,11 +394,7 @@ impl SharedMeshResources {
         self.shaders[shader_index(solid, coverage, detail)].get_or_init(|| {
             let mesh_wgsl =
                 wgsl::build_mesh_wgsl_mode_with(solid, coverage, detail, self.shader_caps());
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(mesh_wgsl.into()),
-                })
+            crate::shader_module::create(&self.device, label, &mesh_wgsl, self.hook_shader(), None)
         })
     }
 
@@ -538,11 +410,7 @@ impl SharedMeshResources {
         self.coated_shaders[shader_index(solid, coverage, detail)].get_or_init(|| {
             let src =
                 build_coated_surface_mesh_wgsl_with(solid, coverage, detail, self.shader_caps());
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(src.into()),
-                })
+            crate::shader_module::create(&self.device, label, &src, self.hook_shader(), None)
         })
     }
 
@@ -554,11 +422,7 @@ impl SharedMeshResources {
         };
         self.lean_untextured_shaders[usize::from(solid)].get_or_init(|| {
             let src = build_lean_untextured_mesh_wgsl_with(solid, self.shader_caps());
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(src.into()),
-                })
+            crate::shader_module::create(&self.device, label, &src, self.hook_shader(), None)
         })
     }
 
@@ -572,11 +436,7 @@ impl SharedMeshResources {
         };
         self.lean_textured_shaders[idx].get_or_init(|| {
             let src = build_lean_textured_mesh_wgsl_with(solid, coverage, self.shader_caps());
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(src.into()),
-                })
+            crate::shader_module::create(&self.device, label, &src, self.hook_shader(), None)
         })
     }
 
@@ -584,11 +444,13 @@ impl SharedMeshResources {
         let idx = if solid { 2 } else { usize::from(coverage) };
         self.lean_translucent_shaders[idx].get_or_init(|| {
             let src = build_lean_translucent_mesh_wgsl_with(solid, coverage, self.shader_caps());
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("relic-mesh-lean-translucent-shader"),
-                    source: wgpu::ShaderSource::Wgsl(src.into()),
-                })
+            crate::shader_module::create(
+                &self.device,
+                "relic-mesh-lean-translucent-shader",
+                &src,
+                self.hook_shader(),
+                None,
+            )
         })
     }
 
@@ -596,11 +458,13 @@ impl SharedMeshResources {
         let idx = if solid { 2 } else { usize::from(coverage) };
         self.lean_transmissive_shaders[idx].get_or_init(|| {
             let src = build_lean_transmissive_mesh_wgsl_with(solid, coverage, self.shader_caps());
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("relic-mesh-lean-transmissive-shader"),
-                    source: wgpu::ShaderSource::Wgsl(src.into()),
-                })
+            crate::shader_module::create(
+                &self.device,
+                "relic-mesh-lean-transmissive-shader",
+                &src,
+                self.hook_shader(),
+                None,
+            )
         })
     }
 
@@ -608,56 +472,14 @@ impl SharedMeshResources {
         let idx = if solid { 2 } else { usize::from(coverage) };
         self.unlit_shaders[idx].get_or_init(|| {
             let src = build_unlit_mesh_wgsl(solid, coverage);
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("relic-mesh-unlit-shader"),
-                    source: wgpu::ShaderSource::Wgsl(src.into()),
-                })
+            crate::shader_module::create(
+                &self.device,
+                "relic-mesh-unlit-shader",
+                &src,
+                self.hook_shader(),
+                None,
+            )
         })
-    }
-
-    pub(crate) fn flush_fallback_init(&self, queue: &wgpu::Queue) {
-        self.defaults.ensure_uploaded_shared(queue);
-        self.ltc_lut.ensure_uploaded(queue);
-        if let Some(dummy_ibl) = self.dummy_ibl.get() {
-            dummy_ibl.ensure_initialized_shared(queue);
-        }
-        let cmd = match self.dummy_shadow_init_cmd.lock() {
-            Ok(mut guard) => guard.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
-        };
-        if let Some(cmd) = cmd {
-            queue.submit([cmd]);
-        }
-    }
-
-    /// Records all one-time fallback clears and LUT bakes (LTC + BRDF LUT, dummy shadow depth
-    /// clear, and dummy IBL when initialized or requested) directly onto `encoder`, avoiding
-    /// standalone mid-frame [`wgpu::Queue::submit`] calls.
-    pub(crate) fn encode_fallback_init(
-        &self,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        init_dummy_ibl: bool,
-    ) {
-        self.defaults.ensure_uploaded_shared(queue);
-        self.ltc_lut.encode_init(&self.device, queue, encoder);
-        if init_dummy_ibl {
-            self.dummy_ibl().encode_init(&self.device, encoder);
-        } else if let Some(dummy_ibl) = self.dummy_ibl.get() {
-            dummy_ibl.encode_init(&self.device, encoder);
-        }
-        let had_shadow = match self.dummy_shadow_init_cmd.lock() {
-            Ok(mut guard) => guard.take().is_some(),
-            Err(poisoned) => poisoned.into_inner().take().is_some(),
-        };
-        if had_shadow {
-            record_depth_clear_pass(
-                encoder,
-                &self.dummy_shadow_view,
-                "relic-mesh-dummy-shadow-clear",
-            );
-        }
     }
 }
 
@@ -1237,6 +1059,35 @@ impl SharedMeshPipelines {
                     })
                 }
             },
+        }
+    }
+
+    /// Creates every lit shader variant, and one pipeline of each profile.
+    #[cfg(test)]
+    pub(crate) fn compile_every_shader(&self) {
+        use MeshShadingProfile as Profile;
+        for profile in [
+            Profile::FullPhysical,
+            Profile::CoatedSurface,
+            Profile::LeanTranslucent,
+            Profile::LeanTransmissive,
+            Profile::LeanTextured,
+            Profile::LeanUntextured,
+            Profile::Unlit,
+        ] {
+            for variant in 0..8 {
+                let [solid, coverage, detail] = [1, 2, 4].map(|bit| variant & bit != 0);
+                #[cfg(feature = "xr")]
+                if self.multiview_mask.is_some() {
+                    self.resources
+                        .multiview_shader(profile, solid, coverage, detail);
+                    continue;
+                }
+                self.resources
+                    .monocular_shader(profile, solid, coverage, detail);
+            }
+            let mode = MeshColorMode::new(OpaqueColorMode::Solid, profile);
+            self.pipeline_for_mode(MeshPipelineKey::OPAQUE, mode);
         }
     }
 

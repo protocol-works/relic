@@ -16,7 +16,9 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable};
 
 use super::RelicScene;
+use super::world_pos::FragmentReturn;
 use crate::mesh::GpuBlendMode;
+use crate::wgsl_tokens::{Token, next_token};
 
 /// Dual-eye scene uniform block uploaded to `@group(0) @binding(0)` by [`super::ShaderPass`].
 ///
@@ -154,7 +156,8 @@ fn _relic_finish_color(raw: vec4<f32>) -> vec4<f32> {
 }
 "#;
 
-const VIEW_INDEX_PARAM: &str = "@builtin(view_index) _relic_view_idx: u32";
+/// How [`transform_custom_wgsl`] asks for the eye. An entry point that has it already keeps it.
+pub(super) const VIEW_INDEX_PARAM: &str = "@builtin(view_index) _relic_view_idx: u32";
 
 /// Transforms a complete WGSL module (`src`) for single-pass stereo `multiview` and/or
 /// `direct_mode` LDR exposure + tone mapping.
@@ -194,7 +197,7 @@ pub(crate) fn transform_custom_wgsl(
     if let Some(vs) = vs_entry {
         if multiview {
             let orig_params = &src[vs.params_open + 1..vs.params_close];
-            let new_params = append_wgsl_param(orig_params, VIEW_INDEX_PARAM);
+            let new_params = with_view_index(orig_params);
             edits.push((vs.params_open + 1..vs.params_close, new_params));
             edits.push((
                 vs.body_open..vs.body_open + 1,
@@ -214,7 +217,7 @@ pub(crate) fn transform_custom_wgsl(
         match direct_mode {
             DirectShaderMode::None => {
                 if multiview {
-                    let new_params = append_wgsl_param(orig_params, VIEW_INDEX_PARAM);
+                    let new_params = with_view_index(orig_params);
                     edits.push((fs.params_open + 1..fs.params_close, new_params));
                     edits.push((
                         fs.body_open..fs.body_open + 1,
@@ -234,7 +237,7 @@ pub(crate) fn transform_custom_wgsl(
                 edits.push((fs.attr_start..fs.body_open + 1, helper_header));
 
                 let outer_params = if multiview && has_scene {
-                    append_wgsl_param(orig_params, VIEW_INDEX_PARAM)
+                    with_view_index(orig_params)
                 } else {
                     orig_params.trim().to_owned()
                 };
@@ -250,8 +253,17 @@ pub(crate) fn transform_custom_wgsl(
                 } else {
                     "    scene = _relic_stereo_scene.eyes[0u];\n"
                 };
+                let finish = match FragmentReturn::of(src, stripped_ret) {
+                    // The colour is one member of a struct, whose others pass as they are.
+                    Some(FragmentReturn::Member(member)) => format!(
+                        "    var _relic_raw = _relic_user_fs_main({call_args});\n    _relic_raw.{member} = _relic_finish_color(_relic_raw.{member});\n    return _relic_raw;"
+                    ),
+                    _ => format!(
+                        "    let _relic_raw = _relic_user_fs_main({call_args});\n    return _relic_finish_color(_relic_raw);"
+                    ),
+                };
                 suffix = format!(
-                    "\n{finish_wgsl}\n@fragment\nfn fs_main({outer_params}) -> {orig_ret} {{\n{scene_init}    let _relic_raw = _relic_user_fs_main({call_args});\n    return _relic_finish_color(_relic_raw);\n}}\n"
+                    "\n{finish_wgsl}\n@fragment\nfn fs_main({outer_params}) -> {orig_ret} {{\n{scene_init}{finish}\n}}\n"
                 );
             }
         }
@@ -278,92 +290,17 @@ pub(crate) fn transform_custom_wgsl(
 }
 
 #[derive(Clone, Debug)]
-struct Token<'a> {
-    span: Range<usize>,
-    text: &'a str,
+pub(super) struct EntryFnSpan {
+    pub(super) attr_start: usize,
+    /// Between the stage attribute and `fn`.
+    pub(super) extra_attrs: Range<usize>,
+    pub(super) params_open: usize,
+    pub(super) params_close: usize,
+    pub(super) arrow_end: Option<usize>,
+    pub(super) body_open: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct EntryFnSpan {
-    attr_start: usize,
-    params_open: usize,
-    params_close: usize,
-    arrow_end: Option<usize>,
-    body_open: usize,
-}
-
-fn is_ident_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
-    let len = bytes.len();
-    while pos < len {
-        if bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-            continue;
-        }
-        if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
-            pos += 2;
-            while pos < len && bytes[pos] != b'\n' {
-                pos += 1;
-            }
-            continue;
-        }
-        if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
-            pos += 2;
-            let mut depth = 1_u32;
-            while pos < len && depth > 0 {
-                if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
-                    depth += 1;
-                    pos += 2;
-                } else if pos + 1 < len && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
-                    depth -= 1;
-                    pos += 2;
-                } else {
-                    pos += 1;
-                }
-            }
-            continue;
-        }
-        break;
-    }
-    pos
-}
-
-fn next_token(src: &str, from: usize) -> Option<Token<'_>> {
-    let bytes = src.as_bytes();
-    let start = skip_ws_and_comments(bytes, from);
-    if start >= bytes.len() {
-        return None;
-    }
-    if start + 1 < bytes.len() && bytes[start] == b'-' && bytes[start + 1] == b'>' {
-        let span = start..start + 2;
-        return Some(Token {
-            text: &src[span.clone()],
-            span,
-        });
-    }
-    if is_ident_continue(bytes[start]) {
-        let mut end = start + 1;
-        while end < bytes.len() && is_ident_continue(bytes[end]) {
-            end += 1;
-        }
-        return Some(Token {
-            span: start..end,
-            text: &src[start..end],
-        });
-    }
-    // Advance one UTF-8 character safely for punctuation or non-ASCII characters.
-    let ch_len = src[start..].chars().next().map_or(1, char::len_utf8);
-    let end = start + ch_len;
-    Some(Token {
-        span: start..end,
-        text: &src[start..end],
-    })
-}
-
-fn is_zero_literal(tok: &str) -> bool {
+pub(super) fn is_zero_literal(tok: &str) -> bool {
     matches!(tok, "0" | "0u" | "0i")
 }
 
@@ -429,7 +366,7 @@ fn match_scene_var_tail(src: &str, mut pos: usize) -> Option<usize> {
     Some(pos)
 }
 
-fn skip_paren_group(src: &str, open_paren_end: usize) -> Option<Range<usize>> {
+pub(super) fn skip_paren_group(src: &str, open_paren_end: usize) -> Option<Range<usize>> {
     let mut depth = 1_u32;
     let mut pos = open_paren_end;
     while let Some(tok) = next_token(src, pos) {
@@ -446,7 +383,7 @@ fn skip_paren_group(src: &str, open_paren_end: usize) -> Option<Range<usize>> {
     None
 }
 
-fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Option<EntryFnSpan> {
+pub(super) fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Option<EntryFnSpan> {
     let mut pos = 0;
     while let Some(tok) = next_token(src, pos) {
         if tok.text != "@" {
@@ -460,6 +397,7 @@ fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Option<EntryFnSp
         }
         let attr_start = tok.span.start;
         let mut cursor = attr_name.span.end;
+        let mut attrs_end = cursor;
 
         // Skip any additional attributes preceding `fn` (for example `@must_use` or `@diagnostic(...)`).
         loop {
@@ -473,6 +411,7 @@ fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Option<EntryFnSp
                     let close = skip_paren_group(src, maybe_paren.span.end)?;
                     cursor = close.end;
                 }
+                attrs_end = cursor;
                 continue;
             }
             if next.text == "fn" {
@@ -517,6 +456,7 @@ fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Option<EntryFnSp
 
         return Some(EntryFnSpan {
             attr_start,
+            extra_attrs: attr_name.span.end..attrs_end,
             params_open: open_tok.span.start,
             params_close: close_span.start,
             arrow_end,
@@ -526,7 +466,15 @@ fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Option<EntryFnSp
     None
 }
 
-fn append_wgsl_param(raw_params: &str, extra_param: &str) -> String {
+/// `raw_params` with [`VIEW_INDEX_PARAM`].
+fn with_view_index(raw_params: &str) -> String {
+    if raw_params.contains(VIEW_INDEX_PARAM) {
+        return raw_params.to_owned();
+    }
+    append_wgsl_param(raw_params, VIEW_INDEX_PARAM)
+}
+
+pub(super) fn append_wgsl_param(raw_params: &str, extra_param: &str) -> String {
     let mut last_tok: Option<Token<'_>> = None;
     let mut pos = 0;
     while let Some(tok) = next_token(raw_params, pos) {
@@ -540,7 +488,7 @@ fn append_wgsl_param(raw_params: &str, extra_param: &str) -> String {
     }
 }
 
-fn strip_leading_wgsl_attrs(segment: &str) -> &str {
+pub(super) fn strip_leading_wgsl_attrs(segment: &str) -> &str {
     let mut pos = 0;
     while let Some(tok) = next_token(segment, pos) {
         if tok.text != "@" {
@@ -562,7 +510,7 @@ fn strip_leading_wgsl_attrs(segment: &str) -> &str {
     ""
 }
 
-fn strip_fn_params(raw_params: &str) -> (String, String) {
+pub(super) fn strip_fn_params(raw_params: &str) -> (String, String) {
     let mut stripped_params: Vec<&str> = Vec::new();
     let mut call_args: Vec<&str> = Vec::new();
 
@@ -686,6 +634,29 @@ fn fs_main(in: LampOut, @builtin(front_facing) above: bool,) -> @location(0) vec
         let out = transform_custom_wgsl(two_sided, true, DirectShaderMode::Agx);
         assert!(out.contains("fn _relic_user_fs_main(in: LampOut, above: bool) -> vec4<f32>"));
         assert!(out.contains("let _relic_raw = _relic_user_fs_main(in, above);"));
+    }
+
+    #[test]
+    fn a_colour_in_a_struct_is_exposed_and_its_other_members_are_kept() {
+        let source = r#"
+struct Painted { @builtin(frag_depth) depth: f32, @location(0) paint: vec4<f32> };
+@fragment
+fn fs_main(@builtin(position) at: vec4<f32>) -> Painted {
+    return Painted(at.z, vec4<f32>(0.5));
+}
+"#;
+        for mode in [DirectShaderMode::Agx, DirectShaderMode::Additive] {
+            let out = transform_custom_wgsl(source, false, mode);
+            assert!(out.contains("_relic_raw.paint = _relic_finish_color(_relic_raw.paint);"));
+            let module = wgpu::naga::front::wgsl::parse_str(&out)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&out)));
+            wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        }
     }
 
     fn read_multiview_layers(

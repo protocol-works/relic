@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Features — Project hooks: `ColorHook` & `RenderPassHook`
+
+- **`ColorHook`:** a project's own WGSL recolours everything a `Renderer` draws, from its linear colour and world position: `Renderer::{set_color_hook, color_hook, color_hook_binding}` for the code, `Scene::{color_hook, set_color_hook_values, with_color_hook_values}` and `ColorHookValues` (up to 32 `vec4`s) for what it reads. Works in meshes, custom shaders, sky, water, reflections, decals, lines, particles, mono, stereo and multiview; `ViewportPool::set_color_hook` installs it in every slot; `SplatPass`, `GpuParticleSystem` and `GpuSpringCloth` take it with `set_color_hook`. Without a hook every shader module, layout and buffer is unchanged.
+- **`RenderPassHook`:** a project's own full-screen passes in the HDR chain, before TAA or before bloom (`RenderPassStage`), with colour and depth to read: `add_render_pass`, `render_pass`, `render_pass_mut` and `remove_render_pass` on `EffectComposer` and `EmbeddedViewport`.
+- **`Scene::clear_color`:** the linear colour a view is cleared to, where it differs from `Scene::background`.
+- New values restart TAA and redraw cached reflections, and `Renderer::warm_scene` also warms the passes that a hook changes.
+
+### Fixed — Custom shaders in direct output
+
+- A `ShaderMaterial` whose `fs_main` returns a struct now compiles with `Renderer::set_direct_exposure`; before, its module was invalid.
+
 ### Performance — Wave 12: Engine-Wide Algorithmic Complexity & Hot-Loop Audit (`relic-core`, `relic-physics`, `relic-render`, `relic-rune`, `relic-image`)
 
 - **`relic-core` (`world/{pick_tlas,occlusion,bounds,keyed*}.rs`, `scene.rs`, `bvh/*`, `animation.rs`, `skin.rs`, `bake/*`):**

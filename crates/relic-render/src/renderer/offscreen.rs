@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use glam::Vec3;
+#[cfg(any(feature = "reflector", feature = "water"))]
+use relic_core::ColorHookValues;
 use relic_core::{
     Aabb, Camera, CubeCamera, CubeCameraId, MeshEntry, NodeId, RefreshPolicy, RenderTarget, Scene,
 };
@@ -211,10 +213,14 @@ impl OffscreenViews {
 
     /// Lazily computes and memoizes the scene reflection signature for the current frame.
     #[cfg(any(feature = "reflector", feature = "water"))]
-    pub(super) fn scene_reflection_signature(&mut self, scene: &Scene) -> u64 {
+    pub(super) fn scene_reflection_signature(
+        &mut self,
+        scene: &Scene,
+        hook_values: Option<&ColorHookValues>,
+    ) -> u64 {
         *self
             .frame_scene_sig
-            .get_or_insert_with(|| scene_reflection_signature(scene))
+            .get_or_insert_with(|| scene_reflection_signature(scene, hook_values))
     }
 
     /// Whether a mesh lit by `probe` is left out of the view being drawn. `probe` is a handle
@@ -356,6 +362,24 @@ impl OffscreenViews {
             self.mirror_pass = None;
         }
         self.water.release_views();
+    }
+
+    #[cfg(feature = "reflector")]
+    pub(super) fn is_mirror_pass_warm(&self) -> bool {
+        self.mirror_pass.is_some()
+    }
+
+    /// Creates the pass that draws mirrors, unless there is one.
+    #[cfg(feature = "reflector")]
+    pub(super) fn warm_mirror_pass(
+        &mut self,
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        hook: Option<&crate::ColorHookBinding>,
+    ) {
+        let _ = self
+            .mirror_pass
+            .get_or_insert_with(|| ReflectorPass::with_hook(device, formats, hook));
     }
 
     /// Number of offscreen views currently holding GPU targets.
@@ -674,6 +698,7 @@ impl Renderer {
                             renderer.offscreen.depth = depth;
                             renderer
                         });
+                        nested.set_color_hook(self.color_hook().cloned());
                         nested.set_hdr_output(self.hdr_output);
                         nested.set_depth_prepass(self.depth_prepass);
                         nested.set_shadow_quality(self.shadow_quality);
@@ -854,12 +879,12 @@ impl Renderer {
         let [view_w, view_h] = self.viewport;
         let frustum = Frustum::from_camera(camera);
         // The pass is taken out while the reflections render, so no view draws a mirror.
-        let mirror_pass = self
-            .offscreen
-            .mirror_pass
-            .take()
-            .unwrap_or_else(|| ReflectorPass::new(device, formats));
+        let mirror_pass =
+            self.offscreen.mirror_pass.take().unwrap_or_else(|| {
+                ReflectorPass::with_hook(device, formats, self.color_hook.as_ref())
+            });
 
+        let hook_values = self.active_hook_values(scene);
         let visible_nodes = scene.graph().world_visibility_slice();
         let worlds = scene.graph().world_matrices_slice();
         for entry in scene.reflectors() {
@@ -909,9 +934,10 @@ impl Renderer {
                 motion_threshold: entry.cache_motion_threshold,
                 redraw_interval: entry.redraw_interval,
             };
-            let scene_sig = policy
-                .needs_scene_signature()
-                .then(|| self.offscreen.scene_reflection_signature(scene));
+            let scene_sig = policy.needs_scene_signature().then(|| {
+                self.offscreen
+                    .scene_reflection_signature(scene, hook_values)
+            });
             let key = ReflectionKey {
                 scene: scene.id(),
                 mirrored,

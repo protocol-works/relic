@@ -959,7 +959,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         color = mix(color, u.fog_color.rgb, fog_t);
     }
 
-    return vec4<f32>(color, 1.0);
+    //@hook:    return vec4<f32>(_relic_hook(color, in.world_pos), 1.0);
+    return vec4<f32>(color, 1.0); //@nohook
 }
 
 /// TAA reactive mask: every pixel the cloth covers.

@@ -37,6 +37,8 @@ use super::taa::{is_camera_cut, reprojection_matrix};
 #[cfg(feature = "postfx-extended")]
 use super::taa_velocity::VELOCITY_FORMAT;
 #[cfg(feature = "postfx-extended")]
+use crate::color_hook::ColorHookBinding;
+#[cfg(feature = "postfx-extended")]
 use crate::context::{DEPTH_FORMAT, uniform_entry};
 #[cfg(feature = "postfx-extended")]
 use crate::texture::sampled_texture_entry;
@@ -363,11 +365,11 @@ pub(super) struct SsrStage {
 
 #[cfg(feature = "postfx-extended")]
 impl SsrStage {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn new(device: &wgpu::Device, hook: Option<&ColorHookBinding>) -> Self {
         let (dummy_velocity_tex, dummy_velocity_view) =
             create_2d_attachment(device, "relic-ssr-dummy-velocity", 1, 1, VELOCITY_FORMAT);
         Self {
-            surface_pipeline: SsrSurfacePipeline::new(device),
+            surface_pipeline: SsrSurfacePipeline::with_hook(device, hook),
             ubo: uniform_buffer::<SsrUniforms>(device, "relic-ssr-ub"),
             trilinear_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("relic-ssr-trilinear-sampler"),

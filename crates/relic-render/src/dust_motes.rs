@@ -16,6 +16,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use relic_core::{Camera, DustMotesConfig, Scene};
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::TargetFormats;
 use crate::depth_copy::SceneDepthCopy;
 use crate::mesh::{GpuLight, SceneLighting};
@@ -141,6 +142,7 @@ impl DustMotesLightInfo {
 /// GPU-instanced illuminated volumetric dust motes pass.
 #[derive(Debug)]
 pub struct DustMotesPass {
+    hook: Option<ColorHookBinding>,
     formats: TargetFormats,
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
@@ -156,11 +158,15 @@ fn create_pipeline(
     device: &wgpu::Device,
     bind_group_layout: &wgpu::BindGroupLayout,
     formats: TargetFormats,
+    hook: Option<&ColorHookBinding>,
 ) -> wgpu::RenderPipeline {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("relic-dust-motes-shader"),
-        source: wgpu::ShaderSource::Wgsl(wgsl::DUST_MOTES_WGSL.into()),
-    });
+    let shader = crate::shader_module::create(
+        device,
+        "relic-dust-motes-shader",
+        wgsl::DUST_MOTES_WGSL,
+        hook.map(|hook| hook.shader(0)),
+        None,
+    );
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("relic-dust-motes-layout"),
         bind_group_layouts: &[Some(bind_group_layout)],
@@ -227,51 +233,63 @@ fn create_pipeline(
 impl DustMotesPass {
     /// Creates a new illuminated volumetric dust motes pass targeting `formats`.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
+        Self::with_hook(device, formats, None)
+    }
+
+    pub(crate) fn with_hook(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        hook: Option<&ColorHookBinding>,
+    ) -> Self {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-dust-motes-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<DustMotesUniforms>() as u64,
-                        ),
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
+                                DustMotesUniforms,
+                            >()
+                                as u64),
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
-            ],
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                        count: None,
+                    },
+                ],
+            ),
         });
 
-        let pipeline = create_pipeline(device, &bind_group_layout, formats);
+        let pipeline = create_pipeline(device, &bind_group_layout, formats, hook);
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-dust-motes-uniforms"),
             size: std::mem::size_of::<DustMotesUniforms>() as u64,
@@ -281,6 +299,7 @@ impl DustMotesPass {
         let depth_copy = SceneDepthCopy::new(device, formats.samples);
 
         Self {
+            hook: hook.cloned(),
             formats,
             bind_group_layout,
             pipeline,
@@ -297,7 +316,8 @@ impl DustMotesPass {
     pub fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
         if self.formats != formats {
             self.formats = formats;
-            self.pipeline = create_pipeline(device, &self.bind_group_layout, formats);
+            self.pipeline =
+                create_pipeline(device, &self.bind_group_layout, formats, self.hook.as_ref());
             if !self.depth_copy.reads(formats.samples) {
                 self.depth_copy = SceneDepthCopy::new(device, formats.samples);
                 self.depth_size = (0, 0);
@@ -355,24 +375,27 @@ impl DustMotesPass {
             self.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-dust-motes-bg"),
                 layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(depth_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(shadow_atlas.view()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(shadow_atlas.sampler()),
-                    },
-                ],
+                entries: &ColorHookBinding::with_entry(
+                    self.hook.as_ref(),
+                    &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(depth_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(shadow_atlas.view()),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(shadow_atlas.sampler()),
+                        },
+                    ],
+                ),
             }));
             self.bind_group_shadow_gen = shadow_gen;
             self.depth_size = size;

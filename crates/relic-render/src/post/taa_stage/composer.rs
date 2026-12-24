@@ -143,10 +143,11 @@ impl EffectComposer {
     /// whether it holds skinned or VAT meshes; TAA then treats a difference as a content change
     /// and clips its history as under motion while such meshes are present.
     pub(crate) fn note_taa_scene(&mut self, scene: &Scene) {
+        let hooked = self.lazy.color_hook.is_some();
         let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) else {
             return;
         };
-        stage.scene = stage.watch.observe(scene);
+        stage.scene = stage.watch.observe(scene, hooked);
     }
 
     /// Readies the reactive mask at the size the scene renders at (the internal size while

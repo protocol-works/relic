@@ -35,6 +35,7 @@ use relic_core::{
     BlendMode, Camera, Frustum, Geometry, MeshData, MeshEntry, NodeId, RibbonCurve, Scene,
 };
 
+use crate::color_hook::{ColorHookBinding, ColorHookData};
 use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
 use crate::ibl::{IblCache, SkyboxPass, TransmissionGrabChain};
 use crate::line::{LineBlend, LinePass, LineVertex};
@@ -55,8 +56,11 @@ use crate::target::OffscreenTarget;
 use crate::texture::GpuTexture2D;
 #[cfg(feature = "vat")]
 use crate::vat::VatMeshPass;
+#[cfg(all(test, feature = "atmosphere"))]
+pub(crate) use atmosphere::compile_sky_shader;
 use atmosphere::{ActiveBackdrop, AtmosphereState, BackdropView, prepare_backdrop_and_ibl};
 pub(crate) use batch_arena::{BatchArena, BatchId, GeoBatch};
+use color_hook::clear_color;
 use edge_cache::EdgeCache;
 use geo_key::{GeoKey, base_mesh, base_scale};
 use material_cache::{MatTexId, MaterialBindCache};
@@ -228,6 +232,7 @@ pub struct Renderer {
     camera_binding: CameraBinding,
     depth_camera_bg: wgpu::BindGroup,
     mesh_shared: Arc<SharedMeshPipelines>,
+    color_hook: Option<ColorHookBinding>,
     shared_lit_scene: SharedLitScene,
     batches: BatchArena,
     batch_order: Vec<BatchId>,
@@ -374,6 +379,7 @@ impl Renderer {
             camera_binding,
             depth_camera_bg,
             mesh_shared,
+            color_hook: None,
             shared_lit_scene: SharedLitScene::default(),
             batches: BatchArena::default(),
             batch_order: Vec::new(),
@@ -585,62 +591,11 @@ impl Renderer {
         formats: TargetFormats,
         multiview_mask: Option<std::num::NonZeroU32>,
     ) {
-        if self.formats == formats && self.multiview_mask == multiview_mask {
-            return;
+        if self.formats != formats || self.multiview_mask != multiview_mask {
+            self.formats = formats;
+            self.multiview_mask = multiview_mask;
+            self.rebuild_passes(device, false);
         }
-        self.formats = formats;
-        self.multiview_mask = multiview_mask;
-        self.formats_generation = self.formats_generation.wrapping_add(1);
-        self.opaque_bundle.invalidate();
-        self.offscreen.release(&mut self.textures);
-        self.mesh_shared = Arc::new(SharedMeshPipelines::with_resources_multiview(
-            Arc::clone(self.mesh_shared.resources()),
-            formats,
-            multiview_mask,
-        ));
-        for batch in self.batches.values_mut() {
-            batch.pass.set_shared(Arc::clone(&self.mesh_shared));
-        }
-        if let Some(skybox) = &mut self.skybox {
-            skybox.ensure_formats_with_multiview(device, formats, multiview_mask);
-        }
-        self.atmosphere
-            .ensure_formats(device, formats, multiview_mask);
-        #[cfg(feature = "skinned")]
-        if let Some(skinned_pass) = &mut self.skinned_pass {
-            skinned_pass.ensure_formats_with_multiview(formats, multiview_mask);
-        }
-        #[cfg(feature = "vat")]
-        {
-            self.vat_pass = None;
-        }
-        if let Some(shader_pass) = &mut self.shader_pass {
-            shader_pass.ensure_formats_with_multiview(formats, multiview_mask);
-        }
-        if self.sprites.take().is_some() {
-            self.sprite_bgs.clear();
-        }
-        self.lines = None;
-        #[cfg(feature = "wide-lines")]
-        self.wide_lines.reset_pass();
-        #[cfg(feature = "terrain-clipmaps")]
-        if let Some(terrain) = &mut self.terrain {
-            terrain.ensure_formats(device, formats);
-        }
-        #[cfg(feature = "grass-blades")]
-        if let Some(grass) = &mut self.grass {
-            grass.ensure_formats(device, formats);
-        }
-        #[cfg(feature = "dust-motes")]
-        if let Some(dust_motes) = &mut self.dust_motes {
-            dust_motes.ensure_formats(device, formats);
-        }
-        if self.points.take().is_some() {
-            self.points_bgs.clear();
-        }
-        self.retained_prims.invalidate();
-        self.ribbons = None;
-        self.decals.ensure_formats(device, formats);
     }
 
     /// Evaluates `scene` from `camera` and uploads every uniform, instance, vertex, texture, and
@@ -722,6 +677,7 @@ impl Renderer {
             .defaults
             .ensure_uploaded_shared(queue);
         let bg = scene.background;
+        let hook_values = self.active_hook_values(scene);
         {
             let mut uploader = crate::upload::BufferUploader::new(
                 &mut self.staging_belt,
@@ -730,6 +686,10 @@ impl Renderer {
             );
             self.camera_binding
                 .write_with(&mut uploader, &SceneUniforms::new(camera, bg, scene.time));
+            if let Some(hook) = &self.color_hook {
+                let block = ColorHookData::new(camera, right_camera, self.viewport, hook_values);
+                hook.write_with(&mut uploader, &block);
+            }
         }
 
         let saved_shadow_count = self.shadow_count;
@@ -1241,6 +1201,7 @@ impl Renderer {
                 right_camera,
                 hdr_output,
                 frame,
+                color_hook: self.color_hook.as_ref(),
             },
             scene,
             camera,
@@ -1501,7 +1462,7 @@ impl Renderer {
             );
             let multiview_mask = self.multiview_mask;
             let shader_pass = self.shader_pass.get_or_insert_with(|| {
-                ShaderPass::new_with_multiview(device, formats, multiview_mask)
+                ShaderPass::with_hook(device, formats, multiview_mask, self.color_hook.as_ref())
             });
             shader_pass.ensure_formats_with_multiview(formats, multiview_mask);
             #[cfg(feature = "audio-reactive")]
@@ -1561,9 +1522,15 @@ impl Renderer {
             if !self.ribbon_verts.is_empty() {
                 let cap = self.ribbon_vertex_capacity;
                 let camera_binding = &self.camera_binding;
-                let ribbons = self
-                    .ribbons
-                    .get_or_insert_with(|| RibbonPass::new(device, camera_binding, formats, cap));
+                let ribbons = self.ribbons.get_or_insert_with(|| {
+                    RibbonPass::with_hook(
+                        device,
+                        camera_binding,
+                        formats,
+                        cap,
+                        self.color_hook.as_ref(),
+                    )
+                });
                 ribbons.ensure_capacity(device, self.ribbon_verts.len());
                 ribbons.upload_with(&mut uploader, &self.ribbon_verts);
             } else if let Some(ribbons) = &mut self.ribbons {
@@ -1838,7 +1805,9 @@ impl Renderer {
                 if cached.value.1 != generation {
                     let id = cached.value.0;
                     self.shader_pass
-                        .get_or_insert_with(|| ShaderPass::new(device, formats))
+                        .get_or_insert_with(|| {
+                            ShaderPass::with_hook(device, formats, None, self.color_hook.as_ref())
+                        })
                         .upload_mesh(device, id, morphed_mesh);
                     cached.value.1 = generation;
                     cached.value.2 = Arc::clone(morphed_mesh);
@@ -1848,7 +1817,9 @@ impl Renderer {
                 let id = self.next_shader_mesh_id;
                 self.next_shader_mesh_id += 1;
                 self.shader_pass
-                    .get_or_insert_with(|| ShaderPass::new(device, formats))
+                    .get_or_insert_with(|| {
+                        ShaderPass::with_hook(device, formats, None, self.color_hook.as_ref())
+                    })
                     .upload_mesh(device, id, morphed_mesh);
                 self.shader_meshes.insert(
                     key,
@@ -1870,9 +1841,9 @@ impl Renderer {
         };
         let formats = self.formats;
         if sprite {
-            let sprites = self
-                .sprites
-                .get_or_insert_with(|| SpritePass::new(device, formats, 256));
+            let sprites = self.sprites.get_or_insert_with(|| {
+                SpritePass::with_hook(device, formats, 256, self.color_hook.as_ref())
+            });
             let entry = self.sprite_bgs.entry(key).or_insert_with(|| {
                 Cached::new(
                     sprites.bind_texture(device, texture.view(), texture.sampler()),
@@ -1882,9 +1853,9 @@ impl Renderer {
             entry.last_used = frame;
         } else {
             let mv = self.multiview_mask;
-            let points = self
-                .points
-                .get_or_insert_with(|| PointsPass::new_with_multiview(device, formats, 1024, mv));
+            let points = self.points.get_or_insert_with(|| {
+                PointsPass::new_with_multiview(device, formats, 1024, mv, self.color_hook.as_ref())
+            });
             let entry = self.points_bgs.entry(key).or_insert_with(|| {
                 Cached::new(
                     points.bind_texture(device, texture.view(), texture.sampler()),
@@ -2035,12 +2006,7 @@ impl Renderer {
         self.textures.flush_pending_mips(device, encoder);
         self.encode_gpu_cull_syncs(device, queue, encoder);
         self.encode_shadows(encoder);
-        let clear = wgpu::Color {
-            r: f64::from(scene.background[0]),
-            g: f64::from(scene.background[1]),
-            b: f64::from(scene.background[2]),
-            a: 1.0,
-        };
+        let clear = clear_color(scene);
         let keep_depth = store_depth(self);
         let prepass_ran =
             self.encode_cull_and_depth_prepass(device, queue, encoder, camera, target);
@@ -2140,6 +2106,7 @@ impl Renderer {
 mod atmosphere;
 mod batch_arena;
 mod bundles;
+mod color_hook;
 mod cull;
 mod decals;
 mod draw;
@@ -2180,6 +2147,7 @@ mod texture_cache;
 mod vat_encode;
 mod viewport;
 mod warm;
+mod warm_hook;
 mod water;
 mod wireframe;
 

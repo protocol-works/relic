@@ -610,6 +610,7 @@ mod pipeline_key;
 mod retained;
 pub(crate) mod shadow_wgsl;
 mod shared;
+mod shared_hook;
 #[cfg(feature = "pbr-strand")]
 pub(crate) mod strand_wgsl;
 mod surface_detail_wgsl;
@@ -808,11 +809,6 @@ impl InstancedMeshPass {
             view: tex.view().clone(),
             nearest: tex.filter() == GpuFilterMode::Nearest,
         });
-    }
-
-    #[inline]
-    pub(crate) fn set_shared(&mut self, shared: Arc<SharedMeshPipelines>) {
-        self.shared = shared;
     }
 
     fn uniform_buf(&self) -> &wgpu::Buffer {

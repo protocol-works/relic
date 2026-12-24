@@ -282,7 +282,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Subtle ambient floor so motes remain faintly palpable even in dim corners.
     radiance += vec3<f32>(u.sun_color_amb.w * shadow_floor * 0.15);
 
-    var color = radiance * u.tint_glow.rgb * u.tint_glow.w * radial * in.edge_alpha * soft_fade * twinkle;
+    //@hook:    let light = _relic_hook(radiance * u.tint_glow.rgb * u.tint_glow.w, in.mote_center);
+    //@hook:    var color = light * radial * in.edge_alpha * soft_fade * twinkle;
+    var color = radiance * u.tint_glow.rgb * u.tint_glow.w * radial * in.edge_alpha * soft_fade * twinkle; //@nohook
     if (u.fade_shadow_hdr.z < 0.5) {
         color = color / (vec3<f32>(1.0) + color);
     }

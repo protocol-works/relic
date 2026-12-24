@@ -26,8 +26,10 @@ use glam::{Mat4, Vec3};
 use relic_core::{Camera, Scene, WaterEntry};
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
 use crate::ibl::create_trilinear_clamp_sampler;
+use crate::shader_module::Patch;
 use crate::texture::sampled_texture_entry;
 
 /// Most water surfaces that reflect the scene itself in one frame; further ones reflect the
@@ -260,6 +262,7 @@ pub(crate) struct WaterViews {
 /// Pipeline that draws water surfaces into a color + depth target.
 #[derive(Debug)]
 pub(crate) struct WaterPass {
+    hook: Option<ColorHookBinding>,
     formats: TargetFormats,
     multiview_mask: Option<NonZeroU32>,
     bgl: wgpu::BindGroupLayout,
@@ -346,7 +349,7 @@ impl WaterPass {
     /// Compiles the water pipeline for `formats`.
     #[cfg(test)]
     pub(crate) fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
-        Self::new_with_multiview(device, formats, None)
+        Self::new_with_multiview(device, formats, None, None)
     }
 
     /// Compiles the water pipeline for `formats` and an optional multiview mask.
@@ -354,44 +357,47 @@ impl WaterPass {
         device: &wgpu::Device,
         formats: TargetFormats,
         multiview_mask: Option<NonZeroU32>,
+        hook: Option<&ColorHookBinding>,
     ) -> Self {
         #[cfg(not(feature = "water-ripples"))]
         let base_source: std::borrow::Cow<'_, str> = WATER_WGSL.into();
         #[cfg(feature = "water-ripples")]
         let base_source: std::borrow::Cow<'_, str> =
             ripples::inject_ripples_wgsl(WATER_WGSL).into();
-        let body_source: std::borrow::Cow<'_, str> = if multiview_mask.is_some() {
-            patch_water_wgsl_for_multiview(&base_source).into()
-        } else {
-            base_source
-        };
-        let shader_source = format!("{}\n{}", crate::post::TONEMAP_AGX_WGSL, body_source);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-water-shader"),
-            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
-        });
+        let source = format!("{}\n{base_source}", crate::post::TONEMAP_AGX_WGSL);
+        let patch: Option<Patch<'_>> = multiview_mask.map(|_| &patch_water_wgsl_for_multiview as _);
+        let shader = crate::shader_module::create(
+            device,
+            "relic-water-shader",
+            &source,
+            hook.map(|hook| hook.shader(0)),
+            patch,
+        );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-water-bgl"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                sampler_entry(1),
-                sampled_texture_entry(2),
-                sampled_texture_entry(3),
-                texture_entry(
-                    4,
-                    wgpu::TextureSampleType::Depth,
-                    wgpu::TextureViewDimension::D2,
-                ),
-                sampled_texture_entry(5),
-                sampler_entry(6),
-                texture_entry(
-                    7,
-                    wgpu::TextureSampleType::Float { filterable: true },
-                    wgpu::TextureViewDimension::Cube,
-                ),
-                #[cfg(feature = "water-ripples")]
-                sampled_texture_entry(8),
-            ],
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[
+                    uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                    sampler_entry(1),
+                    sampled_texture_entry(2),
+                    sampled_texture_entry(3),
+                    texture_entry(
+                        4,
+                        wgpu::TextureSampleType::Depth,
+                        wgpu::TextureViewDimension::D2,
+                    ),
+                    sampled_texture_entry(5),
+                    sampler_entry(6),
+                    texture_entry(
+                        7,
+                        wgpu::TextureSampleType::Float { filterable: true },
+                        wgpu::TextureViewDimension::Cube,
+                    ),
+                    #[cfg(feature = "water-ripples")]
+                    sampled_texture_entry(8),
+                ],
+            ),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-water-pl"),
@@ -443,6 +449,7 @@ impl WaterPass {
             ..Default::default()
         });
         Self {
+            hook: hook.cloned(),
             formats,
             multiview_mask,
             bgl,
@@ -554,21 +561,24 @@ impl WaterSurfaceGpu {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-water-bg"),
             layout: &pass.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniforms.as_entire_binding(),
-                },
-                sampler(1, &pass.sampler),
-                view(2, &views.reflection),
-                view(3, &views.scene_color),
-                view(4, &views.scene_depth),
-                view(5, &views.ripples),
-                sampler(6, ripple_sampler),
-                view(7, &views.environment),
-                #[cfg(feature = "water-ripples")]
-                view(8, &views.sim_ripples),
-            ],
+            entries: &ColorHookBinding::with_entry(
+                pass.hook.as_ref(),
+                &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniforms.as_entire_binding(),
+                    },
+                    sampler(1, &pass.sampler),
+                    view(2, &views.reflection),
+                    view(3, &views.scene_color),
+                    view(4, &views.scene_depth),
+                    view(5, &views.ripples),
+                    sampler(6, ripple_sampler),
+                    view(7, &views.environment),
+                    #[cfg(feature = "water-ripples")]
+                    view(8, &views.sim_ripples),
+                ],
+            ),
         });
         // Replace the set the previous upload did not use.
         self.current = 1 - self.current;
@@ -764,6 +774,7 @@ mod tests {
                 &gpu.device,
                 TargetFormats::single_sample(),
                 crate::xr::STEREO_MULTIVIEW_MASK,
+                None,
             );
         }
     }

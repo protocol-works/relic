@@ -108,6 +108,7 @@ impl Renderer {
         reactive_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>) -> bool,
     ) {
         self.begin_timed_frame(encoder, Some(composer));
+        self.feed_color_hook(composer, scene);
         composer.ensure_output_size(device, output_target.width(), output_target.height());
         // With TAA on, the scene and every stage that reads it see this frame's jittered camera;
         // the selection outline, an overlay on the finished image, keeps the original one.

@@ -186,6 +186,96 @@ impl SplatOitTargets {
     }
 }
 
+/// The accumulation pipelines with and without a depth attachment, from the splat pass's own
+/// shader and layout.
+fn create_accum_pipelines(
+    device: &wgpu::Device,
+    splat_shader: &wgpu::ShaderModule,
+    splat_layout: &wgpu::PipelineLayout,
+    formats: TargetFormats,
+) -> [wgpu::RenderPipeline; 2] {
+    let accum_targets = [
+        Some(wgpu::ColorTargetState {
+            format: OIT_ACCUM_FORMAT,
+            blend: Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            }),
+            write_mask: wgpu::ColorWrites::ALL,
+        }),
+        Some(wgpu::ColorTargetState {
+            format: OIT_REVEAL_FORMAT,
+            blend: Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrc,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            }),
+            write_mask: wgpu::ColorWrites::ALL,
+        }),
+    ];
+
+    let make_accum = |label: &str, depth_stencil: Option<wgpu::DepthStencilState>| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(splat_layout),
+            vertex: wgpu::VertexState {
+                module: splat_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: 8,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: 4,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![1 => Uint32],
+                    }),
+                ],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: splat_shader,
+                entry_point: Some("fs_oit"),
+                compilation_options: Default::default(),
+                targets: &accum_targets,
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil,
+            multisample: formats.multisample(),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+
+    let with_depth = make_accum(
+        "relic-splat-oit-accum-pipeline",
+        formats.depth_state(false, wgpu::CompareFunction::LessEqual),
+    );
+    let no_depth = make_accum("relic-splat-oit-accum-no-depth-pipeline", None);
+    [with_depth, no_depth]
+}
+
 /// Pipelines and bind group layout for OIT accumulation and fullscreen resolve.
 #[derive(Debug)]
 pub(super) struct OitPipelines {
@@ -204,85 +294,8 @@ impl OitPipelines {
         splat_layout: &wgpu::PipelineLayout,
         formats: TargetFormats,
     ) -> Self {
-        let accum_targets = [
-            Some(wgpu::ColorTargetState {
-                format: OIT_ACCUM_FORMAT,
-                blend: Some(wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    alpha: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                }),
-                write_mask: wgpu::ColorWrites::ALL,
-            }),
-            Some(wgpu::ColorTargetState {
-                format: OIT_REVEAL_FORMAT,
-                blend: Some(wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::Zero,
-                        dst_factor: wgpu::BlendFactor::OneMinusSrc,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    alpha: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::Zero,
-                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                }),
-                write_mask: wgpu::ColorWrites::ALL,
-            }),
-        ];
-
-        let make_accum = |label: &str, depth_stencil: Option<wgpu::DepthStencilState>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(splat_layout),
-                vertex: wgpu::VertexState {
-                    module: splat_shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[
-                        Some(wgpu::VertexBufferLayout {
-                            array_stride: 8,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &wgpu::vertex_attr_array![0 => Float32x2],
-                        }),
-                        Some(wgpu::VertexBufferLayout {
-                            array_stride: 4,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &wgpu::vertex_attr_array![1 => Uint32],
-                        }),
-                    ],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: splat_shader,
-                    entry_point: Some("fs_oit"),
-                    compilation_options: Default::default(),
-                    targets: &accum_targets,
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil,
-                multisample: formats.multisample(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-
-        let accum_with_depth = make_accum(
-            "relic-splat-oit-accum-pipeline",
-            formats.depth_state(false, wgpu::CompareFunction::LessEqual),
-        );
-        let accum_no_depth = make_accum("relic-splat-oit-accum-no-depth-pipeline", None);
+        let [accum_with_depth, accum_no_depth] =
+            create_accum_pipelines(device, splat_shader, splat_layout, formats);
 
         let resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-splat-oit-resolve-shader"),
@@ -350,6 +363,18 @@ impl OitPipelines {
             samples: formats.samples.max(1),
         }
     }
+
+    /// Follows the splat pass to another shader and layout. The targets of the caller stay valid.
+    pub(super) fn set_splat_shader(
+        &mut self,
+        device: &wgpu::Device,
+        splat_shader: &wgpu::ShaderModule,
+        splat_layout: &wgpu::PipelineLayout,
+        formats: TargetFormats,
+    ) {
+        [self.accum_with_depth, self.accum_no_depth] =
+            create_accum_pipelines(device, splat_shader, splat_layout, formats);
+    }
 }
 
 impl SplatPass {
@@ -406,6 +431,7 @@ impl SplatPass {
             &self.oit.accum_no_depth
         };
         pass.set_pipeline(pipeline);
+        self.bind_hook(&mut pass);
         pass.set_vertex_buffer(0, self.quad_buf.slice(..));
         for mesh in meshes {
             if mesh.count == 0 || !mesh.prepared {

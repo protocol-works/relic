@@ -716,6 +716,8 @@ const SURFACE_BODY_TAIL_WGSL: &str = r#"
             vec3<f32>(1.0),
         );
     }
+//@hook:    // Tints the reflected scene, which is recoloured already.
+//@hook:    specular_color = _relic_hook_filter(specular_color, _relic_hook_at(in.world_pos));
     let emissive_lum = max(glow, 0.0)
         * dot(max(emissive_sample.rgb, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
     // `1.0` for normal lit receivers, `0.0` for unlit or strongly emissive surfaces.

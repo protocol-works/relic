@@ -14,9 +14,11 @@ use super::clouds_wgsl::{
 };
 use super::stage::{
     Attachment, StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline,
-    fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer, view_entry,
+    fullscreen_shader, hooked_fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer,
+    view_entry,
 };
 use super::taa::is_camera_cut;
+use crate::color_hook::ColorHookBinding;
 use crate::context::uniform_entry;
 use crate::texture::sampled_texture_entry;
 
@@ -201,6 +203,27 @@ impl CloudStage {
         }
     }
 
+    /// Whether the pipelines for this output are compiled.
+    pub(super) fn is_warm(&self, hdr_format: wgpu::TextureFormat, msaa: bool) -> bool {
+        self.pipelines
+            .as_ref()
+            .is_some_and(|p| p.msaa == msaa && p.hdr_format == hdr_format)
+    }
+
+    /// Compiles the pipelines unless [`Self::is_warm`].
+    pub(super) fn ensure_pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        hdr_format: wgpu::TextureFormat,
+        msaa: bool,
+        hook: Option<&ColorHookBinding>,
+    ) {
+        if !self.is_warm(hdr_format, msaa) {
+            self.pipelines = Some(Self::build_pipelines(device, msaa, hdr_format, hook));
+            self.bind_groups = None;
+        }
+    }
+
     /// Allocates half-res ping-pong history + full-res composite targets and bind groups,
     /// returning the stage's output HDR color view.
     pub(super) fn prepare(
@@ -208,14 +231,7 @@ impl CloudStage {
         cx: &StageCx<'_>,
         color: &wgpu::TextureView,
     ) -> wgpu::TextureView {
-        if self
-            .pipelines
-            .as_ref()
-            .is_none_or(|p| p.msaa != cx.msaa || p.hdr_format != cx.hdr_format)
-        {
-            self.pipelines = Some(Self::build_pipelines(cx.device, cx.msaa, cx.hdr_format));
-            self.bind_groups = None;
-        }
+        self.ensure_pipelines(cx.device, cx.hdr_format, cx.msaa, cx.hook_binding());
         let (hw, hh) = (cx.width.div_ceil(2), cx.height.div_ceil(2));
         let (qw, qh) = (hw.div_ceil(2), hh.div_ceil(2));
         let hdr_format = cx.hdr_format;
@@ -262,7 +278,7 @@ impl CloudStage {
             let march = group(
                 "relic-clouds-march-bg",
                 &pipes.march_bgl,
-                &[ubo.clone(), depth.clone()],
+                &ColorHookBinding::with_entry(cx.hook_binding(), &[ubo.clone(), depth.clone()]),
             );
             let pair = std::array::from_fn(|i| {
                 let prev = &targets.history[1 - i].view;
@@ -465,12 +481,13 @@ impl CloudStage {
         device: &wgpu::Device,
         msaa: bool,
         hdr_format: wgpu::TextureFormat,
+        hook: Option<&ColorHookBinding>,
     ) -> CloudPipelines {
         let ubo = uniform_entry(0, wgpu::ShaderStages::FRAGMENT);
         let depth = depth_entry(1, msaa);
         let march_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-clouds-march-bgl"),
-            entries: &[ubo, depth],
+            entries: &ColorHookBinding::with_layout_entry(hook, &[ubo, depth]),
         });
         let reproject_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-clouds-reproject-bgl"),
@@ -495,7 +512,13 @@ impl CloudStage {
         let march_src = format!("{CLOUDS_COMMON_WGSL}\n{CLOUDS_MARCH_WGSL}");
         let reproj_src = format!("{CLOUDS_COMMON_WGSL}\n{CLOUDS_REPROJECT_WGSL}");
         let comp_src = format!("{CLOUDS_COMMON_WGSL}\n{CLOUDS_COMPOSITE_WGSL}");
-        let march_shader = fullscreen_shader(device, "relic-clouds-march", Some(msaa), &march_src);
+        let march_shader = hooked_fullscreen_shader(
+            device,
+            "relic-clouds-march",
+            Some(msaa),
+            &march_src,
+            hook.map(|hook| hook.shader(0)),
+        );
         let reproj_shader = fullscreen_shader(device, "relic-clouds-reproject", None, &reproj_src);
         let comp_shader =
             fullscreen_shader(device, "relic-clouds-composite", Some(msaa), &comp_src);
