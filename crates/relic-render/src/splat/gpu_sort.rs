@@ -92,10 +92,15 @@ impl SortUniforms {
             // Nothing to tell apart: every splat gets key 0.
             [0.0; 4]
         };
+        let w_shift = if dims[0].is_power_of_two() {
+            dims[0].trailing_zeros()
+        } else {
+            0
+        };
         Self {
             depth_row: depth_row.to_array(),
             range,
-            dims: [dims[0], dims[1], u32::from(frustum_cull), 0],
+            dims: [dims[0], dims[1], u32::from(frustum_cull), w_shift],
             cull_params: [min_opacity, 0.0, 0.0, 0.0],
             clip_from_model: clip_from_model.to_cols_array_2d(),
             side_planes: side_planes.map(|p| p.to_array()),
@@ -250,7 +255,7 @@ impl SortPipelines {
         });
         let mut block_sums_init = vec![0u32; (BUCKETS / BLOCK) as usize + 4];
         let base = (BUCKETS / BLOCK) as usize;
-        block_sums_init[base] = 4;
+        block_sums_init[base] = 6;
         block_sums_init[base + 1] = count;
         let block_sums_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-splat-sort-block-sums"),

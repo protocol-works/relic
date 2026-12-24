@@ -474,7 +474,7 @@ fn a_splat_smaller_than_a_pixel_is_blurred_to_the_low_pass_width() {
         return;
     };
     // The CPU footprint and the shader must add the same blur.
-    assert!(wgsl::SPLAT_WGSL.contains(&format!("const LOW_PASS: f32 = {LOW_PASS:?};")));
+    assert!(wgsl::splat_wgsl(false).contains(&format!("const LOW_PASS: f32 = {LOW_PASS:?};")));
 
     let (rgba, expected) = round_splat(&gpu, Vec3::ZERO, 1e-4, 1.0);
     let sigma = expected.major.length();

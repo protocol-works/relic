@@ -165,6 +165,9 @@ pub(super) struct OffscreenViews {
     /// Water surfaces, some of which reflect a mirrored view of their own.
     pub(super) water: WaterState,
     probe_baker: Option<ProbeBaker>,
+    /// Dedicated single-sample, low-shadow-atlas renderer for reflection probes so capturing 6
+    /// cube faces neither pays 4x MSAA nor invalidates the main camera's cached shadow atlas.
+    probe_renderer: Option<Box<Renderer>>,
     probe_used: Vec<bool>,
     /// Per probed `(scene_id, node)`: the key of the geometry its batch was built from, and its
     /// probe.
@@ -354,6 +357,7 @@ impl OffscreenViews {
         #[cfg(feature = "reflector")]
         self.mirrors.clear();
         self.probes.clear();
+        self.probe_renderer = None;
         #[cfg(feature = "reflector")]
         self.mirror_draws.clear();
         self.probed_geometry.clear();
@@ -531,8 +535,9 @@ impl Renderer {
         std::mem::swap(&mut self.transmission_grab, grab);
         self.hdr_output |= linear;
         #[cfg(feature = "compute")]
-        let swap_offscreen_clusters =
-            self.light_culling && crate::light_clusters::supports_gpu_light_clusters(device);
+        let swap_offscreen_clusters = self.light_culling
+            && (scene.point_lights().len() + scene.spot_lights().len() > 8)
+            && crate::light_clusters::supports_gpu_light_clusters(device);
         #[cfg(feature = "compute")]
         if swap_offscreen_clusters {
             std::mem::swap(
@@ -763,7 +768,8 @@ impl Renderer {
             used[probe.index()] = true;
         }
 
-        let formats = if self.multiview_mask.is_some() {
+        let use_probe_renderer = scene.render_targets().next().is_none();
+        let formats = if use_probe_renderer || self.multiview_mask.is_some() {
             TargetFormats {
                 samples: 1,
                 ..self.formats
@@ -778,7 +784,8 @@ impl Renderer {
             let index = (registry, id.index() as u32);
             let _ = self.ibl_cache_mut();
             if self.offscreen.probe_baker.is_none() {
-                self.offscreen.probe_baker = Some(ProbeBaker::new(device));
+                let baker = ProbeBaker::new(device, self.ibl_cache());
+                self.offscreen.probe_baker = Some(baker);
             }
             let resolution = cube
                 .resolution
@@ -814,33 +821,83 @@ impl Renderer {
                 face_target.ensure_full(device, resolution, resolution, formats);
                 let face_target = &*face_target;
                 let probe = &slot.probe;
-                for face in 0..6_u32 {
-                    self.draw_view(
-                        device,
-                        queue,
-                        scene,
-                        &cube.face_camera(face as usize),
-                        face_target,
-                        &mut slot.grab,
-                        ViewPass {
-                            hide_probe: Some(id.index()),
-                            mirror: false,
-                            max_draw_distance: None,
-                        },
-                        None,
-                        true,
-                        |renderer, encoder| {
-                            probe.encode_face_copy(encoder, face_target.resolve_texture(), face);
-                            // Fold IBL convolution into the final face's encoder to eliminate an
-                            // extra mid-frame queue.submit while preserving GPU ordering before
-                            // any subsequent mirror/water/main pass.
-                            if face == 5
-                                && let Some(baker) = &renderer.offscreen.probe_baker
-                            {
-                                probe.encode_bake(encoder, renderer.ibl_cache(), baker);
-                            }
-                        },
-                    );
+                if use_probe_renderer {
+                    let mut pr = self.offscreen.probe_renderer.take().unwrap_or_else(|| {
+                        let mut r = Box::new(Self::new(device, formats));
+                        r.offscreen.depth = MAX_VIEW_DEPTH;
+                        r.set_depth_prepass(false);
+                        r.set_shadow_quality(crate::ShadowQuality::Low);
+                        r.set_shadow_atlas_size(512);
+                        r
+                    });
+                    pr.set_hdr_output(true);
+                    pr.set_light_culling(self.light_culling);
+                    for face in 0..6_u32 {
+                        let ibl_cache = self.ibl_cache();
+                        let baker = self.offscreen.probe_baker.as_ref();
+                        pr.draw_view(
+                            device,
+                            queue,
+                            scene,
+                            &cube.face_camera(face as usize),
+                            face_target,
+                            &mut slot.grab,
+                            ViewPass {
+                                hide_probe: Some(id.index()),
+                                mirror: false,
+                                max_draw_distance: None,
+                            },
+                            None,
+                            true,
+                            |_, encoder| {
+                                probe.encode_face_copy(
+                                    encoder,
+                                    face_target.resolve_texture(),
+                                    face,
+                                );
+                                if face == 5
+                                    && let Some(baker) = baker
+                                {
+                                    probe.encode_bake(encoder, ibl_cache, baker);
+                                }
+                            },
+                        );
+                        self.offscreen.count(pr.stats());
+                    }
+                    self.offscreen.probe_renderer = Some(pr);
+                } else {
+                    let saved_shadow_quality = self.shadow_quality;
+                    self.shadow_quality = crate::ShadowQuality::Low;
+                    for face in 0..6_u32 {
+                        self.draw_view(
+                            device,
+                            queue,
+                            scene,
+                            &cube.face_camera(face as usize),
+                            face_target,
+                            &mut slot.grab,
+                            ViewPass {
+                                hide_probe: Some(id.index()),
+                                mirror: false,
+                                max_draw_distance: None,
+                            },
+                            None,
+                            true,
+                            |renderer, encoder| {
+                                probe.encode_face_copy(
+                                    encoder,
+                                    face_target.resolve_texture(),
+                                    face,
+                                );
+                                if face == 5
+                                    && let Some(baker) = &renderer.offscreen.probe_baker
+                                {
+                                    probe.encode_bake(encoder, renderer.ibl_cache(), baker);
+                                }
+                            },
+                        );
+                    }
+                    self.shadow_quality = saved_shadow_quality;
                 }
                 slot.since = Some(0);
                 slot.state = Some(*cube);

@@ -2,6 +2,7 @@
 //! coordinate axes, rays, and mesh wireframe overlays.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
@@ -225,23 +226,65 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+const LINE_NO_FOG_WGSL: &str = r#"
+struct LineUniforms {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    fog_color: vec4<f32>,
+    fog_params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: LineUniforms;
+
+struct VertIn {
+    @location(0) pos_fog: vec4<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+struct VertOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(v: VertIn) -> VertOut {
+    var clip = u.view_proj * vec4<f32>(v.pos_fog.xyz, 1.0);
+    clip.z = clip.z * 0.99998;
+    var out: VertOut;
+    out.clip_pos = clip;
+    out.color = v.color;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
+    return in.color;
+}
+"#;
+
 /// Hardware [`wgpu::PrimitiveTopology::LineList`] pass for 3D line segments, grids, axes, and
 /// wireframe overlays.
 #[derive(Debug)]
 pub struct LinePass {
-    /// Indexed by `[probe as usize][blend.index()][depth_write as usize]`, where `probe` is the
-    /// shader variant that reads the scene's probe volume.
-    pipelines: [[[wgpu::RenderPipeline; 2]; 3]; 2],
+    device: wgpu::Device,
+    formats: TargetFormats,
+    hook: Option<ColorHookBinding>,
+    /// `[0]` = lean no-fog/no-probe shader, `[1]` = fog (no-probe), `[2]` = probe + fog.
+    shaders: [OnceLock<wgpu::ShaderModule>; 3],
+    layouts: [wgpu::PipelineLayout; 2],
+    /// Indexed by `[shader_idx][blend.index()][depth_write as usize]`, compiled lazily on first use.
+    pipelines: [[[OnceLock<wgpu::RenderPipeline>; 2]; 3]; 3],
     probe_light: ProbeLightGroup,
     vertex_buf: wgpu::Buffer,
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     capacity: usize,
     count: u32,
+    has_fog: bool,
 }
 
 impl LinePass {
-    /// Builds the line-segment pipelines for `formats` with initial room for `capacity` vertices
+    /// Builds the line-segment pass for `formats` with initial room for `capacity` vertices
     /// (rounded up to at least 2 even vertices).
     pub fn new(device: &wgpu::Device, formats: TargetFormats, capacity: usize) -> Self {
         Self::with_hook(device, formats, capacity, None)
@@ -253,11 +296,6 @@ impl LinePass {
         capacity: usize,
         hook: Option<&ColorHookBinding>,
     ) -> Self {
-        let shaders = [false, true].map(|probe| {
-            let source = probe_variant_wgsl(LINE_WGSL, probe, PROBE_SHADER);
-            let hook = hook.map(|hook| hook.shader(0));
-            crate::shader_module::create(device, "relic-line-shader", &source, hook, None)
-        });
         let probe_light = ProbeLightGroup::new(device, wgpu::ShaderStages::VERTEX);
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-line-bgl"),
@@ -272,46 +310,6 @@ impl LinePass {
                 bind_group_layouts: &[Some(&bgl), probe_bgl]
                     [..if probe_bgl.is_some() { 2 } else { 1 }],
                 immediate_size: 0,
-            })
-        });
-        let vb_layout = [Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<LineVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &LINE_ATTRS,
-        })];
-
-        let make_pipeline = |probe: bool, blend: LineBlend, depth_write: bool| {
-            let shader = &shaders[usize::from(probe)];
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("relic-line-pipeline"),
-                layout: Some(&layouts[usize::from(probe)]),
-                vertex: wgpu::VertexState {
-                    module: shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &vb_layout,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &color_target(formats.color, blend.blend_state()),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::LineList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: formats.depth_state(depth_write, wgpu::CompareFunction::LessEqual),
-                multisample: formats.multisample(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-
-        let pipelines = [false, true].map(|probe| {
-            [LineBlend::Opaque, LineBlend::Alpha, LineBlend::Additive].map(|blend| {
-                [false, true].map(|depth_write| make_pipeline(probe, blend, depth_write))
             })
         });
 
@@ -340,14 +338,79 @@ impl LinePass {
         });
 
         Self {
-            pipelines,
+            device: device.clone(),
+            formats,
+            hook: hook.cloned(),
+            shaders: std::array::from_fn(|_| OnceLock::new()),
+            layouts,
+            pipelines: std::array::from_fn(|_| {
+                std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new()))
+            }),
             probe_light,
             vertex_buf,
             uniform_buf,
             bind_group,
             capacity,
             count: 0,
+            has_fog: false,
         }
+    }
+
+    fn shader(&self, shader_idx: usize) -> &wgpu::ShaderModule {
+        self.shaders[shader_idx].get_or_init(|| {
+            let source = match shader_idx {
+                0 if self.hook.is_none() => LINE_NO_FOG_WGSL.to_owned(),
+                0 | 1 => probe_variant_wgsl(LINE_WGSL, false, PROBE_SHADER),
+                _ => probe_variant_wgsl(LINE_WGSL, true, PROBE_SHADER),
+            };
+            let hook = self.hook.as_ref().map(|hook| hook.shader(0));
+            crate::shader_module::create(&self.device, "relic-line-shader", &source, hook, None)
+        })
+    }
+
+    fn pipeline(
+        &self,
+        shader_idx: usize,
+        blend: LineBlend,
+        depth_write: bool,
+    ) -> &wgpu::RenderPipeline {
+        self.pipelines[shader_idx][blend.index()][usize::from(depth_write)].get_or_init(|| {
+            let shader = self.shader(shader_idx);
+            let layout_idx = usize::from(shader_idx == 2);
+            let vb_layout = [Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<LineVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &LINE_ATTRS,
+            })];
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("relic-line-pipeline"),
+                    layout: Some(&self.layouts[layout_idx]),
+                    vertex: wgpu::VertexState {
+                        module: shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &vb_layout,
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: shader,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: &color_target(self.formats.color, blend.blend_state()),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::LineList,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: self
+                        .formats
+                        .depth_state(depth_write, wgpu::CompareFunction::LessEqual),
+                    multisample: self.formats.multisample(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        })
     }
 
     /// Current vertex capacity before [`Self::ensure_capacity`] reallocates.
@@ -398,6 +461,7 @@ impl LinePass {
         vertices: &[LineVertex],
     ) -> u32 {
         let uniforms = LineUniforms::new(camera, fog);
+        self.has_fog = uniforms.fog_params[1] > 0.0001;
         uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         let n = (vertices.len().min(self.capacity)) / 2 * 2;
         if n > 0 {
@@ -416,6 +480,7 @@ impl LinePass {
         fog: Option<Fog>,
     ) {
         let uniforms = LineUniforms::new(camera, fog);
+        self.has_fog = uniforms.fog_params[1] > 0.0001;
         uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
@@ -452,7 +517,14 @@ impl LinePass {
             return;
         }
         let probe = self.probe_light.applies(false);
-        let pipeline = &self.pipelines[usize::from(probe)][blend.index()][usize::from(depth_write)];
+        let shader_idx = if probe {
+            2
+        } else if self.has_fog {
+            1
+        } else {
+            0
+        };
+        let pipeline = self.pipeline(shader_idx, blend, depth_write);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         if probe {

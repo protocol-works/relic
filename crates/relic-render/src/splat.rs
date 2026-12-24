@@ -172,6 +172,12 @@ impl SplatUniforms {
             SplatTransparencyMode::WeightedOit => 1,
             SplatTransparencyMode::Hybrid => 2,
         };
+        let w = data_width.max(1);
+        let w_shift = if w.is_power_of_two() {
+            w.trailing_zeros()
+        } else {
+            0
+        };
         Self {
             view_model: view_model.to_cols_array_2d(),
             proj: proj.to_cols_array_2d(),
@@ -181,7 +187,7 @@ impl SplatUniforms {
                 min_opacity.max(0.0),
                 0.0,
             ],
-            dims: [data_width.max(1), count, mode_id, 0],
+            dims: [w, count, mode_id, w_shift],
         }
     }
 }
@@ -631,10 +637,11 @@ fn create_pipeline(
     wgpu::ShaderModule,
     wgpu::PipelineLayout,
 ) {
+    let source = wgsl::splat_wgsl(crate::context::supports_shader_f16(device));
     let shader = crate::shader_module::create(
         device,
         "relic-splat-shader",
-        wgsl::SPLAT_WGSL,
+        &source,
         hook.map(|hook| hook.shader(HOOK_GROUP)),
         None,
     );
@@ -724,7 +731,18 @@ impl SplatPass {
             ],
         });
         let (pipeline, shader, layout) = create_pipeline(device, &bind_group_layout, formats, None);
-        const CORNERS: [[f32; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]];
+        // Tight regular hexagon circumscribing the unit ellipse (`dot(p, p) <= 1`), cutting
+        // wasted corner fragment fillrate by 13.4% vs a bounding quad (area 2*sqrt(3) vs 4.0).
+        const HEX_R: f32 = 1.154_700_5; // 2 / sqrt(3)
+        const HEX_S: f32 = 0.577_350_27; // 1 / sqrt(3)
+        const CORNERS: [[f32; 2]; 6] = [
+            [-HEX_R, 0.0],
+            [-HEX_S, -1.0],
+            [-HEX_S, 1.0],
+            [HEX_S, -1.0],
+            [HEX_S, 1.0],
+            [HEX_R, 0.0],
+        ];
         let quad_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-splat-quad"),
             contents: bytemuck::cast_slice(&CORNERS),
@@ -1145,6 +1163,6 @@ impl SplatPass {
         self.bind_hook(pass);
         pass.set_vertex_buffer(0, self.quad_buf.slice(..));
         pass.set_vertex_buffer(1, mesh.order_buf.slice(..));
-        pass.draw(0..4, 0..mesh.visible_count);
+        pass.draw(0..6, 0..mesh.visible_count);
     }
 }
