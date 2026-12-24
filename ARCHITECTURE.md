@@ -232,7 +232,7 @@ Each instance carries its transform and material parameters. The fragment shader
   A material that opts in writes sharpened alpha as multisample coverage instead, so the resolve
   anti-aliases the edge.
 - **Shadows:** IGN-rotated 3×3 hardware PCF across every shadow slot, plus optional spot gobos.
-- **Output:** raw linear HDR when a composer follows, otherwise a built-in filmic rolloff, then
+- **Output:** raw linear HDR when a composer follows, otherwise built-in AgX tone mapping, then
   distance fog.
 
 ### Project hooks
@@ -298,7 +298,10 @@ optional `wgpu::Features`, and `supports_compute` lets a caller fall back at run
   and hostile input, gizmo math, physics determinism, springs.
 - **GPU tests** in `relic-render` create a `GpuContext::headless()` and return early when no adapter
   exists, so runners without a GPU stay green. `tests/gpu_smoke.rs` renders complete frames and
-  asserts on pixels.
+  asserts on pixels. CI's GPU jobs run them on lavapipe, a software Vulkan adapter, through
+  `scripts/test-isolated.sh`; the few that need a real GPU are listed with reasons in
+  `scripts/lavapipe-exceptions.txt`. `RELIC_REQUIRE_GPU=1` makes `tests/gpu_required.rs` fail
+  where the others would skip.
 - **Rune integration** is tested without a GPU through `App::headless_relic_runtime`, which pairs
   Rune's headless runtime with `RelicCompositor::step_headless`.
 - **Visual changes** are checked with headless snapshots, at two timestamps when anything moves.

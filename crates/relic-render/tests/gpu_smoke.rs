@@ -386,12 +386,26 @@ fn render_frame(
     (w, h): (u32, u32),
     samples: u32,
 ) -> Frame {
+    render_frame_with(gpu, scene, camera, (w, h), samples, false)
+}
+
+/// [`render_frame`], with `linear` the frame's radiance clipped to `[0, 1]` instead of the direct
+/// output path's tone-mapped colours.
+fn render_frame_with(
+    gpu: &GpuContext,
+    scene: &Scene,
+    camera: &Camera,
+    (w, h): (u32, u32),
+    samples: u32,
+    linear: bool,
+) -> Frame {
     let formats = TargetFormats {
         samples,
         ..TargetFormats::default()
     };
     let target = OffscreenTarget::new(&gpu.device, w, h, formats);
     let mut renderer = Renderer::new(&gpu.device, formats);
+    renderer.set_hdr_output(linear);
     renderer.render(&gpu.device, &gpu.queue, scene, camera, &target);
     let rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
     assert_eq!(rgba.len(), (w * h * 4) as usize);
@@ -900,7 +914,9 @@ fn grazing_checker_floor(gpu: &GpuContext, checker: Texture2D) -> Frame {
     let cam = PerspectiveCamera::new(0.9, w as f32 / h as f32, 0.1, 200.0)
         .look_at(Vec3::new(0.0, 1.2, 6.0), Vec3::new(0.0, 0.0, -6.0))
         .into_camera();
-    render_frame(gpu, &scene, &cam, GRAZING_FRAME, 1)
+    // Contrast is measured between black and white as the material has them, so the frame skips the
+    // display transform, which draws a diffuse white darker than the target's.
+    render_frame_with(gpu, &scene, &cam, GRAZING_FRAME, 1, true)
 }
 
 #[test]

@@ -127,6 +127,8 @@ fn floor_frame(
 fn a_normal_mapped_floor_shows_relief_under_a_directional_lightmap() {
     let Some(gpu) = gpu() else { return };
     let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    // The half-Lambert ratios hold in radiance, before the display transform.
+    renderer.set_hdr_output(true);
     let cam = camera();
     for filter in [LightmapFilter::Texture, LightmapFilter::Bicubic] {
         let mut scene = dark_scene();
@@ -144,7 +146,7 @@ fn a_normal_mapped_floor_shows_relief_under_a_directional_lightmap() {
         );
         let (toward, away) = (lit.at(&cam, -0.5, 0.0), lit.at(&cam, 0.5, 0.0));
         // Half-Lambert: tilted toward the light 1.0 / 0.854 of the flat light, away 0.5 / 0.854,
-        // twice as much in linear light and still well apart once tone mapped and encoded.
+        // twice as much in linear light and still well apart once encoded.
         assert!(
             toward > away * 1.2 && away > 20.0,
             "{filter:?}: tilted toward the light {toward}, away {away}"

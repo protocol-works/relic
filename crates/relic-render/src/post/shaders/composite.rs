@@ -129,10 +129,8 @@ const BILATERAL_SSAO_HELPER_WGSL: &str = r#"
 const LOG2_E_COMP: f32 = 1.44269504;
 
 fn unpack_ao_depth(texel: vec4<f32>) -> f32 {
-    return dot(
-        texel.gba,
-        vec3<f32>(255.0 / 256.0, 255.0 / 65536.0, 255.0 / 16777216.0),
-    );
+    let channels = floor(texel.gba * 255.0 + vec3<f32>(0.5));
+    return dot(channels, vec3<f32>(1.0 / 256.0, 1.0 / 65536.0, 1.0 / 16777216.0));
 }
 
 fn composite_view_z(depth: f32) -> f32 {

@@ -76,9 +76,26 @@ pub const MULTISAMPLE_ARRAY_FEATURES: wgpu::Features = wgpu::Features::MULTISAMP
     .union(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
 
 /// Returns the subset of [`MULTISAMPLE_ARRAY_FEATURES`] supported by `adapter`.
-#[inline]
+///
+/// [`wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`] is included only when the adapter
+/// renders the colour, HDR and depth formats at `2×` MSAA: some adapters offer the feature with
+/// `4×` and `8×` alone, and a device cannot be asked for its sample counts later.
 pub fn supported_multisample_array_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    adapter.features() & MULTISAMPLE_ARRAY_FEATURES
+    let mut features = adapter.features() & MULTISAMPLE_ARRAY_FEATURES;
+    let formats = [
+        DEFAULT_COLOR_FORMAT,
+        wgpu::TextureFormat::Rgba16Float,
+        DEPTH_FORMAT,
+    ];
+    if !formats.into_iter().all(|format| {
+        adapter
+            .get_texture_format_features(format)
+            .flags
+            .sample_count_supported(2)
+    }) {
+        features.remove(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    }
+    features
 }
 
 /// Returns `true` when `device` was created with [`wgpu::Features::MULTISAMPLE_ARRAY`] enabled,
@@ -100,9 +117,8 @@ pub const MULTIVIEW_FEATURES: wgpu::Features =
 /// Returns the subset of [`MULTIVIEW_FEATURES`] supported by `adapter` (always masked by
 /// `adapter.features()`, so adapters offering `MULTIVIEW` without `MULTISAMPLE_ARRAY` still enable
 /// `1×` multiview cleanly).
-#[inline]
 pub fn supported_multiview_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    adapter.features() & MULTIVIEW_FEATURES
+    (adapter.features() & wgpu::Features::MULTIVIEW) | supported_multisample_array_features(adapter)
 }
 
 /// Returns `true` when `device` was created with [`wgpu::Features::MULTIVIEW`] enabled and

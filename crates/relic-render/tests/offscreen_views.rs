@@ -431,6 +431,9 @@ fn a_render_target_projects_cleanly_as_a_spotlight_gobo() {
         .with_gobo(gobo.texture()),
     );
 
+    // The ball's outline covers tan(asin(0.35 / 2.0)) / tan(0.4) = 0.42 of the gobo's half width,
+    // and the cone lights the floor to 4 tan(0.55) = 2.45: the ball's image ends at 1.03, and the
+    // full-brightness inner cone at 4 tan(0.72 * 0.55) = 1.67.
     let frame = rig.render(&scene, &cam);
     assert_mostly(
         frame.at(&cam, Vec3::new(-0.08, 0.0, 0.0), 1),
@@ -443,12 +446,12 @@ fn a_render_target_projects_cleanly_as_a_spotlight_gobo() {
         "center red ball via CoatedSurface 1-mip gobo",
     );
     assert_mostly(
-        frame.at(&cam, Vec3::new(-0.85, 0.0, 0.0), 2),
+        frame.at(&cam, Vec3::new(-1.5, 0.0, 0.0), 2),
         1,
         "outer green backdrop via LeanPbr 1-mip gobo",
     );
     assert_mostly(
-        frame.at(&cam, Vec3::new(0.85, 0.0, 0.0), 2),
+        frame.at(&cam, Vec3::new(1.5, 0.0, 0.0), 2),
         1,
         "outer green backdrop via CoatedSurface 1-mip gobo",
     );
