@@ -36,16 +36,20 @@ fn read_color_rgb_h(q: vec2<i32>) -> vec3<f16> {
     return max(vec3<f16>(textureLoad(color_tex, q, 0).rgb), vec3<f16>(0.0h));
 }
 
+fn ycocg_luma_h(c: vec3<f16>) -> f16 {
+    return 0.25h * c.r + 0.5h * c.g + 0.25h * c.b;
+}
+
 fn rgb_to_ycocg_h(c: vec3<f16>) -> vec3<f16> {
-    return vec3<f16>(
-        0.25h * c.r + 0.5h * c.g + 0.25h * c.b,
-        0.5h * c.r - 0.5h * c.b,
-        -0.25h * c.r + 0.5h * c.g - 0.25h * c.b,
-    );
+    let co = 0.5h * (c.r - c.b);
+    let tmp = c.b + co;
+    let cg = 0.5h * (c.g - tmp);
+    return vec3<f16>(tmp + cg, co, cg);
 }
 
 fn ycocg_to_rgb_h(c: vec3<f16>) -> vec3<f16> {
-    return vec3<f16>(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+    let tmp = c.x - c.z;
+    return vec3<f16>(tmp + c.y, c.x + c.z, tmp - c.y);
 }
 
 fn catmull_rom_h(tex: texture_2d<f32>, uv: vec2<f32>, size: vec4<f32>) -> vec4<f16> {
@@ -77,17 +81,46 @@ fn catmull_rom_h(tex: texture_2d<f32>, uv: vec2<f32>, size: vec4<f32>) -> vec4<f
     return max(sum / weight, vec4<f16>(0.0h));
 }
 
-fn sample_history_h(
+fn catmull_rom_rgb_h(tex: texture_2d<f32>, uv: vec2<f32>, size: vec4<f32>) -> vec3<f16> {
+    let sample_pos = uv * size.xy;
+    let center = floor(sample_pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
+    let f = vec2<f16>(sample_pos - center);
+    let w0 = f * (-0.5h + f * (1.0h - 0.5h * f));
+    let w1 = vec2<f16>(1.0h) + f * f * (-2.5h + 1.5h * f);
+    let w2 = f * (0.5h + f * (2.0h - 1.5h * f));
+    let w3 = f * f * (-0.5h + 0.5h * f);
+    let w12 = w1 + w2;
+    let uv0 = (center - vec2<f32>(1.0)) * size.zw;
+    let uv3 = (center + vec2<f32>(2.0)) * size.zw;
+    let uv12 = (center + vec2<f32>(w2 / max(w12, vec2<f16>(1e-4h)))) * size.zw;
+
+    let t0 = vec3<f16>(textureSampleLevel(tex, lin_sampler, vec2<f32>(uv12.x, uv0.y), 0.0).rgb);
+    let t1 = vec3<f16>(textureSampleLevel(tex, lin_sampler, vec2<f32>(uv0.x, uv12.y), 0.0).rgb);
+    let t2 = vec3<f16>(textureSampleLevel(tex, lin_sampler, uv12, 0.0).rgb);
+    let t3 = vec3<f16>(textureSampleLevel(tex, lin_sampler, vec2<f32>(uv3.x, uv12.y), 0.0).rgb);
+    let t4 = vec3<f16>(textureSampleLevel(tex, lin_sampler, vec2<f32>(uv12.x, uv3.y), 0.0).rgb);
+
+    let k0 = w12.x * w0.y;
+    let k1 = w0.x * w12.y;
+    let k2 = w12.x * w12.y;
+    let k3 = w3.x * w12.y;
+    let k4 = w12.x * w3.y;
+    let sum = t0 * k0 + t1 * k1 + t2 * k2 + t3 * k3 + t4 * k4;
+    let weight = max(k0 + k1 + k2 + k3 + k4, 1e-4h);
+    return max(sum / weight, vec3<f16>(0.0h));
+}
+
+fn sample_history_len2_h(
     out_px: vec2<i32>,
     history_uv: vec2<f32>,
     out_size: vec4<f32>,
-    motion: vec2<f32>,
+    motion_len2: f32,
     fresh: bool,
 ) -> vec4<f16> {
     if fresh {
         return vec4<f16>(0.0h);
     }
-    if all(abs(motion * out_size.xy) < vec2<f32>(1e-3)) {
+    if motion_len2 < 1e-6 {
         return max(vec4<f16>(textureLoad(history_tex, out_px, 0)), vec4<f16>(0.0h));
     }
     return catmull_rom_h(history_tex, history_uv, out_size);
@@ -209,12 +242,10 @@ fn resolve_motion(
     return motion;
 }
 
-const INV_9_H: f16 = 0.11111111h;
-
 fn accum_taa_tap_h(
     q: vec2<i32>,
-    m1: ptr<function, vec3<f16>>,
-    m2: ptr<function, vec3<f16>>,
+    m1: ptr<function, vec3<f32>>,
+    m2: ptr<function, vec3<f32>>,
     lo: ptr<function, vec3<f16>>,
     hi: ptr<function, vec3<f16>>,
     alpha_lo: ptr<function, f16>,
@@ -222,9 +253,9 @@ fn accum_taa_tap_h(
 ) {
     let c = read_color_h(q);
     let y = rgb_to_ycocg_h(c.rgb);
-    let yv = clamp(y, vec3<f16>(-80.0h), vec3<f16>(80.0h));
-    *m1 = *m1 + yv;
-    *m2 = *m2 + yv * yv;
+    let yf = vec3<f32>(y);
+    *m1 = *m1 + yf;
+    *m2 = *m2 + yf * yf;
     *lo = min(*lo, y);
     *hi = max(*hi, y);
     *alpha_lo = min(*alpha_lo, c.a);
@@ -232,7 +263,7 @@ fn accum_taa_tap_h(
 }
 
 fn clip_to_box_h(lo: vec3<f16>, hi: vec3<f16>, history: vec3<f16>) -> vec3<f16> {
-    let center = 0.5h * hi + 0.5h * lo;
+    let center = 0.5h * (hi + lo);
     let extent = max(0.5h * (hi - lo), vec3<f16>(1e-3h + 1e-2h * max(center.x, 0.0h)));
     let offset = history - center;
     let units = abs(offset / extent);
@@ -262,7 +293,9 @@ fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(read_color_h(px));
     }
 
-    let motion_px = f16(clamp(length(motion * u.viewport.xy), 0.0, 1.0));
+    let motion_texels = motion * u.viewport.xy;
+    let motion_len2 = dot(motion_texels, motion_texels);
+    let motion_px = select(0.0h, f16(min(sqrt(motion_len2), 1.0)), motion_len2 > 0.0);
     var weight = max(f16(u.params.x), f16(u.params.y) * motion_px);
     if u.flags.x > 0.5 {
         weight = max(weight, f16(textureLoad(reactive_tex, px, 0).r));
@@ -277,9 +310,9 @@ fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
     let current = read_color_h(vec2<i32>(x1, y1));
     let cur_rgb = current.rgb;
     let cur_y = rgb_to_ycocg_h(cur_rgb);
-    let cur_yv = clamp(cur_y, vec3<f16>(-80.0h), vec3<f16>(80.0h));
-    var m1 = cur_yv;
-    var m2 = cur_yv * cur_yv;
+    let cur_yf = vec3<f32>(cur_y);
+    var m1 = cur_yf;
+    var m2 = cur_yf * cur_yf;
     var lo = cur_y;
     var hi = cur_y;
     var alpha_lo = current.a;
@@ -293,14 +326,14 @@ fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
     accum_taa_tap_h(vec2<i32>(x1, y2), &m1, &m2, &lo, &hi, &alpha_lo, &alpha_hi);
     accum_taa_tap_h(vec2<i32>(x2, y2), &m1, &m2, &lo, &hi, &alpha_lo, &alpha_hi);
 
-    let history = sample_history_h(px, history_uv, u.viewport, motion, false);
-
-    let mean = m1 * INV_9_H;
-    let sigma = sqrt(max(m2 * INV_9_H - mean * mean, vec3<f16>(0.0h)));
+    let mean_f = m1 * (1.0 / 9.0);
+    let mean = vec3<f16>(mean_f);
+    let sigma = vec3<f16>(sqrt(max(m2 * (1.0 / 9.0) - mean_f * mean_f, vec3<f32>(0.0))));
     let bounded = u.clip.y > 0.5;
     let ext = f16(clamp(u.clip.x, 0.0, 16.0)) * sigma;
     let box_lo = select(mean - ext, max(mean - ext, lo), bounded);
     let box_hi = select(mean + ext, min(mean + ext, hi), bounded);
+    let history = sample_history_len2_h(px, history_uv, u.viewport, motion_len2, false);
     let clipped = clip_to_box_h(box_lo, box_hi, rgb_to_ycocg_h(history.rgb));
     let history_rgb = max(ycocg_to_rgb_h(clipped), vec3<f16>(0.0h));
     let history_alpha = clamp(history.a, alpha_lo, alpha_hi);
@@ -331,8 +364,8 @@ fn upscale_kernel_r2_h(r2: f16) -> f16 {
 fn accum_upscale_neighbor_h(
     q: vec2<i32>,
     r2: f16,
-    m1: ptr<function, vec3<f16>>,
-    m2: ptr<function, vec3<f16>>,
+    m1: ptr<function, vec3<f32>>,
+    m2: ptr<function, vec3<f32>>,
     lo: ptr<function, vec3<f16>>,
     hi: ptr<function, vec3<f16>>,
     sum_scaled: ptr<function, vec3<f16>>,
@@ -340,9 +373,9 @@ fn accum_upscale_neighbor_h(
 ) {
     let c = read_color_rgb_h(q);
     let y = rgb_to_ycocg_h(c);
-    let yv = clamp(y, vec3<f16>(-80.0h), vec3<f16>(80.0h));
-    *m1 = *m1 + yv;
-    *m2 = *m2 + yv * yv;
+    let yf = vec3<f32>(y);
+    *m1 = *m1 + yf;
+    *m2 = *m2 + yf * yf;
     *lo = min(*lo, y);
     *hi = max(*hi, y);
     let w = upscale_kernel_r2_h(r2);
@@ -381,12 +414,20 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     let dy1 = oy1 * oy1;
     let dy2 = oy2 * oy2;
 
+    let motion = resolve_motion(base.x, base.y, x0, x1, x2, y0, y1, y2);
+    let history_uv = uv - motion;
+    let off_screen = any(history_uv < vec2<f32>(0.0)) || any(history_uv > vec2<f32>(1.0));
+    let fresh = off_screen || u.params.w > 0.5;
+    let motion_texels = motion * u.output.xy;
+    let motion_len2 = dot(motion_texels, motion_texels);
+    let history = sample_history_len2_h(out_px, history_uv, u.output, motion_len2, fresh);
+
     let c_center = read_color_rgb_h(base_px);
     let y_c = rgb_to_ycocg_h(c_center);
-    let y_cv = clamp(y_c, vec3<f16>(-80.0h), vec3<f16>(80.0h));
+    let y_cf = vec3<f32>(y_c);
     let w_center = upscale_kernel_r2_h(dx1 + dy1);
-    var m1 = y_cv;
-    var m2 = y_cv * y_cv;
+    var m1 = y_cf;
+    var m2 = y_cf * y_cf;
     var lo = y_c;
     var hi = y_c;
     var sum_scaled = c_center * (w_center * 0.125h);
@@ -400,14 +441,9 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     accum_upscale_neighbor_h(vec2<i32>(x1, y2), dx1 + dy2, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
     accum_upscale_neighbor_h(vec2<i32>(x2, y2), dx2 + dy2, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
 
-    let motion = resolve_motion(base.x, base.y, x0, x1, x2, y0, y1, y2);
-    let history_uv = uv - motion;
-    let off_screen = any(history_uv < vec2<f32>(0.0)) || any(history_uv > vec2<f32>(1.0));
-    let fresh = off_screen || u.params.w > 0.5;
-    let history = sample_history_h(out_px, history_uv, u.output, motion, fresh);
-
-    let mean = m1 * INV_9_H;
-    let sigma = sqrt(max(m2 * INV_9_H - mean * mean, vec3<f16>(0.0h)));
+    let mean_f = m1 * (1.0 / 9.0);
+    let mean = vec3<f16>(mean_f);
+    let sigma = vec3<f16>(sqrt(max(m2 * (1.0 / 9.0) - mean_f * mean_f, vec3<f32>(0.0))));
     let bounded = u.clip.y > 0.5;
     let ext = f16(clamp(u.clip.x, 0.0, 16.0)) * sigma;
     let box_lo = max(mean - ext, lo);
@@ -417,7 +453,7 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
 
     let per_frame = f16(u.upscale.z);
     let motion_cap = per_frame * f16(1.0 / max(u.params.y, 1e-3) - 1.0);
-    let motion_px = f16(clamp(length(motion * u.output.xy), 0.0, 1.0));
+    let motion_px = select(0.0h, f16(min(sqrt(motion_len2), 1.0)), motion_len2 > 0.0);
     let cap_max = f16(u.upscale.w);
     let cap = mix(cap_max, min(motion_cap, cap_max), motion_px);
     var prior = select(min(history.a, cap), 0.1h * per_frame, fresh);
@@ -441,7 +477,7 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     var prior_rgb = clipped_rgb;
     var current: vec3<f16>;
     if fresh || fill > 1e-4h || weight_in <= 1e-4h {
-        let spatial = catmull_rom_h(color_tex, (centre + jitter) * u.viewport.zw, u.viewport).rgb;
+        let spatial = catmull_rom_rgb_h(color_tex, (centre + jitter) * u.viewport.zw, u.viewport);
         prior_rgb = select(clipped_rgb, spatial, fresh);
         let denom_s = max(weight_in * 0.125h, 1e-4h);
         let blended = (sum_scaled + spatial * (fill * 0.125h)) / denom_s;
@@ -453,8 +489,8 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     let total = prior + weight_in;
     let share = select(1.0h, weight_in / total, total > 1e-4h);
     let firefly = f16(clamp(u.clip.z, 0.0, 16.0));
-    let w_cur = share / (1.0h + firefly * max(rgb_to_ycocg_h(current).x - 1.0h, 0.0h));
-    let w_prior = (1.0h - share) / (1.0h + firefly * max(rgb_to_ycocg_h(prior_rgb).x - 1.0h, 0.0h));
+    let w_cur = share / (1.0h + firefly * max(ycocg_luma_h(current) - 1.0h, 0.0h));
+    let w_prior = (1.0h - share) / (1.0h + firefly * max(ycocg_luma_h(prior_rgb) - 1.0h, 0.0h));
     let inv_w = 1.0h / max(w_cur + w_prior, 1e-4h);
     let rgb = current * (w_cur * inv_w) + prior_rgb * (w_prior * inv_w);
     return vec4<f32>(vec3<f32>(rgb), f32(total));

@@ -498,19 +498,32 @@ fn eval_lean_direct_brdf_h(
     ndotl: f16,
     radiance: vec3<f32>,
 ) -> vec3<f32> {
-    let h = normalize(surf.v + l);
+    let s = surf.v + l;
+    let s2 = max(dot(s, s), 1e-6h);
+    let inv_s = inverseSqrt(s2);
+    let h = s * inv_s;
     let ndoth = max(dot(surf.n, h), 0.0h);
-    let vdoth = max(dot(surf.v, h), 0.0h);
+    let vdoth = clamp(0.5h * s2 * inv_s, 0.0h, 1.0h);
     let nxh = cross(surf.n, h);
     let d_root = dot(nxh, nxh) * surf.inv_alpha + (ndoth * ndoth) * surf.alpha;
     let g_l = ndotl * (1.0h - surf.k_direct) + surf.k_direct;
     let kl_raw = 0.2820948h / (d_root * g_l);
     let kv = min(kl_raw * (g_l * surf.vis_v), 180.0h);
     let kl = min(kl_raw, 180.0h);
-    let f = f_schlick_h(vdoth, surf.f0);
+    let f = f0_schlick_one_minus_h(1.0h - vdoth, surf.f0);
     let spec = (kv * kl) * f * (vec3<f16>(1.0h) + surf.f0 * surf.ms_k);
     let base = (vec3<f16>(1.0h) - f) * surf.albedo_diff + spec;
     return vec3<f32>(base) * (radiance * f32(ndotl));
+}
+
+fn f0_schlick_one_minus_h(om_cos: f16, f0: vec3<f16>) -> vec3<f16> {
+    return f0 + (vec3<f16>(1.0h) - f0) * pow5_h(om_cos);
+}
+
+fn grazing_rim_3p5_h(ndotv_h: f16) -> f32 {
+    let om = max(1.0h - ndotv_h, 0.0h);
+    let om2 = om * om;
+    return f32((om2 * om) * sqrt(om));
 }
 
 fn specular_aa_roughness_f16_safe(raw_roughness: f32, dn1: vec3<f32>, dn2: vec3<f32>) -> f32 {
@@ -551,7 +564,10 @@ fn eval_lean_rect_area_light_h(
 }
 "#;
 
-pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.lights[i];
+macro_rules! lean_light_body_f16_impl {
+    ($hemi_accum:literal) => {
+        concat!(
+            r#"            let light = u.lights[i];
             let pos_kind = light.pos_kind;
             let kind = pos_kind.w;
 
@@ -608,18 +624,17 @@ pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.l
                 let to_light = pos_kind.xyz - in.world_pos;
                 let dr = light.dir_range;
                 let dist2 = dot(to_light, to_light);
-                if ((dist2 >= dr.x) || (dot(vec3<f32>(surf.n), to_light) <= 0.0)) {
+                let n_dot_tl = dot(vec3<f32>(surf.n), to_light);
+                if ((dist2 >= dr.x) || (n_dot_tl <= 0.0)) {
                     continue;
                 }
+                let inv_dist = inverseSqrt(max(dist2, 1e-8));
+                let l = to_light * inv_dist;
+                let l_h = vec3<f16>(l);
+                let ndotl_h = max(f16(n_dot_tl * inv_dist), 1e-4h);
                 let r2 = dist2 * dr.y;
                 let win = 1.0 - r2 * r2;
-                let atten = (win * win) / max(dist2, 0.04);
-                let l = to_light * inverseSqrt(max(dist2, 1e-8));
-                let l_h = vec3<f16>(l);
-                let ndotl_h = max(dot(surf.n, l_h), 0.0h);
-                if (ndotl_h <= 0.0h) {
-                    continue;
-                }
+                let atten = min(inv_dist * inv_dist, 25.0) * (win * win);
                 let spot_shadow = light.spot_shadow;
                 var shadow = 1.0;
                 if (receive_shadow && (spot_shadow.z >= -0.25)) {
@@ -646,11 +661,13 @@ pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.l
                 let dir_range = light.dir_range;
                 let range = dir_range.w;
                 let dist2 = dot(to_light, to_light);
-                if (((range > 0.0) && (dist2 >= range * range)) || (dot(vec3<f32>(surf.n), to_light) <= 0.0)) {
+                let n_dot_tl = dot(vec3<f32>(surf.n), to_light);
+                if (((range > 0.0) && (dist2 >= range * range)) || (n_dot_tl <= 0.0)) {
                     continue;
                 }
                 let spot_shadow = light.spot_shadow;
-                let l = to_light * inverseSqrt(max(dist2, 1e-8));
+                let inv_dist = inverseSqrt(max(dist2, 1e-8));
+                let l = to_light * inv_dist;
                 let cos_outer = spot_shadow.y;
                 let cos_theta = dot(l, dir_range.xyz);
                 if (cos_theta <= cos_outer) {
@@ -662,11 +679,8 @@ pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.l
                     continue;
                 }
                 let l_h = vec3<f16>(l);
-                let ndotl_h = max(dot(surf.n, l_h), 0.0h);
-                if (ndotl_h <= 0.0h) {
-                    continue;
-                }
-                let atten = distance_attenuation_sq(dist2, range);
+                let ndotl_h = max(f16(n_dot_tl * inv_dist), 1e-4h);
+                let atten = point_attenuation_inv(dist2, inv_dist, range);
                 let cos_inner = spot_shadow.x;
                 let cone = smoothstep(cos_outer, max(cos_inner, cos_outer + 1e-4), cos_theta);
                 if (atten * cone <= 0.0) {
@@ -704,9 +718,10 @@ pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.l
             } else if (kind < 3.5) {
                 let color_int = light.color_intensity;
                 if (color_int.w > 0.0) {
-                    let hemi_t = dot(vec3<f32>(surf.n), light.dir_range.xyz) * 0.5 + 0.5;
-                    hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
-                }
+                    let hemi_t = f32(dot(surf.n, vec3<f16>(light.dir_range.xyz))) * 0.5 + 0.5;
+"#,
+            $hemi_accum,
+            r#"                }
             } else {
                 let color_int = light.color_intensity;
                 if (color_int.w > 0.0) {
@@ -720,7 +735,14 @@ pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.l
                     );
                 }
             }
-"#;
+"#,
+        )
+    };
+}
+
+pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = lean_light_body_f16_impl!(
+    "                    hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;\n"
+);
 
 /// Mixed-precision (`enable f16;`) isotropic unshadowed point-light loop body shared across
 /// `LeanUntextured`, `LeanTextured`, `CoatedSurface` (`plain_pbr`), and `FullPhysical`
@@ -737,23 +759,25 @@ pub(crate) const MESH_PLAIN_POINT_BODY_F16_WGSL: &str = r#"                     
                                 continue;
                             }
                             let inv_dist = inverseSqrt(max(dist2, 1e-8));
-                            let r2 = dist2 * dr.y;
-                            let win = 1.0 - r2 * r2;
-                            let atten = min(inv_dist * inv_dist, 25.0) * (win * win);
                             let l_h = vec3<f16>(to_light * inv_dist);
-                            let ndotl_f = min(n_dot_tl * inv_dist, 1.0);
-                            let ndotl = f16(ndotl_f);
-                            let h = normalize(p_v + l_h);
+                            let ndotl = max(f16(n_dot_tl * inv_dist), 1e-4h);
+                            let r2_h = f16(dist2 * dr.y);
+                            let win_h = 1.0h - r2_h * r2_h;
+                            let atten = min(inv_dist * inv_dist, 25.0) * f32(win_h * win_h);
+                            let s = p_v + l_h;
+                            let s2 = max(dot(s, s), 1e-6h);
+                            let inv_s = inverseSqrt(s2);
+                            let h = s * inv_s;
                             let ndoth = max(dot(p_n, h), 0.0h);
-                            let vdoth = max(dot(p_v, h), 0.0h);
+                            let vdoth = clamp(0.5h * s2 * inv_s, 0.0h, 1.0h);
                             let nxh = cross(p_n, h);
                             let d_root = dot(nxh, nxh) * p_inv_alpha + (ndoth * ndoth) * p_alpha;
                             let g_l = ndotl * p_omk + p_k;
                             let kl_raw = 0.2820948h / (d_root * g_l);
                             let kv = min(kl_raw * (g_l * p_vis_v), 180.0h);
                             let kl = min(kl_raw, 180.0h);
-                            let x5 = pow5_h(clamp(1.0h - vdoth, 0.0h, 1.0h));
+                            let x5 = pow5_h(1.0h - vdoth);
                             let spec_f = p_spec0 + (p_ms - p_spec0) * x5;
-                            let rad = u.lights[i].color_intensity.rgb * (dr.z * atten * ndotl_f);
+                            let rad = u.lights[i].color_intensity.rgb * (dr.z * atten * f32(ndotl));
                             lo += vec3<f32>(p_diff_k * (1.0h - x5) + spec_f * (kv * kl)) * rad;
 "#;
