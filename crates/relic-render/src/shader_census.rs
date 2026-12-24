@@ -1,6 +1,7 @@
 //! Compiles every variant of the shaders that go through [`crate::shader_module`], so that the
-//! device checks each of them and `RELIC_SHADER_DUMP` gets them all. Custom shaders and the
-//! aerial-perspective and cloud stages are compiled by the tests next to them.
+//! device checks each of them and `RELIC_SHADER_DUMP` gets them all. The
+//! aerial-perspective and cloud stages are compiled by the tests next to them, and so are custom
+//! shaders without a hook.
 //!
 //! Every test runs without and with a colour hook. A pass that gives its hook to
 //! [`crate::shader_module::create`] but not to its layouts fails here once its shader calls it.
@@ -166,16 +167,80 @@ fn passes_the_caller_draws() {
             return;
         }
         #[cfg(feature = "splats")]
-        crate::SplatPass::new(device, formats);
+        crate::SplatPass::new(device, formats).set_color_hook(device, hook);
         #[cfg(feature = "compute")]
         {
             use crate::{ClothParams, ClothPins, GpuParticleParams};
             let size = glam::Vec2::ONE;
             let (pins, params) = (ClothPins::default(), ClothParams::new());
-            crate::GpuSpringCloth::try_new(device, formats, 4, 4, size, pins, params);
-            crate::GpuParticleSystem::try_new(device, formats, 16, GpuParticleParams::new());
+            if let Some(mut cloth) =
+                crate::GpuSpringCloth::try_new(device, formats, 4, 4, size, pins, params)
+            {
+                cloth.set_color_hook(device, hook);
+            }
+            let params = GpuParticleParams::new();
+            if let Some(mut particles) =
+                crate::GpuParticleSystem::try_new(device, formats, 16, params)
+            {
+                particles.set_color_hook(device, hook);
+            }
         }
         let _ = (device, formats, hook);
+    });
+}
+
+/// The wrapper that a hook puts around a project's `fs_main`, for every way to find the world
+/// position.
+#[test]
+fn custom_shaders() {
+    use crate::mesh::GpuBlendMode;
+    use crate::{MeshPipelineKey, SHADER_PRELUDE_WGSL, ShaderPass};
+    let full = |fs_main: &str| (format!("{SHADER_PRELUDE_WGSL}\n{fs_main}"), false);
+    let prelude = "@fragment fn fs_main(in: VertOut) -> @location(0) vec4f {
+        return vec4f(scene.camera_pos.xyz, 1.0);
+    }";
+    let colours = [
+        (prelude.to_owned(), true),
+        full("@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"),
+        full(
+            "struct Mine { @location(2) uv: vec2<f32>, @builtin(position) at: vec4<f32> };
+            @fragment @diagnostic(off, derivative_uniformity)
+            fn fs_main(in: Mine, @builtin(front_facing) front: bool,) -> @location(0) vec4<f32> {
+                return vec4<f32>(in.uv, dpdx(in.at.x), select(0.0, 1.0, front));
+            }",
+        ),
+        full(
+            "@fragment
+            fn fs_main(@builtin(position) raw: vec4<f32>) -> @location(0) vec4<f32> {
+                return raw;
+            }",
+        ),
+    ];
+    let depth_writer = full(
+        "struct Painted { @builtin(frag_depth) depth: f32, @location(0) paint: vec4<f32> };
+        @fragment
+        fn fs_main(@location(1) normal: vec3<f32>) -> Painted {
+            return Painted(0.5, vec4<f32>(normal, 1.0));
+        }",
+    );
+    on_every_device(|device, formats, mask, hook| {
+        if hook.is_none() {
+            return;
+        }
+        let mut pass = ShaderPass::with_hook(device, formats, mask, hook);
+        let opaque = MeshPipelineKey::OPAQUE;
+        let additive = MeshPipelineKey {
+            blend: GpuBlendMode::Additive,
+            ..opaque
+        };
+        for (wgsl, fragment_only) in &colours {
+            for (key, direct) in [(opaque, false), (opaque, true), (additive, true)] {
+                pass.warm_pipeline(device, wgsl, *fragment_only, key, direct, 1);
+            }
+        }
+        // Direct exposure takes no struct from `fs_main`, with a hook or without.
+        let (wgsl, fragment_only) = &depth_writer;
+        pass.warm_pipeline(device, wgsl, *fragment_only, opaque, false, 1);
     });
 }
 
