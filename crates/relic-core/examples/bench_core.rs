@@ -457,6 +457,52 @@ fn bench_bake_occluders() {
     );
 }
 
+fn bench_sparse_50k_scene_graph_and_tlas_refit(scene: &mut Scene, camera: &Camera) {
+    // Pick 10 spread-out leaf mesh nodes in the 50,000-node scene and mutate them each frame.
+    let movers: Vec<relic_core::NodeId> = scene
+        .meshes()
+        .iter()
+        .skip(600)
+        .step_by(4_000)
+        .take(10)
+        .map(|m| m.node)
+        .collect();
+    // Warm up world matrices and TLAS once.
+    let _ = scene.graph().world_matrices_slice();
+    let _ = scene.pick_screen(camera, 640.0, 360.0, 1280.0, 720.0);
+
+    let mut frame = 0_u32;
+    let worlds_stats = measure_us(5, 60, || {
+        frame = frame.wrapping_add(1);
+        let offset = (frame as f32) * 0.01;
+        for (i, &nid) in movers.iter().enumerate() {
+            if let Some(tf) = scene.transform_mut(nid) {
+                tf.position.y = 0.7 + offset + (i as f32) * 0.001;
+            }
+        }
+        black_box(scene.graph().world_matrices_slice().len());
+    });
+    println!(
+        "10. 50k SceneGraph sparse update (10/50k nodes)   : median {:8.2} us | p90 {:8.2} us",
+        worlds_stats.median, worlds_stats.p90
+    );
+
+    let tlas_stats = measure_us(3, 30, || {
+        frame = frame.wrapping_add(1);
+        let offset = (frame as f32) * 0.01;
+        for (i, &nid) in movers.iter().enumerate() {
+            if let Some(tf) = scene.transform_mut(nid) {
+                tf.position.y = 0.7 + offset + (i as f32) * 0.001;
+            }
+        }
+        black_box(scene.pick_screen(camera, 640.0, 360.0, 1280.0, 720.0));
+    });
+    println!(
+        "10b. 50k sparse move (10 nodes) + worlds + pick   : median {:8.2} us | p90 {:8.2} us",
+        tlas_stats.median, tlas_stats.p90
+    );
+}
+
 fn main() {
     println!("=== relic-core CPU Micro-Benchmark Suite ===");
     bench_keyed_unchanged_sync();
@@ -468,4 +514,5 @@ fn main() {
     bench_sah_bvh_build();
     bench_animation_and_skinning();
     bench_bake_occluders();
+    bench_sparse_50k_scene_graph_and_tlas_refit(&mut scene_50k, &camera_50k);
 }
