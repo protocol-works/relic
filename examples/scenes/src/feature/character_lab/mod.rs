@@ -24,8 +24,8 @@ use relic_core::{
 
 #[cfg(feature = "character")]
 use relic_character::{
-    CharacterSceneInstance, CreatureAnimator, CreatureBlueprint, GeneratedCharacter,
-    HumanoidBodyParams, build_creature, build_humanoid,
+    CharacterSceneInstance, CreatureAnimator, CreatureBlueprint, GeneratedCharacter, HairStyle,
+    HumanoidBodyParams, Outfit, build_creature, build_humanoid,
 };
 #[cfg(feature = "character")]
 use relic_core::SkinningMode;
@@ -40,6 +40,11 @@ use stage::{build_character_lab_stage, patrol_point_and_yaw, terrain_height};
 const BACKGROUND_HEX: u32 = 0x182132;
 const ARCHETYPE_OPTIONS: &[&str] = &["Humanoid", "Quadruped", "Hexapod", "Horned Biped"];
 
+const HAIR_OPTIONS: &[&str] = &["Bald", "Buzz", "Short", "Bob", "Bun", "Ponytail"];
+const OUTFIT_OPTIONS: &[&str] = &["Casual", "Athletic"];
+
+const FEMININITY_RANGE: (f32, f32) = (0.0, 1.0);
+const AGE_RANGE: (f32, f32) = (18.0, 90.0);
 const MUSCLE_RANGE: (f32, f32) = (0.0, 1.0);
 const SCALE_RANGE: (f32, f32) = (0.80, 1.25);
 const SPLAY_RANGE: (f32, f32) = (0.0, 1.0);
@@ -48,7 +53,7 @@ const SPEED_RANGE: (f32, f32) = (0.0, 3.2);
 /// Selectable character / creature morphology in `character-lab`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CharacterArchetype {
-    /// 24-bone anatomically sculpted realistic humanoid (`HumanoidBodyParams`).
+    /// Dressed adult with hands, face and hair (`HumanoidBodyParams`).
     #[default]
     Humanoid,
     /// 4-legged lupine tracker hound (`CreatureBlueprint::quadruped_hound`).
@@ -106,6 +111,10 @@ pub struct CharacterLab {
     #[cfg(feature = "character")]
     active: Option<ActiveRiggedCreature>,
     archetype: CharacterArchetype,
+    femininity: f32,
+    age: f32,
+    hair: usize,
+    outfit: usize,
     musculature: f32,
     scale: f32,
     splay: f32,
@@ -206,7 +215,11 @@ impl CharacterLab {
             #[cfg(feature = "character")]
             active: None,
             archetype: CharacterArchetype::Humanoid,
-            musculature: 0.58,
+            femininity: 0.0,
+            age: 32.0,
+            hair: 2,
+            outfit: 0,
+            musculature: 0.45,
             scale: 1.00,
             splay: 0.52,
             speed: 1.65,
@@ -220,21 +233,34 @@ impl CharacterLab {
         this
     }
 
+    /// Applies a setting that only people have.
+    fn rebuild_humanoid(&mut self) {
+        if self.archetype == CharacterArchetype::Humanoid {
+            self.rebuild_character();
+        }
+    }
+
     fn rebuild_character(&mut self) {
         #[cfg(feature = "character")]
         {
-            if let Some(prev) = self.active.take() {
-                prev.instance.remove_from(&mut self.scene);
-            }
-
             let character = match self.archetype {
                 CharacterArchetype::Humanoid => {
                     let h = (1.76 * self.scale).clamp(1.40, 2.10);
                     let sh_ratio = 0.88 + 0.34 * self.splay;
                     let leg_ratio = 0.92 + 0.16 * self.splay;
+                    let look = HumanoidBodyParams::new();
+                    let hair = HairStyle::ALL[self.hair.min(HairStyle::ALL.len() - 1)];
+                    let outfit = match self.outfit {
+                        0 => Outfit::casual(),
+                        _ => Outfit::athletic(),
+                    };
                     build_humanoid(
-                        &HumanoidBodyParams::new()
+                        &look
                             .with_height(h)
+                            .with_femininity(self.femininity)
+                            .with_age(self.age)
+                            .with_hair(hair, look.hair_hex)
+                            .with_outfit(outfit)
                             .with_musculature(self.musculature)
                             .with_weight(0.25 + 0.35 * self.musculature)
                             .with_shoulder_ratio(sh_ratio)
@@ -262,7 +288,10 @@ impl CharacterLab {
                 ),
             };
 
-            let instance = character.instantiate_into(&mut self.scene);
+            let instance = match self.active.take() {
+                Some(previous) => character.replace_in(&mut self.scene, previous.instance),
+                None => character.instantiate_into(&mut self.scene),
+            };
             let mode = if self.dqs {
                 SkinningMode::DualQuaternion
             } else {
@@ -411,6 +440,16 @@ impl FeatureScene for CharacterLab {
                 self.archetype.index(),
             ),
             Control::slider(
+                "femininity",
+                "Femininity",
+                self.femininity,
+                FEMININITY_RANGE.0,
+                FEMININITY_RANGE.1,
+            ),
+            Control::slider("age", "Age", self.age, AGE_RANGE.0, AGE_RANGE.1),
+            Control::choice("hair", "Hair", HAIR_OPTIONS, self.hair),
+            Control::choice("outfit", "Outfit", OUTFIT_OPTIONS, self.outfit),
+            Control::slider(
                 "musculature",
                 "Musculature / Bulk",
                 self.musculature,
@@ -452,6 +491,22 @@ impl FeatureScene for CharacterLab {
                     self.archetype = arch;
                     self.rebuild_character();
                 }
+            }
+            ("femininity", ControlInput::Slider(v)) if v.is_finite() => {
+                self.femininity = v.clamp(FEMININITY_RANGE.0, FEMININITY_RANGE.1);
+                self.rebuild_humanoid();
+            }
+            ("age", ControlInput::Slider(v)) if v.is_finite() => {
+                self.age = v.clamp(AGE_RANGE.0, AGE_RANGE.1);
+                self.rebuild_humanoid();
+            }
+            ("hair", ControlInput::Choice(idx)) if idx < HAIR_OPTIONS.len() => {
+                self.hair = idx;
+                self.rebuild_humanoid();
+            }
+            ("outfit", ControlInput::Choice(idx)) if idx < OUTFIT_OPTIONS.len() => {
+                self.outfit = idx;
+                self.rebuild_humanoid();
             }
             ("musculature", ControlInput::Slider(v)) if v.is_finite() => {
                 let clamped = v.clamp(MUSCLE_RANGE.0, MUSCLE_RANGE.1);
@@ -555,6 +610,10 @@ mod tests {
         for entry in lab.scene().skinned_meshes() {
             assert_eq!(entry.skinning_mode(), SkinningMode::LinearBlend);
         }
+        lab.apply("femininity", ControlInput::Slider(1.0));
+        lab.apply("age", ControlInput::Slider(64.0));
+        lab.apply("hair", ControlInput::Choice(5));
+        lab.apply("outfit", ControlInput::Choice(1));
         lab.apply("musculature", ControlInput::Slider(0.82));
         lab.apply("scale", ControlInput::Slider(1.12));
         lab.apply("splay", ControlInput::Slider(0.75));

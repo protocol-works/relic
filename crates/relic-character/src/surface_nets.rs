@@ -6,7 +6,8 @@ use std::f32::consts::TAU;
 use glam::Vec3;
 use relic_core::{MAX_SUBMESH_VERTICES, MeshData, Vertex};
 
-use crate::sdf::{SdfField, SdfGrid};
+use crate::parallel::for_each_chunk;
+use crate::sdf::{DetailRegion, SdfField, SdfGrid};
 
 /// 12 cube edges as pairs of corner indices `0..8` (`corner = (dz << 2) | (dy << 1) | dx`).
 const CUBE_EDGES: [(usize, usize); 12] = [
@@ -137,6 +138,18 @@ pub struct ExtractedSurface {
 /// Automatically scales `voxel_size` upward if an initial pass exceeds `config.max_vertices` so
 /// the resulting mesh is guaranteed to fit inside `u16` index buffers (`<= 65,535` vertices).
 pub fn extract_surface_nets(field: &SdfField, config: &SurfaceNetsConfig) -> ExtractedSurface {
+    extract_graded_surface_nets(field, config, &[])
+}
+
+/// Like [`extract_surface_nets`], sampling each of `regions` more finely (see
+/// [`SdfField::evaluate_graded_grid`]). The result is still one closed manifold.
+///
+/// If the mesh exceeds `config.max_vertices`, the regions coarsen together with the body.
+pub fn extract_graded_surface_nets(
+    field: &SdfField,
+    config: &SurfaceNetsConfig,
+    regions: &[DetailRegion],
+) -> ExtractedSurface {
     let cap = config.max_vertices.clamp(256, MAX_SUBMESH_VERTICES);
     let mut h = config.voxel_size.max(0.004);
     if let Some(bounds) = field.bounds() {
@@ -149,13 +162,17 @@ pub fn extract_surface_nets(field: &SdfField, config: &SurfaceNetsConfig) -> Ext
         }
     }
 
+    let mut regions = regions.to_vec();
     let (grid, mut positions, vertex_cells, quads) = loop {
-        let grid = field.evaluate_grid(h);
+        let grid = field.evaluate_graded_grid(h, &regions);
         match place_dual_vertices_and_quads(&grid, cap) {
             Ok(res) => break (grid, res.0, res.1, res.2),
             Err(needed) => {
-                let ratio = ((needed as f32) / (cap as f32 * 0.88)).cbrt().max(1.12);
+                let ratio = ((needed as f32) / (cap as f32 * 0.94)).sqrt().max(1.03);
                 h *= ratio;
+                for region in &mut regions {
+                    region.voxel_size *= ratio;
+                }
             }
         }
     };
@@ -181,19 +198,24 @@ pub fn extract_surface_nets(field: &SdfField, config: &SurfaceNetsConfig) -> Ext
 
     // Damped projection back onto `f(p) = 0` + narrow-band AABB-culled analytical SDF normals.
     let proj_alpha = config.iso_projection.clamp(0.0, 1.0);
-    let grad_eps = grid.voxel_size * 0.35;
-    let max_snap = grid.voxel_size * 0.55;
     let proj_band = grid.voxel_size * 2.0 + 0.05;
-    let mut normals = Vec::with_capacity(positions.len());
-
-    for pos in &mut positions {
-        if proj_alpha > 1e-4 {
-            let (f_raw, g_approx) = field.eval_near_band(*pos, proj_band);
-            let f = f_raw.clamp(-max_snap, max_snap);
-            *pos -= g_approx * (f * proj_alpha);
+    let mut points: Vec<(Vec3, Vec3)> = positions.iter().map(|p| (*p, Vec3::Y)).collect();
+    const CHUNK: usize = 512;
+    for_each_chunk(&mut points, CHUNK, |at, points| {
+        for ((pos, normal), cell) in points.iter_mut().zip(&vertex_cells[at * CHUNK..]) {
+            let cell = grid.cell_size(cell[0].into(), cell[1].into(), cell[2].into());
+            // Normals follow the finest direction of the cell, snapping the coarsest.
+            let grad_eps = cell.min_element() * 0.35;
+            let max_snap = cell.max_element() * 0.55;
+            if proj_alpha > 1e-4 {
+                let (f_raw, g_approx) = field.eval_near_band(*pos, proj_band);
+                let f = f_raw.clamp(-max_snap, max_snap);
+                *pos -= g_approx * (f * proj_alpha);
+            }
+            *normal = field.normal_at(*pos, grad_eps);
         }
-        normals.push(field.normal_at(*pos, grad_eps));
-    }
+    });
+    let (positions, normals): (Vec<Vec3>, Vec<Vec3>) = points.into_iter().unzip();
 
     // Compute bounds for clean cylindrical + vertical UVs.
     let mut min_y = f32::INFINITY;
@@ -311,8 +333,7 @@ fn place_dual_vertices_and_quads(
                 } else {
                     Vec3::splat(0.5)
                 };
-                let world_p = grid.origin
-                    + (Vec3::new(cx as f32, cy as f32, cz as f32) + local_p) * grid.voxel_size;
+                let world_p = grid.voxel_pos(cx, cy, cz) + local_p * grid.cell_size(cx, cy, cz);
                 let vid = positions.len() as u16;
                 cell_to_vert[cell_index(cx, cy, cz)] = vid;
                 positions.push(world_p);

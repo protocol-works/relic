@@ -6,6 +6,7 @@ use glam::Vec2;
 use relic_core::LoopMode;
 
 use crate::clip::PoseClip;
+use crate::dead_blend::DeadBlender;
 use crate::inertialize::{DEFAULT_INERTIAL_HALF_LIFE, Inertializer};
 use crate::pose::LocalPose;
 use crate::rig::Rig;
@@ -92,6 +93,14 @@ pub enum TransitionKind {
         /// Spring decay half-life in seconds.
         half_life: f32,
     },
+    /// Carries the old motion on with fading velocity while blending into the new clip; see
+    /// [`DeadBlender`]. Best between very different motions, where a spring would overshoot.
+    DeadBlend {
+        /// Time in seconds in which the velocity of the old motion halves.
+        half_life: f32,
+        /// Duration of the blend in seconds.
+        duration: f32,
+    },
     /// Dual-evaluation linear crossfade ramp over `duration` seconds.
     Crossfade {
         /// Total crossfade duration in seconds.
@@ -133,6 +142,11 @@ enum MachinePhase {
         target_idx: usize,
         half_life: f32,
     },
+    PendingDeadBlend {
+        target_idx: usize,
+        half_life: f32,
+        duration: f32,
+    },
     Crossfading {
         from_idx: usize,
         to_idx: usize,
@@ -149,6 +163,7 @@ pub struct AnimStateMachine<S> {
     auto_finish_rules: Vec<AutoFinishRule<S>>,
     phase: MachinePhase,
     inertializer: Inertializer,
+    dead_blender: DeadBlender,
     prev_output: LocalPose,
     prev_prev_output: LocalPose,
     prev_dt: f32,
@@ -170,6 +185,7 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
             auto_finish_rules: Vec::new(),
             phase: MachinePhase::Steady { state_idx: 0 },
             inertializer: Inertializer::new(rig.bone_count(), DEFAULT_INERTIAL_HALF_LIFE),
+            dead_blender: DeadBlender::new(),
             prev_output: bind.clone(),
             prev_prev_output: bind.clone(),
             prev_dt: 1.0 / 60.0,
@@ -217,7 +233,8 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
     pub fn current_state(&self) -> S {
         let idx = match self.phase {
             MachinePhase::Steady { state_idx } => state_idx,
-            MachinePhase::PendingInertial { target_idx, .. } => target_idx,
+            MachinePhase::PendingInertial { target_idx, .. }
+            | MachinePhase::PendingDeadBlend { target_idx, .. } => target_idx,
             MachinePhase::Crossfading { to_idx, .. } => to_idx,
         };
         self.states[idx].id
@@ -226,7 +243,9 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
     /// Returns `true` if a crossfade ramp or inertialization spring decay is currently active.
     #[inline]
     pub fn is_transitioning(&self) -> bool {
-        !matches!(self.phase, MachinePhase::Steady { .. }) || !self.inertializer.is_settled()
+        !matches!(self.phase, MachinePhase::Steady { .. })
+            || !self.inertializer.is_settled()
+            || !self.dead_blender.is_settled()
     }
 
     /// Access to the internal [`Inertializer`].
@@ -251,6 +270,7 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
         match kind {
             TransitionKind::Immediate => {
                 self.inertializer.reset();
+                self.dead_blender.reset();
                 self.phase = MachinePhase::Steady {
                     state_idx: target_idx,
                 };
@@ -267,6 +287,22 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
                     };
                 }
             }
+            TransitionKind::DeadBlend {
+                half_life,
+                duration,
+            } => {
+                self.phase = if self.has_history {
+                    MachinePhase::PendingDeadBlend {
+                        target_idx,
+                        half_life,
+                        duration,
+                    }
+                } else {
+                    MachinePhase::Steady {
+                        state_idx: target_idx,
+                    }
+                };
+            }
             TransitionKind::Crossfade { duration } => {
                 if !duration.is_finite() || duration <= 1e-5 || !self.has_history {
                     self.phase = MachinePhase::Steady {
@@ -275,7 +311,8 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
                 } else {
                     let cur_idx = match self.phase {
                         MachinePhase::Steady { state_idx } => state_idx,
-                        MachinePhase::PendingInertial { target_idx: ti, .. } => ti,
+                        MachinePhase::PendingInertial { target_idx: ti, .. }
+                        | MachinePhase::PendingDeadBlend { target_idx: ti, .. } => ti,
                         MachinePhase::Crossfading {
                             from_idx,
                             to_idx,
@@ -330,6 +367,7 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
                     &mut self.scratch_a,
                     out,
                 );
+                self.dead_blender.reset();
                 self.inertializer.set_half_life(half_life);
                 self.inertializer.transition(
                     &self.prev_output,
@@ -366,6 +404,32 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
                     out,
                 );
                 self.inertializer.update_and_apply(safe_dt, out);
+            }
+            MachinePhase::PendingDeadBlend {
+                target_idx,
+                half_life,
+                duration,
+            } => {
+                self.inertializer.reset();
+                self.dead_blender.start(
+                    &self.prev_output,
+                    &self.prev_prev_output,
+                    self.prev_dt,
+                    half_life,
+                    duration,
+                );
+                self.phase = MachinePhase::Steady {
+                    state_idx: target_idx,
+                };
+                evaluate_state_entry(
+                    &mut self.states[target_idx],
+                    safe_dt,
+                    params,
+                    rig,
+                    clips,
+                    &mut self.scratch_a,
+                    out,
+                );
             }
             MachinePhase::Crossfading {
                 from_idx,
@@ -417,6 +481,8 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
                 self.inertializer.update_and_apply(safe_dt, out);
             }
         }
+
+        self.dead_blender.update_and_apply(safe_dt, out);
 
         if !self.has_history {
             self.prev_prev_output.copy_from(out);

@@ -13,6 +13,8 @@
 //! * [`Inertializer`] — David Bollo / Daniel Holden ("Spring-It-On") critically-damped spring
 //!   inertialization evaluating a single target clip per frame with zero-pop mid-transition
 //!   re-interrupts.
+//! * [`DeadBlender`] — blends out of a motion that carries on with fading velocity, for transitions
+//!   between very different motions.
 //! * [`AnimStateMachine`] / [`BlendSpace1D`] / [`BlendSpace2D`] — explicit `enum`-typed state
 //!   machine with inertialized or crossfaded transitions plus phase-synchronized 1D and 2D
 //!   (polar gradient-band & Shepard inverse-distance) locomotion blend spaces.
@@ -27,8 +29,10 @@
 //!   normalized motion matching paired with [`Inertializer`].
 //! * [`HumanoidRig`] / [`PoseBuilder`] / [`ClipBuilder`] / [`GaitGenerator`] /
 //!   [`HumanoidAnimator`] / [`audit_clip`] — degree-based anatomical DSL, pose-to-pose spline &
-//!   overlapping-action clip authoring, biomechanical locomotion & gesture synthesizers, one-call
+//!   overlapping-action clip authoring with foot plants, locomotion & gesture synthesizers, one-call
 //!   character controller facade, and self-verifying clip auditing.
+//! * [`HandPose`] / [`GaitCycle`] / [`LocomotionSet`] — finger poses, gaits derived from speed and
+//!   leg length, and a whole set of them from standing to running.
 //!
 //! ```
 //! use glam::{Quat, Vec3};
@@ -93,8 +97,11 @@
 pub mod audit;
 pub mod clip;
 pub mod clip_builder;
+pub mod dead_blend;
+mod foot;
 pub mod gait;
 pub mod graph;
+pub mod hand_pose;
 pub mod humanoid;
 pub mod ik;
 pub mod inertialize;
@@ -111,11 +118,16 @@ pub use audit::{
 };
 pub use clip::{AnimEvent, BoneTrack, PoseClip};
 pub use clip_builder::{ClipBuilder, Ease};
-pub use gait::{GaitGenerator, GaitParams, IdleParams, StairParams};
+pub use dead_blend::DeadBlender;
+pub use gait::{
+    GaitCycle, GaitGenerator, GaitKind, GaitParams, IdleParams, JumpParams, LocomotionSet,
+    SitParams, StairParams,
+};
 pub use graph::{
     AnimParams, AnimStateMachine, AnimStateSource, BlendMode2D, BlendSample1D, BlendSample2D,
     BlendSpace1D, BlendSpace2D, BlendWeights1D, MAX_BLEND2D_ACTIVE, TransitionKind,
 };
+pub use hand_pose::{Finger, HandPose};
 pub use humanoid::{
     BoneJointLimit, HumanoidAnimator, HumanoidBone, HumanoidRig, HumanoidRigBuilder,
     JointAngleRange, JointLimits, Side,

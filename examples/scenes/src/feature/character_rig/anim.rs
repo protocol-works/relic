@@ -15,7 +15,10 @@ use relic_anim::{
 use relic_core::glam::{Quat, Vec2, Vec3};
 use relic_core::{LoopMode, Scene, Skeleton, Transform};
 
-use self::clips::{CLIP_CLIMB, CLIP_IDLE, CLIP_RUN, CLIP_WALK, build_locomotion_clips};
+use self::clips::{
+    CLIMB_SPEED, CLIP_CLIMB, CLIP_IDLE, CLIP_RUN, CLIP_WALK, RUN_SPEED, WALK_SPEED,
+    build_locomotion_clips,
+};
 use super::path::{LocomotionState, PatrolPath, stage_height, stage_normal};
 use super::{
     ANKLE_HEIGHT, B_CAPE_0, B_CAPE_1, B_CAPE_2, B_CAPE_3, B_CAPE_4, B_CHEST, B_HEAD, B_HIPS,
@@ -23,9 +26,6 @@ use super::{
     B_R_THIGH, B_R_TWIST, B_SPINE, BONE_COUNT, BONE_SPECS, DEFAULT_SPEED, PatrolMode,
 };
 
-const NOMINAL_WALK_SPEED: f32 = 0.96;
-const NOMINAL_CLIMB_SPEED: f32 = 0.61;
-const NOMINAL_RUN_SPEED: f32 = 2.05;
 const MAX_COMFORT_LEG_REACH: f32 = 0.834;
 
 /// Computes the world-space position of the guiding golden astrolabe wisp slightly ahead, inward
@@ -75,7 +75,7 @@ impl Default for AnimTelemetry {
             prev_state: LocomotionState::Idle,
             transitioning: false,
             inertial_pct: 0.0,
-            ground_speed: NOMINAL_WALK_SPEED,
+            ground_speed: WALK_SPEED,
             terrain_y: 0.0,
             left_sole_y: 0.0,
             right_sole_y: 0.0,
@@ -136,11 +136,11 @@ impl AnimRuntime {
 
         let walk_blend = BlendSpace1D::new()
             .with_sample(0.0, CLIP_IDLE)
-            .with_sample(NOMINAL_WALK_SPEED, CLIP_WALK)
-            .with_sample(NOMINAL_RUN_SPEED, CLIP_RUN);
+            .with_sample(WALK_SPEED, CLIP_WALK)
+            .with_sample(RUN_SPEED, CLIP_RUN);
         let run_blend = BlendSpace1D::new()
-            .with_sample(NOMINAL_WALK_SPEED * 0.7, CLIP_WALK)
-            .with_sample(NOMINAL_RUN_SPEED, CLIP_RUN);
+            .with_sample(WALK_SPEED * 0.7, CLIP_WALK)
+            .with_sample(RUN_SPEED, CLIP_RUN);
 
         let fsm = AnimStateMachine::new(
             &rig,
@@ -251,9 +251,9 @@ impl AnimRuntime {
             PatrolMode::Manual(manual_state) => {
                 let nominal = match manual_state {
                     LocomotionState::Idle => 0.0,
-                    LocomotionState::Walk => NOMINAL_WALK_SPEED,
-                    LocomotionState::Climb => NOMINAL_CLIMB_SPEED,
-                    LocomotionState::Run => NOMINAL_RUN_SPEED,
+                    LocomotionState::Walk => WALK_SPEED,
+                    LocomotionState::Climb => CLIMB_SPEED,
+                    LocomotionState::Run => RUN_SPEED,
                 };
                 let min_scale = if manual_state == LocomotionState::Idle {
                     0.0
@@ -361,9 +361,9 @@ impl AnimRuntime {
 
         if ground_speed > 0.06 {
             let nominal_spd = match displayed_state {
-                LocomotionState::Idle | LocomotionState::Walk => NOMINAL_WALK_SPEED,
-                LocomotionState::Climb => NOMINAL_CLIMB_SPEED,
-                LocomotionState::Run => NOMINAL_RUN_SPEED,
+                LocomotionState::Idle | LocomotionState::Walk => WALK_SPEED,
+                LocomotionState::Climb => CLIMB_SPEED,
+                LocomotionState::Run => RUN_SPEED,
             };
             let rate = speed_scale.clamp(0.45, 1.85);
             let stride_scale = (ground_speed / (nominal_spd * rate)).clamp(0.45, 1.30);

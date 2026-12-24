@@ -2,6 +2,7 @@
 //! one-call [`HumanoidAnimator`] facade.
 
 pub mod animator;
+mod extremities;
 mod limits;
 mod naming;
 
@@ -10,12 +11,14 @@ use std::borrow::Borrow;
 use glam::Quat;
 use relic_core::Transform;
 
+use crate::hand_pose::{Finger, HandPose};
 use crate::math::{decompose_mat4_to_transform, safe_normalize_quat};
 use crate::pose::{BoneMask, LocalPose};
 use crate::pose_builder::PoseBuilder;
 use crate::rig::Rig;
 
 pub use animator::HumanoidAnimator;
+use extremities::Extremities;
 pub use limits::{BoneJointLimit, JointAngleRange, JointLimits};
 use limits::{decode_anatomical_quat, encode_anatomical_quat};
 use naming::{compute_arm_to_vertical, infer_right_x_sign, match_bone_score, normalize_bone_name};
@@ -41,6 +44,12 @@ impl Side {
             Self::Left => Self::Right,
             Self::Right => Self::Left,
         }
+    }
+
+    /// Position of this side in [`Self::ALL`].
+    #[inline]
+    pub const fn index(self) -> usize {
+        self as usize
     }
 }
 
@@ -336,6 +345,7 @@ pub struct HumanoidRig {
     rig: Rig,
     mapping: [Option<usize>; HumanoidBone::COUNT],
     calibrations: [Option<BoneCalibration>; HumanoidBone::COUNT],
+    extremities: Extremities,
     right_x_sign: f32,
     limits: JointLimits,
 }
@@ -447,10 +457,12 @@ impl HumanoidRig {
             });
         }
 
+        let extremities = Extremities::find(&rig, &mapping, right_x_sign);
         Self {
             rig,
             mapping,
             calibrations,
+            extremities,
             right_x_sign,
             limits,
         }
@@ -486,6 +498,44 @@ impl HumanoidRig {
     #[inline]
     pub fn bone(&self, bone: HumanoidBone) -> Option<usize> {
         self.mapping[bone.index()]
+    }
+
+    /// Collarbone of `side`, if the rig has one.
+    #[inline]
+    pub fn clavicle(&self, side: Side) -> Option<usize> {
+        self.extremities.clavicles[side.index()]
+    }
+
+    /// Bone that bends the toes of `side` at the ball of the foot, if the rig has one.
+    #[inline]
+    pub fn toe(&self, side: Side) -> Option<usize> {
+        self.extremities.toes[side.index()]
+    }
+
+    /// Eyeball of `side`, if the rig has one.
+    #[inline]
+    pub fn eye(&self, side: Side) -> Option<usize> {
+        self.extremities.eyes[side.index()]
+    }
+
+    /// Joint `joint` (`0` = knuckle) of `finger`, if the rig has it.
+    #[inline]
+    pub fn finger(&self, side: Side, finger: Finger, joint: usize) -> Option<usize> {
+        self.extremities.finger(side, finger.index(), joint)
+    }
+
+    /// Writes `hand` to the finger bones of `side` in `out`; no-op without finger bones.
+    pub fn write_hand_pose(&self, side: Side, hand: HandPose, out: &mut LocalPose) {
+        self.extremities.write_hand(&self.rig, side, hand, out);
+    }
+
+    /// Local rotation of `bone` after turning it by `turn`, given in character space.
+    pub(crate) fn turned_from_bind(&self, bone: usize, turn: Quat) -> Quat {
+        let model = safe_normalize_quat(
+            decompose_mat4_to_transform(self.rig.bind_model_matrix(bone)).rotation,
+        );
+        let local = safe_normalize_quat(self.rig.bind_transform(bone).rotation);
+        safe_normalize_quat(local * (model.conjugate() * turn * model))
     }
 
     /// Number of [`HumanoidBone`] slots mapped in this rig (`0..=19`).

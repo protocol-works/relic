@@ -9,8 +9,9 @@
 //!   [`PoseBuilder::mirror_left_right`] reflects any pose across the sagittal plane with exact
 //!   geometric symmetry.
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
 
+use crate::hand_pose::HandPose;
 use crate::humanoid::{HumanoidBone, HumanoidRig, Side};
 use crate::pose::LocalPose;
 
@@ -190,6 +191,9 @@ pub struct PoseBuilder<'a> {
     pub(crate) right_shoulder_twist_deg: f32,
     pub(crate) left_wrist_roll_deg: f32,
     pub(crate) right_wrist_roll_deg: f32,
+    pub(crate) toe_bend_deg: [f32; 2],
+    pub(crate) shoulder_lift_deg: [f32; 2],
+    pub(crate) hands: [HandPose; 2],
     pub(crate) clamp_anatomy: bool,
 }
 
@@ -232,6 +236,9 @@ impl<'a> PoseBuilder<'a> {
             right_shoulder_twist_deg: 0.0,
             left_wrist_roll_deg: 0.0,
             right_wrist_roll_deg: 0.0,
+            toe_bend_deg: [0.0; 2],
+            shoulder_lift_deg: [0.0; 2],
+            hands: [HandPose::new(); 2],
             clamp_anatomy: false,
         }
     }
@@ -366,6 +373,40 @@ impl<'a> PoseBuilder<'a> {
         self
     }
 
+    /// Bends the toes of `side` up at the ball of the foot by `deg` (rigs with a toe bone).
+    #[inline]
+    #[must_use]
+    pub const fn toe_bend_deg(mut self, side: Side, deg: f32) -> Self {
+        self.toe_bend_deg[side.index()] = deg;
+        self
+    }
+
+    /// Lifts the shoulder of `side` by `deg` at the collarbone, as in a shrug.
+    ///
+    /// The collarbone also follows a raised arm by itself, so most poses need no lift. The
+    /// direction of the upper arm never changes, only where it starts.
+    #[inline]
+    #[must_use]
+    pub const fn shoulder_lift_deg(mut self, side: Side, deg: f32) -> Self {
+        self.shoulder_lift_deg[side.index()] = deg;
+        self
+    }
+
+    /// Sets the fingers of the `side` hand (rigs with finger bones).
+    #[inline]
+    #[must_use]
+    pub const fn hand(mut self, side: Side, pose: HandPose) -> Self {
+        self.hands[side.index()] = pose;
+        self
+    }
+
+    /// Sets the fingers of both hands.
+    #[inline]
+    #[must_use]
+    pub const fn hands(self, pose: HandPose) -> Self {
+        self.hand(Side::Left, pose).hand(Side::Right, pose)
+    }
+
     /// Requests anatomical [`crate::JointLimits`] clamping when [`Self::build`] produces the [`LocalPose`].
     #[inline]
     #[must_use]
@@ -401,6 +442,9 @@ impl<'a> PoseBuilder<'a> {
             right_shoulder_twist_deg: self.left_shoulder_twist_deg,
             left_wrist_roll_deg: self.right_wrist_roll_deg,
             right_wrist_roll_deg: self.left_wrist_roll_deg,
+            toe_bend_deg: [self.toe_bend_deg[1], self.toe_bend_deg[0]],
+            shoulder_lift_deg: [self.shoulder_lift_deg[1], self.shoulder_lift_deg[0]],
+            hands: [self.hands[1], self.hands[0]],
             clamp_anatomy: self.clamp_anatomy,
         }
     }
@@ -442,6 +486,10 @@ impl<'a> PoseBuilder<'a> {
                 other.right_wrist_roll_deg,
                 t,
             ),
+            toe_bend_deg: [0, 1].map(|i| lerp_f32(self.toe_bend_deg[i], other.toe_bend_deg[i], t)),
+            shoulder_lift_deg: [0, 1]
+                .map(|i| lerp_f32(self.shoulder_lift_deg[i], other.shoulder_lift_deg[i], t)),
+            hands: [0, 1].map(|i| self.hands[i].lerp(other.hands[i], t)),
             clamp_anatomy: self.clamp_anatomy || other.clamp_anatomy,
         }
     }
@@ -600,12 +648,13 @@ impl<'a> PoseBuilder<'a> {
                 self.right_wrist_roll_deg,
             ),
         ] {
+            let carried = self.write_shoulder(humanoid, side, arm.shoulder_raise_deg, out);
             set_rot(
                 humanoid,
                 out,
                 HumanoidBone::upper_arm(side),
                 arm.shoulder_swing_deg,
-                arm.shoulder_raise_deg,
+                arm.shoulder_raise_deg - carried,
                 sh_tw,
             );
             let (fore_tw, helper_tw) = match (
@@ -640,9 +689,50 @@ impl<'a> PoseBuilder<'a> {
             );
         }
 
+        for side in Side::ALL {
+            let bend = self.toe_bend_deg[side.index()];
+            if let Some(toe) = humanoid.toe(side)
+                && bend.is_finite()
+                && let Some(slot) = out.get_mut(toe)
+            {
+                let bend = bend.clamp(-35.0, 65.0).to_radians();
+                slot.rotation = humanoid.turned_from_bind(toe, Quat::from_rotation_x(-bend));
+            }
+            humanoid.write_hand_pose(side, self.hands[side.index()], out);
+        }
         if self.clamp_anatomy {
             humanoid.clamp_pose_to_anatomy(out);
         }
+    }
+
+    /// Turns the collarbone and returns the part of `raise_deg` it carries.
+    ///
+    /// Past the first 30 degrees the shoulder blade adds one degree for every two of the arm; about
+    /// half of that shows as a rise of the collarbone.
+    fn write_shoulder(
+        &self,
+        humanoid: &HumanoidRig,
+        side: Side,
+        raise_deg: f32,
+        out: &mut LocalPose,
+    ) -> f32 {
+        let Some(clavicle) = humanoid.clavicle(side) else {
+            return 0.0;
+        };
+        let rhythm = 0.18 * (raise_deg - 30.0).clamp(0.0, 150.0);
+        let lift = (rhythm + self.shoulder_lift_deg[side.index()]).clamp(-12.0, 38.0);
+        if !lift.is_finite() {
+            return 0.0;
+        }
+        let outward = match side {
+            Side::Left => humanoid.left_x_sign(),
+            Side::Right => humanoid.right_x_sign(),
+        };
+        if let Some(slot) = out.get_mut(clavicle) {
+            let turn = Quat::from_rotation_z(outward * lift.to_radians());
+            slot.rotation = humanoid.turned_from_bind(clavicle, turn);
+        }
+        lift
     }
 }
 

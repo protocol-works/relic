@@ -2,14 +2,23 @@
 //! [`IdleParams`], [`GaitParams`], [`StairParams`]) built directly atop [`ClipBuilder`] and
 //! [`crate::PoseBuilder`].
 
+mod action;
+mod curve;
+mod cycle;
 mod locomotion;
+mod set;
 
 use glam::Vec3;
 
 use crate::clip::PoseClip;
 use crate::clip_builder::ClipBuilder;
+use crate::hand_pose::HandPose;
 use crate::humanoid::{HumanoidBone, HumanoidRig, Side};
 use crate::pose_builder::{ArmPose, LegPose};
+
+pub use action::{JumpParams, SitParams};
+pub use cycle::{GaitCycle, GaitKind};
+pub use set::LocomotionSet;
 
 /// Parameters tuning [`GaitGenerator::idle`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,7 +101,9 @@ impl IdleParams {
 /// Parameters tuning [`GaitGenerator::walk`] and [`GaitGenerator::run`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GaitParams {
-    /// Optional explicit stride-cycle duration in seconds (`None` = `1.04 s` walk, `0.68 s` run).
+    /// Ground speed in meters per second (`None` = a comfortable speed for the leg length).
+    pub speed: Option<f32>,
+    /// Duration of a full cycle in seconds (`None` = natural for the speed).
     pub cycle_duration: Option<f32>,
     /// Longitudinal stride angle multiplier (`1.0` = natural human stride).
     pub stride_scale: f32,
@@ -102,19 +113,29 @@ pub struct GaitParams {
     pub bounce_scale: f32,
     /// Lateral pelvic weight-transfer multiplier (`1.0` = natural mid-stance sway).
     pub hip_sway_scale: f32,
-    /// Optional explicit upper-body forward lean in degrees (`None` = `3.5°` walk, `11.5°` run).
+    /// Forward lean of the trunk in degrees (`None` = natural for the speed).
     pub lean_forward_deg: Option<f32>,
+    /// Rounding of the upper back in degrees; negative values throw out the chest.
+    pub slouch_deg: f32,
+    /// How deep the knees stay bent, from `0.0` (upright) to `1.0` (sneaking).
+    pub crouch: f32,
+    /// Sideways distance between the feet (`1.0` = natural).
+    pub step_width_scale: f32,
 }
 
 impl Default for GaitParams {
     fn default() -> Self {
         Self {
+            speed: None,
             cycle_duration: None,
             stride_scale: 1.0,
             arm_swing_scale: 1.0,
             bounce_scale: 1.0,
             hip_sway_scale: 1.0,
             lean_forward_deg: None,
+            slouch_deg: 0.0,
+            crouch: 0.0,
+            step_width_scale: 1.0,
         }
     }
 }
@@ -124,6 +145,67 @@ impl GaitParams {
     #[inline]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Tired: short slow steps, rounded back, arms that barely swing.
+    pub fn weary() -> Self {
+        Self::default()
+            .with_stride_scale(0.72)
+            .with_arm_swing_scale(0.45)
+            .with_bounce_scale(0.7)
+            .with_slouch_deg(16.0)
+            .with_crouch(0.12)
+    }
+
+    /// Proud: long steps, open chest, wide arm swing.
+    pub fn confident() -> Self {
+        Self::default()
+            .with_stride_scale(1.1)
+            .with_arm_swing_scale(1.25)
+            .with_slouch_deg(-6.0)
+            .with_step_width_scale(1.2)
+    }
+
+    /// Sneaking: low and slow on bent knees.
+    pub fn sneaking() -> Self {
+        Self::default()
+            .with_stride_scale(0.75)
+            .with_arm_swing_scale(0.35)
+            .with_bounce_scale(0.5)
+            .with_slouch_deg(8.0)
+            .with_crouch(0.7)
+    }
+
+    /// Sets the ground speed in meters per second. Stride and cadence follow from it.
+    #[inline]
+    #[must_use]
+    pub const fn with_speed(mut self, meters_per_second: f32) -> Self {
+        self.speed = Some(meters_per_second);
+        self
+    }
+
+    /// Rounds the upper back by `deg` degrees; negative values throw out the chest.
+    #[inline]
+    #[must_use]
+    pub const fn with_slouch_deg(mut self, deg: f32) -> Self {
+        self.slouch_deg = deg;
+        self
+    }
+
+    /// Keeps the knees bent, from `0.0` (upright) to `1.0` (sneaking).
+    #[inline]
+    #[must_use]
+    pub const fn with_crouch(mut self, crouch: f32) -> Self {
+        self.crouch = crouch;
+        self
+    }
+
+    /// Scales the sideways distance between the feet.
+    #[inline]
+    #[must_use]
+    pub const fn with_step_width_scale(mut self, scale: f32) -> Self {
+        self.step_width_scale = scale;
+        self
     }
 
     /// Overrides the full two-step gait cycle duration in seconds.
@@ -251,86 +333,47 @@ impl GaitGenerator {
         let elbow = params.elbow_relax_deg.clamp(2.0, 65.0);
         let yaw = params.head_scan_yaw_deg.clamp(0.0, 35.0);
 
+        let arm = |swing: f32, bend: f32| {
+            ArmPose::new()
+                .with_shoulder_swing_deg(swing)
+                .with_shoulder_raise_deg(7.0)
+                .with_elbow_bend_deg(elbow + bend)
+                .with_forearm_twist_deg(-11.0)
+        };
+        // The pelvis tips towards the free leg, and the spine curves back over the other one.
         let left_weight = humanoid
             .pose()
-            .hips_offset(Vec3::new(-shift, -0.006, 0.0))
-            .hips_sway_deg(1.6)
+            .hips_offset(Vec3::new(-shift, -0.010, 0.0))
+            .hips_sway_deg(100.0 * shift)
             .hips_twist_deg(1.5)
             .lean_forward_deg(1.5)
-            .lean_side_deg(-1.8)
-            .chest_twist_deg(-1.4)
+            .lean_side_deg(-115.0 * shift)
+            .chest_twist_deg(-1.8)
             .head_look_deg(-yaw, 1.2, 1.0)
-            .leg(
-                Side::Left,
-                LegPose::new()
-                    .with_hip_swing_deg(1.5)
-                    .with_hip_abduct_deg(1.2)
-                    .with_knee_bend_deg(3.5)
-                    .with_ankle_pitch_deg(-1.2),
-            )
-            .leg(
-                Side::Right,
-                LegPose::new()
-                    .with_hip_swing_deg(-1.0)
-                    .with_hip_abduct_deg(2.2)
-                    .with_knee_bend_deg(6.5)
-                    .with_ankle_pitch_deg(-3.5),
-            )
-            .arm(
-                Side::Left,
-                ArmPose::new()
-                    .with_shoulder_swing_deg(2.0)
-                    .with_shoulder_raise_deg(8.5)
-                    .with_elbow_bend_deg(elbow)
-                    .with_forearm_twist_deg(-10.0),
-            )
-            .arm(
-                Side::Right,
-                ArmPose::new()
-                    .with_shoulder_swing_deg(-1.5)
-                    .with_shoulder_raise_deg(9.5)
-                    .with_elbow_bend_deg(elbow + 3.0)
-                    .with_forearm_twist_deg(-12.0),
-            );
-
+            .hands(HandPose::relaxed())
+            .arm(Side::Left, arm(2.0, 0.0))
+            .arm(Side::Right, arm(-1.5, 3.0));
         let center_pass = humanoid
             .pose()
-            .hips_offset(Vec3::new(0.0, -0.004, 0.0))
+            .hips_offset(Vec3::new(0.0, -0.006, 0.004))
             .lean_forward_deg(1.8)
             .head_look_deg(0.0, 0.5, 0.0)
-            .leg(
-                Side::Left,
-                LegPose::new()
-                    .with_hip_abduct_deg(1.6)
-                    .with_knee_bend_deg(4.5)
-                    .with_ankle_pitch_deg(-2.0),
-            )
-            .leg(
-                Side::Right,
-                LegPose::new()
-                    .with_hip_abduct_deg(1.6)
-                    .with_knee_bend_deg(4.5)
-                    .with_ankle_pitch_deg(-2.0),
-            )
-            .arm(
-                Side::Left,
-                ArmPose::new()
-                    .with_shoulder_raise_deg(9.0)
-                    .with_elbow_bend_deg(elbow + 1.5)
-                    .with_forearm_twist_deg(-11.0),
-            )
-            .arm(
-                Side::Right,
-                ArmPose::new()
-                    .with_shoulder_raise_deg(9.0)
-                    .with_elbow_bend_deg(elbow + 1.5)
-                    .with_forearm_twist_deg(-11.0),
-            );
+            .hands(HandPose::relaxed().with_spread_deg(0.0))
+            .arm(Side::Left, arm(0.5, 1.5))
+            .arm(Side::Right, arm(0.5, 1.5));
+        let stance_leg = LegPose::new().with_hip_abduct_deg(1.0);
+        let stance = humanoid
+            .pose()
+            .leg(Side::Left, stance_leg)
+            .leg(Side::Right, stance_leg)
+            .hip_twist_deg(Side::Left, 6.0)
+            .hip_twist_deg(Side::Right, 6.0);
 
         ClipBuilder::new("idle", dur, humanoid)
             .key(0.0, left_weight)
             .key(0.25, center_pass)
             .mirror_second_half()
+            .with_foot_stance(stance, 0.0, 1.0)
             .with_breathing(params.breathing_deg, params.shoulder_lift_deg, 2.0)
             .with_overlap(HumanoidBone::Head, 0.06)
             .with_overlap(HumanoidBone::LeftForearm, 0.05)
@@ -341,19 +384,20 @@ impl GaitGenerator {
             .build_looping()
     }
 
-    /// Synthesizes an authentic 4-phase human walk cycle (heel-strike -> flat-foot weight acceptance
-    /// -> mid-stance pelvic sway -> toe-off push) with contra-lateral torso counter-rotation,
-    /// overlapping forearm/wrist swing, and `"foot_plant_l"` / `"foot_plant_r"` events.
-    #[inline]
+    /// Synthesizes a walk loop that starts with the strike of the left heel.
+    ///
+    /// Feet roll from heel to toe without sliding when the character travels at the speed that
+    /// [`GaitCycle::plan`] gives for the same `params`. Emits `"foot_plant_l"` and
+    /// `"foot_plant_r"` events.
     pub fn walk(humanoid: &HumanoidRig, params: &GaitParams) -> PoseClip {
-        locomotion::build_walk(humanoid, params)
+        let cycle = GaitCycle::plan(humanoid, GaitKind::Walk, params);
+        cycle::build(humanoid, &cycle, params)
     }
 
-    /// Synthesizes an energetic running gait with athletic forward lean, mid-stance compression,
-    /// explosive toe-off, true airborne flight phase, high knee drive, and bent-arm pump.
-    #[inline]
+    /// Synthesizes a run loop with a flight phase between steps; otherwise like [`Self::walk`].
     pub fn run(humanoid: &HumanoidRig, params: &GaitParams) -> PoseClip {
-        locomotion::build_run(humanoid, params)
+        let cycle = GaitCycle::plan(humanoid, GaitKind::Run, params);
+        cycle::build(humanoid, &cycle, params)
     }
 
     /// Synthesizes a stair-climbing gait with high swing-leg step clearance, forward torso drive,
@@ -361,6 +405,23 @@ impl GaitGenerator {
     #[inline]
     pub fn climb_stairs(humanoid: &HumanoidRig, params: &StairParams) -> PoseClip {
         locomotion::build_climb_stairs(humanoid, params)
+    }
+
+    /// Synthesizes a standing jump: wind-up with the arms back, take-off from the toes, ballistic
+    /// flight and a soft landing. Emits `"jump_takeoff"` and `"jump_land"` events.
+    pub fn jump(humanoid: &HumanoidRig, params: &JumpParams) -> PoseClip {
+        action::jump(humanoid, params)
+    }
+
+    /// Synthesizes sitting down on a seat behind the character. The feet stay in place, and the
+    /// last frame is a seated pose.
+    pub fn sit_down(humanoid: &HumanoidRig, params: &SitParams) -> PoseClip {
+        action::sit(humanoid, params, true)
+    }
+
+    /// Synthesizes standing up from where [`Self::sit_down`] ends.
+    pub fn stand_up(humanoid: &HumanoidRig, params: &SitParams) -> PoseClip {
+        action::sit(humanoid, params, false)
     }
 
     /// Synthesizes an expressive upper-body greeting wave clip (directly usable full-body or
@@ -381,6 +442,8 @@ impl GaitGenerator {
                 .lean_forward_deg(2.0)
                 .lean_side_deg(lean_side)
                 .chest_twist_deg(-5.0)
+                .hand(Side::Left, HandPose::relaxed())
+                .hand(Side::Right, HandPose::open())
                 .head_look_deg(4.0, 3.0, head_tilt)
                 .leg(Side::Left, relax_leg)
                 .leg(Side::Right, relax_leg)
@@ -403,6 +466,7 @@ impl GaitGenerator {
             .key(0.25, base_wave(108.0, -10.0, -1.5, 2.0))
             .key(0.50, base_wave(66.0, 16.0, -3.2, -3.0))
             .key(0.75, base_wave(106.0, -8.0, -1.6, 2.2))
+            .with_planted_feet()
             .with_breathing(1.2, 0.7, 1.0)
             .with_overlap(HumanoidBone::RightHand, 0.065)
             .with_overlap(HumanoidBone::Head, 0.05)

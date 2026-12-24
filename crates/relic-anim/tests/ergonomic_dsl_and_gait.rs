@@ -555,7 +555,9 @@ fn humanoid_animator_end_to_end_stepping_foot_ik_look_at_and_springs() {
     animator.set_look_at(Some(Vec3::new(1.2, 1.8, 3.0)));
 
     let mut z = 0.0_f32;
-    for step_idx in 0..90 {
+    // Long enough for the trailing foot to leave the last stair, plus one stride on top.
+    let mut lowest_on_top = f32::INFINITY;
+    for step_idx in 0..150 {
         let dt = 1.0 / 60.0;
         if step_idx == 25 {
             animator.set_state(State::Climb);
@@ -566,12 +568,14 @@ fn humanoid_animator_end_to_end_stepping_foot_ik_look_at_and_springs() {
         let gy = stair_ground(0.0, z);
         animator.set_transform(Vec3::new(0.0, gy, z), 0.0);
         animator.step(dt, 1.15, stair_ground);
+        if step_idx >= 100 {
+            lowest_on_top = lowest_on_top.min(animator.model_pose().transform(hips).position.y);
+        }
     }
 
-    let climbed_hips_y = animator.model_pose().transform(hips).position.y;
     assert!(
-        climbed_hips_y > initial_hips_y + 0.40,
-        "character pelvis should climb the 0.54 m staircase smoothly: {initial_hips_y} -> {climbed_hips_y}"
+        lowest_on_top > initial_hips_y + 0.40,
+        "character pelvis should climb the 0.54 m staircase smoothly: {initial_hips_y} -> {lowest_on_top}"
     );
 
     // Head should yaw rightward (+X) toward the Look-At target at x = +1.2.

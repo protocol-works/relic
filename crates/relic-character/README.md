@@ -11,13 +11,15 @@ applications that do not use procedural characters pay `0 KB` in default builds)
 ## Pipeline & Foundations
 
 1. **Skeleton-Driven Implicit SDF + Gradient-Controlled Smooth-Min (`sdf`)**
-   - Analytical skeletal sculpting primitives (`SdfPrimitive::{Capsule, TaperedCapsule, Ellipsoid, HornArc}`)
+   - Analytical skeletal sculpting primitives (`SdfPrimitive`: capsules, ellipsoids, horns, and `Loft`s
+     through superelliptic sections for torsos, limbs and heads)
      combined via polynomial `C^1` smooth-minimum blending (*Bloomenthal & Shoemake, SIGGRAPH 1991*)
      and angle-modulated gradient opposition attenuation (*Gourmel et al., SIGGRAPH 2013,
      "A Gradient-Based Implicit Blend"*), preventing metaball webbing across narrow inner-thigh,
      armpit, or multi-leg gaps while preserving smooth organic joint fillets.
-   - `(iy, iz)` scanline interval AABB culling evaluates `~10K–15K`-vertex grids in **sub-50 ms**
-     in `--release`.
+   - `SdfField::evaluate_graded_grid` samples `DetailRegion`s such as the face and hands more finely
+     than the rest, in one grid and one closed mesh. Blocks of nodes far from the surface are skipped,
+     and the work is spread over threads where the target has them, with the same result.
 2. **Dual Surface Nets + Volume-Preserving Taubin Smoothing (`surface_nets`)**
    - Extracts closed, watertight, outward-CCW triangle manifolds (`<= 65,535` vertices, with
      automatic voxel coarsening and asymptotic saddle cleanup), regularized with volume-preserving
@@ -30,9 +32,13 @@ applications that do not use procedural characters pay `0 KB` in default builds)
      bone segments strictly through the body interior, producing `C^∞` logistic-softmax normalized
      4-bone weights ready for `SkinningMode::DualQuaternion` with zero cross-gap weight bleed.
 4. **Parametric Realistic Humanoid (`humanoid`) & Non-Human Creatures (`creature`)**
-   - `HumanoidBodyParams` + `build_humanoid`: synthesizes an anatomically sculpted humanoid mesh,
-     expressive sclera/iris/pupil eye meshes, a zero-poke-through fitted garment layer, and a
-     calibrated 24-bone `Rig` + `HumanoidRig` + `Skeleton` + `SkinnedMesh`.
+   - `HumanoidBodyParams` + `build_humanoid`: an adult with a sculpted face, hands and feet, painted
+     skin, eyes that turn, hair, and clothes cut from the body so that they bend with it. The rig has
+     clavicles, eyes, toes and every finger joint, mapped as a `HumanoidRig`.
+   - Height, femininity, age, musculature, weight and the facial features shape the body together:
+     age rounds the back and thins the muscles, for example. `HumanoidBodyParams::random(seed)`
+     picks a plausible person.
+   - `Outfit` and `HairStyle` choose clothes, shoes and hair. The body is always dressed.
    - `CreatureBlueprint` + `build_creature`: supports `1..=4` bilateral leg pairs (biped,
      quadruped, hexapod, arachnid), configurable spine pitch/arch, limb lengths & knee/hock bend
      polarity, tails, snouts, curved `HornArc` horns/mandibles/ears, dorsal ridges, and PBR surface
@@ -50,14 +56,22 @@ applications that do not use procedural characters pay `0 KB` in default builds)
 ```rust
 use glam::Vec3;
 use relic_character::{
-    CreatureAnimator, CreatureBlueprint, HumanoidBodyParams, build_creature, build_humanoid,
+    CreatureAnimator, CreatureBlueprint, HairStyle, HumanoidBodyParams, Outfit, build_creature,
+    build_humanoid,
 };
 use relic_core::Scene;
 
 let mut scene = Scene::new();
 
-// 1. Realistic 24-bone parametric humanoid:
-let human = build_humanoid(&HumanoidBodyParams::new().with_height(1.80).with_musculature(0.65));
+// 1. A person, by hand or `HumanoidBodyParams::random(seed)`:
+let human = build_humanoid(
+    &HumanoidBodyParams::new()
+        .with_height(1.72)
+        .with_femininity(0.9)
+        .with_age(34.0)
+        .with_hair(HairStyle::Bob, 0x3a2418)
+        .with_outfit(Outfit::casual()),
+);
 let human_inst = human.instantiate_into(&mut scene);
 let mut human_anim = CreatureAnimator::new(&human);
 human_anim.step(1.0 / 60.0, 1.5, |_x, _z| 0.0);
@@ -71,3 +85,18 @@ stalker_anim.set_look_at(Some(Vec3::new(0.5, 1.1, 2.5)));
 stalker_anim.step(1.0 / 60.0, 1.9, |x, z| 0.12 * (x * 0.8).sin() * (z * 0.8).cos());
 stalker_anim.apply_to_scene(&stalker_inst.skeleton, &mut scene);
 ```
+
+`GeneratedCharacter::replace_in` swaps a character in a scene for a rebuilt one and reuses its
+textures, for example while a slider moves.
+
+## Build time
+
+A humanoid takes a noticeable fraction of a second, most of it for the face and hands, so build it
+once and keep it. `with_voxel_size` trades detail for time and vertices, for people in the distance.
+
+```bash
+cargo run -p relic-character --example bench_character --release
+```
+
+`character_sheet` in the [examples](../../examples/README.md#examples) renders people, faces,
+poses and gaits headlessly.

@@ -1,20 +1,21 @@
 //! Integration & property tests for `relic-character`:
 //! - Closed watertight 2-manifold edge pairing & outward CCW normals on Dual Surface Nets meshes
 //! - Geodesic Voxel Binding strict air-gap separation (zero bleed across narrow parallel limbs)
-//! - `HumanoidBodyParams` 24-bone rig, `HumanoidRig` 19-bone mapping, and `CreatureAnimator` stepping
+//! - `HumanoidBodyParams` rig with fingers, toes and eyes, clothing, and `CreatureAnimator` stepping
 //! - All `CreatureBlueprint` presets (`quadruped_hound`, `hexapod_stalker`, `horned_biped`) + 8-leg arachnid
-//! - Sub-50 ms generation timing and `<= 65,535` vertex budget verification.
+//! - The `<= 65,535` vertex budget of one submesh
 
 use std::collections::HashMap;
 use std::time::Instant;
 
 use glam::Vec3;
+use relic_anim::{Finger, Side};
 use relic_character::{
-    BoneSegment, CreatureAnimator, CreatureBlueprint, GeodesicBindConfig, HumanoidBodyParams,
-    SdfField, SdfPrimitive, SurfaceNetsConfig, build_creature, build_humanoid,
-    compute_geodesic_skin_weights, extract_surface_nets,
+    BoneSegment, CreatureAnimator, CreatureBlueprint, GeneratedCharacter, GeodesicBindConfig,
+    HairStyle, HumanoidBodyParams, SdfField, SdfPrimitive, SurfaceNetsConfig, build_creature,
+    build_humanoid, compute_geodesic_skin_weights, extract_surface_nets,
 };
-use relic_core::{MAX_SUBMESH_VERTICES, MeshData, Scene, SkinningMode};
+use relic_core::{MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES, MeshData, Scene, SkinningMode};
 
 fn assert_watertight_manifold_and_ccw_normals(label: &str, mesh: &MeshData) {
     assert!(
@@ -203,7 +204,7 @@ fn geodesic_voxel_binding_prevents_weight_bleed_across_narrow_air_gap() {
 }
 
 #[test]
-fn parametric_humanoid_builds_24_bone_watertight_dqs_character_and_animates() {
+fn parametric_humanoid_builds_a_watertight_fully_mapped_character_and_animates() {
     let t0 = Instant::now();
     let params = HumanoidBodyParams::new()
         .with_height(1.82)
@@ -217,22 +218,30 @@ fn parametric_humanoid_builds_24_bone_watertight_dqs_character_and_animates() {
 
     assert_eq!(
         human.rig.bone_count(),
-        24,
-        "humanoid must regress 24-bone Rig"
+        56,
+        "body, eyes, toes and all finger joints"
     );
+    assert!(human.rig.bone_count() <= MAX_SKIN_JOINTS);
     let h_rig = human.humanoid_rig.as_ref().expect("HumanoidRig calibrated");
     assert_eq!(
         h_rig.mapped_bone_count(),
         19,
         "all 19 canonical HumanoidBones mapped"
     );
+    for side in Side::ALL {
+        assert!(h_rig.toe(side).is_some() && h_rig.eye(side).is_some());
+        assert!(h_rig.clavicle(side).is_some());
+        for finger in Finger::ALL {
+            assert!((0..3).all(|joint| h_rig.finger(side, finger, joint).is_some()));
+        }
+    }
     assert_eq!(
         human.body_mesh.skinning_mode(),
         SkinningMode::DualQuaternion
     );
     assert!(
         human.accent_meshes.len() >= 3,
-        "expected sclera, iris, pupil (+ garment) accent meshes"
+        "expected eyes, hair and clothes"
     );
     assert_watertight_manifold_and_ccw_normals("humanoid_body", &human.body_mesh.base_mesh);
 
@@ -326,4 +335,110 @@ fn creature_presets_and_arachnid_build_watertight_and_step_over_uneven_terrain()
             );
         }
     }
+}
+
+/// A coarser grid builds faster and has the same shape.
+fn quick(params: HumanoidBodyParams) -> GeneratedCharacter {
+    build_humanoid(&params.with_voxel_size(0.014))
+}
+
+/// Height of the highest vertex, and widest extent in x at heights `from..to`.
+fn silhouette(character: &GeneratedCharacter, from: f32, to: f32) -> (f32, f32) {
+    let points = || {
+        let mesh = &character.body_mesh.base_mesh;
+        mesh.vertices.iter().map(|v| Vec3::from_array(v.pos))
+    };
+    let top = points().map(|p| p.y).fold(0.0, f32::max);
+    let wide = points()
+        .filter(|p| (from..to).contains(&p.y) && p.x.abs() < 0.28)
+        .map(|p| p.x.abs())
+        .fold(0.0, f32::max);
+    (top, wide)
+}
+
+#[test]
+fn body_parameters_change_what_they_name() {
+    let base = HumanoidBodyParams::new();
+    let (tall, _) = silhouette(&quick(base.with_height(1.95)), 0.0, 1.0);
+    let (short, _) = silhouette(&quick(base.with_height(1.55)), 0.0, 1.0);
+    assert!(
+        (tall - 1.95).abs() < 0.04,
+        "height includes the skull: {tall}"
+    );
+    assert!((short - 1.55).abs() < 0.04, "{short}");
+
+    let waist = |weight: f32| silhouette(&quick(base.with_weight(weight)), 1.05, 1.12).1;
+    assert!(waist(0.9) > waist(0.1) + 0.02, "weight widens the waist");
+}
+
+#[test]
+fn random_people_are_reproducible_dressed_adults() {
+    for seed in 0..64 {
+        let params = HumanoidBodyParams::random(seed);
+        assert_eq!(params, HumanoidBodyParams::random(seed));
+        assert!((18.0..=90.0).contains(&params.age), "{}", params.age);
+        assert!((1.40..=2.10).contains(&params.height));
+    }
+    assert_ne!(HumanoidBodyParams::random(1), HumanoidBodyParams::random(2));
+
+    let person = quick(HumanoidBodyParams::random(3));
+    let again = quick(HumanoidBodyParams::random(3));
+    assert_eq!(
+        person.body_mesh.base_mesh.vertices.len(),
+        again.body_mesh.base_mesh.vertices.len()
+    );
+    let names: Vec<&str> = person
+        .accent_meshes
+        .iter()
+        .map(|m| m.name.as_str())
+        .collect();
+    for garment in ["humanoid_top", "humanoid_bottom"] {
+        assert!(names.contains(&garment), "{garment} missing in {names:?}");
+    }
+    assert_eq!(person.accent_meshes.len(), person.accent_textures.len());
+    assert!(person.body_texture.is_some());
+}
+
+#[test]
+fn shoulders_join_the_trunk_without_a_crevice() {
+    // Slim people of both sexes: a thin arm barely reaches the trunk.
+    for seed in [2, 5, 9, 28] {
+        let mut params = HumanoidBodyParams::random(seed);
+        params.musculature = 0.1;
+        params.weight = 0.2;
+        let person = build_humanoid(&params);
+        let mesh = &person.body_mesh.base_mesh;
+        let shoulder = person.rig.bone_index("r_upper_arm").expect("arm");
+        let shoulder = person.rig.bind_model_matrix(shoulder).w_axis.truncate();
+        let reach = 0.05 * params.height;
+        for t in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = t.map(|i| &mesh.vertices[usize::from(i)]);
+            let [pa, pb, pc] = [a, b, c].map(|v| Vec3::from_array(v.pos));
+            let mid = (pa + pb + pc) / 3.0;
+            // The upper side only: the armpit below is a real fold.
+            if mid.distance(shoulder) > reach || mid.y < shoulder.y {
+                continue;
+            }
+            let facet = (pb - pa).cross(pc - pa).normalize_or_zero();
+            let normal = Vec3::from_array(a.normal);
+            assert!(facet.dot(normal) > 0.2, "seed {seed}: fold at {mid}");
+        }
+    }
+}
+
+#[test]
+fn replacing_a_character_reuses_its_textures() {
+    let mut scene = Scene::new();
+    let someone = quick(HumanoidBodyParams::random(1));
+    let bald = quick(HumanoidBodyParams::new().with_hair(HairStyle::Bald, 0));
+    let mut instance = someone.instantiate_into(&mut scene);
+    let count = scene.textures().len();
+    for character in [&bald, &someone, &bald, &someone] {
+        instance = character.replace_in(&mut scene, instance);
+        assert_eq!(
+            scene.skinned_meshes().len(),
+            1 + character.accent_meshes.len()
+        );
+    }
+    assert_eq!(scene.textures().len(), count);
 }

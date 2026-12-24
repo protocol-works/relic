@@ -1606,6 +1606,8 @@ dependencies = [
  "glam",
  "png",
  "pollster",
+ "relic-anim",
+ "relic-character",
  "relic-core",
  "relic-image",
  "relic-physics",

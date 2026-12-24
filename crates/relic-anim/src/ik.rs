@@ -289,7 +289,7 @@ fn rotation_arc_around_axis(from: Vec3, to: Vec3, axis: Vec3) -> Quat {
 }
 
 #[inline]
-pub(super) fn set_bone_model_rotation_weighted(
+pub(crate) fn set_bone_model_rotation_weighted(
     rig: &Rig,
     local: &mut LocalPose,
     model: &mut ModelPose,

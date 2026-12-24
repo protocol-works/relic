@@ -67,10 +67,33 @@ bone bind rotations, and T-pose / A-pose arm offsets into Relic's right-handed c
 | `ArmPose::forearm_twist_deg` | Supination (external palm-up roll) | Pronation (internal palm-down roll) | swaps `Left <-> Right` |
 | `ArmPose::wrist_pitch_deg` | Dorsal wrist extension | Palmar wrist flexion | swaps `Left <-> Right` |
 
+Hands take a [`HandPose`] (`relaxed()`, `open()`, `fist()`, `grip()`, `point()`, or a curl per
+[`Finger`]) through `PoseBuilder::hand` and `hands`. `shoulder_lift_deg`, `toe_bend_deg`,
+`hip_twist_deg`, `shoulder_twist_deg` and `wrist_roll_deg` cover the remaining joints.
+
 Author custom cyclic clips in half the keyframes with [`ClipBuilder::mirror_second_half`], Disney
 follow-through via [`.with_overlap(HumanoidBone, phase_lag)`], and subtle respiration via
 [`.with_breathing(...)`], then run [`audit_clip`] to verify loop-seam continuity, angular-velocity
 smoothness, anatomical [`JointLimits`], and stance-foot stability.
+
+Feet stay where they belong without keying every knee: `with_foot_plant(side, from, to)` holds a foot
+where it stands at the start of the range, `with_planted_feet()` holds both throughout,
+`with_foot_stance(pose, from, to)` holds both as they stand in another pose, and
+`with_flight(from, to)` lets the hips follow a ballistic arc in between.
+
+## Gaits by speed
+
+`GaitParams::with_speed(m/s)` derives step length, cadence, stance share, bounce and lean from the
+speed and the leg length of the rig, by dynamic similarity. The feet follow contact paths that roll
+from heel to toe and the legs are solved to reach them, so a clip does not slide when it plays at its
+speed. `GaitCycle::plan` returns these numbers without a clip. [`LocomotionSet`] makes the idle, walks
+and runs up to a top speed and a `BlendSpace1D` over them:
+
+```rust
+let set = LocomotionSet::new(&humanoid, 6.0, &IdleParams::default(), &GaitParams::default());
+let source = AnimStateSource::Blend1D(set.blend_space(0));
+let mut animator = HumanoidAnimator::new(humanoid, set.clips, Loco::Move, source);
+```
 
 ## What is inside
 
@@ -78,7 +101,7 @@ smoothness, anatomical [`JointLimits`], and stance-foot stability.
   [`HumanoidRig`] auto-mapper & [`JointLimits`] safety clamping, degree-based [`PoseBuilder`],
   pose-to-pose [`ClipBuilder`] with [`Ease`] curves + `.mirror_second_half()` + `.with_overlap()` +
   `.with_breathing()`, biomechanical [`GaitGenerator`] (`idle`, `walk`, `run`, `climb_stairs`,
-  `wave`), one-call [`HumanoidAnimator`], and self-verifying [`audit_clip`] -> [`ClipAuditReport`].
+  `jump`, `sit_down`, `stand_up`, `wave`), one-call [`HumanoidAnimator`], and self-verifying [`audit_clip`] -> [`ClipAuditReport`].
 - **Topological rigs & flat poses (`rig`, `pose`, `clip`):** `Rig` guarantees `parent < child` for
   single-sweep forward kinematics into `ModelPose`, masked and additive `LocalPose` blending via
   `BoneMask`, wrap-safe `RootMotionDelta` extraction, deterministic `[prev_t, cur_t)` `AnimEvent`
@@ -88,8 +111,14 @@ smoothness, anatomical [`JointLimits`], and stance-foot stability.
   `Inertializer` captures `(pos_offset, pos_vel, rot_offset_axis_angle, rot_vel)` on an instant
   clip or state switch, evaluates only one target clip per frame, handles mid-transition
   re-interrupts without popping, and rests at zero work once settled.
+- **Contact and gaze (`HumanoidAnimator`):** a planted foot is locked to its spot in the world and
+  steps free once it is too far away (`with_foot_lock`). Looking at a target moves the eyes first,
+  then the head, then the spine. Overlays fade in and out.
+- **Dead blending (`dead_blend`):** Daniel Holden's [dead blending](https://theorangeduck.com/page/dead-blending)
+  carries the old motion on with fading velocity while blending into the new one, which suits
+  transitions between very different motions (`TransitionKind::DeadBlend`).
 - **State machines & blend spaces (`graph`):** `enum`-typed `AnimStateMachine<S>` with
-  inertialized or crossfaded transitions, phase-synchronized `BlendSpace1D` (`Idle -> Walk -> Run`),
+  inertialized, dead-blended or crossfaded transitions, phase-synchronized `BlendSpace1D` (`Idle -> Walk -> Run`),
   and `BlendSpace2D` (`PolarGradientBand` directional locomotion and Shepard `InverseDistance`).
 - **Inverse kinematics & locomotion warping (`ik`):** closed-form analytic `solve_two_bone_ik`
   (pole target, axial twist, soft hyper-extension cushion, end-effector rotation), multi-bone

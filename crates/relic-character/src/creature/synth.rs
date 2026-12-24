@@ -615,6 +615,8 @@ pub fn build_creature(bp: &CreatureBlueprint) -> GeneratedCharacter {
         rig,
         skeleton,
         body_mesh,
+        body_texture: None,
+        accent_textures: vec![None; accent_meshes.len()],
         accent_meshes,
         limbs,
         tail_bones,

@@ -2,17 +2,22 @@
 //! gradient-controlled smooth blending.
 //!
 //! Combines exact skeletal sculpting primitives ([`SdfPrimitive`]: [`SdfPrimitive::Capsule`],
-//! [`SdfPrimitive::TaperedCapsule`], [`SdfPrimitive::Ellipsoid`], [`SdfPrimitive::HornArc`]) with
+//! [`SdfPrimitive::TaperedCapsule`], [`SdfPrimitive::Ellipsoid`], [`SdfPrimitive::HornArc`],
+//! [`SdfPrimitive::Loft`]) with
 //! polynomial `C^1` smooth-minimum blending (Bloomenthal & Shoemake, SIGGRAPH 1991) and
 //! angle-modulated gradient blend attenuation (Gourmel et al., SIGGRAPH 2013, *A Gradient-Based
 //! Implicit Blend*) so parallel limbs across narrow inner-thigh or armpit gaps never web together.
 
 mod field;
+mod loft;
+
+use std::sync::Arc;
 
 use glam::{Quat, Vec3};
 use relic_core::Aabb;
 
-pub use field::{SdfBlendOp, SdfEntry, SdfField, SdfGrid};
+pub use field::{DetailRegion, SdfBlendOp, SdfEntry, SdfField, SdfGrid};
+pub use loft::{Loft, LoftSection};
 
 /// Positive far-field sentinel distance outside all primitive influence regions.
 pub(crate) const FAR_SDF: f32 = 10.0;
@@ -62,7 +67,7 @@ pub fn smin_gradient_controlled(
 }
 
 /// Analytical skeletal sculpting SDF primitive.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SdfPrimitive {
     /// Line-swept sphere between `a` and `b` with uniform `radius`.
     Capsule {
@@ -110,6 +115,14 @@ pub enum SdfPrimitive {
         /// Cross-section radius at the tip (`> 0.0`).
         tip_radius: f32,
     },
+    /// Volume swept through measured cross-sections (see [`Loft`]).
+    Loft(Arc<Loft>),
+}
+
+impl From<Loft> for SdfPrimitive {
+    fn from(loft: Loft) -> Self {
+        Self::Loft(Arc::new(loft))
+    }
 }
 
 impl SdfPrimitive {
@@ -182,6 +195,7 @@ impl SdfPrimitive {
     #[inline]
     pub fn eval_with_gradient(&self, p: Vec3) -> (f32, Vec3) {
         match *self {
+            Self::Loft(ref loft) => loft.eval_with_gradient(p),
             Self::Capsule { a, b, radius } => eval_capsule(p, a, b, radius.max(1e-4)),
             Self::TaperedCapsule {
                 a,
@@ -218,6 +232,7 @@ impl SdfPrimitive {
     /// Conservative model-space [`Aabb`] tightly enclosing the `0`-isosurface of this primitive.
     pub fn local_aabb(&self) -> Aabb {
         match *self {
+            Self::Loft(ref loft) => loft.aabb(),
             Self::Capsule { a, b, radius } => {
                 let r = Vec3::splat(radius.max(1e-4));
                 Aabb::new(a.min(b) - r, a.max(b) + r)

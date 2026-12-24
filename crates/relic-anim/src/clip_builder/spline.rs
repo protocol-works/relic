@@ -4,10 +4,11 @@
 use glam::Vec3;
 
 use super::Ease;
+use crate::hand_pose::HandPose;
 use crate::humanoid::Side;
 use crate::pose_builder::{ArmPose, LegPose, PoseBuilder};
 
-pub(super) const POSE_CHANNEL_COUNT: usize = 36;
+pub(super) const POSE_CHANNEL_COUNT: usize = 52;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RawKey {
@@ -207,6 +208,7 @@ pub(super) fn eval_cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, target_x: f3
 }
 
 pub(super) fn pack_pose_channels(p: &PoseBuilder<'_>) -> [f32; POSE_CHANNEL_COUNT] {
+    let [left, right] = p.hands;
     [
         p.hips_offset.x,
         p.hips_offset.y,
@@ -244,6 +246,22 @@ pub(super) fn pack_pose_channels(p: &PoseBuilder<'_>) -> [f32; POSE_CHANNEL_COUN
         p.right_shoulder_twist_deg,
         p.left_wrist_roll_deg,
         p.right_wrist_roll_deg,
+        p.toe_bend_deg[0],
+        p.toe_bend_deg[1],
+        p.shoulder_lift_deg[0],
+        p.shoulder_lift_deg[1],
+        left.curl[0],
+        left.curl[1],
+        left.curl[2],
+        left.curl[3],
+        left.curl[4],
+        left.spread_deg,
+        right.curl[0],
+        right.curl[1],
+        right.curl[2],
+        right.curl[3],
+        right.curl[4],
+        right.spread_deg,
     ]
 }
 
@@ -303,9 +321,22 @@ pub(super) fn unpack_pose_channels(
         .shoulder_twist_deg(Side::Left, ch[32])
         .shoulder_twist_deg(Side::Right, ch[33])
         .wrist_roll_deg(Side::Left, ch[34])
-        .wrist_roll_deg(Side::Right, ch[35]);
+        .wrist_roll_deg(Side::Right, ch[35])
+        .toe_bend_deg(Side::Left, ch[36])
+        .toe_bend_deg(Side::Right, ch[37])
+        .shoulder_lift_deg(Side::Left, ch[38])
+        .shoulder_lift_deg(Side::Right, ch[39])
+        .hand(Side::Left, unpack_hand(ch, 40))
+        .hand(Side::Right, unpack_hand(ch, 46));
     if clamp {
         b = b.clamped();
     }
     b
+}
+
+fn unpack_hand(ch: &[f32; POSE_CHANNEL_COUNT], at: usize) -> HandPose {
+    HandPose {
+        curl: std::array::from_fn(|i| ch[at + i]),
+        spread_deg: ch[at + 5],
+    }
 }

@@ -8,9 +8,11 @@ use std::f32::consts::TAU;
 use glam::{Quat, Vec3};
 
 use crate::clip::{AnimEvent, BoneTrack, PoseClip};
-use crate::humanoid::{HumanoidBone, HumanoidRig};
-use crate::pose::LocalPose;
+use crate::foot::{FootTarget, Leg};
+use crate::humanoid::{HumanoidBone, HumanoidRig, Side};
+use crate::pose::{LocalPose, ModelPose};
 use crate::pose_builder::PoseBuilder;
+use crate::rig::Rig;
 use spline::{
     POSE_CHANNEL_COUNT, RawKey, compute_steffen_tangents, eval_cubic_bezier, pack_pose_channels,
     sample_channels, unpack_pose_channels,
@@ -36,6 +38,8 @@ pub enum Ease {
     Anticipate,
     /// Disney follow-through overshoot (`~ 105.5%` peak before settling cleanly to `1.0`).
     Overshoot,
+    /// Minimum-jerk profile (`10 t^3 - 15 t^4 + 6 t^5`), the bell-shaped speed of a reaching hand.
+    MinJerk,
     /// CSS / motion-design cubic Bezier `(x1, y1, x2, y2)` from `(0, 0)` to `(1, 1)`.
     CubicBezier(f32, f32, f32, f32),
 }
@@ -67,6 +71,7 @@ impl Ease {
                 let u = t - 1.0;
                 1.0 + (S + 1.0) * u * u * u + S * u * u
             }
+            Self::MinJerk => t * t * t * (10.0 - 15.0 * t + 6.0 * t * t),
             Self::CubicBezier(x1, y1, x2, y2) => eval_cubic_bezier(x1, y1, x2, y2, t),
         }
     }
@@ -77,6 +82,43 @@ struct BreathingSpec {
     chest_pitch_deg: f32,
     shoulder_lift_deg: f32,
     cycles_per_loop: f32,
+}
+
+/// A stretch of the clip in which one foot stands still, in fractions of the duration.
+#[derive(Clone, Copy, Debug)]
+struct FootPlant {
+    side: Side,
+    from: f32,
+    to: f32,
+    /// Where the foot stands; `None` = where it is at `from`.
+    spot: Option<(Vec3, f32)>,
+}
+
+impl FootPlant {
+    /// Time over which the foot eases between the plant and the authored pose.
+    const FADE: f32 = 0.05;
+
+    fn weight(self, u: f32) -> f32 {
+        let outside = (self.from - u).max(u - self.to).max(0.0);
+        Ease::Smooth.eval(1.0 - outside / Self::FADE)
+    }
+}
+
+/// Part of the clip in which only gravity moves the body up and down, in clip time `0..=1`.
+#[derive(Clone, Copy, Debug)]
+struct Flight {
+    from: f32,
+    to: f32,
+}
+
+impl Flight {
+    /// Height at `u` of a body thrown so that it is at the heights `ends` at both ends.
+    fn height(self, u: f32, ends: [f32; 2], duration: f32) -> f32 {
+        const GRAVITY: f32 = 9.81;
+        let time = (self.to - self.from) * duration;
+        let s = (u - self.from) / (self.to - self.from);
+        ends[0] + (ends[1] - ends[0]) * s + 0.5 * GRAVITY * time * time * s * (1.0 - s)
+    }
 }
 
 /// High-level pose-to-pose [`PoseClip`] builder with easing, bilateral cycle mirroring,
@@ -90,6 +132,8 @@ pub struct ClipBuilder<'a> {
     overlaps: Vec<(HumanoidBone, f32)>,
     breathing: Option<BreathingSpec>,
     events: Vec<(f32, String, u32)>,
+    plants: Vec<FootPlant>,
+    flights: Vec<Flight>,
     mirror_half: bool,
     clamp_all: bool,
     sample_fps: f32,
@@ -111,6 +155,8 @@ impl<'a> ClipBuilder<'a> {
             overlaps: Vec::new(),
             breathing: None,
             events: Vec::new(),
+            plants: Vec::new(),
+            flights: Vec::new(),
             mirror_half: false,
             clamp_all: false,
             sample_fps: DEFAULT_SAMPLE_FPS,
@@ -209,6 +255,64 @@ impl<'a> ClipBuilder<'a> {
             0.0
         };
         self.events.push((u, name.into(), payload));
+        self
+    }
+
+    /// Keeps the foot of `side` where it is at `from` until `to` (fractions of the duration).
+    ///
+    /// The foot rests on the ground plane and the leg bends to follow the pelvis, whatever leg
+    /// angles the keys give. A key that points the foot down lifts the heel over the ball.
+    #[must_use]
+    pub fn with_foot_plant(mut self, side: Side, from: f32, to: f32) -> Self {
+        if from.is_finite() && to.is_finite() && to > from {
+            self.plants.push(FootPlant {
+                side,
+                from,
+                to,
+                spot: None,
+            });
+        }
+        self
+    }
+
+    /// Keeps both feet in place for the whole clip.
+    #[must_use]
+    pub fn with_planted_feet(self) -> Self {
+        self.with_foot_plant(Side::Left, 0.0, 1.0)
+            .with_foot_plant(Side::Right, 0.0, 1.0)
+    }
+
+    /// Lets the hips rise and fall under gravity between the normalized times `from` and `to`.
+    ///
+    /// The poses at both ends keep their height; those in between only shape the limbs. The apex
+    /// follows from the duration, so choose that to match the height of the jump.
+    #[must_use]
+    pub fn with_flight(mut self, from: f32, to: f32) -> Self {
+        let (from, to) = (from.clamp(0.0, 1.0), to.clamp(0.0, 1.0));
+        if to > from {
+            self.flights.push(Flight { from, to });
+        }
+        self
+    }
+
+    /// Keeps both feet flat where they are in `stance` between the normalized times `from` and `to`.
+    ///
+    /// For feet that stand where the keys do not put them, like when rising from a chair.
+    #[must_use]
+    pub fn with_foot_stance(mut self, stance: PoseBuilder<'_>, from: f32, to: f32) -> Self {
+        let rig = self.humanoid.rig();
+        let mut model = ModelPose::from_rig(rig);
+        model.compute_from(rig, &stance.build_for(self.humanoid));
+        for side in Side::ALL {
+            if let Some(leg) = Leg::measure(self.humanoid, side) {
+                self.plants.push(FootPlant {
+                    side,
+                    from,
+                    to,
+                    spot: Some(leg.spot(&model)),
+                });
+            }
+        }
         self
     }
 
@@ -311,16 +415,46 @@ impl<'a> ClipBuilder<'a> {
         let steps = ((self.duration * self.sample_fps).ceil() as usize)
             .clamp(MIN_CLIP_SAMPLES, MAX_CLIP_SAMPLES);
         let rig = self.humanoid.rig();
-        let bone_count = rig.bone_count();
 
-        let mut times = Vec::with_capacity(steps + 1);
         let mut frames: Vec<LocalPose> = Vec::with_capacity(steps + 1);
         let mut scratch_pose = LocalPose::from_rig(rig);
+        let mut model = ModelPose::from_rig(rig);
+        let plants: Vec<_> = self
+            .plants
+            .iter()
+            .filter_map(|&plant| {
+                let leg = Leg::measure(self.humanoid, plant.side)?;
+                if let Some(spot) = plant.spot {
+                    return Some((plant, leg, spot));
+                }
+                self.eval_pose_at(
+                    plant.from,
+                    looping,
+                    clamp,
+                    &keys,
+                    &tangents,
+                    &mut scratch_pose,
+                );
+                model.compute_from(rig, &scratch_pose);
+                Some((plant, leg, leg.spot(&model)))
+            })
+            .collect();
+        let hips = self.humanoid.bone(HumanoidBone::Hips);
+        let flights: Vec<_> = self
+            .flights
+            .iter()
+            .filter_map(|&flight| {
+                let ends = [flight.from, flight.to].map(|u| {
+                    self.eval_pose_at(u, looping, clamp, &keys, &tangents, &mut scratch_pose);
+                    hips.and_then(|b| scratch_pose.get(b))
+                        .map(|tf| tf.position.y)
+                });
+                Some((flight, [ends[0]?, ends[1]?]))
+            })
+            .collect();
 
         for i in 0..=steps {
             let u = (i as f32) / (steps as f32);
-            times.push(u * self.duration);
-
             if looping && i == steps && !frames.is_empty() {
                 frames.push(frames[0].clone());
                 continue;
@@ -355,51 +489,68 @@ impl<'a> ClipBuilder<'a> {
                 }
             }
 
+            for &(flight, ends) in &flights {
+                if (flight.from..=flight.to).contains(&u)
+                    && let Some(slot) = hips.and_then(|b| pose.get_mut(b))
+                {
+                    slot.position.y = flight.height(u, ends, self.duration);
+                }
+            }
+
             if clamp {
                 self.humanoid.clamp_pose_to_anatomy(&mut pose);
+            }
+            for &(plant, leg, spot) in &plants {
+                // A stance given by the caller is flat; otherwise the keys may lift the heel.
+                let flat = plant.spot.is_some();
+                self.hold_foot(&mut pose, &mut model, plant.weight(u), &leg, spot, flat);
             }
             frames.push(pose);
         }
 
-        let mut tracks = Vec::new();
-        for b in 0..bone_count {
-            let bind_tf = rig.bind_transform(b);
-            let mut pos_varies = false;
-            let mut rot_varies = false;
-            for frame in &frames {
-                if let Some(tf) = frame.get(b) {
-                    pos_varies |= tf.position.distance_squared(bind_tf.position) > 1e-10;
-                    rot_varies |= tf.rotation.dot(bind_tf.rotation).abs() < 1.0 - 1e-7;
-                }
-            }
-            if !pos_varies && !rot_varies {
-                continue;
-            }
-            let mut track = BoneTrack::new(b);
-            if pos_varies {
-                let vals: Vec<Vec3> = frames
-                    .iter()
-                    .map(|f| f.get(b).map_or(bind_tf.position, |tf| tf.position))
-                    .collect();
-                track = track.with_translations(times.clone(), vals);
-            }
-            if rot_varies {
-                let vals: Vec<Quat> = frames
-                    .iter()
-                    .map(|f| f.get(b).map_or(bind_tf.rotation, |tf| tf.rotation))
-                    .collect();
-                track = track.with_rotations(times.clone(), vals);
-            }
-            tracks.push(track);
-        }
-
-        let mut clip = PoseClip::from_tracks(&self.name, tracks).with_duration(self.duration);
+        let mut clip = clip_from_frames(rig, &self.name, self.duration, &frames);
         for &(u, ref ev_name, payload) in &self.events {
             clip.add_event(
                 AnimEvent::new(u * self.duration, ev_name.clone()).with_payload(payload),
             );
         }
         clip
+    }
+
+    /// Moves the foot of `leg` towards standing at `spot` (point on the ground and heading).
+    fn hold_foot(
+        &self,
+        pose: &mut LocalPose,
+        model: &mut ModelPose,
+        weight: f32,
+        leg: &Leg,
+        (ground, yaw): (Vec3, f32),
+        flat: bool,
+    ) {
+        if weight <= 0.0 {
+            return;
+        }
+        model.compute_from(self.humanoid.rig(), pose);
+        let [_, free_ankle] = leg.joints(model);
+        let free_turn = leg.foot_turn(model);
+        // Small pitch comes from leg angles that do not quite add up, a large one is meant.
+        const SLACK: f32 = 0.14;
+        let pitch = if flat {
+            0.0
+        } else {
+            ((free_turn * Vec3::Z).y.clamp(-1.0, 1.0).asin() + SLACK).min(0.0)
+        };
+        let (ankle, turn) = leg.roll(pitch, yaw);
+        leg.solve(
+            self.humanoid,
+            pose,
+            model,
+            FootTarget {
+                ankle: free_ankle.lerp(ground + ankle, weight),
+                turn: free_turn.slerp(turn, weight),
+                toe_bend: -pitch * weight,
+            },
+        );
     }
 
     fn eval_pose_at(
@@ -431,4 +582,51 @@ impl<'a> ClipBuilder<'a> {
         }
         unpack_pose_channels(&ch, clamp).write_into(self.humanoid, out);
     }
+}
+
+/// Turns evenly spaced `frames` over `duration` seconds into a clip, dropping bones that never
+/// leave the bind pose.
+pub(crate) fn clip_from_frames(
+    rig: &Rig,
+    name: &str,
+    duration: f32,
+    frames: &[LocalPose],
+) -> PoseClip {
+    let bone_count = rig.bone_count();
+    let last = frames.len().saturating_sub(1).max(1) as f32;
+    let times: Vec<f32> = (0..frames.len())
+        .map(|i| i as f32 / last * duration)
+        .collect();
+    let mut tracks = Vec::new();
+    for b in 0..bone_count {
+        let bind_tf = rig.bind_transform(b);
+        let mut pos_varies = false;
+        let mut rot_varies = false;
+        for frame in frames {
+            if let Some(tf) = frame.get(b) {
+                pos_varies |= tf.position.distance_squared(bind_tf.position) > 1e-10;
+                rot_varies |= tf.rotation.dot(bind_tf.rotation).abs() < 1.0 - 1e-7;
+            }
+        }
+        if !pos_varies && !rot_varies {
+            continue;
+        }
+        let mut track = BoneTrack::new(b);
+        if pos_varies {
+            let vals: Vec<Vec3> = frames
+                .iter()
+                .map(|f| f.get(b).map_or(bind_tf.position, |tf| tf.position))
+                .collect();
+            track = track.with_translations(times.clone(), vals);
+        }
+        if rot_varies {
+            let vals: Vec<Quat> = frames
+                .iter()
+                .map(|f| f.get(b).map_or(bind_tf.rotation, |tf| tf.rotation))
+                .collect();
+            track = track.with_rotations(times.clone(), vals);
+        }
+        tracks.push(track);
+    }
+    PoseClip::from_tracks(name, tracks).with_duration(duration)
 }

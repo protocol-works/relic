@@ -3,8 +3,8 @@
 //! Automatically drives **any** [`GeneratedCharacter`] (humanoid, biped, quadruped, hexapod,
 //! arachnid) over arbitrary `ground_height(x, z)` terrain:
 //! * **Humanoids** delegate seamlessly to [`relic_anim::HumanoidAnimator`] +
-//!   [`relic_anim::GaitGenerator`] (`Idle` / `Walk` / `Run` blend space + terrain Two-Bone Foot IK
-//!   + distributed Look-At IK).
+//!   [`relic_anim::LocomotionSet`] (blended by ground speed, with foot locking on the terrain and a
+//!   gaze that leads with the eyes).
 //! * **Multi-legged creatures & non-human bipeds** combine embodiment-scaling phase-oscillator
 //!   footfall scheduling (alternating biped, diagonal trot quadruped, alternating tripod hexapod,
 //!   metachronal wave arachnid), world-anchored predictive footsteps with parabolic swing clearance,
@@ -16,8 +16,8 @@ mod multileg;
 
 use glam::{Mat4, Vec3};
 use relic_anim::{
-    AnimStateSource, BlendSpace1D, GaitGenerator, GaitParams, HumanoidAnimator, HumanoidRig,
-    IdleParams, LocalPose, ModelPose, Rig, SpringBoneChain, SpringBoneConfig,
+    AnimStateSource, GaitParams, HumanoidAnimator, HumanoidRig, IdleParams, LocalPose,
+    LocomotionSet, ModelPose, Rig, SpringBoneChain, SpringBoneConfig,
 };
 use relic_core::{DualQuat, Scene, Skeleton};
 
@@ -298,22 +298,18 @@ impl CreatureAnimator {
 }
 
 fn build_humanoid_delegate(humanoid: HumanoidRig) -> HumanoidAnimator<HumanoidLocoState> {
-    let ankle_scale = (humanoid.bind_ankle_height() / 0.082).clamp(0.75, 1.35);
-    let walk_speed = 1.45 * ankle_scale;
-    let run_speed = 3.20 * ankle_scale;
-
-    let idle = GaitGenerator::idle(&humanoid, &IdleParams::default());
-    let walk = GaitGenerator::walk(&humanoid, &GaitParams::default());
-    let run = GaitGenerator::run(&humanoid, &GaitParams::default());
-
-    let blend = BlendSpace1D::new()
-        .with_sample(0.0, 0)
-        .with_sample(walk_speed, 1)
-        .with_sample(run_speed, 2);
+    const TOP_SPEED: f32 = 6.0;
+    let set = LocomotionSet::new(
+        &humanoid,
+        TOP_SPEED,
+        &IdleParams::default(),
+        &GaitParams::default(),
+    );
+    let blend = set.blend_space(0);
 
     HumanoidAnimator::new(
         humanoid,
-        vec![idle, walk, run],
+        set.clips,
         HumanoidLocoState::Locomotion,
         AnimStateSource::Blend1D(blend),
     )

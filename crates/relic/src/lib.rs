@@ -311,25 +311,27 @@ pub mod prelude {
         BlendSample1D, BlendSample2D, BlendSpace1D, BlendSpace2D, BlendWeights1D,
         BoneInertialState, BoneJointLimit, BoneMask, BoneTrack, ClipAuditIssue, ClipAuditReport,
         ClipAuditThresholds, ClipBuilder, DEFAULT_INERTIAL_HALF_LIFE, DEFAULT_TRAJECTORY_HORIZONS,
-        Ease, FabrikConfig, GaitGenerator, GaitParams, HumanoidAnimator, HumanoidBone, HumanoidRig,
-        HumanoidRigBuilder, IdleParams, Inertializer, JointAngleRange, JointAxis,
-        JointLimitViolation, JointLimits, LegPose, LocalPose, LookAtBone, LookAtConfig,
-        MAX_BLEND2D_ACTIVE, MOTION_FEATURE_DIM, ModelPose, MotionDatabase, MotionDatabaseBuilder,
-        MotionFeature, MotionFeatureWeights, MotionFrameMeta, MotionMatchResult, MotionQuery,
+        DeadBlender, Ease, FabrikConfig, Finger, GaitCycle, GaitGenerator, GaitKind, GaitParams,
+        HandPose, HumanoidAnimator, HumanoidBone, HumanoidRig, HumanoidRigBuilder, IdleParams,
+        Inertializer, JointAngleRange, JointAxis, JointLimitViolation, JointLimits, JumpParams,
+        LegPose, LocalPose, LocomotionSet, LookAtBone, LookAtConfig, MAX_BLEND2D_ACTIVE,
+        MOTION_FEATURE_DIM, ModelPose, MotionDatabase, MotionDatabaseBuilder, MotionFeature,
+        MotionFeatureWeights, MotionFrameMeta, MotionMatchResult, MotionQuery,
         OrientationWarpConfig, PoseBuilder, PoseClip, Rig, RigBuilder, RigError, RootMotionDelta,
-        RootMotionMode, Side, SpringBoneChain, SpringBoneCollider, SpringBoneConfig, StairParams,
-        StrideWarpConfig, TrajectoryPredictor, TransitionKind, TwistHelper, TwoBoneIkConfig,
-        apply_orientation_warp, apply_stride_warp, apply_twist_bone, apply_twist_chain, audit_clip,
-        audit_clip_with_thresholds, search_best_frame, solve_fabrik, solve_look_at_chain,
-        solve_two_bone_ik,
+        RootMotionMode, Side, SitParams, SpringBoneChain, SpringBoneCollider, SpringBoneConfig,
+        StairParams, StrideWarpConfig, TrajectoryPredictor, TransitionKind, TwistHelper,
+        TwoBoneIkConfig, apply_orientation_warp, apply_stride_warp, apply_twist_bone,
+        apply_twist_chain, audit_clip, audit_clip_with_thresholds, search_best_frame, solve_fabrik,
+        solve_look_at_chain, solve_two_bone_ik,
     };
     #[cfg(feature = "character")]
     pub use relic_character::{
-        BoneSegment, CharacterSceneInstance, CreatureAnimator, CreatureBlueprint,
-        CreatureMaterialPreset, ExtractedSurface, GeneratedCharacter, GeodesicBindConfig,
-        HumanoidBodyParams, LimbChain, SdfBlendOp, SdfEntry, SdfField, SdfGrid, SdfPrimitive,
-        SkinBinding, SurfaceNetsConfig, build_creature, build_humanoid,
-        compute_geodesic_skin_weights, extract_surface_nets, smax_poly, smin_gradient_controlled,
+        BoneSegment, BottomStyle, CharacterSceneInstance, CreatureAnimator, CreatureBlueprint,
+        CreatureMaterialPreset, DetailRegion, ExtractedSurface, Footwear, GeneratedCharacter,
+        GeodesicBindConfig, HairStyle, HumanoidBodyParams, LimbChain, Loft, LoftSection, Outfit,
+        SdfBlendOp, SdfEntry, SdfField, SdfGrid, SdfPrimitive, SkinBinding, SurfaceNetsConfig,
+        TopStyle, build_creature, build_humanoid, compute_geodesic_skin_weights,
+        extract_graded_surface_nets, extract_surface_nets, smax_poly, smin_gradient_controlled,
         smin_poly,
     };
     #[cfg(feature = "pbr-strand")]
@@ -553,6 +555,15 @@ mod anim_prelude_tests {
         let humanoid = HumanoidRig::standard();
         let walk = GaitGenerator::walk(&humanoid, &GaitParams::default());
         assert!(audit_clip(&humanoid, &walk, 1.2).is_clean());
+
+        let set = LocomotionSet::new(
+            &humanoid,
+            3.0,
+            &IdleParams::default(),
+            &GaitParams::default(),
+        );
+        assert_eq!(set.clips.len(), set.speeds.len());
+        assert!(HandPose::fist().curl(Finger::Index) > HandPose::open().curl(Finger::Index));
     }
 }
 

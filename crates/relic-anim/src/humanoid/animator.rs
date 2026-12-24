@@ -2,20 +2,25 @@
 //! [`Inertializer`], terrain Two-Bone Foot IK with damped pelvis height tracking, distributed
 //! Look-At IK, automatic forearm twist redistribution, and optional [`SpringBoneChain`]s.
 
+mod contact;
+mod gaze;
+
 use glam::{Mat4, Quat, Vec3};
+use relic_core::math::smoothstep;
 use relic_core::{DualQuat, LoopMode, Scene, Skeleton, Transform};
 
 use crate::clip::PoseClip;
+use crate::foot::Leg;
 use crate::graph::{AnimParams, AnimStateMachine, AnimStateSource, TransitionKind};
 use crate::humanoid::{HumanoidBone, HumanoidRig, Side};
-use crate::ik::{
-    LookAtBone, LookAtConfig, TwoBoneIkConfig, solve_look_at_chain, solve_two_bone_ik,
-};
+use crate::ik::{TwoBoneIkConfig, solve_two_bone_ik};
 use crate::inertialize::Inertializer;
 use crate::math::{decay_spring_damper_exact_f32, safe_normalize_quat};
 use crate::pose::{BoneMask, LocalPose, ModelPose};
 use crate::rig::Rig;
 use crate::secondary::{SpringBoneChain, SpringBoneCollider, apply_twist_bone};
+use contact::FootContact;
+use gaze::Gaze;
 
 #[derive(Clone, Debug)]
 struct UpperBodyOverlay {
@@ -23,6 +28,35 @@ struct UpperBodyOverlay {
     loop_mode: LoopMode,
     weight: f32,
     cursor_time: f32,
+    fade: Fade,
+}
+
+/// Coming in or going out, with the current share of the overlay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fade {
+    In(f32),
+    Out(f32),
+}
+
+impl Fade {
+    /// Seconds for a full fade.
+    const TIME: f32 = 0.22;
+
+    const fn level(self) -> f32 {
+        match self {
+            Self::In(level) | Self::Out(level) => level,
+        }
+    }
+
+    /// Next step of the fade; `None` once the overlay is gone.
+    fn advance(self, dt: f32) -> Option<Self> {
+        let step = dt / Self::TIME;
+        match self {
+            Self::In(level) => Some(Self::In((level + step).min(1.0))),
+            Self::Out(level) if level > step => Some(Self::Out(level - step)),
+            Self::Out(_) => None,
+        }
+    }
 }
 
 /// High-level, zero-steady-state-allocation character animation controller wrapping
@@ -50,9 +84,11 @@ pub struct HumanoidAnimator<S> {
     ankle_height: f32,
     max_comfort_leg_reach: f32,
     twist_weight: f32,
-    look_at_target: Option<Vec3>,
-    look_at_weight: f32,
+    gaze: Gaze,
     foot_ik_enabled: bool,
+    foot_lock_enabled: bool,
+    legs: [Option<Leg>; 2],
+    contacts: [FootContact; 2],
     clamp_anatomy: bool,
     has_stepped: bool,
 }
@@ -73,6 +109,7 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
         let model_pose = char_model_pose.clone();
         let upper_body_mask = humanoid.upper_body_mask();
         let ankle_height = humanoid.bind_ankle_height();
+        let legs = Side::ALL.map(|side| Leg::measure(&humanoid, side));
         let max_comfort_leg_reach = compute_max_comfort_leg_reach(&humanoid);
 
         Self {
@@ -96,9 +133,11 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
             ankle_height,
             max_comfort_leg_reach,
             twist_weight: 0.55,
-            look_at_target: None,
-            look_at_weight: 1.0,
+            gaze: Gaze::new(),
             foot_ik_enabled: true,
+            foot_lock_enabled: true,
+            legs,
+            contacts: [FootContact::default(); 2],
             clamp_anatomy: true,
             has_stepped: false,
         }
@@ -125,6 +164,17 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
     #[must_use]
     pub const fn with_foot_ik(mut self, enabled: bool) -> Self {
         self.foot_ik_enabled = enabled;
+        self
+    }
+
+    /// Enables or disables holding standing feet at their place in the world (on by default).
+    ///
+    /// A planted foot stays where it landed even if the character moves faster or slower than its
+    /// clip, and takes a small step once it would trail too far. Needs foot IK.
+    #[inline]
+    #[must_use]
+    pub const fn with_foot_lock(mut self, enabled: bool) -> Self {
+        self.foot_lock_enabled = enabled;
         self
     }
 
@@ -190,14 +240,14 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
     /// Enables or clears the world-space Look-At IK target (distributed across `Spine -> Chest -> Neck -> Head`).
     #[inline]
     pub fn set_look_at(&mut self, target: Option<Vec3>) {
-        self.look_at_target = target.filter(|v| v.is_finite());
+        self.gaze.target = target.filter(|v| v.is_finite());
     }
 
     /// Sets both the Look-At IK target and blend weight (`0.0..=1.0`).
     #[inline]
     pub fn set_look_at_weighted(&mut self, target: Option<Vec3>, weight: f32) {
-        self.look_at_target = target.filter(|v| v.is_finite());
-        self.look_at_weight = weight.clamp(0.0, 1.0);
+        self.gaze.target = target.filter(|v| v.is_finite());
+        self.gaze.weight = weight.clamp(0.0, 1.0);
     }
 
     /// Enables or disables Foot IK at runtime.
@@ -222,21 +272,26 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
     /// Layers a masked upper-body gesture clip (such as [`crate::GaitGenerator::wave`]) over locomotion.
     pub fn play_upper_body_overlay(&mut self, clip_index: usize, loop_mode: LoopMode, weight: f32) {
         if clip_index < self.clips.len() && weight > 0.0 {
+            // A gesture that replaces another one takes over at the level that was reached.
+            let level = self.overlay.as_ref().map_or(0.0, |o| o.fade.level());
             self.overlay = Some(UpperBodyOverlay {
                 clip_index,
                 loop_mode,
                 weight: weight.clamp(0.0, 1.0),
                 cursor_time: 0.0,
+                fade: Fade::In(level),
             });
         } else {
-            self.overlay = None;
+            self.clear_upper_body_overlay();
         }
     }
 
-    /// Clears any active upper-body gesture overlay.
+    /// Lets the active upper-body gesture fade out.
     #[inline]
     pub fn clear_upper_body_overlay(&mut self) {
-        self.overlay = None;
+        if let Some(overlay) = &mut self.overlay {
+            overlay.fade = Fade::Out(overlay.fade.level());
+        }
     }
 
     /// Advances the character animation pipeline by `dt` seconds on flat ground (`y = position.y`).
@@ -275,24 +330,7 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
         );
 
         // 2. Optional masked upper-body overlay (e.g. waving while walking).
-        if let Some(ov) = &mut self.overlay {
-            if let Some(clip) = self.clips.get(ov.clip_index) {
-                ov.cursor_time += safe_dt;
-                clip.sample_into(
-                    self.humanoid.rig(),
-                    ov.cursor_time,
-                    ov.loop_mode,
-                    &mut self.overlay_pose,
-                );
-                self.local_pose
-                    .blend_masked(&self.overlay_pose, &self.upper_body_mask, ov.weight);
-                if ov.loop_mode == LoopMode::Once && ov.cursor_time >= clip.duration {
-                    self.overlay = None;
-                }
-            } else {
-                self.overlay = None;
-            }
-        }
+        self.apply_overlay(safe_dt);
 
         // 3. Automatic forearm swing-twist redistribution.
         if self.twist_weight.abs() > 1e-4 {
@@ -323,35 +361,13 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
             .compute_from(self.humanoid.rig(), &self.local_pose);
         self.solve_world_and_foot_ik(safe_dt, &ground_height);
 
-        // 6. Distributed Spine -> Chest -> Neck -> Head Look-At IK.
-        if let Some(target) = self.look_at_target
-            && self.look_at_weight > 1e-4
-        {
-            let specs = [
-                (HumanoidBone::Spine, 0.14, 0.22, 0.14),
-                (HumanoidBone::Chest, 0.20, 0.28, 0.18),
-                (HumanoidBone::Neck, 0.30, 0.42, 0.28),
-                (HumanoidBone::Head, 0.36, 0.68, 0.44),
-            ];
-            let mut chain = [LookAtBone::new(0, 0.0, 0.0, 0.0); 4];
-            let mut len = 0_usize;
-            for (hb, w, my, mp) in specs {
-                if let Some(b) = self.humanoid.bone(hb) {
-                    chain[len] = LookAtBone::new(b, w, my, mp);
-                    len += 1;
-                }
-            }
-            if len > 0 {
-                solve_look_at_chain(
-                    self.humanoid.rig(),
-                    &mut self.local_pose,
-                    &mut self.model_pose,
-                    &chain[..len],
-                    target,
-                    &LookAtConfig::new().with_weight(self.look_at_weight),
-                );
-            }
-        }
+        // 6. Gaze: eyes first, then head, neck, chest and spine.
+        self.gaze.apply(
+            &self.humanoid,
+            &mut self.local_pose,
+            &mut self.model_pose,
+            safe_dt,
+        );
 
         // 7. Secondary spring-bone chains with automatic character-displacement inertia & body capsules.
         if !self.spring_chains.is_empty() {
@@ -385,6 +401,38 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
         self.has_stepped = true;
     }
 
+    fn apply_overlay(&mut self, dt: f32) {
+        let Some(overlay) = &mut self.overlay else {
+            return;
+        };
+        let (Some(clip), Some(fade)) =
+            (self.clips.get(overlay.clip_index), overlay.fade.advance(dt))
+        else {
+            self.overlay = None;
+            return;
+        };
+        overlay.fade = fade;
+        overlay.cursor_time += dt;
+        if overlay.loop_mode == LoopMode::Once
+            && matches!(fade, Fade::In(_))
+            && overlay.cursor_time >= clip.duration - Fade::TIME
+        {
+            overlay.fade = Fade::Out(fade.level());
+        }
+        clip.sample_into(
+            self.humanoid.rig(),
+            overlay.cursor_time,
+            overlay.loop_mode,
+            &mut self.overlay_pose,
+        );
+        let level = smoothstep(0.0, 1.0, fade.level());
+        self.local_pose.blend_masked(
+            &self.overlay_pose,
+            &self.upper_body_mask,
+            overlay.weight * level,
+        );
+    }
+
     fn solve_world_and_foot_ik(&mut self, safe_dt: f32, ground_height: &impl Fn(f32, f32) -> f32) {
         let root_rot = Quat::from_rotation_y(self.yaw);
         let base_y = sanitize_y(
@@ -410,13 +458,16 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
             let r_clear = (r_loc.y - self.ankle_height).max(0.0);
 
             let root_xz = Vec3::new(self.position.x, 0.0, self.position.z);
-            let l_wxz = root_xz + root_rot * Vec3::new(l_loc.x, 0.0, l_loc.z);
-            let r_wxz = root_xz + root_rot * Vec3::new(r_loc.x, 0.0, r_loc.z);
-
+            let (l_move, l_sole) = self.hold_foot(Side::Left, root_xz, root_rot, safe_dt);
+            let (r_move, r_sole) = self.hold_foot(Side::Right, root_xz, root_rot, safe_dt);
+            let l_wxz = root_xz + root_rot * l_loc.with_y(0.0) + l_move;
+            let r_wxz = root_xz + root_rot * r_loc.with_y(0.0) + r_move;
             let l_terr = sanitize_y(ground_height(l_wxz.x, l_wxz.z), base_y);
             let r_terr = sanitize_y(ground_height(r_wxz.x, r_wxz.z), base_y);
-            let l_stance = (1.0 - l_clear / 0.06).clamp(0.0, 1.0);
-            let r_stance = (1.0 - r_clear / 0.06).clamp(0.0, 1.0);
+
+            // A lifted heel still carries weight, so what counts is the lowest part of the foot.
+            let l_stance = (1.0 - l_sole / 0.06).clamp(0.0, 1.0);
+            let r_stance = (1.0 - r_sole / 0.06).clamp(0.0, 1.0);
 
             let (low_t, low_w, high_t, high_w) = if l_terr <= r_terr {
                 (l_terr, l_stance, r_terr, r_stance)
@@ -478,8 +529,9 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
             return;
         };
 
-        let l_target = Vec3::new(l_wxz.x, l_terr + self.ankle_height + l_clear, l_wxz.z);
-        let r_target = Vec3::new(r_wxz.x, r_terr + self.ankle_height + r_clear, r_wxz.z);
+        // `y` of the moved ankles holds the lift of a corrective step.
+        let l_target = l_wxz + Vec3::Y * (l_terr + self.ankle_height + l_clear);
+        let r_target = r_wxz + Vec3::Y * (r_terr + self.ankle_height + r_clear);
 
         let l_hip_p = self.model_pose.transform(ll[0]).position;
         let r_hip_p = self.model_pose.transform(rr[0]).position;
@@ -502,8 +554,10 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
 
         let l_cur_rot = self.model_pose.transform(ll[2]).rotation;
         let r_cur_rot = self.model_pose.transform(rr[2]).rotation;
-        let l_rot = l_cur_rot.slerp(safe_normalize_quat(l_slope * root_rot), l_stance * 0.75);
-        let r_rot = r_cur_rot.slerp(safe_normalize_quat(r_slope * root_rot), r_stance * 0.75);
+        // The foot tilts with the ground it stands on and keeps its own roll from heel to toe.
+        let tilt = |slope: Quat, stance: f32| Quat::IDENTITY.slerp(slope, stance);
+        let l_rot = safe_normalize_quat(tilt(l_slope, l_stance) * l_cur_rot);
+        let r_rot = safe_normalize_quat(tilt(r_slope, r_stance) * r_cur_rot);
 
         let rx = self.humanoid.right_x_sign();
         let l_hip = self.model_pose.transform(ll[0]).position;
@@ -530,6 +584,23 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
             &mut self.model_pose,
             &r_ik,
         );
+    }
+
+    /// Horizontal correction (plus step height) of the foot of `side` and the clearance of its sole.
+    fn hold_foot(&mut self, side: Side, root: Vec3, turn: Quat, dt: f32) -> (Vec3, f32) {
+        let at = side.index();
+        let Some(leg) = self.legs[at] else {
+            return (Vec3::ZERO, 0.0);
+        };
+        let (ball, clearance) = leg.sole(&self.char_model_pose, self.ankle_height);
+        if !self.foot_lock_enabled {
+            return (Vec3::ZERO, clearance);
+        }
+        let other_stands = !self.contacts[1 - at].is_stepping();
+        let (contact, offset) =
+            self.contacts[at].advance(root + turn * ball, clearance, leg.length, other_stands, dt);
+        self.contacts[at] = contact;
+        (offset, clearance)
     }
 
     fn leg_triplet(&self, side: Side) -> Option<[usize; 3]> {
@@ -668,7 +739,7 @@ fn compute_max_comfort_leg_reach(humanoid: &HumanoidRig) -> f32 {
             let p_fo = rig.bind_model_matrix(fo).w_axis.truncate();
             let len = p_th.distance(p_ca) + p_ca.distance(p_fo);
             if len > 0.1 {
-                return len * 0.982;
+                return len * 0.994;
             }
         }
     }

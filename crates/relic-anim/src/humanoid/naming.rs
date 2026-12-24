@@ -102,7 +102,7 @@ fn strip_known_prefix(s: &str) -> &str {
     s
 }
 
-fn detect_name_side(tokens: &[&str]) -> Option<Side> {
+pub(super) fn detect_name_side(tokens: &[&str]) -> Option<Side> {
     for &t in tokens {
         if matches!(t, "l" | "left") {
             return Some(Side::Left);

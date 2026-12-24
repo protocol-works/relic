@@ -4,6 +4,11 @@
 
 use relic_anim::{GaitGenerator, GaitParams, HumanoidRig, IdleParams, PoseClip, Rig, StairParams};
 
+/// Ground speeds in meters per second that the clips are made for.
+pub(super) const WALK_SPEED: f32 = 0.96;
+pub(super) const CLIMB_SPEED: f32 = 0.61;
+pub(super) const RUN_SPEED: f32 = 2.05;
+
 pub(super) const CLIP_IDLE: usize = 0;
 pub(super) const CLIP_WALK: usize = 1;
 pub(super) const CLIP_CLIMB: usize = 2;
@@ -26,11 +31,8 @@ pub(super) fn build_locomotion_clips(rig: &Rig) -> (HumanoidRig, Vec<PoseClip>) 
     let walk = GaitGenerator::walk(
         &humanoid,
         &GaitParams::new()
-            .with_cycle_duration(1.02)
-            .with_stride_scale(1.0)
+            .with_speed(WALK_SPEED)
             .with_arm_swing_scale(1.05)
-            .with_bounce_scale(1.0)
-            .with_hip_sway_scale(1.0)
             .with_lean_forward_deg(3.5),
     );
     let climb = GaitGenerator::climb_stairs(
@@ -41,7 +43,7 @@ pub(super) fn build_locomotion_clips(rig: &Rig) -> (HumanoidRig, Vec<PoseClip>) 
             .with_lean_forward_deg(9.5)
             .with_arm_drive_scale(1.05),
     );
-    let run = GaitGenerator::run(&humanoid, &GaitParams::default());
+    let run = GaitGenerator::run(&humanoid, &GaitParams::new().with_speed(RUN_SPEED));
 
     (humanoid, vec![idle, walk, climb, run])
 }
@@ -70,7 +72,7 @@ mod tests {
         }
         let rig = builder.build().expect("valid 24-bone character rig");
         let (humanoid, clips) = build_locomotion_clips(&rig);
-        let expected_speeds = [0.0, 0.96, 0.61, 2.5];
+        let expected_speeds = [0.0, WALK_SPEED, CLIMB_SPEED, RUN_SPEED];
         for (clip, expected_speed) in clips.iter().zip(expected_speeds) {
             let report = audit_clip(&humanoid, clip, expected_speed);
             assert!(

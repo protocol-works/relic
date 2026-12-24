@@ -7,12 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Features — Realistic Humanoids & Contact-Driven Animation Builders (`relic-character`, `relic-anim`)
+
+- **`relic-character`:**
+  - `build_humanoid` sculpts a face, hands and feet, paints the skin, and adds hair, eyes that turn and
+    clothes that follow the body, on a rig with clavicles, fingers and toes. `HumanoidBodyParams` gains
+    femininity, age, weight, facial features, `HairStyle` and `Outfit`, and `random(seed)`.
+  - Added `Loft` sections and `DetailRegion`s, which sample parts of an `SdfField` more finely.
+    `GeneratedCharacter::replace_in` swaps a rebuilt character into a scene and reuses its textures.
+  - Creatures build about a fifth faster (hound: `25.8 -> 20.1 ms`). Humanoids carry about eleven times
+    the vertices and take `326 ms` instead of `25.7 ms` (`bench_character`, medians of paired runs on
+    a busy machine); a larger `with_voxel_size` lowers both.
+- **`relic-anim`:**
+  - Gaits derive from speed and leg length (`GaitParams::with_speed`, `GaitCycle`) and keep their
+    stance feet in place. `LocomotionSet` builds idle to run with a blend space; `GaitGenerator` gains
+    `jump`, `sit_down` and `stand_up`.
+  - `PoseBuilder` poses fingers (`HandPose`), clavicles, toes and limb twist. `ClipBuilder` gains
+    `with_foot_plant`, `with_planted_feet`, `with_foot_stance`, `with_flight` and `clamped`.
+  - `HumanoidAnimator` locks planted feet to the world, looks with the eyes first and fades overlays.
+    Added dead blending (`DeadBlender`, `TransitionKind::DeadBlend`).
+
 ### Features & Performance — Wave 15: `relic-character` Procedural SDF Character & Creature Builder, Geodesic Voxel Binding & `Character Lab`
 
 - **`crates/relic-character` — GPU- & UI-Free Procedural Character & Creature Synthesis Crate (opt-in `--features character` on `relic`, default OFF, `0 KB` default WASM bloat):**
-  - Added skeleton-driven implicit SDF sculpting (`SdfPrimitive::{Capsule, TaperedCapsule, Ellipsoid, HornArc}`, `SdfField`, scanline-culled `SdfGrid`) combining Bloomenthal & Shoemake polynomial smooth-min with Gourmel et al. (SIGGRAPH 2013) gradient-controlled blend attenuation so parallel inner thighs, armpits, and splayed multi-leg pairs never web across narrow air gaps, extracted into closed watertight outward-CCW `MeshData` (`<= 65,535` verts) via Dual Surface Nets with volume-preserving Taubin `(λ, μ)` smoothing, analytical SDF gradient normals, and Forsyth vertex-cache optimization in **sub-50 ms** (`--release`).
+  - Added skeleton-driven implicit SDF sculpting (`SdfPrimitive::{Capsule, TaperedCapsule, Ellipsoid, HornArc}`, `SdfField`, scanline-culled `SdfGrid`) combining Bloomenthal & Shoemake polynomial smooth-min with Gourmel et al. (SIGGRAPH 2013) gradient-controlled blend attenuation so parallel inner thighs, armpits, and splayed multi-leg pairs never web across narrow air gaps, extracted into closed watertight outward-CCW `MeshData` (`<= 65,535` verts) via Dual Surface Nets with volume-preserving Taubin `(λ, μ)` smoothing, analytical SDF gradient normals, and Forsyth vertex-cache optimization.
   - Added automatic Geodesic Voxel Binding (`compute_geodesic_skin_weights`, `BoneSegment`, `GeodesicBindConfig`, `SkinBinding`; Baran & Popović *Pinocchio* 2007, Dionne & de Lasa 2013) propagating exact Top-4 Distinct-Source Geodesic Dijkstra distances strictly through interior (`sdf <= 0`) voxels for zero cross-gap weight bleed and `C^∞` logistic-softmax normalized 4-bone weights ready for `SkinningMode::DualQuaternion`.
-  - Added parametric realistic 24-bone humanoid synthesis (`HumanoidBodyParams`, `build_humanoid`) and feature-driven non-human creature synthesis (`CreatureBlueprint::{quadruped_hound, hexapod_stalker, horned_biped}`, `build_creature`, `1..=4` leg pairs) plus morphology-agnostic `CreatureAnimator` driving humanoids (via `HumanoidAnimator` + `GaitGenerator`) and multi-legged creatures (phase-oscillator footfalls, predictive parabolic swing arcs, Center-of-Mass support-polygon body leveling, analytical `solve_two_bone_ik`, `SpringBoneChain` tail physics, and `solve_look_at_chain` head tracking) over arbitrary `ground_height(x, z)` terrain.
+  - Added parametric humanoid synthesis (`HumanoidBodyParams`, `build_humanoid`) and feature-driven non-human creature synthesis (`CreatureBlueprint::{quadruped_hound, hexapod_stalker, horned_biped}`, `build_creature`, `1..=4` leg pairs) plus morphology-agnostic `CreatureAnimator` driving humanoids (via `HumanoidAnimator` + `GaitGenerator`) and multi-legged creatures (phase-oscillator footfalls, predictive parabolic swing arcs, Center-of-Mass support-polygon body leveling, analytical `solve_two_bone_ik`, `SpringBoneChain` tail physics, and `solve_look_at_chain` head tracking) over arbitrary `ground_height(x, z)` terrain.
 - **`character-lab` (`"Character Lab"`) Interactive Showcase (`examples/scenes/src/feature/character_lab/`, `examples/rune-embed`):**
   - Registered `character-lab` in the `Systems` category of `rune-embed` over a sculpted golden-hour rolling stone courtyard with live re-synthesizing controls for `Archetype` (`Humanoid` | `Quadruped` | `Hexapod` | `Horned Biped`), `Musculature / Bulk`, `Height / Scale`, `Leg Splay / Ratio`, `Speed`, `Dual-Quaternion Skinning`, and `Animate`.
 

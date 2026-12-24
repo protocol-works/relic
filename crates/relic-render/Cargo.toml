@@ -126,6 +126,8 @@ wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
 
 [dev-dependencies]
 png.workspace = true
+relic-anim.workspace = true
+relic-character.workspace = true
 relic-image = { workspace = true, features = ["ktx2"] }
 relic-physics.workspace = true
 

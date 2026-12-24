@@ -3,6 +3,8 @@
 use glam::Vec3;
 use relic_core::Aabb;
 
+use crate::parallel::for_each_chunk;
+
 use super::{FAR_SDF, SdfPrimitive, smax_poly, smin_gradient_controlled};
 
 /// Boolean / smooth-blending operation combining an [`SdfPrimitive`] into an [`SdfField`].
@@ -23,13 +25,47 @@ pub enum SdfBlendOp {
 }
 
 /// One primitive entry inside an [`SdfField`], precomputing its padded influence bounding box.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SdfEntry {
     /// Geometric SDF primitive.
     pub primitive: SdfPrimitive,
     /// Combination operator into the accumulated field.
     pub op: SdfBlendOp,
     pub(super) influence_aabb: Aabb,
+}
+
+/// Safety factor on how fast the blended field may change with the distance: its primitives are
+/// only first-order approximations of a distance away from their surface.
+const FAR_SLOPE: f32 = 1.7;
+
+impl SdfEntry {
+    /// Blends this entry into the distance and gradient `(d, g)` of those before it.
+    #[inline]
+    fn apply(&self, p: Vec3, (acc_d, acc_g): (f32, Vec3)) -> (f32, Vec3) {
+        let (d, g) = self.primitive.eval_with_gradient(p);
+        match self.op {
+            SdfBlendOp::SmoothUnion {
+                blend_radius,
+                gradient_control,
+            } => {
+                if acc_d >= FAR_SDF * 0.5 {
+                    (d, g)
+                } else {
+                    smin_gradient_controlled(acc_d, acc_g, d, g, blend_radius, gradient_control)
+                }
+            }
+            SdfBlendOp::SmoothSubtract { blend_radius } => {
+                if -d <= acc_d - blend_radius {
+                    return (acc_d, acc_g);
+                }
+                let h = (0.5 - 0.5 * (acc_d + d) / blend_radius.max(1e-6)).clamp(0.0, 1.0);
+                (
+                    smax_poly(acc_d, -d, blend_radius),
+                    (acc_g * (1.0 - h) - g * h).normalize_or(acc_g),
+                )
+            }
+        }
+    }
 }
 
 /// Composable implicit SDF volume built from skeletal sculpting primitives.
@@ -78,7 +114,11 @@ impl SdfField {
     }
 
     /// Appends a primitive with isotropic smooth union radius `blend_radius`.
-    pub fn add_union(&mut self, primitive: SdfPrimitive, blend_radius: f32) -> &mut Self {
+    pub fn add_union(
+        &mut self,
+        primitive: impl Into<SdfPrimitive>,
+        blend_radius: f32,
+    ) -> &mut Self {
         self.add_entry(
             primitive,
             SdfBlendOp::SmoothUnion {
@@ -91,7 +131,7 @@ impl SdfField {
     /// Appends a primitive with explicit `blend_radius` and Gourmel `gradient_control` (`0.0..=1.0`).
     pub fn add_controlled_union(
         &mut self,
-        primitive: SdfPrimitive,
+        primitive: impl Into<SdfPrimitive>,
         blend_radius: f32,
         gradient_control: f32,
     ) -> &mut Self {
@@ -105,7 +145,11 @@ impl SdfField {
     }
 
     /// Appends a subtractive cavity primitive with smooth bevel `blend_radius`.
-    pub fn add_subtract(&mut self, primitive: SdfPrimitive, blend_radius: f32) -> &mut Self {
+    pub fn add_subtract(
+        &mut self,
+        primitive: impl Into<SdfPrimitive>,
+        blend_radius: f32,
+    ) -> &mut Self {
         self.add_entry(
             primitive,
             SdfBlendOp::SmoothSubtract {
@@ -115,7 +159,8 @@ impl SdfField {
     }
 
     /// Appends a general `(primitive, op)` sculpting entry.
-    pub fn add_entry(&mut self, primitive: SdfPrimitive, op: SdfBlendOp) -> &mut Self {
+    pub fn add_entry(&mut self, primitive: impl Into<SdfPrimitive>, op: SdfBlendOp) -> &mut Self {
+        let primitive = primitive.into();
         let base_aabb = primitive.local_aabb();
         let pad = match op {
             SdfBlendOp::SmoothUnion { blend_radius, .. } => Vec3::splat(blend_radius.max(0.0)),
@@ -153,38 +198,24 @@ impl SdfField {
             if p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z {
                 continue;
             }
-            match entry.op {
-                SdfBlendOp::SmoothUnion {
-                    blend_radius,
-                    gradient_control,
-                } => {
-                    let (d, g) = entry.primitive.eval_with_gradient(p);
-                    if acc_d >= FAR_SDF * 0.5 {
-                        acc_d = d;
-                        acc_g = g;
-                    } else {
-                        (acc_d, acc_g) = smin_gradient_controlled(
-                            acc_d,
-                            acc_g,
-                            d,
-                            g,
-                            blend_radius,
-                            gradient_control,
-                        );
-                    }
-                }
-                SdfBlendOp::SmoothSubtract { blend_radius } => {
-                    let (d, g) = entry.primitive.eval_with_gradient(p);
-                    let neg_d = -d;
-                    if neg_d > acc_d - blend_radius {
-                        let h = (0.5 - 0.5 * (acc_d + d) / blend_radius.max(1e-6)).clamp(0.0, 1.0);
-                        acc_d = smax_poly(acc_d, neg_d, blend_radius);
-                        acc_g = (acc_g * (1.0 - h) - g * h).normalize_or(acc_g);
-                    }
-                }
-            }
+            (acc_d, acc_g) = entry.apply(p, (acc_d, acc_g));
         }
         (acc_d, acc_g)
+    }
+
+    /// Distance at `p` to the blend of the entries at `indices`, exact below `band`.
+    #[inline]
+    fn blend<'a>(&self, p: Vec3, band: f32, indices: impl Iterator<Item = &'a usize>) -> f32 {
+        let mut acc = (FAR_SDF, Vec3::Y);
+        for &i in indices {
+            let entry = &self.entries[i];
+            // Carving out only matters where there is something.
+            if matches!(entry.op, SdfBlendOp::SmoothSubtract { .. }) && acc.0 >= band {
+                continue;
+            }
+            acc = entry.apply(p, acc);
+        }
+        acc.0
     }
 
     /// Evaluates the outward unit surface normal `∇f(p) / |∇f(p)|` via narrow-band AABB-culled
@@ -207,21 +238,37 @@ impl SdfField {
     /// Evaluates a padded uniform 3D [`SdfGrid`] at spacing `voxel_size` using `(iy, iz)` scanline
     /// bounding-box interval culling so empty space and non-overlapping limbs are skipped in `O(1)`.
     pub fn evaluate_grid(&self, voxel_size: f32) -> SdfGrid {
+        self.evaluate_graded_grid(voxel_size, &[])
+    }
+
+    /// Like [`Self::evaluate_grid`], with finer spacing inside each of `regions`.
+    ///
+    /// The grid stays rectilinear: every region refines the grid lines of its three axis
+    /// intervals, and the spacing grades smoothly back to `voxel_size` outside them. One closed
+    /// mesh can so carry a face and fingers beside a coarse torso, with no seam to stitch.
+    pub fn evaluate_graded_grid(&self, voxel_size: f32, regions: &[DetailRegion]) -> SdfGrid {
         let h = voxel_size.max(0.002);
         let Some(bounds) = self.bounds else {
             return SdfGrid {
-                origin: Vec3::ZERO,
+                axes: std::array::from_fn(|_| vec![0.0, h]),
                 voxel_size: h,
                 dims: [2, 2, 2],
                 values: vec![FAR_SDF; 8],
             };
         };
-        let margin = Vec3::splat(h * 2.25);
-        let origin = bounds.min - margin;
-        let span = (bounds.max + margin) - origin;
-        let nx = ((span.x / h).ceil() as usize + 1).max(4);
-        let ny = ((span.y / h).ceil() as usize + 1).max(4);
-        let nz = ((span.z / h).ceil() as usize + 1).max(4);
+        let margin = h * 2.25;
+        let axes: [Vec<f32>; 3] = std::array::from_fn(|axis| {
+            graded_axis(
+                bounds.min[axis] - margin,
+                bounds.max[axis] + margin,
+                h,
+                regions
+                    .iter()
+                    .map(|r| (r.bounds.min[axis], r.bounds.max[axis], r.voxel_size)),
+            )
+        });
+        let [xs, ys, zs] = &axes;
+        let (nx, ny, nz) = (xs.len(), ys.len(), zs.len());
 
         let band = h * 1.65;
         let padded_aabbs: Vec<Aabb> = self
@@ -235,93 +282,62 @@ impl SdfField {
             })
             .collect();
 
-        let total = nx * ny * nz;
-        let mut values = vec![band; total];
-        let mut active_indices: Vec<usize> = Vec::with_capacity(self.entries.len());
-
-        for iz in 0..nz {
-            let z = origin.z + (iz as f32) * h;
-            for iy in 0..ny {
-                let y = origin.y + (iy as f32) * h;
-                active_indices.clear();
-                let mut x_lo = f32::INFINITY;
-                let mut x_hi = f32::NEG_INFINITY;
-
-                for (idx, aabb) in padded_aabbs.iter().enumerate() {
-                    if y >= aabb.min.y && y <= aabb.max.y && z >= aabb.min.z && z <= aabb.max.z {
-                        active_indices.push(idx);
-                        if matches!(self.entries[idx].op, SdfBlendOp::SmoothUnion { .. }) {
-                            x_lo = x_lo.min(aabb.min.x);
-                            x_hi = x_hi.max(aabb.max.x);
-                        }
-                    }
-                }
-                if active_indices.is_empty() || x_lo > x_hi {
-                    continue;
-                }
-
-                let ix_start =
-                    (((x_lo - origin.x) / h).floor() as isize).clamp(1, nx as isize - 2) as usize;
-                let ix_end =
-                    (((x_hi - origin.x) / h).ceil() as isize).clamp(1, nx as isize - 2) as usize;
-                if iz == 0 || iz + 1 >= nz || iy == 0 || iy + 1 >= ny || ix_start > ix_end {
-                    continue;
-                }
-                let row_offset = (iz * ny + iy) * nx;
-
-                for ix in ix_start..=ix_end {
-                    let x = origin.x + (ix as f32) * h;
-                    let p = Vec3::new(x, y, z);
-                    let mut acc_d = FAR_SDF;
-                    let mut acc_g = Vec3::Y;
-
-                    for &e_idx in &active_indices {
-                        let aabb = &padded_aabbs[e_idx];
-                        if x < aabb.min.x || x > aabb.max.x {
+        let mut values = vec![band; nx * ny * nz];
+        // Most of the grid is far from the surface, where only the sign counts. Blocks of nodes
+        // whose center is farther away than the surface can be from any of them are filled at once.
+        const BLOCK: usize = 4;
+        let layer = nx * ny;
+        // The outermost layer of nodes stays outside, which closes the surface.
+        for_each_chunk(
+            &mut values[layer..(nz - 1) * layer],
+            BLOCK * layer,
+            |slab, values| {
+                let z0 = 1 + slab * BLOCK;
+                let z1 = z0 + values.len() / layer;
+                let row_of = |iy: usize, iz: usize| ((iz - z0) * ny + iy) * nx;
+                let mut near: Vec<usize> = Vec::with_capacity(self.entries.len());
+                for y0 in (1..ny - 1).step_by(BLOCK) {
+                    let y1 = (y0 + BLOCK).min(ny - 1);
+                    for x0 in (1..nx - 1).step_by(BLOCK) {
+                        let x1 = (x0 + BLOCK).min(nx - 1);
+                        let lo = Vec3::new(xs[x0], ys[y0], zs[z0]);
+                        let hi = Vec3::new(xs[x1 - 1], ys[y1 - 1], zs[z1 - 1]);
+                        near.clear();
+                        near.extend((0..self.entries.len()).filter(|&i| {
+                            let bounds = &padded_aabbs[i];
+                            bounds.min.cmple(hi).all() && bounds.max.cmpge(lo).all()
+                        }));
+                        if near.is_empty() {
                             continue;
                         }
-                        let entry = &self.entries[e_idx];
-                        match entry.op {
-                            SdfBlendOp::SmoothUnion {
-                                blend_radius,
-                                gradient_control,
-                            } => {
-                                let (d, g) = entry.primitive.eval_with_gradient(p);
-                                if acc_d >= FAR_SDF * 0.5 {
-                                    acc_d = d;
-                                    acc_g = g;
-                                } else {
-                                    (acc_d, acc_g) = smin_gradient_controlled(
-                                        acc_d,
-                                        acc_g,
-                                        d,
-                                        g,
-                                        blend_radius,
-                                        gradient_control,
-                                    );
+                        let far = band + FAR_SLOPE * 0.5 * lo.distance(hi);
+                        let center = self.blend(0.5 * (lo + hi), far, near.iter());
+                        if center > far {
+                            continue;
+                        }
+                        let inside = center < -far;
+                        for (iz, &z) in (z0..z1).zip(&zs[z0..z1]) {
+                            for (iy, &y) in (y0..y1).zip(&ys[y0..y1]) {
+                                let row = row_of(iy, iz);
+                                if inside {
+                                    values[row + x0..row + x1].fill(center);
+                                    continue;
                                 }
-                            }
-                            SdfBlendOp::SmoothSubtract { blend_radius } => {
-                                if acc_d < band {
-                                    let (d, g) = entry.primitive.eval_with_gradient(p);
-                                    let neg_d = -d;
-                                    if neg_d > acc_d - blend_radius {
-                                        let w = (0.5 - 0.5 * (acc_d + d) / blend_radius.max(1e-6))
-                                            .clamp(0.0, 1.0);
-                                        acc_d = smax_poly(acc_d, neg_d, blend_radius);
-                                        acc_g = (acc_g * (1.0 - w) - g * w).normalize_or(acc_g);
-                                    }
+                                for ix in x0..x1 {
+                                    let p = Vec3::new(xs[ix], y, z);
+                                    let here =
+                                        near.iter().filter(|&&i| padded_aabbs[i].contains(p));
+                                    values[row + ix] = self.blend(p, band, here).min(band);
                                 }
                             }
                         }
                     }
-                    values[row_offset + ix] = acc_d.min(band);
                 }
-            }
-        }
+            },
+        );
 
         let mut grid = SdfGrid {
-            origin,
+            axes,
             voxel_size: h,
             dims: [nx, ny, nz],
             values,
@@ -331,12 +347,66 @@ impl SdfField {
     }
 }
 
-/// Sampled 3D uniform grid of signed distances reused by Dual Surface Nets and Geodesic Voxel Binding.
+/// A box that [`SdfField::evaluate_graded_grid`] samples more finely than the rest of the grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetailRegion {
+    /// Model-space extent of the detail.
+    pub bounds: Aabb,
+    /// Grid spacing inside the box, in meters.
+    pub voxel_size: f32,
+}
+
+impl DetailRegion {
+    /// Refines the grid to `voxel_size` within `half_extent` of `center`.
+    pub fn around(center: Vec3, half_extent: Vec3, voxel_size: f32) -> Self {
+        Self {
+            bounds: Aabb::new(center - half_extent, center + half_extent),
+            voxel_size: voxel_size.max(0.001),
+        }
+    }
+}
+
+/// Growth of the spacing per meter away from a refined interval.
+const SPACING_GROWTH: f32 = 0.22;
+
+/// Grid lines from `lo` to beyond `hi`, `h` apart, closer inside the refined intervals.
+fn graded_axis(
+    lo: f32,
+    hi: f32,
+    h: f32,
+    refined: impl Iterator<Item = (f32, f32, f32)>,
+) -> Vec<f32> {
+    let refined: Vec<_> = refined.filter(|&(.., fine)| fine < h).collect();
+    let spacing = |x: f32| {
+        refined.iter().fold(h, |best, &(a, b, fine)| {
+            let away = (a - x).max(x - b).max(0.0);
+            best.min(fine + away * SPACING_GROWTH)
+        })
+    };
+    let mut lines = vec![lo];
+    let mut x = lo;
+    while x < hi || lines.len() < 4 {
+        // Midpoint rule, so that a line never steps over the edge of a refined interval.
+        x += spacing(x + 0.5 * spacing(x)).min(spacing(x) * (1.0 + SPACING_GROWTH));
+        lines.push(x);
+    }
+    // Symmetric intervals give symmetric lines, which keeps mirrored anatomy mirrored.
+    if (lo + hi).abs() < h * 0.01 {
+        let n = lines.len();
+        let mirrored: Vec<f32> = (0..n)
+            .map(|i| 0.5 * (lines[i] - lines[n - 1 - i]))
+            .collect();
+        return mirrored;
+    }
+    lines
+}
+
+/// Rectilinear 3D grid of signed distances reused by Dual Surface Nets and Geodesic Voxel Binding.
 #[derive(Clone, Debug)]
 pub struct SdfGrid {
-    /// Model-space position of voxel `(0, 0, 0)`.
-    pub origin: Vec3,
-    /// Isotropic spacing between adjacent grid corners in meters.
+    /// Model-space coordinates of the grid lines along X, Y and Z, ascending.
+    pub axes: [Vec<f32>; 3],
+    /// Coarsest spacing between adjacent grid lines in meters.
     pub voxel_size: f32,
     /// Grid corner counts `[nx, ny, nz]`.
     pub dims: [usize; 3],
@@ -354,7 +424,61 @@ impl SdfGrid {
     /// Model-space coordinates of grid corner `(ix, iy, iz)`.
     #[inline]
     pub fn voxel_pos(&self, ix: usize, iy: usize, iz: usize) -> Vec3 {
-        self.origin + Vec3::new(ix as f32, iy as f32, iz as f32) * self.voxel_size
+        Vec3::new(self.axes[0][ix], self.axes[1][iy], self.axes[2][iz])
+    }
+
+    /// Size of the cell whose lowest corner is `(cx, cy, cz)`.
+    #[inline]
+    pub fn cell_size(&self, cx: usize, cy: usize, cz: usize) -> Vec3 {
+        self.voxel_pos(cx + 1, cy + 1, cz + 1) - self.voxel_pos(cx, cy, cz)
+    }
+
+    /// Lowest corner of the cell that contains `p`, clamped to the grid.
+    #[inline]
+    pub fn cell_of(&self, p: Vec3) -> [usize; 3] {
+        std::array::from_fn(|axis| {
+            self.axes[axis]
+                .partition_point(|&line| line <= p[axis])
+                .saturating_sub(1)
+                .min(self.dims[axis] - 2)
+        })
+    }
+
+    /// The same samples with only as many grid lines as keep them `spacing` apart.
+    pub(crate) fn thinned(&self, spacing: f32) -> Self {
+        let kept: [Vec<usize>; 3] = std::array::from_fn(|axis| {
+            let lines = &self.axes[axis];
+            let mut kept = vec![0];
+            let mut last = 0;
+            for i in 1..lines.len() {
+                // The next line would already be too far.
+                let overshoots = lines.get(i + 1).is_none_or(|x| x - lines[last] > spacing);
+                if overshoots {
+                    kept.push(i);
+                    last = i;
+                }
+            }
+            kept
+        });
+        let dims = [0, 1, 2].map(|axis| kept[axis].len());
+        let mut values = Vec::with_capacity(dims.iter().product());
+        for &iz in &kept[2] {
+            for &iy in &kept[1] {
+                values.extend(
+                    kept[0]
+                        .iter()
+                        .map(|&ix| self.values[self.linear_index(ix, iy, iz)]),
+                );
+            }
+        }
+        Self {
+            axes: std::array::from_fn(|axis| {
+                kept[axis].iter().map(|&i| self.axes[axis][i]).collect()
+            }),
+            voxel_size: self.voxel_size,
+            dims,
+            values,
+        }
     }
 
     /// Signed distance at grid corner `(ix, iy, iz)` (`FAR_SDF` if out of bounds).
@@ -365,12 +489,6 @@ impl SdfGrid {
         } else {
             FAR_SDF
         }
-    }
-
-    /// Continuous fractional grid coordinates `(fx, fy, fz)` for model-space point `p`.
-    #[inline]
-    pub fn to_grid_coords(&self, p: Vec3) -> Vec3 {
-        (p - self.origin) / self.voxel_size.max(1e-6)
     }
 
     /// Asymptotic-decider cleanup resolving 2D `(-, +, -, +)` checkerboard saddle faces on thin
