@@ -86,6 +86,7 @@ fn vat_meshes() {
 #[cfg(feature = "skinned")]
 #[test]
 fn skinned_meshes() {
+    use crate::SkinningMode;
     use crate::mesh::MeshPipelineKey;
     use crate::skinned::{SkinnedFragmentProfile as Profile, SkinnedMeshPass};
     on_every_device(|device, formats, mask, hook| {
@@ -98,7 +99,9 @@ fn skinned_meshes() {
             Profile::UnlitSolid,
             Profile::Coverage,
         ] {
-            pass.warm_pipeline_for(MeshPipelineKey::OPAQUE, profile);
+            for mode in [SkinningMode::LinearBlend, SkinningMode::DualQuaternion] {
+                pass.warm_pipeline_for_mode(mode, MeshPipelineKey::OPAQUE, profile);
+            }
         }
     });
 }

@@ -8,7 +8,7 @@ use crate::renderer::Renderer;
 use crate::renderer::geo_key::GeoKey;
 use crate::renderer::scratch::ShadowSceneMemo;
 #[cfg(feature = "skinned")]
-use crate::renderer::scratch::SkinnedItem;
+use crate::renderer::scratch::{SkinnedItem, SkinnedPaletteUniforms};
 use crate::renderer::shadow_cache::DeterministicHasher;
 use crate::shadow::MAX_SHADOW_MAPS;
 
@@ -183,7 +183,15 @@ impl Renderer {
                             sh.mix_u64(item.mesh_id);
                             sh.mix_u64(item.revision);
                             sh.mix_u64(item.tri_count);
-                            sh.write(bytemuck::bytes_of(&item.uniforms.joints));
+                            match &item.uniforms {
+                                SkinnedPaletteUniforms::LinearBlend(u) => {
+                                    sh.write(bytemuck::bytes_of(&u.joints));
+                                }
+                                SkinnedPaletteUniforms::DualQuaternion(u) => {
+                                    sh.mix_u64(0xd951_d951_u64);
+                                    sh.write(bytemuck::bytes_of(&u.joints));
+                                }
+                            }
                             casters.add(sh);
                         }
                     }

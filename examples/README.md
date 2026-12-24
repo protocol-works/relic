@@ -49,6 +49,8 @@ order: `7`–`9`, then `⌘A`, `⌘B`, … (`Ctrl` off macOS).
 | `surface-detail` | A stone floor beside a brick wall from tiling textures, with a grain detail map and parallax occlusion | Detail map on / off and strength, parallax on / off and depth |
 | `pbr-papers` | Rough gold and dielectric spheres, a metallic-flake torus, and a tiled stone floor | Multi-scattering GGX, tone mapping (`PBR Neutral` / `AgX` / `ACES`), stochastic glints, hex-tiling |
 | `vbgi-atmosphere` | A sunlit terracotta/cobalt pavilion and receding LOD monument avenue | Visibility-bitmask GI, GI bounce, atmosphere sky (`Golden Hour` / `Daylight`), sun height, froxel fog, LOD cross-fade |
+| `character-rig` | A cloaked wayfarer walks a courtyard loop, climbs stairs, idles and runs, with feet planted on the ground | Motion, dual-quaternion or linear skinning, foot IK, motion matching, speed, wind |
+| `character-lab` | A procedural person or creature, rebuilt live from its parameters, walks over a rolling courtyard | Archetype, build, height, femininity, age, hair, outfit, speed, skinning |
 
 Lettering needs a TrueType font and the repository ships none: pass `--font FONT.ttf`, or the first
 common system font found is used.
@@ -73,6 +75,7 @@ Headless tools in [`crates/relic-render/examples`](../crates/relic-render/exampl
 | --- | --- |
 | [`bench_engine`](../crates/relic-render/examples/bench_engine/main.rs) | The benchmark suite: median and p90 `ms/frame`, `us/step` and `ns/ray` across the renderer, physics, raycasts and splats. Takes no `--out`; add `--features compute`. `-- --cpu-only`, `-- --skinned-vat-only` and `-- --upscale-only` run a subset; `-- --gpu-timings` adds each pass's median GPU time under the temporal upscaling rows |
 | [`camera_rigs`](../crates/relic-render/examples/camera_rigs.rs) | One town through `MapControls`, `ArcballControls` and `FlyControls` after a scripted input sequence (`--at SECONDS`) |
+| [`character_sheet`](../crates/relic-render/examples/character_sheet.rs) | The procedural humanoid in contact sheets: `--sheet body`, `anatomy`, `face`, `features`, `detail`, `poses`, `people` (`--seed N`), `walk`, `run`, `jump` or `sit` |
 | [`glb_round_trip`](../crates/relic-render/examples/glb_round_trip.rs) | A textured, skinned, animated scene exported with `GltfExporter`, re-imported, and rendered beside the original |
 | [`ply_viewer`](../crates/relic-render/examples/ply_viewer.rs) | A `.ply` / `.splat` file as a lit mesh, point cloud or splats (`[FILE]` optional) |
 | [`splat_viewer`](../crates/relic-render/examples/splat_viewer.rs) | Gaussian splats through `SplatPass`, depth-tested against meshes, beside the point preview (`--sort cpu`; `--features compute` for the GPU sort) |

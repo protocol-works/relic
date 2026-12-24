@@ -1,5 +1,10 @@
-//! Morph targets ([`MorphTarget`]), skeletal hierarchies ([`Skeleton`]), and linear-blend
-//! skinned meshes ([`SkinnedMesh`], [`SkinnedMeshEntry`]).
+//! Morph targets ([`MorphTarget`]), skeletal hierarchies ([`Skeleton`]), and linear-blend or
+//! dual-quaternion skinned meshes ([`SkinnedMesh`], [`SkinnedMeshEntry`], [`DualQuat`],
+//! [`SkinningMode`]).
+
+mod dqs;
+
+pub use dqs::{DualQuat, SkinningMode};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -391,6 +396,8 @@ pub struct SkinnedMesh {
     pub material: StandardMaterial,
     /// Local transform of the skinned-mesh scene node.
     pub transform: Transform,
+    /// Skeletal vertex-blend mode (default [`SkinningMode::LinearBlend`]).
+    pub skinning_mode: SkinningMode,
     /// Whether this skinned mesh casts shadows into the shadow atlas (default `true`).
     pub cast_shadow: bool,
     /// Whether this skinned mesh receives shadows from shadow-casting lights (default `true`).
@@ -437,6 +444,7 @@ impl SkinnedMesh {
             skeleton,
             material,
             transform: Transform::IDENTITY,
+            skinning_mode: SkinningMode::LinearBlend,
             cast_shadow: true,
             receive_shadow: true,
             pickable: true,
@@ -555,6 +563,170 @@ impl SkinnedMesh {
         self.lightmap = Some(lightmap);
         self
     }
+
+    /// Current skeletal vertex-blend mode ([`SkinningMode::LinearBlend`] or
+    /// [`SkinningMode::DualQuaternion`]).
+    #[inline]
+    pub fn skinning_mode(&self) -> SkinningMode {
+        self.skinning_mode
+    }
+
+    /// Selects the skeletal vertex-blend mode ([`SkinningMode::LinearBlend`] or
+    /// [`SkinningMode::DualQuaternion`]).
+    #[inline]
+    #[must_use]
+    pub fn with_skinning_mode(mut self, mode: SkinningMode) -> Self {
+        self.skinning_mode = mode;
+        self
+    }
+
+    /// Updates the skeletal vertex-blend mode in place.
+    #[inline]
+    pub fn set_skinning_mode(&mut self, mode: SkinningMode) {
+        self.skinning_mode = mode;
+    }
+
+    /// Evaluates morph targets and 4-bone skeletal skinning on the CPU into `out` world-space
+    /// vertices according to [`Self::skinning_mode`] (with antipodal hemisphere alignment under
+    /// [`SkinningMode::DualQuaternion`]).
+    pub fn deform_vertices(&self, world_matrices: &[Mat4], out: &mut Vec<Vertex>) {
+        let has_morphs = !self.morph_targets.is_empty()
+            && self
+                .morph_targets
+                .iter()
+                .zip(self.morph_weights.iter())
+                .any(|(_, &w)| w.is_finite() && w.abs() > 1e-6);
+        let fallback_world = self.transform.local_matrix();
+        match self.skinning_mode {
+            SkinningMode::LinearBlend => evaluate_lbs_vertices_raw(
+                &self.base_mesh,
+                &self.joints,
+                &self.weights,
+                &self.morph_targets,
+                &self.morph_weights,
+                has_morphs,
+                &self.skeleton,
+                fallback_world,
+                world_matrices,
+                out,
+            ),
+            SkinningMode::DualQuaternion => dqs::evaluate_dqs_vertices_raw(
+                &self.base_mesh,
+                &self.joints,
+                &self.weights,
+                &self.morph_targets,
+                &self.morph_weights,
+                has_morphs,
+                &self.skeleton,
+                fallback_world,
+                world_matrices,
+                out,
+            ),
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows mesh, skin, morph slices, skeleton, and fallback transform directly with zero clones"
+)]
+fn evaluate_lbs_vertices_raw(
+    base_mesh: &MeshData,
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    morph_targets: &[MorphTarget],
+    morph_weights: &[f32],
+    has_active_morphs: bool,
+    skeleton: &Skeleton,
+    fallback_world: Mat4,
+    world_matrices: &[Mat4],
+    out: &mut Vec<Vertex>,
+) {
+    if base_mesh.vertices.is_empty() {
+        out.clear();
+        return;
+    }
+
+    let mut joint_stack = [Mat4::IDENTITY; MAX_SKIN_JOINTS];
+    let joint_count = skeleton.compute_joint_matrices_stack(world_matrices, &mut joint_stack);
+    let joint_matrices = &joint_stack[..joint_count];
+    let fallback_world = if joint_count == 0 {
+        fallback_world
+    } else {
+        Mat4::IDENTITY
+    };
+    let fallback_nrm = normal_matrix_for_skin_mat(fallback_world);
+    let mut joint_nrms = [Mat3::IDENTITY; MAX_SKIN_JOINTS];
+    for (slot, &jm) in joint_nrms.iter_mut().zip(joint_matrices.iter()) {
+        *slot = normal_matrix_for_skin_mat(jm);
+    }
+
+    let deform_one = |i: usize, base_pos: Vec3, base_nrm: Vec3, uv: [f32; 2]| -> Vertex {
+        let vj = joints.get(i).copied().unwrap_or([0; 4]);
+        let vw = weights.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
+
+        // Fast single-bone rigid vertex path (common for 70-85% of character vertices).
+        if vw[0].is_finite()
+            && vw[0] > 1e-8
+            && (!vw[1].is_finite() || vw[1].abs() <= 1e-8)
+            && (!vw[2].is_finite() || vw[2].abs() <= 1e-8)
+            && (!vw[3].is_finite() || vw[3].abs() <= 1e-8)
+        {
+            let j0 = (vj[0] as usize).min(MAX_SKIN_JOINTS - 1);
+            let (m, nm) = if j0 < joint_count {
+                (joint_matrices[j0] * vw[0], joint_nrms[j0])
+            } else {
+                (fallback_world * vw[0], fallback_nrm)
+            };
+            let world_pos = (m * base_pos.extend(1.0)).truncate();
+            let world_nrm = (nm * base_nrm).normalize_or(Vec3::Y);
+            return Vertex::new(world_pos.to_array(), world_nrm.to_array(), uv);
+        }
+
+        let mut world_pos = Vec3::ZERO;
+        let mut c0 = Vec3::ZERO;
+        let mut c1 = Vec3::ZERO;
+        let mut c2 = Vec3::ZERO;
+        let mut weight_sum = 0.0_f32;
+        for k in 0..4 {
+            let w = vw[k];
+            if !w.is_finite() || w.abs() <= 1e-8 {
+                continue;
+            }
+            let j_idx = (vj[k] as usize).min(MAX_SKIN_JOINTS - 1);
+            let m = if j_idx < joint_count {
+                joint_matrices[j_idx]
+            } else {
+                fallback_world
+            };
+            world_pos += m.transform_point3(base_pos) * w;
+            c0 += m.x_axis.truncate() * w;
+            c1 += m.y_axis.truncate() * w;
+            c2 += m.z_axis.truncate() * w;
+            weight_sum += w;
+        }
+        if weight_sum.abs() <= 1e-8 {
+            let fallback_pos = fallback_world.transform_point3(base_pos);
+            let world_nrm = (fallback_nrm * base_nrm).normalize_or(Vec3::Y);
+            return Vertex::new(fallback_pos.to_array(), world_nrm.to_array(), uv);
+        }
+
+        let world_nrm = transform_skin_cols_normal(c0, c1, c2, base_nrm);
+        Vertex::new(world_pos.to_array(), world_nrm.to_array(), uv)
+    };
+
+    if has_active_morphs {
+        evaluate_morph_vertices(&base_mesh.vertices, morph_targets, morph_weights, out);
+        for (i, v) in out.iter_mut().enumerate() {
+            *v = deform_one(i, Vec3::from(v.pos), Vec3::from(v.normal), v.uv);
+        }
+    } else {
+        out.clear();
+        out.reserve(base_mesh.vertices.len());
+        for (i, v) in base_mesh.vertices.iter().enumerate() {
+            out.push(deform_one(i, Vec3::from(v.pos), Vec3::from(v.normal), v.uv));
+        }
+    }
 }
 
 /// Stored [`SkinnedMesh`] attachment for a node in [`crate::Scene`].
@@ -581,6 +753,8 @@ pub struct SkinnedMeshEntry {
     pub skeleton: Skeleton,
     /// Surface PBR material.
     pub material: StandardMaterial,
+    /// Skeletal vertex-blend mode ([`SkinningMode::LinearBlend`] or [`SkinningMode::DualQuaternion`]).
+    pub skinning_mode: SkinningMode,
     /// Whether this skinned mesh casts shadows.
     pub cast_shadow: bool,
     /// Whether this skinned mesh receives shadows.
@@ -614,6 +788,7 @@ impl SkinnedMeshEntry {
             morph_generation,
             skeleton: mesh.skeleton,
             material: mesh.material,
+            skinning_mode: mesh.skinning_mode,
             cast_shadow: mesh.cast_shadow,
             receive_shadow: mesh.receive_shadow,
             pickable: mesh.pickable,
@@ -653,104 +828,55 @@ impl SkinnedMeshEntry {
         }
     }
 
-    /// Evaluates morph targets and 4-bone linear-blend skinning on the CPU into `out` world-space
-    /// vertices using `world_matrices` from [`crate::SceneGraph::world_matrices`].
+    /// Current skeletal vertex-blend mode ([`SkinningMode::LinearBlend`] or
+    /// [`SkinningMode::DualQuaternion`]).
+    #[inline]
+    pub fn skinning_mode(&self) -> SkinningMode {
+        self.skinning_mode
+    }
+
+    /// Updates the skeletal vertex-blend mode in place.
+    #[inline]
+    pub fn set_skinning_mode(&mut self, mode: SkinningMode) {
+        self.skinning_mode = mode;
+    }
+
+    /// Evaluates morph targets and 4-bone skeletal skinning on the CPU into `out` world-space
+    /// vertices according to [`Self::skinning_mode`] (alias for
+    /// [`Self::evaluate_deformed_world_vertices`]).
+    #[inline]
+    pub fn deform_vertices(&self, world_matrices: &[Mat4], out: &mut Vec<Vertex>) {
+        self.evaluate_deformed_world_vertices(world_matrices, out);
+    }
+
+    /// Evaluates morph targets and 4-bone linear-blend or dual-quaternion skinning on the CPU into
+    /// `out` world-space vertices using `world_matrices` from [`crate::SceneGraph::world_matrices`].
     pub fn evaluate_deformed_world_vertices(&self, world_matrices: &[Mat4], out: &mut Vec<Vertex>) {
         if self.base_mesh.vertices.is_empty() {
             out.clear();
             return;
         }
-
-        let mut joint_stack = [Mat4::IDENTITY; MAX_SKIN_JOINTS];
-        let joint_count = self
-            .skeleton
-            .compute_joint_matrices_stack(world_matrices, &mut joint_stack);
-        let joint_matrices = &joint_stack[..joint_count];
-        let fallback_world = if joint_count == 0 {
-            world_matrices
-                .get(self.node.index())
-                .copied()
-                .unwrap_or(Mat4::IDENTITY)
-        } else {
-            Mat4::IDENTITY
-        };
-        let fallback_nrm = normal_matrix_for_skin_mat(fallback_world);
-        let mut joint_nrms = [Mat3::IDENTITY; MAX_SKIN_JOINTS];
-        for (slot, &jm) in joint_nrms.iter_mut().zip(joint_matrices.iter()) {
-            *slot = normal_matrix_for_skin_mat(jm);
+        if self.skinning_mode == SkinningMode::DualQuaternion {
+            dqs::evaluate_dqs_world_vertices(self, world_matrices, out);
+            return;
         }
 
-        let deform_one = |i: usize, base_pos: Vec3, base_nrm: Vec3, uv: [f32; 2]| -> Vertex {
-            let vj = self.joints.get(i).copied().unwrap_or([0; 4]);
-            let vw = self.weights.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
-
-            // Fast single-bone rigid vertex path (common for 70-85% of character vertices).
-            if vw[0].is_finite()
-                && vw[0] > 1e-8
-                && (!vw[1].is_finite() || vw[1].abs() <= 1e-8)
-                && (!vw[2].is_finite() || vw[2].abs() <= 1e-8)
-                && (!vw[3].is_finite() || vw[3].abs() <= 1e-8)
-            {
-                let j0 = (vj[0] as usize).min(MAX_SKIN_JOINTS - 1);
-                let (m, nm) = if j0 < joint_count {
-                    (joint_matrices[j0] * vw[0], joint_nrms[j0])
-                } else {
-                    (fallback_world * vw[0], fallback_nrm)
-                };
-                let world_pos = (m * base_pos.extend(1.0)).truncate();
-                let world_nrm = (nm * base_nrm).normalize_or(Vec3::Y);
-                return Vertex::new(world_pos.to_array(), world_nrm.to_array(), uv);
-            }
-
-            let mut world_pos = Vec3::ZERO;
-            let mut c0 = Vec3::ZERO;
-            let mut c1 = Vec3::ZERO;
-            let mut c2 = Vec3::ZERO;
-            let mut weight_sum = 0.0_f32;
-            for k in 0..4 {
-                let w = vw[k];
-                if !w.is_finite() || w.abs() <= 1e-8 {
-                    continue;
-                }
-                let j_idx = (vj[k] as usize).min(MAX_SKIN_JOINTS - 1);
-                let m = if j_idx < joint_count {
-                    joint_matrices[j_idx]
-                } else {
-                    fallback_world
-                };
-                world_pos += m.transform_point3(base_pos) * w;
-                c0 += m.x_axis.truncate() * w;
-                c1 += m.y_axis.truncate() * w;
-                c2 += m.z_axis.truncate() * w;
-                weight_sum += w;
-            }
-            if weight_sum.abs() <= 1e-8 {
-                let fallback_pos = fallback_world.transform_point3(base_pos);
-                let world_nrm = (fallback_nrm * base_nrm).normalize_or(Vec3::Y);
-                return Vertex::new(fallback_pos.to_array(), world_nrm.to_array(), uv);
-            }
-
-            let world_nrm = transform_skin_cols_normal(c0, c1, c2, base_nrm);
-            Vertex::new(world_pos.to_array(), world_nrm.to_array(), uv)
-        };
-
-        if self.has_active_morphs() {
-            evaluate_morph_vertices(
-                &self.base_mesh.vertices,
-                &self.morph_targets,
-                &self.morph_weights,
-                out,
-            );
-            for (i, v) in out.iter_mut().enumerate() {
-                *v = deform_one(i, Vec3::from(v.pos), Vec3::from(v.normal), v.uv);
-            }
-        } else {
-            out.clear();
-            out.reserve(self.base_mesh.vertices.len());
-            for (i, v) in self.base_mesh.vertices.iter().enumerate() {
-                out.push(deform_one(i, Vec3::from(v.pos), Vec3::from(v.normal), v.uv));
-            }
-        }
+        let fallback_world = world_matrices
+            .get(self.node.index())
+            .copied()
+            .unwrap_or(Mat4::IDENTITY);
+        evaluate_lbs_vertices_raw(
+            &self.base_mesh,
+            &self.joints,
+            &self.weights,
+            &self.morph_targets,
+            &self.morph_weights,
+            self.has_active_morphs(),
+            &self.skeleton,
+            fallback_world,
+            world_matrices,
+            out,
+        );
     }
 
     /// Evaluates morph targets and 4-bone linear-blend skinning on the CPU, returning a world-space
@@ -804,7 +930,15 @@ impl SkinnedMeshEntry {
                 .get(j)
                 .and_then(|nid| world_matrices.get(nid.index()).copied())
                 .unwrap_or(Mat4::IDENTITY);
-            let wb = transform_aabb(local, joint_world);
+            let mut wb = transform_aabb(local, joint_world);
+            if self.skinning_mode == SkinningMode::DualQuaternion {
+                // Dual-quaternion blending rotates points along spherical arcs rather than linear
+                // chords (e.g. a flat ribbon twisted 180° swings out of its bind plane by radius r).
+                let local_r = local.min.abs().max(local.max.abs()).length();
+                let origin = joint_world.w_axis.truncate();
+                let r_vec = Vec3::splat(local_r);
+                wb = Aabb::new(wb.min.min(origin - r_vec), wb.max.max(origin + r_vec));
+            }
             acc = Some(match acc {
                 None => wb,
                 Some(cur) => Aabb::new(cur.min.min(wb.min), cur.max.max(wb.max)),
@@ -912,21 +1046,25 @@ impl SkinnedMeshEntry {
             return None;
         }
 
-        let mut joint_stack = [Mat4::IDENTITY; MAX_SKIN_JOINTS];
-        let joint_count = self
-            .skeleton
-            .compute_joint_matrices_stack(world_matrices, &mut joint_stack);
-        let joint_matrices = &joint_stack[..joint_count];
-        let fallback_world = if joint_count == 0 {
-            world_matrices
-                .get(self.node.index())
-                .copied()
-                .unwrap_or(Mat4::IDENTITY)
-        } else {
-            Mat4::IDENTITY
-        };
         let mut positions = Vec::with_capacity(self.base_mesh.vertices.len());
-        self.evaluate_deformed_world_positions(joint_matrices, fallback_world, &mut positions);
+        if self.skinning_mode == SkinningMode::DualQuaternion {
+            dqs::evaluate_dqs_world_positions(self, world_matrices, &mut positions);
+        } else {
+            let mut joint_stack = [Mat4::IDENTITY; MAX_SKIN_JOINTS];
+            let joint_count = self
+                .skeleton
+                .compute_joint_matrices_stack(world_matrices, &mut joint_stack);
+            let joint_matrices = &joint_stack[..joint_count];
+            let fallback_world = if joint_count == 0 {
+                world_matrices
+                    .get(self.node.index())
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY)
+            } else {
+                Mat4::IDENTITY
+            };
+            self.evaluate_deformed_world_positions(joint_matrices, fallback_world, &mut positions);
+        }
 
         let cull_backfaces = !double_sided;
         let mut best: Option<(f32, f32, f32, usize, [usize; 3])> = None;

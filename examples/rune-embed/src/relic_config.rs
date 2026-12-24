@@ -51,8 +51,22 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
             }
             let dt = frame.dt();
             let ui_was_animating = state.ui_is_animating();
+            let prev_feature_readouts = match (state.panel, state.scene) {
+                (super::HudPanel::Controls, SceneKind::Feature(id)) => {
+                    Some(state.features.get(id).readouts())
+                }
+                _ => None,
+            };
             state.step(dt);
-            if ui_was_animating || state.ui_is_animating() {
+            let feature_readouts_changed = prev_feature_readouts
+                .zip(match (state.panel, state.scene) {
+                    (super::HudPanel::Controls, SceneKind::Feature(id)) => {
+                        Some(state.features.get(id).readouts())
+                    }
+                    _ => None,
+                })
+                .is_some_and(|(before, after)| before != after);
+            if ui_was_animating || state.ui_is_animating() || feature_readouts_changed {
                 frame.invalidate_ui();
             }
             // After the step, which may have stepped the automatic preset down.

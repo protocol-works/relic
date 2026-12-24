@@ -7,6 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Features — Animation Graphs (`relic-anim`)
+
+- Added `AnimGraph` with `TransitionRules` (conditions, triggers, phase windows, priorities, locks),
+  `AnimLayer` for masked and additive graphs, and `MotionMatching` as a state
+  (`AnimStateSource::Motion`).
+- Transitions can start in the frame that fits best (`Entry::BestMatch`) and pick their own length
+  (`TransitionKind::ADAPTIVE`). Clips stay in step by sync markers, and root motion and events go
+  through blends (`AnimStateMachine::root_motion`, `collect_events`).
+- Added `audit_transitions`, which measures pops, jolts and foot slide of every transition. Between
+  idle, walk, run and jump, the mean jolt drops from `141` to `35 °/s` with the adaptive default.
+- Inertialization counts the velocity of the target motion, a crossfade that interrupts another one
+  no longer pops, and motion matching no longer ignores a change of speed when it has few clips.
+- A step takes about `1 us` for a 19-bone humanoid, without allocations (`bench_graph`).
+- `character-rig` runs on `AnimGraph`, with motion matching as one of its states.
+- **Breaking:** `Inertializer::transition` and `DeadBlender::start` take `PoseMotion`s,
+  `PoseClip::sample_with_root_motion` needs no scratch pose, `AnimStateSource` gained `Empty` and
+  `Motion` and is no longer `PartialEq`, `AnimParams` gained `facing`, and
+  `MotionFeatureWeights::trajectory_position` defaults to `8.0`.
+
+### Features — Realistic Humanoids & Contact-Driven Animation Builders (`relic-character`, `relic-anim`)
+
+- **`relic-character`:**
+  - `build_humanoid` sculpts a face, hands and feet, and adds eyes that turn, on a rig with clavicles,
+    fingers and toes. `HumanoidBodyParams` gains femininity, age, weight, facial features, `HairStyle`
+    and `Outfit`, and `random(seed)`.
+  - Skin has color, normal, occlusion and roughness maps with pores, wrinkles, stubble and lips. Hair,
+    brows and lashes are strand cards. Clothes are simulated once as cloth, so that they fold, and have
+    woven fabric, hems, seams and pockets. Skin deep below the clothes is left out.
+  - **Breaking:** `GeneratedCharacter::body_maps` and `accent_maps` (`SurfaceMaps`) replace
+    `body_texture` and `accent_textures`.
+  - Added `Relief` with `Stroke`s, which raise and lower the surface of a primitive like a sculptor's
+    tool, and `extract_graded_surface_nets_within` for a part of a field.
+  - Added `Loft` sections and `DetailRegion`s, which sample parts of an `SdfField` more finely.
+    `GeneratedCharacter::replace_in` swaps a rebuilt character into a scene and reuses its textures.
+  - Creatures build about a fifth faster (hound: `25.8 -> 20.1 ms`). Humanoids carry about nineteen
+    times the vertices and take `540` to `700 ms` instead of `25.7 ms` (`bench_character`, medians on
+    a busy machine); a larger `with_voxel_size` lowers both.
+- **`relic-anim`:**
+  - Gaits derive from speed and leg length (`GaitParams::with_speed`, `GaitCycle`) and keep their
+    stance feet in place. `LocomotionSet` builds idle to run with a blend space; `GaitGenerator` gains
+    `jump`, `sit_down` and `stand_up`.
+  - `PoseBuilder` poses fingers (`HandPose`), clavicles, toes and limb twist. `ClipBuilder` gains
+    `with_foot_plant`, `with_planted_feet`, `with_foot_stance`, `with_flight` and `clamped`.
+  - `HumanoidAnimator` locks planted feet to the world, looks with the eyes first and fades overlays.
+    Added dead blending (`DeadBlender`, `TransitionKind::DeadBlend`).
+
+### Features & Performance — Wave 15: `relic-character` Procedural SDF Character & Creature Builder, Geodesic Voxel Binding & `Character Lab`
+
+- **`crates/relic-character` — GPU- & UI-Free Procedural Character & Creature Synthesis Crate (opt-in `--features character` on `relic`, default OFF, `0 KB` default WASM bloat):**
+  - Added skeleton-driven implicit SDF sculpting (`SdfPrimitive::{Capsule, TaperedCapsule, Ellipsoid, HornArc}`, `SdfField`, scanline-culled `SdfGrid`) combining Bloomenthal & Shoemake polynomial smooth-min with Gourmel et al. (SIGGRAPH 2013) gradient-controlled blend attenuation so parallel inner thighs, armpits, and splayed multi-leg pairs never web across narrow air gaps, extracted into closed watertight outward-CCW `MeshData` (`<= 65,535` verts) via Dual Surface Nets with volume-preserving Taubin `(λ, μ)` smoothing, analytical SDF gradient normals, and Forsyth vertex-cache optimization.
+  - Added automatic Geodesic Voxel Binding (`compute_geodesic_skin_weights`, `BoneSegment`, `GeodesicBindConfig`, `SkinBinding`; Baran & Popović *Pinocchio* 2007, Dionne & de Lasa 2013) propagating exact Top-4 Distinct-Source Geodesic Dijkstra distances strictly through interior (`sdf <= 0`) voxels for zero cross-gap weight bleed and `C^∞` logistic-softmax normalized 4-bone weights ready for `SkinningMode::DualQuaternion`.
+  - Added parametric humanoid synthesis (`HumanoidBodyParams`, `build_humanoid`) and feature-driven non-human creature synthesis (`CreatureBlueprint::{quadruped_hound, hexapod_stalker, horned_biped}`, `build_creature`, `1..=4` leg pairs) plus morphology-agnostic `CreatureAnimator` driving humanoids (via `HumanoidAnimator` + `GaitGenerator`) and multi-legged creatures (phase-oscillator footfalls, predictive parabolic swing arcs, Center-of-Mass support-polygon body leveling, analytical `solve_two_bone_ik`, `SpringBoneChain` tail physics, and `solve_look_at_chain` head tracking) over arbitrary `ground_height(x, z)` terrain.
+- **`character-lab` (`"Character Lab"`) Interactive Showcase (`examples/scenes/src/feature/character_lab/`, `examples/rune-embed`):**
+  - Registered `character-lab` in the `Systems` category of `rune-embed` over a sculpted golden-hour rolling stone courtyard with live re-synthesizing controls for `Archetype` (`Humanoid` | `Quadruped` | `Hexapod` | `Horned Biped`), `Musculature / Bulk`, `Height / Scale`, `Leg Splay / Ratio`, `Speed`, `Dual-Quaternion Skinning`, and `Animate`.
+
+### Features & Performance — Wave 13: `relic-anim` Character Animation Stack & CPU/GPU Dual-Quaternion Skinning (`DQS`)
+
+- **`crates/relic-anim` — GPU- & UI-Free Character Animation Crate (opt-in `--features anim` on `relic`, default OFF, `0 KB` default WASM bloat):**
+  - Added pure-CPU (`glam` + `relic-core` only, `#![forbid(unsafe_code)]`, `wasm32`-ready) skeletal animation stack: `Rig` / `RigBuilder`, `LocalPose`, `ModelPose` (with `apply_to_scene`, `write_joint_matrices`, and `write_joint_dual_quats`), `BoneMask`, `PoseClip`, `AnimEvent`, and `RootMotionDelta` (`12.38 us/character` for a full 64-bone character stack in `bench_anim`).
+  - Added cubic-polynomial `Inertializer` for zero-pop arbitrary-pose transitions, `BlendSpace1D` / `BlendSpace2D` (delaunay/barycentric & polar blending), `AnimStateMachine` with inertialized/crossfade transitions, analytic `solve_two_bone_ik` (pole vector + soft-clamp), `solve_fabrik` with swing/twist cone limits, `solve_look_at_chain`, `apply_twist_bone` swing-twist redistribution, stride & orientation warping, deterministic `SpringBoneChain` secondary physics with sphere/capsule colliders, and `MotionDatabase` + `TrajectoryPredictor` motion matching.
+  - Added high-level ergonomic character animation DSL & self-verification APIs: `HumanoidRig` (auto-mapping Relic/Mixamo/glTF/VRM/Blender/UE rigs + anatomical `JointLimits` safety clamping), degree-based `PoseBuilder` with sagittal `mirror_left_right`, pose-to-pose `ClipBuilder` (`Ease` curves, `.mirror_second_half()`, `.with_overlap()`, `.with_breathing()`), biomechanical `GaitGenerator` (`idle`, `walk`, `run`, `climb_stairs`, `wave`), one-call `HumanoidAnimator`, and `audit_clip` -> `ClipAuditReport`.
+- **CPU & GPU Dual-Quaternion Skinning (`crates/relic-core/src/math.rs`, `skin.rs`, `crates/relic-render/src/skinned*`):**
+  - Added `DualQuat` (32-byte `#[repr(C)]` unit dual quaternion with rigid `Mat4` / `Transform` conversions, antipodal hemisphere sign alignment, and `transform_point3` / `transform_vector3`) and `SkinningMode` (`LinearBlend` default, `DualQuaternion` opt-in via `SkinnedMesh::with_skinning_mode`).
+  - Implemented volume-preserving GPU Dual-Quaternion Skinning in `relic-render` (`SkinnedMeshPass` + `SkinnedShadowPass` + `SkinnedDepthPass`), halving bone-palette storage bandwidth (`32 B` per joint vs `64 B` `Mat4`, `50%` reduction) with `-10.1%` median / `-27.4%` p90 frame time on a 24×64-bone Metal benchmark while preserving `wgpu::Features::empty()` and `Limits::downlevel_defaults()`.
+- **`character-rig` (`"Character Rig"`) Interactive Showcase (`examples/scenes/src/feature/character_rig/`, `examples/rune-embed`):**
+  - Added a multi-material 24-bone stylized Astral Wayfarer patrolling a closed twilight courtyard loop (`Walk` across flagstones, `Climb` up a 3-step stone-and-brass staircase with grounded Two-Bone Foot IK & damped pelvis tracking, `Idle` on an upper overlook gazing at an orbiting golden astrolabe wisp, and `Run` down a sloped return ramp with a 5-bone spring-physics crimson velvet cloak) driven by `AnimStateMachine` with live Inspector state-machine & Foot IK readouts, `Patrol`/`Idle`/`Walk`/`Climb`/`Run` mode selector, `DQS` vs `LBS`, Foot IK, Motion Matching, Speed, Wind, and Animate controls.
+
 ### Performance — Wave 16: Instrumentation, SoA Culling & Bind Dedup, GPU Pass Tightening & Incremental Core/Physics (`relic-core`, `relic-physics`, `relic-render`)
 
 - **Instrumentation & Profiling (`crates/relic-render/src/renderer/{stats,stereo,viewport/pool}.rs`, `examples/bench_engine`):**

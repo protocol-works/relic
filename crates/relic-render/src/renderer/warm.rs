@@ -524,6 +524,7 @@ impl Renderer {
         // 5. Skinned meshes.
         #[cfg(feature = "skinned")]
         let mut pending_skinned_pipes: HashSet<(
+            relic_core::SkinningMode,
             MeshPipelineKey,
             crate::skinned::SkinnedFragmentProfile,
         )> = HashSet::new();
@@ -569,11 +570,15 @@ impl Renderer {
                 )
             });
             pass.ensure_formats_with_multiview(formats, multiview_mask);
-            if !pass.has_pipeline_for(skin_key, skin_profile) {
+            if !pass.has_pipeline_for_mode(entry.skinning_mode, skin_key, skin_profile) {
                 if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                    pass.warm_pipeline_for(skin_key, skin_profile);
+                    pass.warm_pipeline_for_mode(entry.skinning_mode, skin_key, skin_profile);
                     tracker.compiled_pipelines += 1;
-                } else if pending_skinned_pipes.insert((skin_key, skin_profile)) {
+                } else if pending_skinned_pipes.insert((
+                    entry.skinning_mode,
+                    skin_key,
+                    skin_profile,
+                )) {
                     tracker.pending_extra_pipelines += 1;
                 }
             }
