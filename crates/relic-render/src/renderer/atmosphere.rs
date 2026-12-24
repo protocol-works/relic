@@ -153,7 +153,10 @@ impl AtmosphereSkyPass {
         );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-atmosphere-sky-bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            ),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-atmosphere-sky-pl"),
@@ -193,10 +196,13 @@ impl AtmosphereSkyPass {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-atmosphere-sky-bg"),
             layout: &bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
+            entries: &ColorHookBinding::with_entry(
+                hook,
+                &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                }],
+            ),
         });
         Self {
             formats,
@@ -965,7 +971,8 @@ fn fs_sky_dome(in: SkyOut) -> @location(0) vec4<f32> {
     let far_p = far_h.xyz / select(far_h.w, 1e-6, abs(far_h.w) < 1e-6);
     let world_dir = normalize(far_p - near_p);
 
-    let hdr = eval_atmosphere_sky(world_dir);
+    //@hook:    let hdr = _relic_hook_sky(eval_atmosphere_sky(world_dir), world_dir);
+    let hdr = eval_atmosphere_sky(world_dir); //@nohook
     let ldr = tonemap_agx(max(hdr, vec3<f32>(0.0)));
     let out_rgb = select(ldr, hdr, u.mode.x >= 0.5);
     return vec4<f32>(out_rgb, 1.0);
