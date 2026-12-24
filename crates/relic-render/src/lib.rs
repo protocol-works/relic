@@ -164,7 +164,8 @@ pub use post::{
     MAX_FROXEL_LIGHTS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS, MAX_RADIANCE_CASCADES,
     MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS, MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES,
     MIN_RADIANCE_CASCADES, OUTLINE_MASK_FORMAT, OcclusionIblSources, OutlineConfig,
-    OutlineMaskPipeline, PostProcessConfig, RadianceCascadesConfig, SmaaConfig, SpatialUpscalePass,
+    OutlineMaskPipeline, PostProcessConfig, RadianceCascadesConfig, RenderPassFrame,
+    RenderPassHook, RenderPassId, RenderPassSetup, RenderPassStage, SmaaConfig, SpatialUpscalePass,
     SsaoConfig, SsrConfig, SsrSurfacePipeline, TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping,
     UpscaleConfig, UpscaleFilter, VignetteConfig, bent_specular_occlusion, specular_occlusion,
 };

@@ -9,6 +9,9 @@
 //! pipelines and allocates its render targets only once enabled, and frees the targets as soon
 //! as it is disabled.
 //!
+//! A project's own passes over the HDR picture ([`RenderPassHook`]) run right before or after
+//! temporal anti-aliasing.
+//!
 //! Film grain ([`FilmGrainConfig`]) and a vignette ([`VignetteConfig`]) are opt-in parts of the
 //! tone-mapping composite and need no targets of their own.
 //!
@@ -54,6 +57,7 @@ mod radiance_cascades;
 mod rain;
 #[cfg(feature = "weather-rain")]
 mod rain_wgsl;
+mod render_pass;
 pub(crate) mod sgsr_wgsl;
 mod shaders;
 mod shafts;
@@ -110,6 +114,10 @@ pub use relic_core::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
 #[cfg(feature = "volumetric-clouds")]
 pub use relic_core::{
     MAX_VOLUMETRIC_CLOUD_STEPS, MIN_VOLUMETRIC_CLOUD_STEPS, VolumetricCloudConfig,
+};
+pub(crate) use render_pass::RenderPasses;
+pub use render_pass::{
+    RenderPassFrame, RenderPassHook, RenderPassId, RenderPassSetup, RenderPassStage,
 };
 pub(crate) use shaders::TONEMAP_AGX_WGSL;
 pub use shafts::{
@@ -431,7 +439,7 @@ impl EffectComposer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let multisampled = hdr_target.samples() > 1;
-        let initial_comp_key = CompositeKey::predicted(&config, false, false);
+        let initial_comp_key = CompositeKey::predicted(&config, false, false, false);
         let warm_ldr = config.fxaa_active() || config.smaa_active() || config.upscale.active();
         let (composite_1x, composite_msaa) = if multisampled {
             let mut comp = CompositePipelines::new(device, true);

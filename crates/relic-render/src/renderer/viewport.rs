@@ -5,7 +5,10 @@ use relic_core::{Camera, Scene};
 
 use crate::blit::{BlitPass, BlitSource};
 use crate::context::{DEPTH_FORMAT, TargetFormats};
-use crate::post::{EffectComposer, PostProcessConfig, sanitize_render_scale, scaled_extent};
+use crate::post::{
+    EffectComposer, PostProcessConfig, RenderPassHook, RenderPassId, RenderPassStage, RenderPasses,
+    sanitize_render_scale, scaled_extent,
+};
 use crate::target::OffscreenTarget;
 
 use super::{RenderStats, Renderer, TextureBudget, WarmBudget, WarmProgress};
@@ -26,6 +29,8 @@ pub struct EmbeddedViewport {
     blit: BlitPass,
     post_config: Option<PostProcessConfig>,
     composer: Option<EffectComposer>,
+    /// The project's own passes while there is no composer to hold them.
+    render_passes: RenderPasses,
     pub(super) surface: Option<(OffscreenTarget, BlitSource)>,
     /// [`EffectComposer::set_render_scale`] of the composer.
     pub(super) render_scale: f32,
@@ -76,6 +81,7 @@ impl EmbeddedViewport {
             blit: BlitPass::new(device),
             post_config,
             composer: None,
+            render_passes: RenderPasses::default(),
             surface: None,
             render_scale: 1.0,
             #[cfg(feature = "xr")]
@@ -83,9 +89,66 @@ impl EmbeddedViewport {
         }
     }
 
+    /// The post-processing that frames are drawn with. While the project has passes of its own,
+    /// active or not, even a configuration that does nothing counts, so that switching a pass does
+    /// not switch the formats of the scene.
     #[inline]
     pub(super) fn active_post_config(&self) -> Option<PostProcessConfig> {
-        self.post_config.filter(|cfg| !cfg.is_noop())
+        self.post_config
+            .filter(|cfg| !cfg.is_noop() || self.has_render_passes())
+    }
+
+    fn has_render_passes(&self) -> bool {
+        let held = self.composer.as_ref().map(EffectComposer::render_passes);
+        !held.unwrap_or(&self.render_passes).is_empty()
+    }
+
+    /// Drops the composer, but not the project's passes in it.
+    fn drop_composer(&mut self) {
+        if let Some(mut composer) = self.composer.take() {
+            self.render_passes = composer.take_render_passes();
+        }
+    }
+
+    /// [`EffectComposer::add_render_pass`]. The viewport keeps the pass when it makes a new
+    /// composer. It runs only while [`Self::post_processing`] is `Some`, and not in stereo frames.
+    pub fn add_render_pass(
+        &mut self,
+        stage: RenderPassStage,
+        pass: impl RenderPassHook,
+    ) -> RenderPassId {
+        match &mut self.composer {
+            Some(composer) => composer.add_render_pass(stage, pass),
+            None => self.render_passes.add(stage, Box::new(pass)),
+        }
+    }
+
+    /// [`EffectComposer::remove_render_pass`].
+    pub fn remove_render_pass(&mut self, id: RenderPassId) -> Option<Box<dyn RenderPassHook>> {
+        let pass = match &mut self.composer {
+            Some(composer) => composer.remove_render_pass(id),
+            None => self.render_passes.remove(id).map(|(_, pass)| pass),
+        };
+        if self.active_post_config().is_none() {
+            self.drop_composer();
+        }
+        pass
+    }
+
+    /// [`EffectComposer::render_pass`].
+    pub fn render_pass<P: RenderPassHook>(&self, id: RenderPassId) -> Option<&P> {
+        match &self.composer {
+            Some(composer) => composer.render_pass(id),
+            None => self.render_passes.get(id),
+        }
+    }
+
+    /// [`EffectComposer::render_pass_mut`].
+    pub fn render_pass_mut<P: RenderPassHook>(&mut self, id: RenderPassId) -> Option<&mut P> {
+        match &mut self.composer {
+            Some(composer) => composer.render_pass_mut(id),
+            None => self.render_passes.get_mut(id).map(|(_, pass)| pass),
+        }
     }
 
     /// Offscreen [`TargetFormats`] used by this viewport.
@@ -174,7 +237,7 @@ impl EmbeddedViewport {
                     let want_compact = cfg.hdr_compact && self.hdr_compact_supported;
                     let is_compact = comp.hdr_format() == wgpu::TextureFormat::Rg11b10Ufloat;
                     if want_compact != is_compact {
-                        self.composer = None;
+                        self.drop_composer();
                     } else {
                         comp.set_config(cfg);
                     }
@@ -183,7 +246,7 @@ impl EmbeddedViewport {
             None => {
                 // Release unused HDR MSAA/SSAO/Bloom targets immediately when PostFX is disabled
                 // or is a no-op (all stages off, ToneMapping::None, exposure 1.0).
-                self.composer = None;
+                self.drop_composer();
             }
         }
     }
@@ -238,6 +301,7 @@ impl EmbeddedViewport {
             let composer = self.composer.get_or_insert_with(|| {
                 let mut c = EffectComposer::with_config(device, 1, 1, self.formats.samples, cfg);
                 c.release_targets();
+                c.set_render_passes(std::mem::take(&mut self.render_passes));
                 c
             });
             self.renderer.feed_color_hook(composer, scene);
@@ -425,6 +489,7 @@ impl EmbeddedViewport {
         if let Some(cfg) = self.active_post_config() {
             let composer = prepared_composer(
                 &mut self.composer,
+                &mut self.render_passes,
                 device,
                 cfg,
                 self.formats.samples,
@@ -480,6 +545,7 @@ impl EmbeddedViewport {
         let size = (size.0.max(1), size.1.max(1));
         prepared_composer(
             &mut self.composer,
+            &mut self.render_passes,
             device,
             cfg,
             self.formats.samples,
@@ -523,6 +589,7 @@ impl EmbeddedViewport {
 /// same setup [`EmbeddedViewport`]'s encode and jitter query run, so both see the same sizes.
 fn prepared_composer<'c>(
     composer: &'c mut Option<EffectComposer>,
+    render_passes: &mut RenderPasses,
     device: &wgpu::Device,
     cfg: PostProcessConfig,
     samples: u32,
@@ -547,7 +614,9 @@ fn prepared_composer<'c>(
             } else {
                 (w, h)
             };
-            composer.insert(EffectComposer::with_config(device, cw, ch, samples, cfg))
+            let mut new = EffectComposer::with_config(device, cw, ch, samples, cfg);
+            new.set_render_passes(std::mem::take(render_passes));
+            composer.insert(new)
         }
     };
     composer.set_render_scale(render_scale);

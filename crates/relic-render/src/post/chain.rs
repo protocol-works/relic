@@ -1,6 +1,7 @@
 //! Orchestrates [`EffectComposer`]'s lazy, opt-in stages: the HDR chain (contact shadows →
 //! screen-space reflections → light shafts → depth of field → temporal anti-aliasing) that runs
-//! between the scene render and bloom / tone mapping, and SMAA on the tone-mapped image.
+//! between the scene render and bloom / tone mapping, and SMAA on the tone-mapped image. A
+//! project's own passes ([`super::RenderPassHook`]) run before and after temporal anti-aliasing.
 //!
 //! Each stage is created, compiled, and allocated only once its config enables it, and its
 //! screen-sized targets are freed as soon as it is disabled.
@@ -26,6 +27,7 @@ use super::lens_flare::LensFlareStage;
 use super::radiance_cascades::{RadianceCascadesStage, supports_radiance_cascades_compute};
 #[cfg(feature = "weather-rain")]
 use super::rain::RainStage;
+use super::render_pass::{RenderPassStage, RenderPasses};
 use super::shafts::LightShaftSources;
 #[cfg(feature = "postfx-extended")]
 use super::shafts::ShaftStage;
@@ -62,6 +64,7 @@ const AERIAL_BIT: u16 = 1 << 8;
 const SSS_BIT: u16 = 1 << 9;
 #[cfg(feature = "weather-rain")]
 const RAIN_BIT: u16 = 1 << 10;
+// `render_pass.rs` has the next two.
 
 /// Lazily created stage state owned by [`EffectComposer`].
 #[derive(Debug, Default)]
@@ -93,6 +96,8 @@ pub(super) struct LazyStages {
     pub(super) rain: Option<Box<RainStage>>,
     pub(super) taa: Option<Box<TaaStage>>,
     pub(super) upscale: Option<Box<SpatialUpscaleStage>>,
+    /// The project's own passes.
+    pub(super) passes: RenderPasses,
     /// The renderer's colour hook.
     pub(super) color_hook: Option<FedHook>,
     /// World-space unit direction toward the key light for contact shadows.
@@ -181,6 +186,7 @@ impl LazyStages {
         if let Some(stage) = &mut self.upscale {
             stage.release();
         }
+        self.passes.release();
         self.tail = None;
         self.mask = 0;
         self.ao_folded = false;
@@ -191,7 +197,8 @@ impl LazyStages {
     pub(super) fn bytes(&self) -> u64 {
         let base = self.occlusion.as_ref().map_or(0, |s| s.bytes())
             + self.taa.as_ref().map_or(0, |s| s.bytes())
-            + self.upscale.as_ref().map_or(0, |s| s.bytes());
+            + self.upscale.as_ref().map_or(0, |s| s.bytes())
+            + self.passes.bytes();
         #[cfg(feature = "postfx-extended")]
         let extended = self.ssr.as_ref().map_or(0, |s| s.bytes())
             + self.shafts.as_ref().map_or(0, |s| s.bytes())
@@ -351,6 +358,7 @@ impl EffectComposer {
             || self.froxel_fog_active()
             || self.config.bokeh.active()
             || self.config.taa.enabled
+            || self.lazy.passes.read_depth()
             || cin_depth
             || clouds_depth
             || aerial_depth
@@ -595,6 +603,7 @@ impl EffectComposer {
             || froxel_active
             || cfg.bokeh.active()
             || cfg.taa.enabled
+            || self.lazy.passes.any_active()
             || clouds_active
             || aerial_active
             || sss_active
@@ -745,6 +754,7 @@ impl EffectComposer {
         let rain = cfg.rain_active();
         #[cfg(not(feature = "weather-rain"))]
         let rain = false;
+        let pass_bits = self.refresh_render_passes();
         let bent_gtso = run_ssao && cfg.ssao.bent_normals_active();
         // Ambient occlusion (or GTSO + bent-normal IBL steering) is folded into the HDR color
         // before subsurface scattering, aerial perspective, and any stage that reads HDR color.
@@ -760,7 +770,8 @@ impl EffectComposer {
                     || froxel
                     || rain
                     || bokeh
-                    || taa));
+                    || taa
+                    || pass_bits != 0));
         #[cfg(feature = "compute")]
         let froxel_bit = u16::from(froxel) * FROXEL_BIT;
         #[cfg(not(feature = "compute"))]
@@ -799,6 +810,7 @@ impl EffectComposer {
             | extended_bits
             | froxel_bit
             | rain_bit
+            | pass_bits
             | (u16::from(taa) * TAA_BIT);
 
         if !occlusion && let Some(stage) = &mut self.lazy.occlusion {
@@ -984,15 +996,19 @@ impl EffectComposer {
                 .get_or_insert_with(|| Box::new(BokehStage::new(device)))
                 .prepare(&cx, &color);
         }
+        let before_taa = RenderPassStage::BeforeTaa;
+        color = self.lazy.passes.prepare(before_taa, &cx, color);
         if taa {
-            // Last in the chain: everything that writes HDR color is accumulated, and bloom and
-            // tone mapping see the stable result.
+            // After everything of the engine that writes HDR color, so that all of it is
+            // accumulated and bloom and tone mapping see the stable result.
             color = self
                 .lazy
                 .taa
                 .get_or_insert_with(|| Box::new(TaaStage::new(device)))
                 .prepare(&cx, &color);
         }
+        let before_bloom = RenderPassStage::BeforeBloom;
+        color = self.lazy.passes.prepare(before_bloom, &cx, color);
 
         if rebuild {
             // Bloom's first downsample and the composite read the chain's final color.
@@ -1142,11 +1158,15 @@ impl EffectComposer {
         {
             stage.encode(&cx, encoder, belt.as_deref_mut(), &self.config.bokeh);
         }
+        let passes = &mut self.lazy.passes;
+        let before_taa = RenderPassStage::BeforeTaa;
+        passes.encode(before_taa, &cx, encoder, belt.as_deref_mut());
         if mask & TAA_BIT != 0
             && let Some(stage) = &mut self.lazy.taa
         {
-            stage.encode(&cx, encoder, belt, &self.config, taa_area);
+            stage.encode(&cx, encoder, belt.as_deref_mut(), &self.config, taa_area);
         }
+        passes.encode(RenderPassStage::BeforeBloom, &cx, encoder, belt);
     }
 
     /// Allocates (or frees) the SMAA targets over the LDR intermediate. `ldr_replaced` is `true`

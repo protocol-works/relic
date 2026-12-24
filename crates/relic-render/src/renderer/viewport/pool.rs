@@ -124,7 +124,9 @@ impl ViewportPool {
     /// means none). Returns whether the sample count changed.
     ///
     /// A change drops every slot, so each one compiles its pipelines and uploads its scene
-    /// again on its next encode: call this for a settings change, not per frame.
+    /// again on its next encode: call this for a settings change, not per frame. When it returns
+    /// `true`, passes of [`EmbeddedViewport::add_render_pass`] are gone too: add them again
+    /// through [`Self::viewport_mut`].
     pub fn set_samples(&mut self, samples: u32) -> bool {
         let samples = if samples >= 4 { 4 } else { 1 };
         if self.formats.samples == samples {
@@ -642,7 +644,9 @@ impl ViewportPool {
 
     /// Releases all GPU-allocated per-slot [`EmbeddedViewport`]s (for example when a host UI
     /// compositor's `wgpu::Device` / `DeviceKey` changes), preserving configured target formats and
-    /// post-processing defaults/overrides for future frames.
+    /// post-processing defaults/overrides for future frames. Passes of
+    /// [`EmbeddedViewport::add_render_pass`] are dropped with their slot: add them again through
+    /// [`Self::viewport_mut`].
     pub fn release_gpu(&mut self) {
         self.slots.clear();
     }
