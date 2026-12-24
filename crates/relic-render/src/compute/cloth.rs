@@ -14,17 +14,17 @@ use relic_core::{Camera, MeshData};
 use relic_physics::PhysicsWorld;
 use wgpu::util::DeviceExt;
 
-use crate::context::{RenderError, TargetFormats, color_target, supports_compute};
+use crate::context::{RenderError, TargetFormats, supports_compute};
 use crate::mesh::Lighting;
 
+use super::cloth_draw::ClothPipelines;
 use super::cloth_wgsl::{
-    CLOTH_COMPUTE_BINDINGS_WGSL, CLOTH_COMPUTE_BODY_WGSL, CLOTH_PACK_GEOM_WGSL, CLOTH_RENDER_WGSL,
+    CLOTH_COMPUTE_BINDINGS_WGSL, CLOTH_COMPUTE_BODY_WGSL, CLOTH_PACK_GEOM_WGSL,
 };
 use super::colliders::{
     COLLIDER_COMMON_FUNCS_WGSL, COLLIDER_COMMON_STRUCTS_WGSL, GpuBvhNode, GpuBvhTri,
     GpuColliderBody, GpuColliderState, GpuPrimitiveBank,
 };
-use super::taa_mask::reactive_mask_pipeline;
 use super::{
     UNIFORM_RING_SLOTS, dynamic_uniform_entry, next_ring_offset, read_gpu_pod_slice,
     static_uniform_entry, storage_entry, uniform_ring_stride,
@@ -337,11 +337,7 @@ pub struct GpuSpringCloth {
     draw_uniform_stride: u64,
     draw_slot_cursor: AtomicU32,
     draw_bg: wgpu::BindGroup,
-    render_pipeline: wgpu::RenderPipeline,
-    /// Shader and layout of the render pipeline, for the TAA reactive mask pipeline.
-    mask_source: (wgpu::ShaderModule, wgpu::PipelineLayout),
-    /// Built on the first [`Self::draw_taa_mask`].
-    mask_pipeline: OnceLock<wgpu::RenderPipeline>,
+    pipelines: ClothPipelines,
     cols: u32,
     rows: u32,
     vertex_count: u32,
@@ -651,44 +647,6 @@ impl GpuSpringCloth {
             ],
         });
 
-        let render_shader = crate::shader_module::create(
-            device,
-            "relic-compute-cloth-render-shader",
-            CLOTH_RENDER_WGSL,
-            None,
-            None,
-        );
-        let render_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-compute-cloth-render-pl"),
-            bind_group_layouts: &[Some(&draw_bgl)],
-            immediate_size: 0,
-        });
-        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("relic-compute-cloth-render-pipeline"),
-            layout: Some(&render_pl),
-            vertex: wgpu::VertexState {
-                module: &render_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &render_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &color_target(formats.color, None),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: formats.depth_state(true, wgpu::CompareFunction::LessEqual),
-            multisample: formats.multisample(),
-            multiview_mask: None,
-            cache: None,
-        });
-
         Some(Self {
             device: device.clone(),
             buffers: [buf_a, buf_b],
@@ -717,9 +675,7 @@ impl GpuSpringCloth {
             draw_uniform_stride,
             draw_slot_cursor: AtomicU32::new(0),
             draw_bg,
-            render_pipeline,
-            mask_source: (render_shader, render_pl),
-            mask_pipeline: OnceLock::new(),
+            pipelines: ClothPipelines::new(device, formats, draw_bgl, None),
             cols,
             rows,
             vertex_count,
@@ -1152,6 +1108,20 @@ impl GpuSpringCloth {
         self.geom_tex_initialized.store(true, Ordering::Release);
     }
 
+    /// Takes over the colour hook of the renderer in whose scene pass the cloth is drawn, from
+    /// [`crate::Renderer::color_hook_binding`]; `None` draws it as it is without one. Call it
+    /// again whenever that renderer's hook changes.
+    ///
+    /// Compiles shaders if the code of the hook is another one, so call it while loading. The
+    /// binding of another renderer with the same hook costs nothing.
+    pub fn set_color_hook(
+        &mut self,
+        device: &wgpu::Device,
+        hook: Option<&crate::ColorHookBinding>,
+    ) {
+        self.pipelines.set_color_hook(device, hook);
+    }
+
     /// Zero-copy double-sided bicubic Cook-Torrance GGX draw of the cloth mesh using
     /// [`Lighting::default`].
     pub fn draw(&self, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, camera: &Camera) {
@@ -1167,7 +1137,7 @@ impl GpuSpringCloth {
         camera: &Camera,
         lighting: &Lighting,
     ) {
-        pass.set_pipeline(&self.render_pipeline);
+        self.pipelines.set_for_draw(pass);
         self.draw_mesh(queue, pass, camera, lighting);
     }
 
@@ -1183,18 +1153,7 @@ impl GpuSpringCloth {
         pass: &mut wgpu::RenderPass<'_>,
         camera: &Camera,
     ) {
-        let pipeline = self.mask_pipeline.get_or_init(|| {
-            let (shader, layout) = &self.mask_source;
-            reactive_mask_pipeline(
-                &self.device,
-                "relic-compute-cloth-taa-mask-pipeline",
-                shader,
-                layout,
-                &[],
-                "fs_mask",
-            )
-        });
-        pass.set_pipeline(pipeline);
+        self.pipelines.set_for_mask(&self.device, pass);
         self.draw_mesh(queue, pass, camera, &Lighting::default());
     }
 
