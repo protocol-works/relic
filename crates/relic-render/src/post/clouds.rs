@@ -86,12 +86,18 @@ impl VolumetricCloudSources {
             (light_rgb, zenith, scene.background)
         };
 
+        // Clouds stand in the sky, so the film greys the light they are lit by.
+        let filmed = |rgb: [f32; 3]| match &scene.film {
+            Some(film) => film.grade_sky(rgb),
+            None => rgb,
+        };
+
         Some(Self {
             config,
             sun_dir,
-            sun_color,
-            sky_zenith,
-            sky_horizon,
+            sun_color: filmed(sun_color),
+            sky_zenith: filmed(sky_zenith),
+            sky_horizon: filmed(sky_horizon),
             time: if scene.time.is_finite() {
                 scene.time
             } else {

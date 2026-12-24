@@ -12,6 +12,7 @@ struct SurfaceCamera {
     camera_pos: vec4<f32>,
     // `y` = material texture mip bias (negative while TAA upscales).
     irr_fog: vec4<f32>,
+    film: array<vec4<f32>, 19>,
 };
 
 @group(0) @binding(0) var<uniform> u: SurfaceCamera;
@@ -716,6 +717,8 @@ const SURFACE_BODY_TAIL_WGSL: &str = r#"
             vec3<f32>(1.0),
         );
     }
+    // Tints the reflected scene, which already went through the film.
+    specular_color = film_filter(specular_color, film_at(in.world_pos));
     let emissive_lum = max(glow, 0.0)
         * dot(max(emissive_sample.rgb, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
     // `1.0` for normal lit receivers, `0.0` for unlit or strongly emissive surfaces.
@@ -744,8 +747,9 @@ pub(super) fn build_ssr_surface_wgsl(with_detail: bool) -> String {
     } else {
         ("", BASE_READS_WGSL, BASE_PERTURB_WGSL)
     };
+    let film = crate::film::film_wgsl("u.film");
     let tail = SURFACE_BODY_TAIL_WGSL.replace("/*PERTURB_NORMAL*/", perturb);
     format!(
-        "{SURFACE_HEADER_WGSL}\n{ext}\n@fragment\nfn fs_surface(in: VertOut, @builtin(front_facing) front_facing: bool) -> SurfaceOut {{\n{reads}\n{tail}"
+        "{SURFACE_HEADER_WGSL}\n{film}\n{ext}\n@fragment\nfn fs_surface(in: VertOut, @builtin(front_facing) front_facing: bool) -> SurfaceOut {{\n{reads}\n{tail}"
     )
 }

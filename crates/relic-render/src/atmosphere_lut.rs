@@ -14,10 +14,11 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3};
-use relic_core::{AERIAL_PERSPECTIVE_LUT_SIZE, AerialPerspectiveConfig, AtmosphereConfig};
+use relic_core::{AERIAL_PERSPECTIVE_LUT_SIZE, AerialPerspectiveConfig, AtmosphereConfig, Film};
 use wgpu::util::DeviceExt;
 
 use crate::context::{color_target, uniform_entry};
+use crate::film::{FilmUniforms, film_wgsl};
 use crate::ibl::create_trilinear_clamp_sampler;
 use crate::post::stage::{
     Attachment, StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline,
@@ -64,6 +65,8 @@ pub struct AerialPerspectiveSources {
     pub sun_horiz: [f32; 2],
     /// World-space distance (metres) corresponding to `w = 1.0` of the LUT.
     pub max_distance: f32,
+    /// The scene's film, which grades the light the air scatters in as it does the sky.
+    pub film: Option<Film>,
 }
 
 /// Cached `32 × 32 × 32` `Rgba16Float` Hillaire 2020 Aerial Perspective Volume LUT and 1-pass
@@ -331,6 +334,7 @@ impl AerialPerspectiveLut {
             sampler: self.sampler.clone(),
             sun_horiz,
             max_distance: ap.max_distance,
+            film: None,
         })
     }
 }
@@ -345,9 +349,10 @@ struct AerialApplyUniforms {
     viewport: [f32; 4],
     /// `[sun_horiz_x, sun_horiz_z, 31/32, 0.5/32]`.
     sun_lut_scale: [f32; 4],
+    film: FilmUniforms,
 }
 
-const _: () = assert!(std::mem::size_of::<AerialApplyUniforms>() == 112);
+const _: () = assert!(std::mem::size_of::<AerialApplyUniforms>() == 416);
 const _: () = assert!(std::mem::size_of::<AerialApplyUniforms>().is_multiple_of(16));
 
 #[derive(Debug)]
@@ -414,7 +419,7 @@ impl AerialPerspectiveStage {
                 cx.device,
                 "relic-aerial-apply-shader",
                 Some(cx.msaa),
-                AERIAL_APPLY_BODY_WGSL,
+                &format!("{AERIAL_APPLY_BODY_WGSL}{}", film_wgsl("u.film")),
             );
             let pipeline = fullscreen_pipeline(
                 cx.device,
@@ -491,6 +496,7 @@ impl AerialPerspectiveStage {
                 31.0 / 32.0,
                 0.5 / 32.0,
             ],
+            film: FilmUniforms::new(sources.film.as_ref(), cx.camera.eye),
         };
         crate::upload::write_buffer_maybe_belt(
             cx.queue,
@@ -730,6 +736,7 @@ struct AerialApplyUniforms {
     camera_pos_inv_dist: vec4<f32>,
     viewport: vec4<f32>,
     sun_lut_scale: vec4<f32>,
+    film: array<vec4<f32>, 19>,
 };
 
 @group(0) @binding(0) var<uniform> u: AerialApplyUniforms;
@@ -769,7 +776,16 @@ fn fs_aerial_apply(in: FsOut) -> @location(0) vec4<f32> {
 
     let uvw = vec3<f32>(t_u, t_v, t_w) * u.sun_lut_scale.z + vec3<f32>(u.sun_lut_scale.w);
     let ap = textureSampleLevel(ap_lut_tex, ap_sampler, uvw, 0.0);
-    let out_rgb = max(color.rgb, vec3<f32>(0.0)) * clamp(ap.a, 0.0, 1.0) + max(ap.rgb, vec3<f32>(0.0));
+    let transmittance = clamp(ap.a, 0.0, 1.0);
+    var veil = max(ap.rgb, vec3<f32>(0.0));
+    if u.film[0].x > 0.0 {
+        // The surface is graded already. The air in front of it is graded as the sky it fades
+        // into, whatever patch the surface stands in, and at the radiance it has where it covers
+        // everything, so that the film's contrast does not bend how much of it there is.
+        let cover = max(1.0 - transmittance, 1e-3);
+        veil = film_sky(veil / cover, ray_dir) * cover;
+    }
+    let out_rgb = max(color.rgb, vec3<f32>(0.0)) * transmittance + veil;
     return vec4<f32>(out_rgb, color.a);
 }
 "#;

@@ -26,6 +26,8 @@ const SPOT_SHADOW_NEAR: f32 = 0.15;
 /// GPU state behind [`LitFrameBindings`], owned by a [`Renderer`] across frames.
 #[derive(Debug, Default)]
 pub(super) struct LitFrameState {
+    /// The scene's film, for the surface prepass of screen-space reflections.
+    pub(super) film: Option<relic_core::Film>,
     pub(super) clusters: LightClusters,
     #[cfg(feature = "compute")]
     pub(super) offscreen_clusters: LightClusters,
@@ -560,6 +562,7 @@ impl Renderer {
             &mut lighting.light_gobo_slots,
         );
         self.lit_frame.gobo_binding = gobo.clone();
+        self.lit_frame.film = scene.film;
         self.shaft_lights = LightShaftLights::from_lighting(&lighting);
         self.lit_frame.froxel_lights = FroxelFogLights::from_lighting(&lighting);
         // Offscreen views render at their own resolution, unbiased.
@@ -569,6 +572,7 @@ impl Renderer {
             irradiance,
             gobo,
             fog_probe_light: scene.fog.is_some_and(|fog| fog.probe_light),
+            film: scene.film,
             texture_lod_bias: if main_view {
                 self.lit_frame.base_texture_lod_bias + self.lit_frame.texture_lod_bias
             } else {
@@ -617,6 +621,7 @@ impl Renderer {
             irradiance: shared_lit.irradiance.clone(),
             gobo: shared_lit.gobo.clone(),
             fog_probe_light: shared_lit.fog_probe_light,
+            film: shared_lit.film,
             texture_lod_bias: self.lit_frame.base_texture_lod_bias
                 + self.lit_frame.texture_lod_bias,
             grab_max_mip: (!self.scene_capture.needs_mips()).then_some(0.0),

@@ -10,11 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
-use relic_core::{Camera, MeshData};
+use relic_core::{Camera, Film, MeshData};
 use relic_physics::PhysicsWorld;
 use wgpu::util::DeviceExt;
 
 use crate::context::{RenderError, TargetFormats, color_target, supports_compute};
+use crate::film::{FilmUniforms, film_wgsl};
 use crate::mesh::Lighting;
 
 use super::cloth_wgsl::{
@@ -297,6 +298,7 @@ pub(super) struct ClothDrawUniforms {
     pub(super) fog_color: [f32; 4],
     /// `[cols, rows, subdiv, render_cols]`.
     pub(super) grid_subdiv: [u32; 4],
+    pub(super) film: FilmUniforms,
 }
 
 /// Zero-copy GPU Position-Based Dynamics (PBD) cloth simulator, `Rgba32Float` Geometry-Image
@@ -335,6 +337,7 @@ pub struct GpuSpringCloth {
     pack_pipeline: wgpu::ComputePipeline,
     draw_uniform_buf: wgpu::Buffer,
     draw_uniform_stride: u64,
+    film: Option<Film>,
     draw_slot_cursor: AtomicU32,
     draw_bg: wgpu::BindGroup,
     render_pipeline: wgpu::RenderPipeline,
@@ -653,7 +656,9 @@ impl GpuSpringCloth {
 
         let render_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-compute-cloth-render-shader"),
-            source: wgpu::ShaderSource::Wgsl(CLOTH_RENDER_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{CLOTH_RENDER_WGSL}\n{}", film_wgsl("u.film")).into(),
+            ),
         });
         let render_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-compute-cloth-render-pl"),
@@ -712,6 +717,7 @@ impl GpuSpringCloth {
             pack_pipeline,
             draw_uniform_buf,
             draw_uniform_stride,
+            film: None,
             draw_slot_cursor: AtomicU32::new(0),
             draw_bg,
             render_pipeline,
@@ -1155,6 +1161,12 @@ impl GpuSpringCloth {
         self.draw_with_lighting(queue, pass, camera, &Lighting::default());
     }
 
+    /// Grades the cloth with `film`. The caller draws it, so hand it the
+    /// [`relic_core::Scene::film`] of the scene it hangs in.
+    pub fn set_film(&mut self, film: Option<Film>) {
+        self.film = film;
+    }
+
     /// Zero-copy double-sided bicubic Cook-Torrance GGX draw of the cloth mesh using custom
     /// [`Lighting`].
     pub fn draw_with_lighting(
@@ -1268,6 +1280,7 @@ impl GpuSpringCloth {
                 1.0,
             ],
             grid_subdiv: [self.cols, self.rows, subdiv, render_cols],
+            film: FilmUniforms::new(self.film.as_ref(), camera.eye),
         };
         let dyn_offset = next_ring_offset(&self.draw_slot_cursor, self.draw_uniform_stride);
         queue.write_buffer(

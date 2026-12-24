@@ -15,10 +15,10 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use relic_core::{Camera, Fog};
-use wgpu::util::DeviceExt;
+use relic_core::{Camera, Film, Fog};
 
 use crate::context::{TargetFormats, color_target, uniform_entry};
+use crate::film::{FilmUniforms, film_wgsl, filmed_uniform_buffer, write_filmed_uniforms};
 use crate::line::LineBlend;
 
 const ADDITIVE_BLENDING: wgpu::BlendState = wgpu::BlendState {
@@ -180,6 +180,7 @@ struct WideLineUniforms {
     viewport: vec4<f32>,
     fog_color: vec4<f32>,
     fog_params: vec4<f32>,
+    film: array<vec4<f32>, 19>,
 };
 
 @group(0) @binding(0) var<uniform> u: WideLineUniforms;
@@ -321,7 +322,7 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         let fog = clamp((dist - u.fog_params.x) / u.fog_params.y, 0.0, 1.0);
         rgb = mix(rgb, u.fog_color.rgb, fog);
     }
-    return vec4<f32>(rgb, in.color.a * coverage);
+    return vec4<f32>(film(rgb, in.world_pos), in.color.a * coverage);
 }
 "#;
 
@@ -358,7 +359,9 @@ impl WideLinePass {
     pub fn new(device: &wgpu::Device, formats: TargetFormats, capacity: usize) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-wide-line-shader"),
-            source: wgpu::ShaderSource::Wgsl(WIDE_LINE_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{WIDE_LINE_WGSL}\n{}", film_wgsl("u.film")).into(),
+            ),
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-wide-line-bgl"),
@@ -425,11 +428,7 @@ impl WideLinePass {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("relic-wide-line-ub"),
-            contents: bytemuck::bytes_of(&WideLineUniforms::zeroed()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        let uniform_buf = filmed_uniform_buffer::<WideLineUniforms>(device, "relic-wide-line-ub");
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-wide-line-bg"),
             layout: &bgl,
@@ -464,7 +463,13 @@ impl WideLinePass {
         segments: &[WideLineSegment],
     ) {
         let mut uploader = crate::upload::BufferUploader::from_queue(queue);
-        self.prepare_with(device, &mut uploader, uniforms, segments);
+        self.prepare_with(
+            device,
+            &mut uploader,
+            uniforms,
+            &FilmUniforms::default(),
+            segments,
+        );
     }
 
     pub(crate) fn prepare_with(
@@ -472,9 +477,10 @@ impl WideLinePass {
         device: &wgpu::Device,
         uploader: &mut crate::upload::BufferUploader<'_>,
         uniforms: &WideLineUniforms,
+        film: &FilmUniforms,
         segments: &[WideLineSegment],
     ) {
-        uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(uniforms));
+        write_filmed_uniforms(uploader, &self.uniform_buf, uniforms, film);
         if segments.len() > self.capacity {
             let new_cap = segments.len().next_power_of_two();
             self.instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -622,16 +628,18 @@ impl WideLinesState {
         viewport: (u32, u32),
         formats: TargetFormats,
         fog: Option<Fog>,
+        film: Option<&Film>,
     ) {
+        let film = FilmUniforms::new(film, camera.eye);
         if !self.segments.is_empty() {
             let uniforms = WideLineUniforms::new(camera, viewport.0, viewport.1, fog);
             let pass = self
                 .pass
                 .get_or_insert_with(|| WideLinePass::new(device, formats, 512));
-            pass.prepare_with(device, uploader, &uniforms, &self.segments);
+            pass.prepare_with(device, uploader, &uniforms, &film, &self.segments);
         } else if let Some(pass) = &mut self.pass {
             let uniforms = WideLineUniforms::new(camera, viewport.0, viewport.1, fog);
-            pass.prepare_with(device, uploader, &uniforms, &[]);
+            pass.prepare_with(device, uploader, &uniforms, &film, &[]);
         }
     }
 

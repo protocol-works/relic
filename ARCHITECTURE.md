@@ -147,7 +147,7 @@ at rest so sub-pixel detail and HDR highlights keep their energy.
 | --- | --- |
 | Camera placement and projection (field of view, aspect, clip planes, orthographic size) | motion: reprojected, history kept |
 | A camera cut, resize, render scale, MSAA sample count, TAA toggle or sample count | history reset |
-| Scene time, every light and its shadow settings, fog, background, ambient and hemisphere light, environment map (content id) and its settings, irradiance volume, box bevel, morph weights | compared by value |
+| Scene time, every light and its shadow settings, fog, film, background, ambient and hemisphere light, environment map (content id) and its settings, irradiance volume, box bevel, morph weights | compared by value |
 | Meshes, skinned, VAT and LOD meshes: geometry, material, lightmap, custom shader, morph targets and weights, environment probe, shadow and culling flags | compared by value; shared buffers (custom geometry, skin data, geometry videos) by identity |
 | The placement and visibility of every entry's node and of every skeleton joint | compared |
 | Sprites, ribbons (polylines point by point), reflectors, water surfaces, the outlined nodes | compared by value |
@@ -230,6 +230,16 @@ Each instance carries its transform and material parameters. The fragment shader
 - **Shadows:** IGN-rotated 3×3 hardware PCF across every shadow slot, plus optional spot gobos.
 - **Output:** raw linear HDR when a composer follows, otherwise a built-in filmic rolloff, then
   distance fog.
+- **Film (`Scene::film`):** a monochrome scene that keeps its colour inside a few soft world-space
+  spheres (`FilmPatch`). `film.rs` holds the one WGSL snippet for it; every scene pass appends its
+  uniform block and grades the linear colour just before the output step, so the display-referred,
+  direct-exposure, multiview, composer, mirror and cube-camera images agree, and turning it on
+  compiles nothing. `shader_pass/multiview.rs` wraps the fragment entry point of custom shaders to
+  do the same, rebuilding the world position from the fragment's depth. Colours sampled from an
+  image of the scene (mirrors, refraction, screen-space reflections) are graded already, so only
+  the hue of what tints them is greyed. The sky counts as infinitely far away. `Film::colour_at`
+  and `Film::grade` are the CPU twins. Caller-drawn splats, particles and cloth take it through
+  `set_film`; the colours of light shafts, lens flares and froxel fog stay the caller's.
 
 ### Embedding
 

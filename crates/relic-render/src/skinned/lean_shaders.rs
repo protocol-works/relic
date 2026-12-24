@@ -118,7 +118,8 @@ fn fs_unlit_solid(in: VertOut, @builtin(front_facing) front_facing: bool) -> @lo
         }
     }
     let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
-    var shaded = in.color_metallic.rgb * albedo_sample.rgb;
+    let film_here = film_at(in.world_pos);
+    var shaded = film_grade(in.color_metallic.rgb * albedo_sample.rgb, film_here);
     if (u.fog_color.w < 0.5) {
         let exposed = max(
             shaded * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4),
@@ -139,7 +140,7 @@ fn fs_unlit_solid(in: VertOut, @builtin(front_facing) front_facing: bool) -> @lo
         let dist = length(in.world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
         if (fog > 0.0) {
-            rgb = mix(shaded, fog_color_at(in.world_pos), fog);
+            rgb = mix(shaded, film_grade(fog_color_at(in.world_pos), film_here), fog);
         }
     }
     return vec4<f32>(rgb, alpha);
@@ -358,6 +359,8 @@ const SKINNED_LEAN_MID_F16_WGSL: &str = r#"
 "#;
 
 const SKINNED_LEAN_TAIL_WGSL: &str = r#"
+    let film_here = film_at(in.world_pos);
+    lo = film_grade(lo, film_here);
     var shaded = lo;
     if (u.fog_color.w < 0.5) {
         let exposed = lo * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
@@ -370,7 +373,7 @@ const SKINNED_LEAN_TAIL_WGSL: &str = r#"
         let dist = length(in.world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
         if (fog > 0.0) {
-            rgb = mix(shaded, fog_color_at(in.world_pos), fog);
+            rgb = mix(shaded, film_grade(fog_color_at(in.world_pos), film_here), fog);
         }
     }
     return vec4<f32>(rgb, alpha);

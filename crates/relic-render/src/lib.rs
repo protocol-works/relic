@@ -67,6 +67,7 @@ pub mod decal;
 mod depth_copy;
 #[cfg(feature = "dust-motes")]
 pub mod dust_motes;
+mod film;
 #[cfg(feature = "grass-blades")]
 pub mod grass;
 pub mod ibl;

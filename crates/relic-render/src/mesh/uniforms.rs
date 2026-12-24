@@ -2,8 +2,10 @@
 //! [`super::InstancedMeshPass`], [`crate::SkinnedMeshPass`], and [`crate::VatMeshPass`].
 
 use bytemuck::{Pod, Zeroable};
+use glam::Vec3;
 use relic_core::Camera;
 
+use crate::film::FilmUniforms;
 use crate::irradiance_volume::LitFrameBindings;
 use crate::shadow::{GpuShadowSlot, MAX_SHADOW_MAPS};
 
@@ -55,6 +57,8 @@ pub(crate) struct MeshUniforms {
     view_proj_right: [[f32; 4]; 4],
     /// Secondary (right-eye) camera eye position for single-pass stereoscopic (`VK_KHR_multiview`).
     camera_pos_right: [f32; 4],
+    /// The scene's monochrome film ([`LitFrameBindings::film`]), zeroed without one.
+    film: FilmUniforms,
     /// Per-slot PCSS UV radius (`0.0` = disabled), packed 4 per `vec4<f32>`.
     shadow_pcss_radii: [[f32; 4]; MAX_SHADOW_MAPS / 4],
     /// `xyz` normalized wind direction, `w` wind strength (`0.0` = calm).
@@ -203,6 +207,7 @@ impl MeshUniforms {
             gobos: scene.gobos,
             view_proj_right: vp,
             camera_pos_right: cam_pos,
+            film: FilmUniforms::default(),
             shadow_pcss_radii,
             #[cfg(feature = "foliage-wind")]
             wind_dir_strength: {
@@ -240,7 +245,7 @@ impl MeshUniforms {
         }
     }
 
-    /// Copies the cluster grid and probe volume addressing of `frame` into the uniforms.
+    /// Copies the cluster grid, probe volume addressing and film of `frame` into the uniforms.
     pub(crate) fn with_frame_bindings(mut self, frame: &LitFrameBindings) -> Self {
         if let Some(clusters) = &frame.clusters {
             self.light_grid = clusters.grid;
@@ -253,6 +258,8 @@ impl MeshUniforms {
             self.irr_fog[0] = f32::from(u8::from(frame.fog_probe_light));
         }
         self.irr_fog[1] = frame.texture_lod_bias;
+        let eye = Vec3::from_slice(&self.camera_pos[..3]);
+        self.film = FilmUniforms::new(frame.film.as_ref(), eye);
         if self.ibl_params[3] > 0.0
             && let Some(max_mip) = frame.grab_max_mip
         {

@@ -1036,12 +1036,7 @@ impl Renderer {
         precomputed_prepass: Option<bool>,
         custom_draws: &mut impl FnMut(&mut Self, XrEye, &Camera, &mut wgpu::RenderPass<'_>),
     ) {
-        let clear = wgpu::Color {
-            r: f64::from(scene.background[0]),
-            g: f64::from(scene.background[1]),
-            b: f64::from(scene.background[2]),
-            a: 1.0,
-        };
+        let clear = crate::film::clear_color(scene);
         let prepass_ran = precomputed_prepass
             .unwrap_or_else(|| self.encode_depth_prepass_eye(encoder, target, viewport));
         if (self.scene_capture.any() || self.decals.has_draws())

@@ -194,7 +194,8 @@ impl ReflectionCacheState {
 }
 
 /// Computes a fast, deterministic 64-bit signature of the scene state visible to planar reflection
-/// passes (transforms, visibility, geometry/material edits, morphs, animations, lights, fog, sky).
+/// passes (transforms, visibility, geometry/material edits, morphs, animations, lights, fog, film,
+/// sky).
 ///
 /// Deliberately omits `scene.time` unless time-driven scene content (such as VAT meshes) is
 /// present, so advancing `scene.time` for surface ripples does not defeat stationary-camera
@@ -224,6 +225,21 @@ pub(super) fn scene_reflection_signature(scene: &Scene) -> u64 {
         h.write_f32_slice(&fog.color);
         h.write_f32_norm(fog.near);
         h.write_f32_norm(fog.far);
+    } else {
+        h.mix_u64(0);
+    }
+    if let Some(film) = &scene.film {
+        h.mix_u64(1);
+        h.write_f32_norm(film.grey);
+        h.write_f32_slice(&film.tint);
+        h.write_f32_norm(film.grain);
+        h.write_f32_norm(film.contrast);
+        for patch in &film.patches {
+            h.write_f32_slice(&patch.center.to_array());
+            h.write_f32_norm(patch.radius);
+            h.write_f32_norm(patch.softness);
+            h.write_f32_norm(patch.strength);
+        }
     } else {
         h.mix_u64(0);
     }

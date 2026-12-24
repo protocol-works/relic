@@ -11,10 +11,11 @@ use std::sync::OnceLock;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use relic_core::{Camera, Fog};
+use relic_core::{Camera, Film, Fog};
 use wgpu::util::DeviceExt;
 
 use crate::context::{TargetFormats, color_target, uniform_entry};
+use crate::film::{FilmUniforms, film_wgsl};
 use crate::irradiance_volume::{
     IrradianceVolumeBinding, ProbeLightGroup, ProbeShader, probe_variant_wgsl,
 };
@@ -154,6 +155,7 @@ struct PointsGpuUniforms {
     base: PointsUniforms,
     view_proj_right: [[f32; 4]; 4],
     camera_pos_right: [f32; 4],
+    film: FilmUniforms,
 }
 
 impl PointsGpuUniforms {
@@ -162,6 +164,7 @@ impl PointsGpuUniforms {
         right_camera: Option<&Camera>,
         viewport: [f32; 2],
         fog: Option<Fog>,
+        film: Option<&Film>,
     ) -> Self {
         let base = PointsUniforms::new(camera, viewport, fog);
         let (view_proj_right, camera_pos_right) = match right_camera {
@@ -175,6 +178,7 @@ impl PointsGpuUniforms {
             base,
             view_proj_right,
             camera_pos_right,
+            film: FilmUniforms::new(film, camera.eye),
         }
     }
 }
@@ -197,6 +201,7 @@ struct PointsUniforms {
     viewport_fog: vec4<f32>,
     view_proj_right: mat4x4<f32>,
     camera_pos_right: vec4<f32>,
+    film: array<vec4<f32>, 19>,
 };
 
 @group(0) @binding(0) var<uniform> u: PointsUniforms;
@@ -244,15 +249,15 @@ fn vs_main(v: VertIn) -> VertOut {
     return out;
 }
 
-// The colour `base` of a point after probe light and distance fog.
+// The colour `base` of a point after probe light, distance fog and film.
 fn shade(base: vec3<f32>, in: VertOut) -> vec3<f32> {
     let rgb = base/*PROBE_SURFACE*/;
     if u.viewport_fog.w > 0.0001 {
         let dist = length(in.world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - u.viewport_fog.z) / u.viewport_fog.w, 0.0, 1.0);
-        return mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, fog);
+        return film(mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, fog), in.world_pos);
     }
-    return rgb;
+    return film(rgb, in.world_pos);
 }
 
 @fragment
@@ -318,6 +323,11 @@ pub struct PointsPass {
     probe_light: ProbeLightGroup,
     capacity: usize,
     count: u32,
+}
+
+fn points_wgsl(probe: bool) -> String {
+    let stages = probe_variant_wgsl(POINTS_WGSL, probe, PROBE_SHADER);
+    format!("{stages}\n{}", film_wgsl("u.film"))
 }
 
 fn patch_points_wgsl_for_multiview(src: &str) -> String {
@@ -488,7 +498,7 @@ impl PointsPass {
 
     fn shader(&self, probe: bool) -> &wgpu::ShaderModule {
         self.shaders[usize::from(probe)].get_or_init(|| {
-            let base = probe_variant_wgsl(POINTS_WGSL, probe, PROBE_SHADER);
+            let base = points_wgsl(probe);
             let source = if self.multiview_mask.is_some() {
                 patch_points_wgsl_for_multiview(&base)
             } else {
@@ -656,22 +666,11 @@ impl PointsPass {
         instances: &[PointInstance],
     ) -> u32 {
         let mut uploader = crate::upload::BufferUploader::from_queue(queue);
-        self.upload_with(&mut uploader, camera, viewport, fog, instances)
+        self.upload_with_right(&mut uploader, camera, None, viewport, fog, None, instances)
     }
 
-    /// Like [`Self::upload`], writing uniforms and instances through `uploader`.
-    pub(crate) fn upload_with(
-        &mut self,
-        uploader: &mut crate::upload::BufferUploader<'_>,
-        camera: &Camera,
-        viewport: [f32; 2],
-        fog: Option<Fog>,
-        instances: &[PointInstance],
-    ) -> u32 {
-        self.upload_with_right(uploader, camera, None, viewport, fog, instances)
-    }
-
-    /// Like [`Self::upload_with`], populating right-eye uniforms for single-pass stereo multiview.
+    /// Like [`Self::upload`], writing through `uploader`, with the uniforms of the right eye for
+    /// single-pass stereo multiview and the scene's `film`.
     pub(crate) fn upload_with_right(
         &mut self,
         uploader: &mut crate::upload::BufferUploader<'_>,
@@ -679,13 +678,14 @@ impl PointsPass {
         right_camera: Option<&Camera>,
         viewport: [f32; 2],
         fog: Option<Fog>,
+        film: Option<&Film>,
         instances: &[PointInstance],
     ) -> u32 {
         if !self.white_initialized {
             write_white_pixel(uploader.queue(), &self.white_texture);
             self.white_initialized = true;
         }
-        let uniforms = PointsGpuUniforms::new(camera, right_camera, viewport, fog);
+        let uniforms = PointsGpuUniforms::new(camera, right_camera, viewport, fog, film);
         uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         let n = instances.len().min(self.capacity);
         if n > 0 {
@@ -695,7 +695,7 @@ impl PointsPass {
         self.count
     }
 
-    /// Updates only camera, viewport, and fog uniforms, retaining the previously uploaded GPU
+    /// Updates only camera, viewport, fog, and film uniforms, retaining the previously uploaded GPU
     /// point instance buffer and [`Self::count`].
     pub(crate) fn upload_uniforms_only(
         &mut self,
@@ -704,12 +704,13 @@ impl PointsPass {
         right_camera: Option<&Camera>,
         viewport: [f32; 2],
         fog: Option<Fog>,
+        film: Option<&Film>,
     ) {
         if !self.white_initialized {
             write_white_pixel(uploader.queue(), &self.white_texture);
             self.white_initialized = true;
         }
-        let uniforms = PointsGpuUniforms::new(camera, right_camera, viewport, fog);
+        let uniforms = PointsGpuUniforms::new(camera, right_camera, viewport, fog, film);
         uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
@@ -1032,7 +1033,7 @@ mod tests {
         use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
 
         for probe in [false, true] {
-            let base = probe_variant_wgsl(POINTS_WGSL, probe, PROBE_SHADER);
+            let base = points_wgsl(probe);
             let mv = patch_points_wgsl_for_multiview(&base);
             assert!(
                 mv.contains("@location(7) @interpolate(flat) view_index: u32,"),

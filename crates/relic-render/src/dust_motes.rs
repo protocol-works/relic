@@ -18,6 +18,7 @@ use relic_core::{Camera, DustMotesConfig, Scene};
 
 use crate::context::TargetFormats;
 use crate::depth_copy::SceneDepthCopy;
+use crate::film::{FilmUniforms, film_wgsl, filmed_uniform_buffer};
 use crate::mesh::{GpuLight, SceneLighting};
 use crate::shadow::{GpuShadowSlot, ShadowAtlas};
 use crate::target::OffscreenTarget;
@@ -159,7 +160,9 @@ fn create_pipeline(
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("relic-dust-motes-shader"),
-        source: wgpu::ShaderSource::Wgsl(wgsl::DUST_MOTES_WGSL.into()),
+        source: wgpu::ShaderSource::Wgsl(
+            format!("{}\n{}", wgsl::DUST_MOTES_WGSL, film_wgsl("u.film")).into(),
+        ),
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("relic-dust-motes-layout"),
@@ -237,7 +240,9 @@ impl DustMotesPass {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<DustMotesUniforms>() as u64,
+                            (std::mem::size_of::<DustMotesUniforms>()
+                                + std::mem::size_of::<FilmUniforms>())
+                                as u64,
                         ),
                     },
                     count: None,
@@ -272,12 +277,8 @@ impl DustMotesPass {
         });
 
         let pipeline = create_pipeline(device, &bind_group_layout, formats);
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("relic-dust-motes-uniforms"),
-            size: std::mem::size_of::<DustMotesUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let uniform_buf =
+            filmed_uniform_buffer::<DustMotesUniforms>(device, "relic-dust-motes-uniforms");
         let depth_copy = SceneDepthCopy::new(device, formats.samples);
 
         Self {
@@ -441,6 +442,12 @@ impl DustMotesPass {
         };
 
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        let film = FilmUniforms::new(scene.film.as_ref(), camera.eye);
+        queue.write_buffer(
+            &self.uniform_buf,
+            std::mem::size_of::<DustMotesUniforms>() as u64,
+            bytemuck::bytes_of(&film),
+        );
         self.mote_count = cfg.count;
     }
 

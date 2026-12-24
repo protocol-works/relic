@@ -1515,6 +1515,7 @@ impl Renderer {
                 &calls,
                 frame,
                 &lit,
+                self.viewport,
             );
         } else if let Some(shader_pass) = &mut self.shader_pass {
             shader_pass.clear_prepared();
@@ -1566,6 +1567,8 @@ impl Renderer {
                     .get_or_insert_with(|| RibbonPass::new(device, camera_binding, formats, cap));
                 ribbons.ensure_capacity(device, self.ribbon_verts.len());
                 ribbons.upload_with(&mut uploader, &self.ribbon_verts);
+                let film = crate::film::FilmUniforms::new(scene.film.as_ref(), camera.eye);
+                ribbons.set_film(&mut uploader, &film);
             } else if let Some(ribbons) = &mut self.ribbons {
                 ribbons.upload_with(&mut uploader, &[]);
             }
@@ -2035,12 +2038,7 @@ impl Renderer {
         self.textures.flush_pending_mips(device, encoder);
         self.encode_gpu_cull_syncs(device, queue, encoder);
         self.encode_shadows(encoder);
-        let clear = wgpu::Color {
-            r: f64::from(scene.background[0]),
-            g: f64::from(scene.background[1]),
-            b: f64::from(scene.background[2]),
-            a: 1.0,
-        };
+        let clear = crate::film::clear_color(scene);
         let keep_depth = store_depth(self);
         let prepass_ran =
             self.encode_cull_and_depth_prepass(device, queue, encoder, camera, target);

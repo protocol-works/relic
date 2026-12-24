@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Features — Monochrome Film with Colour Patches
+
+- Added `Film`, `FilmPatch`, `Scene::film` and `Scene::set_film`: the scene is drawn in grey (with
+  an optional tint, contrast and faint world-anchored grain), except inside up to eight soft
+  world-space spheres that keep its colour. The forward shaders evaluate it, so it works without an
+  `EffectComposer`, with `Renderer::set_direct_exposure`, in single-pass stereo and in reflections,
+  and custom `ShaderMaterial`s need no change. Turning it on or off compiles no pipeline.
+  `Film::colour_at` and `Film::grade` give the same answer on the CPU.
+- Added `SplatMesh::set_film`, `GpuParticleSystem::set_film` and `GpuSpringCloth::set_film` for what
+  the caller draws. Light shafts, lens flares and froxel fog keep the colours the caller gives them,
+  and weather rain keeps its own blue.
+- `AerialPerspectiveSources` and `OcclusionIblSources` carry the film in a `film` field.
+  **Breaking** for code that builds these structs by hand.
+
 ### Performance — Wave 12: Engine-Wide Algorithmic Complexity & Hot-Loop Audit (`relic-core`, `relic-physics`, `relic-render`, `relic-rune`, `relic-image`)
 
 - **`relic-core` (`world/{pick_tlas,occlusion,bounds,keyed*}.rs`, `scene.rs`, `bvh/*`, `animation.rs`, `skin.rs`, `bake/*`):**

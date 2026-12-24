@@ -246,6 +246,7 @@ struct SkyboxUniforms {
     inv_view_proj_right: mat4x4<f32>,
     params: vec4<f32>,
     rotation: vec4<f32>,
+    film: array<vec4<f32>, 19>,
 };
 
 @group(0) @binding(0) var<uniform> u: SkyboxUniforms;
@@ -287,10 +288,11 @@ fn fs_skybox(in: SkyOut) -> @location(0) vec4<f32> {
 
     let mip = clamp(u.params.x, 0.0, 1.0) * 5.0;
     let intensity = max(u.params.y, 0.0);
-    let hdr = max(
+    let radiance = max(
         textureSampleLevel(prefiltered_cube, lin_sampler, env_dir, mip).rgb,
         vec3<f32>(0.0),
     ) * intensity;
+    let hdr = film_sky(radiance, world_dir);
 
     let ldr = tonemap_agx(max(hdr, vec3<f32>(0.0)));
     let out_rgb = select(ldr, hdr, u.params.z >= 0.5);

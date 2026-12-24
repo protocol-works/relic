@@ -7,11 +7,12 @@ use std::sync::atomic::AtomicU32;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use relic_core::{Camera, IrradianceVolume, MeshData};
+use relic_core::{Camera, Film, IrradianceVolume, MeshData};
 use relic_physics::PhysicsWorld;
 use wgpu::util::DeviceExt;
 
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, supports_compute};
+use crate::film::{FilmUniforms, film_wgsl};
 use crate::irradiance_volume::probe_variant_wgsl;
 
 use super::colliders::{
@@ -320,6 +321,7 @@ pub(super) struct ParticleDrawUniforms {
     pub(super) camera_right_scale: [f32; 4],
     pub(super) camera_up: [f32; 4],
     pub(super) camera_pos: [f32; 4],
+    pub(super) film: FilmUniforms,
 }
 
 const PARTICLE_DEPTH_1X_DECL: &str = r#"
@@ -622,6 +624,7 @@ struct DrawUniforms {
     camera_right_scale: vec4<f32>,
     camera_up: vec4<f32>,
     camera_pos: vec4<f32>,
+    film: array<vec4<f32>, 19>,
 };
 
 @group(0) @binding(0) var<uniform> u: DrawUniforms;
@@ -638,6 +641,7 @@ struct VertOut {
     @location(0) local_xy: vec2<f32>,
     @location(1) color: vec4<f32>,
     //PROBE_VARYINGS
+    @location(4) @interpolate(flat) center: vec3<f32>,
 };
 
 @vertex
@@ -651,6 +655,7 @@ fn vs_main(v: VertIn) -> VertOut {
     out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
     out.local_xy = v.quad;
     out.color = vec4<f32>(v.color.rgb, v.color.a * life_fade);
+    out.center = v.pos_life.xyz;
     //PROBE_VERTEX
     return out;
 }
@@ -668,7 +673,7 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         discard;
     }
     let rgb = in.color.rgb/*PROBE_SURFACE*/ * (1.0 + core);
-    return vec4<f32>(rgb, alpha);
+    return vec4<f32>(film(rgb, in.center), alpha);
 }
 
 /// TAA reactive mask: the whole disc a particle may cover.
@@ -711,6 +716,7 @@ pub struct GpuParticleSystem {
     compute_pipeline_msaa: wgpu::ComputePipeline,
     draw_uniform_buf: wgpu::Buffer,
     draw_uniform_stride: u64,
+    film: Option<Film>,
     draw_slot_cursor: AtomicU32,
     draw_bg: wgpu::BindGroup,
     /// Indexed by `[probe as usize][additive as usize]`, where `probe` is the shader variant
@@ -924,7 +930,7 @@ impl GpuParticleSystem {
             label: Some("relic-compute-particle-draw-bgl"),
             entries: &[dynamic_uniform_entry(
                 0,
-                wgpu::ShaderStages::VERTEX,
+                wgpu::ShaderStages::VERTEX_FRAGMENT,
                 draw_struct_size,
             )],
         });
@@ -946,7 +952,12 @@ impl GpuParticleSystem {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("relic-compute-particle-render-shader"),
                 source: wgpu::ShaderSource::Wgsl(
-                    probe_variant_wgsl(PARTICLE_RENDER_WGSL, probe, PROBE_SHADER).into(),
+                    format!(
+                        "{}\n{}",
+                        probe_variant_wgsl(PARTICLE_RENDER_WGSL, probe, PROBE_SHADER),
+                        film_wgsl("u.film")
+                    )
+                    .into(),
                 ),
             })
         });
@@ -1015,6 +1026,7 @@ impl GpuParticleSystem {
             compute_pipeline_msaa,
             draw_uniform_buf,
             draw_uniform_stride,
+            film: None,
             draw_slot_cursor: AtomicU32::new(0),
             draw_bg,
             render_pipelines,
@@ -1317,6 +1329,12 @@ impl GpuParticleSystem {
         self.probe_light.set(&self.device, queue, volume);
     }
 
+    /// Grades the particles with `film`, each at its own position. The caller draws them, so hand
+    /// them the [`relic_core::Scene::film`] of the scene they fly in.
+    pub fn set_film(&mut self, film: Option<Film>) {
+        self.film = film;
+    }
+
     /// Zero-copy instanced billboard draw of `0..self.active_count` directly from the GPU storage
     /// buffer in a single indexed draw call (`draw_indexed(0..6, 0, 0..self.active_count)`).
     pub fn draw(&self, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, camera: &Camera) {
@@ -1388,6 +1406,7 @@ impl GpuParticleSystem {
             camera_right_scale: [right.x, right.y, right.z, size_scale],
             camera_up: [up.x, up.y, up.z, 0.0],
             camera_pos: [camera.eye.x, camera.eye.y, camera.eye.z, 1.0],
+            film: FilmUniforms::new(self.film.as_ref(), camera.eye),
         };
         let dyn_offset = next_ring_offset(&self.draw_slot_cursor, self.draw_uniform_stride);
         queue.write_buffer(

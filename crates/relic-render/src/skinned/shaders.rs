@@ -58,6 +58,7 @@ struct Uniforms {
     gobos: array<SpotGoboSlot, 8>,
     view_proj_right: mat4x4<f32>,
     camera_pos_right: vec4<f32>,
+    film: array<vec4<f32>, 19>,
     shadow_pcss_radii: array<vec4<f32>, 4>,
 };
 
@@ -390,7 +391,8 @@ fn apply_skinned_unlit_tonemap_and_fog(
     base_rgb: vec3<f32>,
     alpha: f32,
 ) -> vec4<f32> {
-    var shaded = base_rgb;
+    let film_here = film_at(world_pos);
+    var shaded = film_grade(base_rgb, film_here);
     if (u.fog_color.w < 0.5) {
         let exposed = max(
             shaded * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4),
@@ -411,7 +413,7 @@ fn apply_skinned_unlit_tonemap_and_fog(
         let dist = length(world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
         if (fog > 0.0) {
-            rgb = mix(shaded, fog_color_at(world_pos), fog);
+            rgb = mix(shaded, film_grade(fog_color_at(world_pos), film_here), fog);
         }
     }
     return vec4<f32>(rgb, alpha);
@@ -439,6 +441,8 @@ fn shade_skinned_physical(
     var albedo = in.color_metallic.rgb * albedo_sample.rgb;
     let glow = in.emissive_fog_shadow.x;
     var shaded = albedo;
+    var film_here = vec2<f32>(0.0, 1.0);
+    var film_seen = vec3<f32>(0.0);
     // Written by the shared light loop; only instanced meshes draw shadow catchers.
     var shadow_mask = 1.0;
 
@@ -645,6 +649,15 @@ const SKINNED_MID_WGSL: &str = r#"
             if max(sigma_a.x, max(sigma_a.y, sigma_a.z)) > 0.0 {
                 transmitted *= exp(-sigma_a * thickness);
             }
+            film_here = film_at(in.world_pos);
+            if (film_here.x > 0.0) {
+                // The film has graded the scene behind the surface where it stands, so only the
+                // hue of the surface goes; the tail adds this after grading the surface's light.
+                let through = albedo * transmission * (vec3<f32>(1.0) - f_env) * (1.0 - metallic)
+                    * cc_atten * exp(-sigma_a * thickness);
+                film_seen = grab_rgb * film_filter(through, film_here);
+                transmitted = vec3<f32>(0.0);
+            }
         }
 
         var fresnel_rim = vec3<f32>(0.0);
@@ -669,24 +682,29 @@ const SKINNED_MID_WGSL: &str = r#"
 
 /// The lit skinned shader after the trailing unshadowed point-light loop.
 const SKINNED_TAIL_WGSL: &str = r#"
-        let hdr = non_point_hdr + lo;
+        film_here = film_at(in.world_pos);
+        let hdr = film_grade(non_point_hdr + lo, film_here) + film_seen;
         if u.fog_color.w >= 0.5 {
             shaded = hdr;
         } else {
             let exposed = hdr * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
             shaded = tonemap_agx(max(exposed, vec3<f32>(0.0)));
         }
-    } else if u.fog_color.w < 0.5 {
-        let exposed = max(
-            shaded * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4),
-            vec3<f32>(0.0),
-        );
-        let peak = max(exposed.r, max(exposed.g, exposed.b));
-        if peak > 0.85 {
-            let compressed = 0.85 + 0.15 * (1.0 - exp(-(peak - 0.85) / 0.15));
-            shaded = exposed * (compressed / peak);
-        } else {
-            shaded = exposed;
+    } else {
+        film_here = film_at(in.world_pos);
+        shaded = film_grade(shaded, film_here);
+        if u.fog_color.w < 0.5 {
+            let exposed = max(
+                shaded * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4),
+                vec3<f32>(0.0),
+            );
+            let peak = max(exposed.r, max(exposed.g, exposed.b));
+            if peak > 0.85 {
+                let compressed = 0.85 + 0.15 * (1.0 - exp(-(peak - 0.85) / 0.15));
+                shaded = exposed * (compressed / peak);
+            } else {
+                shaded = exposed;
+            }
         }
     }
 
@@ -697,7 +715,7 @@ const SKINNED_TAIL_WGSL: &str = r#"
         let dist = length(in.world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
         if (fog > 0.0) {
-            rgb = mix(shaded, fog_color_at(in.world_pos), fog);
+            rgb = mix(shaded, film_grade(fog_color_at(in.world_pos), film_here), fog);
         }
     }
     return vec4<f32>(rgb, alpha);

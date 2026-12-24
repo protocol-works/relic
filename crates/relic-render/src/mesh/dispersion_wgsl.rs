@@ -7,7 +7,7 @@
 /// WGSL helpers unpacking `(transmission, dispersion)` from `physical_params.z` and performing
 /// physically-based 3-tap RGB chromatic refraction (`KHR_materials_dispersion`:
 /// `half_spread = (ior - 1.0) * 0.025 * dispersion`) with a single-tap fast path when
-/// `dispersion <= 1e-4`.
+/// `dispersion <= 1e-4`. Where the scene's film is grey the fringes lose their hue.
 pub(super) const DISPERSION_HELPERS_WGSL: &str = r#"
 fn unpack_transmission_dispersion(packed: f32) -> vec2<f32> {
     if packed >= 0.0 {
@@ -60,10 +60,17 @@ fn sample_dispersed_transmission(
     let uv_r = refracted_grab_uv(world_pos, v, n, max(1.0, ior_base - half_spread), thickness);
     let uv_g = refracted_grab_uv(world_pos, v, n, ior_base, thickness);
     let uv_b = refracted_grab_uv(world_pos, v, n, ior_base + half_spread, thickness);
-    let r = textureSampleLevel(transmission_grab, ibl_sampler, uv_r, grab_mip).r;
-    let g = textureSampleLevel(transmission_grab, ibl_sampler, uv_g, grab_mip).g;
-    let b = textureSampleLevel(transmission_grab, ibl_sampler, uv_b, grab_mip).b;
-    return max(vec3<f32>(r, g, b), vec3<f32>(0.0));
+    let tap_r = textureSampleLevel(transmission_grab, ibl_sampler, uv_r, grab_mip).rgb;
+    let tap_g = textureSampleLevel(transmission_grab, ibl_sampler, uv_g, grab_mip).rgb;
+    let tap_b = textureSampleLevel(transmission_grab, ibl_sampler, uv_b, grab_mip).rgb;
+    var rgb = vec3<f32>(tap_r.r, tap_g.g, tap_b.b);
+    let film_here = film_at(world_pos);
+    if film_here.x > 0.0 {
+        // On grey film the spread only blurs: each tap counts whole, by how bright its channel
+        // is, so that a grey edge stays grey and what keeps its colour behind the glass does too.
+        rgb = mix(rgb, tap_r * 0.2126 + tap_g * 0.7152 + tap_b * 0.0722, film_here.x);
+    }
+    return max(rgb, vec3<f32>(0.0));
 }
 "#;
 

@@ -38,6 +38,7 @@ struct DecalUniforms {
     fog_color_start: vec4<f32>,
     // x = fog range (far - near; 0 disables fog).
     fog_range: vec4<f32>,
+    film: array<vec4<f32>, 19>,
     // xyz = unit world-space +X tangent axis, w = 1.0 if normal_map is bound else 0.0.
     tangent_x: vec4<f32>,
     // x = porosity, y = stain_opacity, z = normal_scale, w = 1.0 for Weathering else 0.0.
@@ -186,6 +187,8 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         color = mix(color, u.fog_color_start.rgb, fog_t);
     }
 
+    color = film(color, world_pos);
+
     if (u.camera_hdr.w < 0.5) {
         color = filmic_tonemap(color);
     }
@@ -268,7 +271,7 @@ fn fs_weathering(in: VertOut) -> @location(0) vec4<f32> {
 
     // Optional tinted stain / moss / grime deposit blended without full opaque overwrite.
     let stain_albedo = tex.rgb * u.color_opacity.rgb * mix(1.0, 0.58, wetness * porosity);
-    let stain_lit = stain_albedo * (ambient + direct) * stain_alpha;
+    let stain_lit = stain_albedo * (ambient + direct);
 
     // Roughness lowering -> GGX wet direct specular + grazing Fresnel sky sheen.
     let rough = select(mix(0.45, 0.05, wetness), u.sun_color_rough.w, u.sun_color_rough.w >= 0.0);
@@ -290,7 +293,10 @@ fn fs_weathering(in: VertOut) -> @location(0) vec4<f32> {
     let smoothness = 1.0 - rough;
     let env_sheen = refl_sky * (fresnel * wetness * smoothness * smoothness * 0.85);
 
-    var add_rgb = (spec_direct + env_sheen) * mask + stain_lit;
+    // Graded before they are weighted by what they cover, which the film's contrast would bend.
+    let film_here = film_at(world_pos);
+    var add_rgb = film_grade(spec_direct + env_sheen, film_here) * mask
+        + film_grade(stain_lit, film_here) * stain_alpha;
     if (u.camera_hdr.w < 0.5) {
         add_rgb = filmic_tonemap(add_rgb);
     }

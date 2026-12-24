@@ -60,10 +60,11 @@ pub use relic_core::SplatTransparencyMode;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
-use relic_core::{Aabb, Camera, GaussianSplatCloud, SplatDepthSorter};
+use relic_core::{Aabb, Camera, Film, GaussianSplatCloud, SplatDepthSorter};
 use wgpu::util::DeviceExt;
 
 use crate::context::{RenderError, TargetFormats, color_target, uniform_entry};
+use crate::film::{FilmUniforms, film_wgsl};
 
 /// Texels of the compact `Rgba32Uint` data texture one splat occupies (32 bytes/splat).
 const TEXELS_PER_SPLAT: u32 = 2;
@@ -117,6 +118,18 @@ pub struct SplatUniforms {
 }
 
 const _: () = assert!(std::mem::size_of::<SplatUniforms>() == 160);
+
+/// What the shader's uniform block holds: [`SplatUniforms`], and the film with the model matrix
+/// that places a splat in the world for it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+struct SplatGpuUniforms {
+    base: SplatUniforms,
+    model: [[f32; 4]; 4],
+    film: FilmUniforms,
+}
+
+const _: () = assert!(std::mem::size_of::<SplatGpuUniforms>() == 528);
 
 impl SplatUniforms {
     /// Uniforms for drawing `count` splats stored in a data texture `data_width` texels wide.
@@ -449,6 +462,7 @@ pub struct SplatMesh {
     max_radius: f32,
     bounds: Option<Aabb>,
     transform: Mat4,
+    film: Option<Film>,
     sort_mode: SplatSortMode,
     transparency_mode: SplatTransparencyMode,
     frustum_cull: bool,
@@ -498,6 +512,12 @@ impl SplatMesh {
     /// as its position.
     pub fn set_transform(&mut self, transform: Mat4) {
         self.transform = transform;
+    }
+
+    /// Grades the splats with `film`, each at the position of its centre. The caller draws splats,
+    /// so hand them the [`relic_core::Scene::film`] of the scene they stand in.
+    pub fn set_film(&mut self, film: Option<Film>) {
+        self.film = film;
     }
 
     /// Builder form of [`Self::set_transform`].
@@ -636,7 +656,9 @@ impl SplatPass {
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-splat-shader"),
-            source: wgpu::ShaderSource::Wgsl(wgsl::SPLAT_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{}\n{}", wgsl::SPLAT_WGSL, film_wgsl("u.film")).into(),
+            ),
         });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-splat-bgl"),
@@ -797,7 +819,7 @@ impl SplatPass {
 
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-splat-uniforms"),
-            contents: bytemuck::bytes_of(&SplatUniforms::zeroed()),
+            contents: bytemuck::bytes_of(&SplatGpuUniforms::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -854,6 +876,7 @@ impl SplatPass {
             max_radius,
             bounds: cloud.aabb(),
             transform: Mat4::IDENTITY,
+            film: None,
             sort_mode: SplatSortMode::default(),
             transparency_mode: cloud.transparency_mode(),
             frustum_cull: true,
@@ -895,7 +918,7 @@ impl SplatPass {
     ) -> SplatSort {
         let view_model = camera.view_matrix() * mesh.transform;
         let proj = camera.proj_matrix();
-        let uniforms = SplatUniforms::with_mode_and_min_opacity(
+        let base = SplatUniforms::with_mode_and_min_opacity(
             &view_model,
             &proj,
             viewport,
@@ -904,6 +927,11 @@ impl SplatPass {
             mesh.transparency_mode,
             mesh.min_opacity,
         );
+        let uniforms = SplatGpuUniforms {
+            base,
+            model: mesh.transform.to_cols_array_2d(),
+            film: FilmUniforms::new(mesh.film.as_ref(), camera.eye),
+        };
         queue.write_buffer(&mesh.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         mesh.prepared = true;
         if mesh.count == 0 {

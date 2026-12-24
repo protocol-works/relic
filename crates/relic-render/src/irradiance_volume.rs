@@ -11,7 +11,7 @@
 //! The lit mesh passes bind the atlas in their scene bind group. The sprite and point passes,
 //! which have no such group, bind it through a [`ProbeLightGroup`].
 
-use relic_core::IrradianceVolume;
+use relic_core::{Film, IrradianceVolume};
 
 use crate::ibl::f32_to_f16_clamped;
 use crate::light_clusters::LightClusterBinding;
@@ -137,12 +137,13 @@ fn irradiance_volume_core_wgsl(uniform: &str, sampler: &str) -> String {
         .replace("{S}", sampler)
 }
 
-/// Probe lookup shared by every lit forward fragment shader. It relies on the including module
-/// for `u` and `ibl_sampler`.
+/// Probe lookup, fog colour and film grading shared by every lit forward fragment shader. It
+/// relies on the including module for `u` and `ibl_sampler`.
 pub(crate) fn lit_irradiance_volume_wgsl() -> String {
     format!(
-        "@group(0) @binding(10) var irradiance_volume_atlas: texture_2d<f32>;\n{}\n{LIT_FOG_WGSL}",
-        irradiance_volume_core_wgsl("u", "ibl_sampler")
+        "@group(0) @binding(10) var irradiance_volume_atlas: texture_2d<f32>;\n{}\n{LIT_FOG_WGSL}\n{}",
+        irradiance_volume_core_wgsl("u", "ibl_sampler"),
+        crate::film::film_wgsl("u.film"),
     )
 }
 
@@ -182,7 +183,7 @@ pub(crate) struct SpotGoboBinding {
     pub(crate) nearest: bool,
 }
 
-/// What a lit forward pass binds for one frame besides lights, shadows and the environment.
+/// What a forward pass takes for one frame besides lights, shadows and the environment.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct LitFrameBindings {
     /// Light cluster masks (`None` visits every light).
@@ -193,6 +194,8 @@ pub(crate) struct LitFrameBindings {
     pub(crate) gobo: Option<SpotGoboBinding>,
     /// Whether the scene's fog takes the probe light ([`relic_core::Fog::probe_light`]).
     pub(crate) fog_probe_light: bool,
+    /// Monochrome film every forward pass grades its colour with ([`relic_core::Scene::film`]).
+    pub(crate) film: Option<Film>,
     /// Mip bias material textures are sampled with (`0` unless TAA upscales).
     pub(crate) texture_lod_bias: f32,
     /// Override for `u.ibl_params.w` (maximum active `transmission_grab` mip level, e.g. `0.0`

@@ -7,11 +7,12 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 use bytemuck::{Pod, Zeroable};
-use relic_core::Camera;
+use relic_core::{Camera, Film};
 
 use super::ssr_surface_wgsl::build_ssr_surface_wgsl;
 use super::stage::{buffer_entry, uniform_buffer};
 use crate::context::{DEPTH_FORMAT, uniform_entry};
+use crate::film::FilmUniforms;
 use crate::mesh::{GpuVertex, INSTANCE_ATTRS, InstanceData, InstancedMeshPass, VERTEX_ATTRS};
 use crate::texture::{DefaultTextures, create_surface_detail_layout};
 
@@ -29,6 +30,7 @@ struct SurfaceCameraUniforms {
     camera_pos: [f32; 4],
     /// `[0.0, texture_lod_bias, 0.0, 0.0]`.
     irr_fog: [f32; 4],
+    film: FilmUniforms,
 }
 
 /// The prepass shader reads the first eight [`InstanceData`] attributes (locations 3–10: position,
@@ -194,15 +196,17 @@ impl SsrSurfacePipeline {
     /// Uploads `camera`'s view, view-projection, and eye position prior to recording surface draws.
     pub fn upload_camera(&self, queue: &wgpu::Queue, camera: &Camera) {
         let mut uploader = crate::upload::BufferUploader::from_queue(queue);
-        self.upload_camera_with(&mut uploader, camera, 0.0);
+        self.upload_camera_with(&mut uploader, camera, 0.0, None);
     }
 
-    /// Like [`Self::upload_camera`], writing through `uploader` with an optional texture mip bias.
+    /// Like [`Self::upload_camera`], writing through `uploader` with a texture mip bias and
+    /// the scene's `film`.
     pub(crate) fn upload_camera_with(
         &self,
         uploader: &mut crate::upload::BufferUploader<'_>,
         camera: &Camera,
         lod_bias: f32,
+        film: Option<&Film>,
     ) {
         self.defaults.ensure_uploaded_shared(uploader.queue());
         let uniforms = SurfaceCameraUniforms {
@@ -210,6 +214,7 @@ impl SsrSurfacePipeline {
             view: camera.view_matrix().to_cols_array_2d(),
             camera_pos: [camera.eye.x, camera.eye.y, camera.eye.z, 1.0],
             irr_fog: [0.0, lod_bias, 0.0, 0.0],
+            film: FilmUniforms::new(film, camera.eye),
         };
         uploader.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&uniforms));
     }
@@ -436,7 +441,7 @@ mod tests {
 
     #[test]
     fn surface_camera_uniforms_are_16_byte_aligned() {
-        assert_eq!(std::mem::size_of::<SurfaceCameraUniforms>(), 160);
+        assert_eq!(std::mem::size_of::<SurfaceCameraUniforms>(), 464);
         assert_eq!(std::mem::size_of::<SurfaceCameraUniforms>() % 16, 0);
     }
 

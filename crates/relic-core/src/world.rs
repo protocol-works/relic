@@ -17,6 +17,7 @@ use crate::color::{hex_rgb, srgb_to_linear};
 #[cfg(feature = "dust-motes")]
 use crate::dust_motes::DustMotesConfig;
 use crate::environment::EnvironmentConfig;
+use crate::film::Film;
 #[cfg(feature = "grass-blades")]
 use crate::grass::GrassFieldConfig;
 use crate::irradiance_volume::IrradianceVolume;
@@ -123,6 +124,8 @@ pub struct Scene {
     pub directional_light: DirectionalLight,
     /// Optional distance fog.
     pub fog: Option<Fog>,
+    /// Optional monochrome [`Film`] that draws the scene in grey outside its colour patches.
+    pub film: Option<Film>,
     /// Optional baked light for meshes that have no [`crate::Lightmap`].
     pub irradiance_volume: Option<IrradianceVolume>,
     /// Optional HDR equirectangular environment map for Image-Based Lighting (IBL) and skybox rendering.
@@ -208,6 +211,7 @@ impl Scene {
             hemisphere_light: None,
             directional_light: DirectionalLight::default(),
             fog: None,
+            film: None,
             irradiance_volume: None,
             environment: None,
             atmosphere: None,
@@ -263,6 +267,13 @@ impl Scene {
     #[must_use]
     pub fn with_fog(mut self, fog: Fog) -> Self {
         self.fog = Some(fog);
+        self
+    }
+
+    /// Draws the scene on monochrome [`Film`], in grey outside its colour patches.
+    #[must_use]
+    pub fn with_film(mut self, film: Film) -> Self {
+        self.film = Some(film);
         self
     }
 

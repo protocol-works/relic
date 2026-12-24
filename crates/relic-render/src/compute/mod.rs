@@ -246,7 +246,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuSimParticle>() % 16, 0);
         assert_eq!(std::mem::size_of::<ParticleSimUniforms>(), 240);
         assert_eq!(std::mem::size_of::<ParticleSimUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<ParticleDrawUniforms>(), 112);
+        assert_eq!(std::mem::size_of::<ParticleDrawUniforms>(), 416);
         assert_eq!(std::mem::size_of::<ParticleDrawUniforms>() % 16, 0);
 
         assert_eq!(std::mem::size_of::<GpuClothVertex>(), 64);
@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ClothSimUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<ClothPackUniforms>(), 16);
         assert_eq!(std::mem::size_of::<ClothPackUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<ClothDrawUniforms>(), 192);
+        assert_eq!(std::mem::size_of::<ClothDrawUniforms>(), 496);
         assert_eq!(std::mem::size_of::<ClothDrawUniforms>() % 16, 0);
 
         assert_eq!(std::mem::size_of::<GpuBvhNode>(), 32);

@@ -22,6 +22,7 @@ use relic_core::{Camera, HeightField, MAX_TERRAIN_RING_COUNT, Scene, TerrainConf
 use wgpu::util::DeviceExt;
 
 use crate::context::TargetFormats;
+use crate::film::{FilmUniforms, film_wgsl};
 use crate::shadow::{GpuShadowSlot, ShadowAtlas};
 
 /// Static 2D integer grid vertex shared by all clipmap rings and L-trim strips (8 bytes).
@@ -72,7 +73,7 @@ impl TerrainRingInstance {
     };
 }
 
-/// GPU uniform buffer for [`TerrainPass`] (624 bytes, 16-byte aligned).
+/// GPU uniform buffer for [`TerrainPass`] (928 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct TerrainUniforms {
@@ -110,6 +111,7 @@ pub struct TerrainUniforms {
     pub csm_splits: [f32; 4],
     /// Up to 4 directional CSM shadow-atlas slots.
     pub shadow_slots: [GpuShadowSlot; 4],
+    pub(crate) film: FilmUniforms,
 }
 
 /// Directional sun shadow metadata forwarded from [`crate::Renderer`] to [`TerrainPass`].
@@ -347,7 +349,9 @@ fn create_pipeline(
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("relic-terrain-clipmap-shader"),
-        source: wgpu::ShaderSource::Wgsl(wgsl::TERRAIN_WGSL.into()),
+        source: wgpu::ShaderSource::Wgsl(
+            format!("{}\n{}", wgsl::TERRAIN_WGSL, film_wgsl("u.film")).into(),
+        ),
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("relic-terrain-clipmap-layout"),
@@ -707,6 +711,7 @@ impl TerrainPass {
             palette_snow: [pal.snow_color[0], pal.snow_color[1], pal.snow_color[2], 0.0],
             csm_splits: shadow_info.csm_splits,
             shadow_slots: shadow_info.slots,
+            film: FilmUniforms::new(scene.film.as_ref(), camera.eye),
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
@@ -771,7 +776,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<TerrainVertex>(), 8);
         assert_eq!(std::mem::size_of::<TerrainRingInstance>(), 32);
         assert_eq!(std::mem::size_of::<TerrainUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<TerrainUniforms>(), 624);
+        assert_eq!(std::mem::size_of::<TerrainUniforms>(), 928);
     }
 
     #[test]

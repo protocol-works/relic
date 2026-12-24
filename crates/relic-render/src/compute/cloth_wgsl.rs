@@ -742,6 +742,7 @@ struct ClothDrawUniforms {
     mat_fog: vec4<f32>,
     fog_color: vec4<f32>,
     grid_subdiv: vec4<u32>,
+    film: array<vec4<f32>, 19>,
 };
 
 @group(0) @binding(0) var<uniform> u: ClothDrawUniforms;
@@ -959,7 +960,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         color = mix(color, u.fog_color.rgb, fog_t);
     }
 
-    return vec4<f32>(color, 1.0);
+    return vec4<f32>(film(color, in.world_pos), 1.0);
 }
 
 /// TAA reactive mask: every pixel the cloth covers.

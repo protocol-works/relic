@@ -4,7 +4,8 @@
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
-use crate::context::{CameraBinding, TargetFormats, color_target};
+use crate::context::{CameraBinding, TargetFormats, color_target, uniform_entry};
+use crate::film::{FilmUniforms, film_wgsl};
 
 /// One ribbon vertex (36 bytes).
 #[repr(C)]
@@ -135,7 +136,12 @@ struct Camera {
     params: vec4<f32>,
 };
 
+struct FilmBlock {
+    film: array<vec4<f32>, 19>,
+};
+
 @group(0) @binding(0) var<uniform> cam: Camera;
+@group(1) @binding(0) var<uniform> film_block: FilmBlock;
 
 struct VertIn {
     @location(0) pos: vec3<f32>,
@@ -147,6 +153,7 @@ struct VertOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
+    @location(2) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -155,6 +162,7 @@ fn vs_main(v: VertIn) -> VertOut {
     out.clip_pos = cam.view_proj * vec4<f32>(v.pos, 1.0);
     out.uv = v.uv;
     out.color = v.color;
+    out.world_pos = v.pos;
     return out;
 }
 
@@ -165,7 +173,8 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let end_fade = smoothstep(0.0, 0.12, in.uv.y) * smoothstep(1.0, 0.88, in.uv.y);
     let pulse = 0.78 + 0.22 * sin(in.uv.y * 12.0 - cam.params.x * 3.0);
     let alpha = in.color.a * profile * end_fade * pulse;
-    return vec4<f32>(in.color.rgb * (1.1 + 0.35 * profile), alpha);
+    let rgb = in.color.rgb * (1.1 + 0.35 * profile);
+    return vec4<f32>(film(rgb, in.world_pos), alpha);
 }
 "#;
 
@@ -174,6 +183,8 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
 pub struct RibbonPass {
     pipeline: wgpu::RenderPipeline,
     vertex_buf: wgpu::Buffer,
+    film_buf: wgpu::Buffer,
+    film_bg: wgpu::BindGroup,
     capacity: usize,
     count: u32,
 }
@@ -188,11 +199,31 @@ impl RibbonPass {
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-ribbon-shader"),
-            source: wgpu::ShaderSource::Wgsl(RIBBON_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{RIBBON_WGSL}\n{}", film_wgsl("film_block.film")).into(),
+            ),
+        });
+        let film_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-ribbon-film-bgl"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::FRAGMENT)],
+        });
+        let film_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-ribbon-film-ub"),
+            size: std::mem::size_of::<FilmUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let film_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-ribbon-film-bg"),
+            layout: &film_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: film_buf.as_entire_binding(),
+            }],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-ribbon-pl"),
-            bind_group_layouts: &[Some(&camera.layout)],
+            bind_group_layouts: &[Some(&camera.layout), Some(&film_bgl)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -234,6 +265,8 @@ impl RibbonPass {
         Self {
             pipeline,
             vertex_buf,
+            film_buf,
+            film_bg,
             capacity,
             count: 0,
         }
@@ -280,6 +313,15 @@ impl RibbonPass {
         self.count
     }
 
+    /// Grades the ribbons with the scene's film for this frame.
+    pub(crate) fn set_film(
+        &self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        film: &FilmUniforms,
+    ) {
+        uploader.write_buffer(&self.film_buf, 0, bytemuck::bytes_of(film));
+    }
+
     /// Records the ribbon draw; `camera` must be the binding used at construction.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, camera: &CameraBinding) {
         if self.count == 0 {
@@ -287,6 +329,7 @@ impl RibbonPass {
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &camera.bind_group, &[]);
+        pass.set_bind_group(1, &self.film_bg, &[]);
         pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
         pass.draw(0..self.count, 0..1);
     }

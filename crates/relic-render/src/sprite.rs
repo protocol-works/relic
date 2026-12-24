@@ -8,10 +8,11 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
-use relic_core::{Camera, Fog};
+use relic_core::{Camera, Film, Fog};
 use wgpu::util::DeviceExt;
 
 use crate::context::{TargetFormats, color_target, uniform_entry};
+use crate::film::{FilmUniforms, film_wgsl, filmed_uniform_buffer, write_filmed_uniforms};
 use crate::irradiance_volume::{
     IrradianceVolumeBinding, ProbeLightGroup, ProbeShader, probe_variant_wgsl,
 };
@@ -202,6 +203,7 @@ struct SpriteUniforms {
     camera_up: vec4<f32>,
     fog_color: vec4<f32>,
     fog_params: vec4<f32>,
+    film: array<vec4<f32>, 19>,
 };
 
 @group(0) @binding(0) var<uniform> u: SpriteUniforms;
@@ -282,7 +284,7 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
             * clamp(in.fog_weight, 0.0, 1.0);
         rgb = mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, fog);
     }
-    return vec4<f32>(rgb, base.a);
+    return vec4<f32>(film(rgb, in.world_pos), base.a);
 }
 "#;
 
@@ -318,7 +320,12 @@ impl SpritePass {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("relic-sprite-shader"),
                 source: wgpu::ShaderSource::Wgsl(
-                    probe_variant_wgsl(SPRITE_WGSL, probe, PROBE_SHADER).into(),
+                    format!(
+                        "{}\n{}",
+                        probe_variant_wgsl(SPRITE_WGSL, probe, PROBE_SHADER),
+                        film_wgsl("u.film")
+                    )
+                    .into(),
                 ),
             })
         });
@@ -427,11 +434,7 @@ impl SpritePass {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("relic-sprite-uniforms"),
-            contents: bytemuck::bytes_of(&SpriteUniforms::zeroed()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        let uniform_buf = filmed_uniform_buffer::<SpriteUniforms>(device, "relic-sprite-uniforms");
         let uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-sprite-uniform-bg"),
             layout: &uniform_bgl,
@@ -545,7 +548,7 @@ impl SpritePass {
         instances: &[SpriteInstance],
     ) -> u32 {
         let mut uploader = crate::upload::BufferUploader::from_queue(queue);
-        self.upload_with(&mut uploader, camera, fog, instances)
+        self.upload_with(&mut uploader, camera, fog, None, instances)
     }
 
     /// Like [`Self::upload`], writing uniforms and instances through `uploader`.
@@ -554,6 +557,7 @@ impl SpritePass {
         uploader: &mut crate::upload::BufferUploader<'_>,
         camera: &Camera,
         fog: Option<Fog>,
+        film: Option<&Film>,
         instances: &[SpriteInstance],
     ) -> u32 {
         if !self.white_initialized {
@@ -561,7 +565,8 @@ impl SpritePass {
             self.white_initialized = true;
         }
         let uniforms = SpriteUniforms::new(camera, fog);
-        uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        let film = FilmUniforms::new(film, camera.eye);
+        write_filmed_uniforms(uploader, &self.uniform_buf, &uniforms, &film);
         let n = instances.len().min(self.capacity);
         if n > 0 {
             uploader.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&instances[..n]));

@@ -10,12 +10,17 @@
 //! RelicScene;` populated from `@builtin(view_index)` at stage entry, and optionally wraps
 //! `fs_main` output with linear exposure + AgX (for opaque/alpha draws) or soft highlight rolloff
 //! (for additive draws).
+//!
+//! In every mode it also wraps `fs_main` with the scene's [`relic_core::Film`]
+//! ([`super::film`]), so a custom shader goes grey with the rest of the scene and never has to
+//! know about it.
 
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 
 use super::RelicScene;
+use super::film::{WorldPosition, film_block_wgsl, find_struct_member};
 use crate::mesh::GpuBlendMode;
 
 /// Dual-eye scene uniform block uploaded to `@group(0) @binding(0)` by [`super::ShaderPass`].
@@ -101,7 +106,8 @@ const STEREO_SCENE_REPLACEMENT_WGSL: &str = r#"struct _RelicStereoSceneUniform {
 @group(0) @binding(0) var<uniform> _relic_stereo_scene: _RelicStereoSceneUniform;
 var<private> scene: RelicScene;"#;
 
-const DIRECT_ONLY_UNIFORM_WGSL: &str = r#"struct _RelicDirectOnlyUniform {
+const DIRECT_ONLY_UNIFORM_WGSL: &str = r#"
+struct _RelicDirectOnlyUniform {
     _pad_eyes: array<vec4<f32>, 32>,
     direct_params: vec4<f32>,
 };
@@ -154,115 +160,136 @@ fn _relic_finish_color(raw: vec4<f32>) -> vec4<f32> {
 }
 "#;
 
-const VIEW_INDEX_PARAM: &str = "@builtin(view_index) _relic_view_idx: u32";
+pub(super) const VIEW_INDEX_PARAM: &str = "@builtin(view_index) _relic_view_idx: u32";
 
-/// Transforms a complete WGSL module (`src`) for single-pass stereo `multiview` and/or
-/// `direct_mode` LDR exposure + tone mapping.
+/// What the wrapper around `fs_main` returns and how it reaches the colour in it.
+enum FragmentReturn<'a> {
+    /// A bare `vec4<f32>`.
+    Color,
+    /// A struct whose named member is the `vec4<f32>` at `@location(0)`.
+    Member(&'a str),
+}
+
+impl<'a> FragmentReturn<'a> {
+    /// `None` when `ret`, the return type without its attributes, is neither.
+    fn of(src: &'a str, ret: &str) -> Option<Self> {
+        if is_vec4_f32(ret) {
+            return Some(Self::Color);
+        }
+        let (member, ty) = find_struct_member(src, ret, "location", is_zero_literal)?;
+        is_vec4_f32(ty).then_some(Self::Member(member))
+    }
+}
+
+fn is_vec4_f32(ty: &str) -> bool {
+    let compact: String = ty.chars().filter(|c| !c.is_whitespace()).collect();
+    matches!(compact.as_str(), "vec4<f32>" | "vec4f")
+}
+
+/// Transforms a complete WGSL module (`src`): wraps `fs_main` with the scene's film and, for
+/// single-pass stereo `multiview` and/or `direct_mode`, rewrites its scene uniform per eye and
+/// adds LDR exposure + tone mapping.
 ///
-/// When `!multiview && direct_mode == DirectShaderMode::None`, returns `src` unchanged.
+/// The wrapper calls the caller's `fs_main` under another name, so the shader itself is
+/// unchanged. A module without a fragment entry point `fs_main` that returns a `vec4<f32>` (or a
+/// struct with one at `@location(0)`) keeps its output as it is.
 pub(crate) fn transform_custom_wgsl(
     src: &str,
     multiview: bool,
     direct_mode: DirectShaderMode,
 ) -> String {
-    if !multiview && direct_mode == DirectShaderMode::None {
-        return src.to_owned();
-    }
-
-    let scene_decl = find_scene_uniform_decl(src);
+    let direct = direct_mode != DirectShaderMode::None;
+    let scene_decl = (multiview || direct)
+        .then(|| find_scene_uniform_decl(src))
+        .flatten();
     let has_scene = scene_decl.is_some();
-    if !has_scene && direct_mode == DirectShaderMode::None {
-        return src.to_owned();
-    }
-
-    let vs_entry = if has_scene {
-        find_entry_fn(src, "vertex", "vs_main")
-    } else {
-        None
-    };
-    let fs_entry = if has_scene || direct_mode != DirectShaderMode::None {
-        find_entry_fn(src, "fragment", "fs_main")
-    } else {
-        None
+    let scene_init = match (has_scene, multiview) {
+        (false, _) => "",
+        (true, true) => " scene = _relic_stereo_scene.eyes[min(_relic_view_idx, 1u)];",
+        (true, false) => " scene = _relic_stereo_scene.eyes[0u];",
     };
 
     let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(4);
     if let Some(decl_span) = scene_decl {
         edits.push((decl_span, STEREO_SCENE_REPLACEMENT_WGSL.to_owned()));
     }
-
-    if let Some(vs) = vs_entry {
+    if has_scene && let Some(vs) = find_entry_fn(src, "vertex", "vs_main") {
         if multiview {
             let orig_params = &src[vs.params_open + 1..vs.params_close];
             let new_params = append_wgsl_param(orig_params, VIEW_INDEX_PARAM);
             edits.push((vs.params_open + 1..vs.params_close, new_params));
-            edits.push((
-                vs.body_open..vs.body_open + 1,
-                "{ scene = _relic_stereo_scene.eyes[min(_relic_view_idx, 1u)];".to_owned(),
-            ));
-        } else {
-            edits.push((
-                vs.body_open..vs.body_open + 1,
-                "{ scene = _relic_stereo_scene.eyes[0u];".to_owned(),
-            ));
         }
+        edits.push((vs.body_open..vs.body_open + 1, format!("{{{scene_init}")));
     }
 
     let mut suffix = String::new();
-    if let Some(fs) = fs_entry {
+    if let Some(fs) = find_entry_fn(src, "fragment", "fs_main") {
         let orig_params = &src[fs.params_open + 1..fs.params_close];
-        match direct_mode {
-            DirectShaderMode::None => {
-                if multiview {
-                    let new_params = append_wgsl_param(orig_params, VIEW_INDEX_PARAM);
-                    edits.push((fs.params_open + 1..fs.params_close, new_params));
-                    edits.push((
-                        fs.body_open..fs.body_open + 1,
-                        "{ scene = _relic_stereo_scene.eyes[min(_relic_view_idx, 1u)];".to_owned(),
-                    ));
-                }
-            }
-            DirectShaderMode::Agx | DirectShaderMode::Additive => {
-                let Some(arrow_end) = fs.arrow_end else {
-                    return src.to_owned();
-                };
-                let orig_ret = src[arrow_end..fs.body_open].trim();
-                let stripped_ret = strip_leading_wgsl_attrs(orig_ret).trim();
-                let (stripped_params, call_args) = strip_fn_params(orig_params);
-                let helper_header =
-                    format!("fn _relic_user_fs_main({stripped_params}) -> {stripped_ret} {{");
-                edits.push((fs.attr_start..fs.body_open + 1, helper_header));
+        let orig_ret = fs
+            .arrow_end
+            .map_or("", |arrow_end| src[arrow_end..fs.body_open].trim());
+        let stripped_ret = strip_leading_wgsl_attrs(orig_ret).trim();
+        if let Some(ret) = FragmentReturn::of(src, stripped_ret) {
+            let (stripped_params, call_args) = strip_fn_params(orig_params);
+            let extra_attrs = src[fs.extra_attrs.clone()].trim();
+            // `@diagnostic` belongs to the body that needs it, `@early_depth_test` to the entry.
+            let (helper_attrs, entry_attrs) = if extra_attrs.contains("early_depth_test") {
+                ("", extra_attrs)
+            } else {
+                (extra_attrs, "")
+            };
+            edits.push((
+                fs.attr_start..fs.body_open + 1,
+                format!(
+                    "{helper_attrs} fn _relic_user_fs_main({stripped_params}) -> {stripped_ret} {{"
+                ),
+            ));
 
-                let outer_params = if multiview && has_scene {
-                    append_wgsl_param(orig_params, VIEW_INDEX_PARAM)
-                } else {
-                    orig_params.trim().to_owned()
-                };
-                let finish_wgsl = match direct_mode {
-                    DirectShaderMode::Agx => FINISH_AGX_WGSL,
-                    DirectShaderMode::Additive => FINISH_ADDITIVE_WGSL,
-                    DirectShaderMode::None => "",
-                };
-                let scene_init = if !has_scene {
-                    ""
-                } else if multiview {
-                    "    scene = _relic_stereo_scene.eyes[min(_relic_view_idx, 1u)];\n"
-                } else {
-                    "    scene = _relic_stereo_scene.eyes[0u];\n"
-                };
-                suffix = format!(
-                    "\n{finish_wgsl}\n@fragment\nfn fs_main({outer_params}) -> {orig_ret} {{\n{scene_init}    let _relic_raw = _relic_user_fs_main({call_args});\n    return _relic_finish_color(_relic_raw);\n}}\n"
-                );
+            let mut outer_params = orig_params.trim().to_owned();
+            if multiview && has_scene {
+                outer_params = append_wgsl_param(&outer_params, VIEW_INDEX_PARAM);
             }
+            let position = WorldPosition::find(src, orig_params);
+            let world_pos = position.expression(&mut outer_params, multiview);
+
+            let (finish_wgsl, finish) = match direct_mode {
+                DirectShaderMode::None => ("", ""),
+                DirectShaderMode::Agx => (FINISH_AGX_WGSL, "_relic_finish_color"),
+                DirectShaderMode::Additive => (FINISH_ADDITIVE_WGSL, "_relic_finish_color"),
+            };
+            let (binding, color, result) = match ret {
+                FragmentReturn::Color => ("let", "_relic_raw".to_owned(), None),
+                FragmentReturn::Member(member) => {
+                    ("var", format!("_relic_raw.{member}"), Some(member))
+                }
+            };
+            let finished =
+                format!("{finish}(vec4<f32>(_relic_film({color}.rgb, {world_pos}), {color}.a))");
+            let returned = match result {
+                None => format!("    return {finished};"),
+                Some(member) => {
+                    format!("    _relic_raw.{member} = {finished};\n    return _relic_raw;")
+                }
+            };
+            suffix = format!(
+                "\n{}{finish_wgsl}\n@fragment {entry_attrs}\nfn fs_main({outer_params}) -> {orig_ret} {{\n   {scene_init}\n    {binding} _relic_raw = _relic_user_fs_main({call_args});\n{returned}\n}}\n",
+                film_block_wgsl(),
+            );
+            if direct && !has_scene {
+                suffix.push_str(DIRECT_ONLY_UNIFORM_WGSL);
+            }
+        } else if multiview && has_scene {
+            let new_params = append_wgsl_param(orig_params, VIEW_INDEX_PARAM);
+            edits.push((fs.params_open + 1..fs.params_close, new_params));
+            edits.push((fs.body_open..fs.body_open + 1, format!("{{{scene_init}")));
+        } else if has_scene {
+            edits.push((fs.body_open..fs.body_open + 1, format!("{{{scene_init}")));
         }
     }
 
     edits.sort_by_key(|(range, _)| range.start);
 
-    let mut out = String::with_capacity(src.len() + 1024);
-    if !has_scene && direct_mode != DirectShaderMode::None {
-        out.push_str(DIRECT_ONLY_UNIFORM_WGSL);
-    }
+    let mut out = String::with_capacity(src.len() + suffix.len() + 1024);
     let mut cursor = 0;
     for (range, replacement) in edits {
         if range.start < cursor || range.end > src.len() {
@@ -278,14 +305,16 @@ pub(crate) fn transform_custom_wgsl(
 }
 
 #[derive(Clone, Debug)]
-struct Token<'a> {
-    span: Range<usize>,
-    text: &'a str,
+pub(super) struct Token<'a> {
+    pub(super) span: Range<usize>,
+    pub(super) text: &'a str,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct EntryFnSpan {
     attr_start: usize,
+    /// Between the stage attribute and `fn`.
+    extra_attrs: Range<usize>,
     params_open: usize,
     params_close: usize,
     arrow_end: Option<usize>,
@@ -331,7 +360,7 @@ fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-fn next_token(src: &str, from: usize) -> Option<Token<'_>> {
+pub(super) fn next_token(src: &str, from: usize) -> Option<Token<'_>> {
     let bytes = src.as_bytes();
     let start = skip_ws_and_comments(bytes, from);
     if start >= bytes.len() {
@@ -429,7 +458,7 @@ fn match_scene_var_tail(src: &str, mut pos: usize) -> Option<usize> {
     Some(pos)
 }
 
-fn skip_paren_group(src: &str, open_paren_end: usize) -> Option<Range<usize>> {
+pub(super) fn skip_paren_group(src: &str, open_paren_end: usize) -> Option<Range<usize>> {
     let mut depth = 1_u32;
     let mut pos = open_paren_end;
     while let Some(tok) = next_token(src, pos) {
@@ -460,6 +489,7 @@ fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Option<EntryFnSp
         }
         let attr_start = tok.span.start;
         let mut cursor = attr_name.span.end;
+        let mut attrs_end = cursor;
 
         // Skip any additional attributes preceding `fn` (for example `@must_use` or `@diagnostic(...)`).
         loop {
@@ -473,6 +503,7 @@ fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Option<EntryFnSp
                     let close = skip_paren_group(src, maybe_paren.span.end)?;
                     cursor = close.end;
                 }
+                attrs_end = cursor;
                 continue;
             }
             if next.text == "fn" {
@@ -517,6 +548,7 @@ fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Option<EntryFnSp
 
         return Some(EntryFnSpan {
             attr_start,
+            extra_attrs: attr_name.span.end..attrs_end,
             params_open: open_tok.span.start,
             params_close: close_span.start,
             arrow_end,
@@ -526,7 +558,7 @@ fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Option<EntryFnSp
     None
 }
 
-fn append_wgsl_param(raw_params: &str, extra_param: &str) -> String {
+pub(super) fn append_wgsl_param(raw_params: &str, extra_param: &str) -> String {
     let mut last_tok: Option<Token<'_>> = None;
     let mut pos = 0;
     while let Some(tok) = next_token(raw_params, pos) {
@@ -655,7 +687,7 @@ fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }
         assert!(transformed.contains("fn vs_main(v: VertIn, @builtin(view_index) _relic_view_idx: u32) -> @builtin(position) vec4<f32>"));
         assert!(transformed.contains("fn _relic_user_fs_main() -> vec4<f32>"));
         assert!(transformed.contains(
-            "fn fs_main(@builtin(view_index) _relic_view_idx: u32) -> @location(0) vec4<f32>"
+            "fn fs_main(@builtin(view_index) _relic_view_idx: u32, @builtin(position) _relic_frag_pos: vec4<f32>) -> @location(0) vec4<f32>"
         ));
         assert!(transformed.contains("let _relic_raw = _relic_user_fs_main();"));
 
@@ -686,6 +718,71 @@ fn fs_main(in: LampOut, @builtin(front_facing) above: bool,) -> @location(0) vec
         let out = transform_custom_wgsl(two_sided, true, DirectShaderMode::Agx);
         assert!(out.contains("fn _relic_user_fs_main(in: LampOut, above: bool) -> vec4<f32>"));
         assert!(out.contains("let _relic_raw = _relic_user_fs_main(in, above);"));
+        // The film finds the world position from the struct's own `position` builtin.
+        assert!(out.contains("_relic_film_world(in.clip_pos, _relic_view_idx)"));
+
+        for source in [stand_in, two_sided] {
+            assert_valid_in_every_mode(source);
+        }
+    }
+
+    /// Parses and validates what every output mode makes of `source`.
+    fn assert_valid_in_every_mode(source: &str) {
+        for multiview in [false, true] {
+            for mode in [
+                DirectShaderMode::None,
+                DirectShaderMode::Agx,
+                DirectShaderMode::Additive,
+            ] {
+                let wgsl = transform_custom_wgsl(source, multiview, mode);
+                assert!(
+                    wgsl.contains("_relic_film("),
+                    "film, multiview {multiview}, {mode:?}"
+                );
+                let module = wgpu::naga::front::wgsl::parse_str(&wgsl)
+                    .unwrap_or_else(|e| panic!("{}\n{wgsl}", e.emit_to_string(&wgsl)));
+                wgpu::naga::valid::Validator::new(
+                    wgpu::naga::valid::ValidationFlags::all(),
+                    wgpu::naga::valid::Capabilities::MULTIVIEW,
+                )
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{e:?}\n{wgsl}"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_film_wraps_prelude_shaders_depth_writers_and_attributes_on_fs_main() {
+        let prelude = crate::shader_pass::SHADER_PRELUDE_WGSL;
+        let interpolated = format!(
+            "{prelude}\n@fragment fn fs_main(in: VertOut) -> @location(0) vec4f {{ return vec4f(in.world_pos, 1.0); }}"
+        );
+        assert_valid_in_every_mode(&interpolated);
+        assert!(
+            transform_custom_wgsl(&interpolated, false, DirectShaderMode::None)
+                .contains("_relic_film(_relic_raw.rgb, in.world_pos)")
+        );
+
+        let depth_writer = format!(
+            r#"{prelude}
+struct Painted {{ @builtin(frag_depth) depth: f32, @location(0) paint: vec4<f32>, }};
+@fragment
+@diagnostic(off, derivative_uniformity)
+fn fs_main(@builtin(position) at: vec4<f32>, @location(1) normal: vec3<f32>) -> Painted {{
+    return Painted(at.z, vec4<f32>(normal, 1.0));
+}}"#
+        );
+        assert_valid_in_every_mode(&depth_writer);
+        let wrapped = transform_custom_wgsl(&depth_writer, false, DirectShaderMode::None);
+        assert!(wrapped.contains("_relic_raw.paint = "));
+        assert!(wrapped.contains("_relic_film_world(at, 0u)"));
+
+        // Nothing to grade: the shader stays as it is.
+        let ids = "@fragment fn fs_main() -> @location(0) u32 { return 1u; }";
+        assert_eq!(
+            transform_custom_wgsl(ids, false, DirectShaderMode::None),
+            ids
+        );
     }
 
     fn read_multiview_layers(
@@ -883,6 +980,7 @@ fn fs_main(in: CustomOut, @builtin(front_facing) front: bool) -> @location(0) ve
             &calls,
             1,
             &lit,
+            [w as f32, h as f32],
         );
 
         let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -968,6 +1066,7 @@ fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }
             &extra_calls,
             2,
             &lit,
+            [w as f32, h as f32],
         );
         assert_eq!(shader_pass.prepared_count(), 2);
 

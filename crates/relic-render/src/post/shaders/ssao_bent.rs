@@ -587,7 +587,8 @@ fn fs_ssao_temporal_bent(in: FsOut) -> @location(0) vec4<f32> {
 /// Jiménez et al. 2016 ("Practical Realtime Strategies for Accurate Indirect Occlusion")
 /// Ground-Truth Specular Occlusion (`gtso_specular_occlusion`), spherical-cap bent-normal
 /// reflection cone visibility, and cubemap/hemisphere bent-normal IBL steering shared by
-/// [`crate::post::contact_wgsl`].
+/// [`crate::post::contact_wgsl`]. Needs `film_at`, `film_filter` and
+/// `film_grade` before it.
 pub(in crate::post) const GTSO_BENT_IBL_WGSL: &str = r#"
 fn oct_decode_bent(u_oct: vec2<f32>) -> vec3<f32> {
     let e = clamp(u_oct, vec2<f32>(0.0), vec2<f32>(1.0)) * 2.0 - vec2<f32>(1.0);
@@ -820,21 +821,26 @@ fn apply_gtso_and_bent_ibl(
     let cone_vis = bent_cone_specular_occlusion(r_unbent, b_w, ao, est_rough);
     let spec_vis = mix(ao, gtso * cone_vis, gtso_strength);
 
+    // The film has graded `rgb`, so where it is grey the environment steers it by brightness alone.
+    let film_here = film_at((u.inv_view * vec4<f32>(p_c, 1.0)).xyz);
     let diff_steer = mix(
         vec3<f32>(1.0),
-        clamp((irr_b + vec3<f32>(1e-3)) / (irr_n + vec3<f32>(1e-3)), vec3<f32>(0.08), vec3<f32>(1.0)),
+        clamp((film_filter(irr_b, film_here) + vec3<f32>(1e-3)) / (film_filter(irr_n, film_here) + vec3<f32>(1e-3)), vec3<f32>(0.08), vec3<f32>(1.0)),
         gtso_strength,
     );
     let spec_steer = mix(
         vec3<f32>(1.0),
-        clamp((pref_b + vec3<f32>(1e-3)) / (pref_n + vec3<f32>(1e-3)), vec3<f32>(0.05), vec3<f32>(1.0)),
+        clamp((film_filter(pref_b, film_here) + vec3<f32>(1e-3)) / (film_filter(pref_n, film_here) + vec3<f32>(1e-3)), vec3<f32>(0.05), vec3<f32>(1.0)),
         gtso_strength,
     );
 
     let om_nv = 1.0 - ndotv;
     let om2 = om_nv * om_nv;
     let f_grazing = 0.04 + 0.96 * (om2 * om2 * om_nv);
-    let ibl_ceiling = max(irr_n * 1.25 + pref_n * (0.30 + 0.95 * f_grazing), vec3<f32>(0.40));
+    let ibl_ceiling = film_grade(
+        max(irr_n * 1.25 + pref_n * (0.30 + 0.95 * f_grazing), vec3<f32>(0.40)),
+        film_here,
+    );
     let indirect_rgb = min(rgb, ibl_ceiling);
     let direct_excess = max(rgb - ibl_ceiling, vec3<f32>(0.0));
 

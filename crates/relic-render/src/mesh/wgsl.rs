@@ -69,6 +69,7 @@ struct Uniforms {
     gobos: array<SpotGoboSlot, 8>,
     view_proj_right: mat4x4<f32>,
     camera_pos_right: vec4<f32>,
+    film: array<vec4<f32>, 19>,
     shadow_pcss_radii: array<vec4<f32>, 4>,
 };
 
@@ -539,6 +540,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
+    var film_here = vec2<f32>(0.0, 1.0);
+    var film_seen = vec3<f32>(0.0);
     // Light left after every shadow that falls here; a shadow catcher draws its complement.
     var shadow_mask = 1.0;
 
@@ -992,6 +995,15 @@ const MESH_FRAGMENT_MID_WGSL: &str = r#"
             if max(sigma_a.x, max(sigma_a.y, sigma_a.z)) > 0.0 {
                 transmitted *= exp(-sigma_a * thickness);
             }
+            film_here = film_at(in.world_pos);
+            if (film_here.x > 0.0) {
+                // The film has graded the scene behind the surface where it stands, so only the
+                // hue of the surface goes; the tail adds this after grading the surface's light.
+                let through = albedo * transmission * (vec3<f32>(1.0) - f_env) * (1.0 - metallic)
+                    * cc_atten * exp(-sigma_a * thickness);
+                film_seen = grab_rgb * film_filter(through, film_here);
+                transmitted = vec3<f32>(0.0);
+            }
         }
 
         var bevel = vec3<f32>(0.0);
@@ -1007,13 +1019,17 @@ const MESH_FRAGMENT_MID_WGSL: &str = r#"
 
 /// Fragment stage after the trailing unshadowed point-light loop.
 const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
-        let hdr = lo;
+        film_here = film_at(in.world_pos);
+        let hdr = film_grade(lo, film_here) + film_seen;
         if u.fog_color.w >= 0.5 {
             shaded = hdr;
         } else {
             let exposed = hdr * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
             shaded = tonemap_agx(max(exposed, vec3<f32>(0.0)));
         }
+    } else {
+        film_here = film_at(in.world_pos);
+        shaded = film_grade(shaded, film_here);
     }
 
     var rgb = shaded;
@@ -1024,12 +1040,13 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
         let dist = length(in.world_pos - u.camera_pos.xyz);
         fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
         if (fog > 0.0) {
-            rgb = mix(shaded, fog_color_at(in.world_pos), fog);
+            rgb = mix(shaded, film_grade(fog_color_at(in.world_pos), film_here), fog);
         }
     }
     if shadow_mode >= 1.5 {
         // Shadow catcher: its colour where light is blocked, fading out with the fog.
-        return vec4<f32>(in.color_metallic.rgb, (1.0 - shadow_mask) * alpha * (1.0 - fog));
+        let catcher = film_grade(in.color_metallic.rgb, film_here);
+        return vec4<f32>(catcher, (1.0 - shadow_mask) * alpha * (1.0 - fog));
     }
     return vec4<f32>(rgb, alpha);
 }

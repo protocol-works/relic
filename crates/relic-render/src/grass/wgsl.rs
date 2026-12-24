@@ -33,6 +33,7 @@ struct GrassUniforms {
     interactor_strengths: vec4<f32>,
     csm_splits: vec4<f32>,
     shadow_slots: array<ShadowSlot, 4>,
+    film: array<vec4<f32>, 19>,
 };
 
 @group(0) @binding(0) var<uniform> u: GrassUniforms;
@@ -299,6 +300,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
         let aerial_t = clamp((1.0 - exp(-view_dist * 0.0022)) * 0.45, 0.0, 0.45);
         color = mix(color, haze_base, aerial_t);
     }
+
+    color = film(color, in.world_pos);
 
     if (u.sun_color_hdr.w < 0.5) {
         color = color / (color + vec3<f32>(1.0));

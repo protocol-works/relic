@@ -248,8 +248,8 @@ impl Renderer {
         }));
     }
 
-    /// Hands `composer` this frame's active IBL cubemaps and ambient terms when bent-normal GTSO
-    /// and IBL steering are active.
+    /// Hands `composer` this frame's active IBL cubemaps, ambient terms and film when bent-normal
+    /// GTSO and IBL steering are active.
     pub(super) fn feed_occlusion_ibl(&self, composer: &mut EffectComposer, scene: &Scene) {
         if !composer.config().ssao.bent_normals_active() {
             composer.set_occlusion_ibl_sources(None);
@@ -285,6 +285,7 @@ impl Renderer {
                 rotation_yaw,
                 ambient_rgb,
                 environment_intensity: env_scale,
+                film: scene.film,
             },
             None => OcclusionIblSources {
                 irradiance_view: None,
@@ -293,13 +294,14 @@ impl Renderer {
                 rotation_yaw: 0.0,
                 ambient_rgb,
                 environment_intensity: env_scale,
+                film: scene.film,
             },
         };
         composer.set_occlusion_ibl_sources(Some(sources));
     }
 
     /// Rebuilds (only on cache miss) and binds the `32 × 32 × 32` `Rgba16Float` Hillaire 2020
-    /// Aerial Perspective Volume LUT paired with [`Scene::atmosphere`].
+    /// Aerial Perspective Volume LUT paired with [`Scene::atmosphere`], along with the scene's film.
     #[cfg(feature = "aerial-perspective")]
     pub(super) fn feed_aerial_perspective(
         &mut self,
@@ -309,7 +311,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         scene: &Scene,
     ) {
-        let sources = if scene.environment().is_none()
+        let mut sources = if scene.environment().is_none()
             && let Some(atmo) = scene.atmosphere()
         {
             let timer = self.gpu_timer.as_ref().map(|t| t.passes());
@@ -324,6 +326,9 @@ impl Renderer {
         } else {
             None
         };
+        if let Some(sources) = &mut sources {
+            sources.film = scene.film;
+        }
         composer.set_aerial_perspective(sources);
     }
 
@@ -403,7 +408,8 @@ impl Renderer {
         {
             let mut uploader =
                 crate::upload::BufferUploader::from_belt(&mut self.staging_belt, encoder, queue);
-            surface_pipe.upload_camera_with(&mut uploader, camera, lod_bias);
+            let film = self.lit_frame.film.as_ref();
+            surface_pipe.upload_camera_with(&mut uploader, camera, lod_bias, film);
         }
         let Some(mut pass) = composer.begin_ssr_surface(encoder) else {
             return;

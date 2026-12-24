@@ -7,8 +7,8 @@
 //! renderer's content watch.
 
 use relic_core::{
-    AmbientLight, AtmosphereConfig, DirectionalLight, EnvironmentConfig, Fog, HemisphereLight,
-    PointLight, RectAreaLight, Scene, SpotLight,
+    AmbientLight, AtmosphereConfig, DirectionalLight, EnvironmentConfig, Film, Fog,
+    HemisphereLight, PointLight, RectAreaLight, Scene, SpotLight,
 };
 
 #[cfg(feature = "pbr-sss")]
@@ -134,6 +134,7 @@ pub(super) struct SceneWatch {
     hemisphere: Option<HemisphereLight>,
     directional: Option<DirectionalLight>,
     fog: Option<Fog>,
+    film: Option<Film>,
     extra_directional: Vec<DirectionalLight>,
     points: Vec<PointLight>,
     spots: Vec<SpotLight>,
@@ -207,6 +208,7 @@ impl SceneWatch {
         changed |= update(&mut self.hemisphere, scene.hemisphere_light);
         changed |= update(&mut self.directional, Some(scene.directional_light));
         changed |= update(&mut self.fog, scene.fog);
+        changed |= update(&mut self.film, scene.film);
         changed |= update_list(
             &mut self.extra_directional,
             scene.extra_directional_lights(),
@@ -282,6 +284,10 @@ mod tests {
 
         scene.fog = Some(Fog::new(0x000000, 1.0, 10.0));
         assert!(watch.observe(&scene).changed, "fog");
+        assert!(!watch.observe(&scene).changed);
+
+        scene.set_film(Some(Film::new()));
+        assert!(watch.observe(&scene).changed, "film");
         assert!(!watch.observe(&scene).changed);
 
         scene.set_atmosphere(Some(AtmosphereConfig::golden_hour()));

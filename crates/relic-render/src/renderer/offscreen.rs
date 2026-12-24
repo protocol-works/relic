@@ -975,7 +975,8 @@ impl Renderer {
             };
             let uniforms =
                 ReflectorUniforms::new(entry, world, camera, &sample_mirrored, mips, scene.fog)
-                    .with_time(scene.time);
+                    .with_time(scene.time)
+                    .with_film(scene.film.as_ref());
             slot.surface
                 .upload(device, queue, &mirror_pass, &uniforms, reflection, sampler);
             self.offscreen.mirror_draws.push(entry.node);

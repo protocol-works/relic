@@ -8,10 +8,11 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use relic_core::{Camera, Fog, ReflectorEntry};
+use relic_core::{Camera, Film, Fog, ReflectorEntry};
 use wgpu::util::DeviceExt;
 
 use crate::context::{TargetFormats, color_target, uniform_entry};
+use crate::film::{FilmUniforms, film_wgsl};
 use crate::irradiance_volume::{IrradianceVolumeBinding, ProbeLightGroup, probe_light_wgsl};
 
 /// Bind group index of the pass's [`ProbeLightGroup`].
@@ -32,6 +33,7 @@ struct Uniforms {
     fog_color: vec4<f32>,
     normal: vec4<f32>,
     ripples: vec4<f32>,
+    film: array<vec4<f32>, 19>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -116,12 +118,15 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let f0 = clamp(u.color_reflectivity.w, 0.0, 1.0);
     let fresnel = f0 + (1.0 - f0) * grazing2 * grazing2 * grazing;
 
-    var rgb = mirrored * u.color_reflectivity.rgb * fresnel;
+    // The mirror image already went through the film; the mirror's tint and the fog have not.
+    let film_here = film_at(in.world_pos);
+    var rgb = mirrored * film_filter(u.color_reflectivity.rgb, film_here) * fresnel;
     let fog_range = u.size_fog.w;
     if fog_range > 0.0001 {
         let fog = clamp((dist - u.size_fog.z) / fog_range, 0.0, 1.0);
         if (fog > 0.0) {
-            rgb = mix(rgb, u.fog_color.rgb * probe_tint(in.world_pos).fog, fog);
+            let fog_color = u.fog_color.rgb * probe_tint(in.world_pos).fog;
+            rgb = mix(rgb, film_grade(fog_color, film_here), fog);
         }
     }
     return vec4<f32>(rgb, 1.0);
@@ -150,6 +155,7 @@ pub struct ReflectorUniforms {
     pub normal: [f32; 4],
     /// `[ripple_strength, ripple_scale, time * ripple_speed, ripple_speed]` (`[0.0, ..]` = flat).
     pub ripples: [f32; 4],
+    pub(crate) film: FilmUniforms,
 }
 
 impl ReflectorUniforms {
@@ -190,7 +196,17 @@ impl ReflectorUniforms {
                 0.0,
                 entry.ripple_speed,
             ],
+            film: FilmUniforms::default(),
         }
+    }
+
+    /// Grades the mirror's own tint and the fog over it with the scene's `film`, as the image it
+    /// shows already is.
+    #[must_use]
+    pub fn with_film(mut self, film: Option<&Film>) -> Self {
+        let eye = Vec3::from_slice(&self.camera_pos_lod[..3]);
+        self.film = FilmUniforms::new(film, eye);
+        self
     }
 
     /// Evaluates animated ripple phase at `time` seconds (`time * ripple_speed`).
@@ -218,7 +234,12 @@ impl ReflectorPass {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-reflector-shader"),
             source: wgpu::ShaderSource::Wgsl(
-                format!("{REFLECTOR_WGSL}\n{}", probe_light_wgsl(PROBE_GROUP)).into(),
+                format!(
+                    "{REFLECTOR_WGSL}\n{}\n{}",
+                    probe_light_wgsl(PROBE_GROUP),
+                    film_wgsl("u.film")
+                )
+                .into(),
             ),
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -417,7 +438,7 @@ mod tests {
     #[test]
     fn uniforms_are_16_byte_aligned_and_pick_a_mip_from_roughness() {
         assert_eq!(std::mem::size_of::<ReflectorUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<ReflectorUniforms>(), 3 * 64 + 6 * 16);
+        assert_eq!(std::mem::size_of::<ReflectorUniforms>(), 3 * 64 + 25 * 16);
 
         let mut scene = Scene::new();
         let node = scene.add_reflector(Reflector::new(4.0, 2.0));

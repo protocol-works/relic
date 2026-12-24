@@ -169,6 +169,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
+    var film_here = vec2<f32>(0.0, 1.0);
+    var film_seen = vec3<f32>(0.0);
 
     if glow >= 0.0 {
         let metallic = clamp(in.color_metallic.w, 0.0, 1.0);
@@ -284,6 +286,14 @@ const LEAN_TRANSMISSIVE_MID_F32_WGSL: &str = r#"
             if max(in.sigma_a.x, max(in.sigma_a.y, in.sigma_a.z)) > 0.0 {
                 transmitted *= exp(-in.sigma_a * thickness);
             }
+            film_here = film_at(in.world_pos);
+            if (film_here.x > 0.0) {
+                // As in the full profile: the film has graded the scene behind the surface where it
+                // stands, so only the hue of the surface goes.
+                let through = albedo * transmission * kd_env * exp(-in.sigma_a * thickness);
+                film_seen = grab_rgb * film_filter(through, film_here);
+                transmitted = vec3<f32>(0.0);
+            }
         }
 
         var bevel = vec3<f32>(0.0);
@@ -308,6 +318,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
+    var film_here = vec2<f32>(0.0, 1.0);
+    var film_seen = vec3<f32>(0.0);
 
     if (glow >= 0.0) {
         let metallic = clamp(in.color_metallic.w, 0.0, 1.0);
@@ -432,6 +444,14 @@ const LEAN_TRANSMISSIVE_MID_F16_WGSL: &str = r#"
             if (max(in.sigma_a.x, max(in.sigma_a.y, in.sigma_a.z)) > 0.0) {
                 transmitted *= exp(-in.sigma_a * thickness);
             }
+            film_here = film_at(in.world_pos);
+            if (film_here.x > 0.0) {
+                // As in the full profile: the film has graded the scene behind the surface where it
+                // stands, so only the hue of the surface goes.
+                let through = albedo * transmission * kd_env * exp(-in.sigma_a * thickness);
+                film_seen = grab_rgb * film_filter(through, film_here);
+                transmitted = vec3<f32>(0.0);
+            }
         }
 
         var bevel = vec3<f32>(0.0);
@@ -512,8 +532,11 @@ pub(crate) fn build_lean_transmissive_mesh_wgsl_with(
             MESH_PLAIN_POINT_BODY_WGSL,
         )
     };
+    let graded = "film_grade(lo, film_here)";
+    debug_assert!(LEAN_FRAGMENT_TAIL_WGSL.contains(graded));
+    let tail = LEAN_FRAGMENT_TAIL_WGSL.replace(graded, &format!("{graded} + film_seen"));
     format!(
-        "{enables}{header}\n{LEAN_TRANSMISSIVE_GRAB_BINDING_WGSL}\n{LEAN_MATERIAL_GROUP_WGSL}\n{LIGHTMAP_WGSL}\n{wind_helpers}\n{vertex}\n{}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{brdf_core}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{helpers}\n{}{}{frag_mid}{}{LEAN_FRAGMENT_TAIL_WGSL}",
+        "{enables}{header}\n{LEAN_TRANSMISSIVE_GRAB_BINDING_WGSL}\n{LEAN_MATERIAL_GROUP_WGSL}\n{LIGHTMAP_WGSL}\n{wind_helpers}\n{vertex}\n{}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{brdf_core}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{helpers}\n{}{}{frag_mid}{}{tail}",
         crate::post::TONEMAP_AGX_WGSL,
         lit_irradiance_volume_wgsl(),
         frag_head

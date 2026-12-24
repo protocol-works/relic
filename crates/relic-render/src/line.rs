@@ -5,10 +5,10 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use relic_core::{Camera, Fog};
-use wgpu::util::DeviceExt;
+use relic_core::{Camera, Film, Fog};
 
 use crate::context::{TargetFormats, color_target, uniform_entry};
+use crate::film::{FilmUniforms, film_wgsl, filmed_uniform_buffer, write_filmed_uniforms};
 use crate::irradiance_volume::{
     IrradianceVolumeBinding, ProbeLightGroup, ProbeShader, probe_variant_wgsl,
 };
@@ -175,6 +175,7 @@ struct LineUniforms {
     camera_pos: vec4<f32>,
     fog_color: vec4<f32>,
     fog_params: vec4<f32>,
+    film: array<vec4<f32>, 19>,
 };
 
 @group(0) @binding(0) var<uniform> u: LineUniforms;
@@ -219,7 +220,7 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
             * clamp(in.fog_weight, 0.0, 1.0);
         rgb = mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, fog);
     }
-    return vec4<f32>(rgb, in.color.a);
+    return vec4<f32>(film(rgb, in.world_pos), in.color.a);
 }
 "#;
 
@@ -246,7 +247,12 @@ impl LinePass {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("relic-line-shader"),
                 source: wgpu::ShaderSource::Wgsl(
-                    probe_variant_wgsl(LINE_WGSL, probe, PROBE_SHADER).into(),
+                    format!(
+                        "{}\n{}",
+                        probe_variant_wgsl(LINE_WGSL, probe, PROBE_SHADER),
+                        film_wgsl("u.film")
+                    )
+                    .into(),
                 ),
             })
         });
@@ -311,11 +317,7 @@ impl LinePass {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("relic-line-uniforms"),
-            contents: bytemuck::bytes_of(&LineUniforms::zeroed()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+        let uniform_buf = filmed_uniform_buffer::<LineUniforms>(device, "relic-line-uniforms");
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-line-bg"),
             layout: &bgl,
@@ -372,7 +374,7 @@ impl LinePass {
         vertices: &[LineVertex],
     ) -> u32 {
         let mut uploader = crate::upload::BufferUploader::from_queue(queue);
-        self.upload_with(&mut uploader, camera, fog, vertices)
+        self.upload_with(&mut uploader, camera, fog, None, vertices)
     }
 
     /// Like [`Self::upload`], writing uniforms and vertices through `uploader`.
@@ -381,10 +383,12 @@ impl LinePass {
         uploader: &mut crate::upload::BufferUploader<'_>,
         camera: &Camera,
         fog: Option<Fog>,
+        film: Option<&Film>,
         vertices: &[LineVertex],
     ) -> u32 {
         let uniforms = LineUniforms::new(camera, fog);
-        uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        let film = FilmUniforms::new(film, camera.eye);
+        write_filmed_uniforms(uploader, &self.uniform_buf, &uniforms, &film);
         let n = (vertices.len().min(self.capacity)) / 2 * 2;
         if n > 0 {
             uploader.write_buffer(&self.vertex_buf, 0, bytemuck::cast_slice(&vertices[..n]));
@@ -393,16 +397,18 @@ impl LinePass {
         self.count
     }
 
-    /// Updates only camera and fog uniforms, retaining the previously uploaded GPU vertex buffer
+    /// Updates only camera, fog, and film uniforms, retaining the previously uploaded GPU vertex buffer
     /// and [`Self::count`].
     pub(crate) fn upload_uniforms_only(
         &mut self,
         uploader: &mut crate::upload::BufferUploader<'_>,
         camera: &Camera,
         fog: Option<Fog>,
+        film: Option<&Film>,
     ) {
         let uniforms = LineUniforms::new(camera, fog);
-        uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        let film = FilmUniforms::new(film, camera.eye);
+        write_filmed_uniforms(uploader, &self.uniform_buf, &uniforms, &film);
     }
 
     /// Points the pass at the scene's probe volume for this frame (`None` leaves the fog as it

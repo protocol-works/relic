@@ -27,6 +27,7 @@ use relic_core::{Camera, Scene, WaterEntry};
 use wgpu::util::DeviceExt;
 
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
+use crate::film::{FilmUniforms, film_wgsl};
 use crate::ibl::create_trilinear_clamp_sampler;
 use crate::texture::sampled_texture_entry;
 
@@ -70,6 +71,7 @@ pub(crate) struct WaterUniforms {
     view_proj_right: [[f32; 4]; 4],
     /// Right-eye world position (`xyz`) used when multiview is active.
     camera_right: [f32; 4],
+    film: FilmUniforms,
 }
 
 /// What a water surface can read this frame besides its own parameters.
@@ -223,6 +225,7 @@ impl WaterUniforms {
             background: rgb(scene.background, foam_intensity),
             view_proj_right: view_proj.to_cols_array_2d(),
             camera_right: [camera.eye.x, camera.eye.y, camera.eye.z, 0.0],
+            film: FilmUniforms::new(scene.film.as_ref(), camera.eye),
         }
     }
 
@@ -319,6 +322,15 @@ fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// The complete module around the water stages `body`.
+fn water_module_wgsl(body: &str) -> String {
+    format!(
+        "{}\n{}\n{body}",
+        crate::post::TONEMAP_AGX_WGSL,
+        film_wgsl("u.film")
+    )
+}
+
 fn patch_water_wgsl_for_multiview(base_source: &str) -> String {
     base_source
         .replacen(
@@ -365,7 +377,7 @@ impl WaterPass {
         } else {
             base_source
         };
-        let shader_source = format!("{}\n{}", crate::post::TONEMAP_AGX_WGSL, body_source);
+        let shader_source = water_module_wgsl(&body_source);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-water-shader"),
             source: wgpu::ShaderSource::Wgsl(shader_source.into()),
@@ -664,7 +676,7 @@ mod tests {
     #[test]
     fn uniforms_are_16_byte_aligned_and_match_the_shader_block() {
         assert_eq!(std::mem::size_of::<WaterUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<WaterUniforms>(), 5 * 64 + 16 * 16);
+        assert_eq!(std::mem::size_of::<WaterUniforms>(), 5 * 64 + 16 * 16 + 304);
     }
 
     #[test]
@@ -747,7 +759,7 @@ mod tests {
                 "select(u.camera_right.xyz, u.camera_distortion.xyz, in.view_index == 0u)"
             )
         );
-        let full_wgsl = format!("{}\n{patched}", crate::post::TONEMAP_AGX_WGSL);
+        let full_wgsl = water_module_wgsl(&patched);
         let module = wgpu::naga::front::wgsl::parse_str(&full_wgsl).expect("parse water multiview");
         wgpu::naga::valid::Validator::new(
             wgpu::naga::valid::ValidationFlags::all(),

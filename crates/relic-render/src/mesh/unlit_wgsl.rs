@@ -76,9 +76,11 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
 /*SHADOW_FADE*/
     let _unused_shadow_mode = shadow_mode;
 
-    var rgb = albedo;
+    let film_here = film_at(in.world_pos);
+    let graded = film_grade(albedo, film_here);
+    var rgb = graded;
     if (u.fog_color.w < 0.5) {
-        var exposed = albedo * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
+        var exposed = graded * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
         let peak = max(exposed.r, max(exposed.g, exposed.b));
         if (peak > 0.85) {
             let compressed = 0.85 + 0.15 * (1.0 - exp(-(peak - 0.85) * 1.5));
@@ -92,7 +94,7 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         let dist = length(in.world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
         if (fog > 0.0) {
-            rgb = mix(rgb, fog_color_at(in.world_pos), fog);
+            rgb = mix(rgb, film_grade(fog_color_at(in.world_pos), film_here), fog);
         }
     }
     return vec4<f32>(rgb, alpha);
@@ -116,9 +118,11 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
 /*SHADOW_FADE*/
     let _unused_shadow_mode = shadow_mode;
 
-    var rgb = albedo;
+    let film_here = film_at(in.world_pos);
+    let graded = film_grade(albedo, film_here);
+    var rgb = graded;
     if (u.fog_color.w < 0.5) {
-        var exposed = albedo * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
+        var exposed = graded * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
         let peak = max(exposed.r, max(exposed.g, exposed.b));
         if (peak > 0.85) {
             let compressed = 0.85 + 0.15 * (1.0 - exp(-(peak - 0.85) * 1.5));
@@ -132,7 +136,7 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         let dist = length(in.world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
         if (fog > 0.0) {
-            rgb = mix(rgb, fog_color_at(in.world_pos), fog);
+            rgb = mix(rgb, film_grade(fog_color_at(in.world_pos), film_here), fog);
         }
     }
     return vec4<f32>(rgb, alpha);

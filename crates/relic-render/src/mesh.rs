@@ -1509,9 +1509,9 @@ mod tests {
         assert_eq!(MAX_LIGHTS, 128);
         assert_eq!(MAX_SHADOW_MAPS, 16);
         #[cfg(not(feature = "foliage-wind"))]
-        assert_eq!(std::mem::size_of::<MeshUniforms>(), 11_056);
+        assert_eq!(std::mem::size_of::<MeshUniforms>(), 11_360);
         #[cfg(feature = "foliage-wind")]
-        assert_eq!(std::mem::size_of::<MeshUniforms>(), 11_088);
+        assert_eq!(std::mem::size_of::<MeshUniforms>(), 11_392);
         assert_eq!(std::mem::size_of::<MeshUniforms>() % 16, 0);
         assert!(std::mem::size_of::<MeshUniforms>() <= 16_384);
 

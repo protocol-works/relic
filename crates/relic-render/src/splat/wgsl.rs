@@ -13,6 +13,8 @@ struct SplatUniforms {
     viewport: vec4<f32>,
     // x = data texture width in texels, y = splat count, z = transparency mode (0=Sorted, 1=WeightedOit, 2=Hybrid).
     dims: vec4<u32>,
+    model: mat4x4<f32>,
+    film: array<vec4<f32>, 19>,
 };
 
 @group(0) @binding(0) var<uniform> u: SplatUniforms;
@@ -139,7 +141,8 @@ fn vs_main(@location(0) corner: vec2<f32>, @location(1) index: u32) -> VertOut {
     out.clip_pos = vec4<f32>(clip.xy + offset_clip, clip.z, clip.w);
     // In standard deviations; less than extent_sigma at the corners of a cut quad.
     out.local = corner * extent_sigma * kept;
-    out.color = vec4<f32>(rgb, opacity);
+    let world_pos = (u.model * vec4<f32>(center, 1.0)).xyz;
+    out.color = vec4<f32>(film(rgb, world_pos), opacity);
     out.view_depth = max(-view_pos.z, 1e-4);
     return out;
 }

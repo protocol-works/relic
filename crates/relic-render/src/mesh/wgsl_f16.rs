@@ -427,6 +427,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
+    var film_here = vec2<f32>(0.0, 1.0);
+    var film_seen = vec3<f32>(0.0);
     var shadow_mask = 1.0;
 
     if (glow >= 0.0) {
@@ -837,6 +839,15 @@ const FULL_PHYSICAL_MID_F16_WGSL: &str = r#"
             let sigma_a = max(volume_iridescence.xyz, vec3<f32>(0.0));
             if (max(sigma_a.x, max(sigma_a.y, sigma_a.z)) > 0.0) {
                 transmitted *= exp(-sigma_a * thickness);
+            }
+            film_here = film_at(in.world_pos);
+            if (film_here.x > 0.0) {
+                // The film has graded the scene behind the surface where it stands, so only the
+                // hue of the surface goes; the tail adds this after grading the surface's light.
+                let through = albedo * transmission * (vec3<f32>(1.0) - f_env) * (1.0 - metallic)
+                    * cc_atten * exp(-sigma_a * thickness);
+                film_seen = grab_rgb * film_filter(through, film_here);
+                transmitted = vec3<f32>(0.0);
             }
         }
 

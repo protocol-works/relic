@@ -38,6 +38,7 @@ struct Uniforms {
     // Right-eye view-projection and eye position for single-pass stereo multiview.
     view_proj_right: mat4x4<f32>,
     camera_right: vec4<f32>,
+    film: array<vec4<f32>, 19>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -185,6 +186,9 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     let roughness = clamp(u.axis_y.w, 0.0, 1.0);
     let f0 = clamp(u.sun_dir_f0.w, 0.0, 1.0);
     let sun_dir = u.sun_dir_f0.xyz;
+    // Images of the scene (`scene_color`, `reflection`) already went through the film; the
+    // water's own light and tints have not.
+    let film_here = film_at(in.world_pos);
 
     // Depth of the water under this fragment, and the shoreline fade it gives (above-water view).
     var shore = 1.0;
@@ -240,6 +244,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
                     sky_elev,
                 );
             }
+            sky_fallback = film_sky(sky_fallback, air_dir);
 
             var scene_weight = 0.0;
             var scene_sky = vec3<f32>(0.0);
@@ -276,7 +281,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
             let sun_align = max(dot(air_dir, sun_dir), 0.0);
             let sun_glow = (pow(sun_align, 96.0) * 1.4 + pow(sun_align, 12.0) * 0.14)
                 * smoothstep(0.0, 0.08, dot(sun_dir, up));
-            window_lit += u.sun_flags.rgb * sun_glow;
+            window_lit += film_sky(u.sun_flags.rgb * sun_glow, air_dir);
         }
 
         // Total Internal Reflection (TIR): mirror the underwater bed & water column downward.
@@ -302,7 +307,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
                         let hit_path = distance(in.world_pos, tir_hit.xyz) * u.shallow_clarity.w;
                         let hit_clear = exp(-hit_path * 0.85);
                         let hit_tint = mix(u.shallow_clarity.rgb, vec3<f32>(1.0), exp(-hit_path * 2.5));
-                        tir_seen = floor_col * hit_tint * hit_clear;
+                        tir_seen = floor_col * film_filter(hit_tint, film_here) * hit_clear;
                         tir_screen_weight = smoothstep(0.005, 0.12, tir_edge);
                     }
                 }
@@ -311,7 +316,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let tir_clear = exp(-tir_travel * u.shallow_clarity.w * 0.85);
         let tir_floor_base = u.shallow_clarity.rgb * body_light * 0.45;
         let tir_analytic = mix(u.deep_shore.rgb * body_light, tir_floor_base, tir_clear * 0.72);
-        let tir_lit = tir_analytic * (1.0 - tir_screen_weight);
+        let tir_lit = film_grade(tir_analytic, film_here) * (1.0 - tir_screen_weight);
         tir_seen *= tir_screen_weight;
 
         var lit_uw = window_lit * (1.0 - fresnel_uw) + tir_lit * fresnel_uw;
@@ -325,12 +330,12 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let eye_path = dist * u.shallow_clarity.w;
         let eye_clear = exp(-eye_path * 0.55);
         let eye_tint = mix(u.shallow_clarity.rgb, vec3<f32>(1.0), exp(-eye_path * 2.2));
-        var uw_scatter = u.deep_shore.rgb * body_light;
+        var uw_scatter = film_grade(u.deep_shore.rgb * body_light, film_here);
         if u.fog_hdr.w < 0.5 {
             let exp_s = select(-u.fog_hdr.w, 1.0, u.fog_hdr.w > -1e-4);
             uw_scatter = tonemap_agx(max(uw_scatter * exp_s, vec3<f32>(0.0)));
         }
-        rgb = mix(uw_scatter, rgb * eye_tint, eye_clear);
+        rgb = mix(uw_scatter, rgb * film_filter(eye_tint, film_here), eye_clear);
         return vec4<f32>(rgb, 1.0);
     }
 
@@ -361,7 +366,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let dir = rotate_env_y(refl, u.env.y, u.env.z);
         lit_reflection = textureSampleLevel(environment, clamp_sampler, dir, roughness * 5.0).rgb * u.env.x;
     } else {
-        seen_reflection = u.background.rgb;
+        seen_reflection = film_sky(u.background.rgb, refl);
     }
 
     // The sun's glitter on the rippled surface.
@@ -418,7 +423,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
             let clear = exp(-path);
             let tint = mix(u.shallow_clarity.rgb, vec3<f32>(1.0), exp(-path * 4.0));
             let behind = max(textureSampleLevel(scene_color, clamp_sampler, uv, 0.0).rgb, vec3<f32>(0.0));
-            seen_through = behind * tint * clear;
+            seen_through = behind * film_filter(tint, film_here) * clear;
             scattered *= 1.0 - clear;
         }
     }
@@ -426,6 +431,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     // Radiance the water adds takes the target's highlight roll-off; what it shows of the
     // scene already has.
     var lit = lit_reflection * fresnel + glitter + scattered * (1.0 - fresnel);
+    lit = film_grade(lit, film_here);
     if u.fog_hdr.w < 0.5 {
         let exp_s = select(-u.fog_hdr.w, 1.0, u.fog_hdr.w > -1e-4);
         lit = tonemap_agx(max(lit * exp_s, vec3<f32>(0.0)));
@@ -435,7 +441,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     let fog_range = u.size_fog.w;
     if fog_range > 0.0001 {
         let fog = clamp((dist - u.size_fog.z) / fog_range, 0.0, 1.0);
-        rgb = mix(rgb, u.fog_hdr.rgb, fog);
+        rgb = mix(rgb, film_grade(u.fog_hdr.rgb, film_here), fog);
     }
     if has_scene && (shore < 1.0) {
         let dry = textureSampleLevel(scene_color, clamp_sampler, pixel_uv, 0.0).rgb;

@@ -16,6 +16,7 @@ use glam::Vec3;
 use relic_core::{Camera, GrassFieldConfig, MAX_GRASS_INTERACTORS, Scene};
 
 use crate::context::TargetFormats;
+use crate::film::{FilmUniforms, film_wgsl};
 use crate::shadow::{GpuShadowSlot, ShadowAtlas};
 
 /// Number of vertices in one tapered Cubic-Bezier grass blade triangle strip (5 triangles).
@@ -24,7 +25,7 @@ pub const GRASS_BLADE_VERTICES: u32 = 7;
 /// Number of triangles per analytical grass blade (`GRASS_BLADE_VERTICES - 2`).
 pub const GRASS_BLADE_TRIANGLES: u32 = 5;
 
-/// GPU uniform buffer for [`GrassPass`] (704 bytes, 16-byte aligned).
+/// GPU uniform buffer for [`GrassPass`] (1008 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct GrassUniforms {
@@ -66,6 +67,7 @@ pub struct GrassUniforms {
     pub csm_splits: [f32; 4],
     /// Up to 4 directional CSM shadow-atlas slots.
     pub shadow_slots: [GpuShadowSlot; 4],
+    pub(crate) film: FilmUniforms,
 }
 
 /// Directional sun shadow metadata forwarded from [`crate::Renderer`] to [`GrassPass`].
@@ -123,7 +125,9 @@ fn create_pipeline(
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("relic-grass-blades-shader"),
-        source: wgpu::ShaderSource::Wgsl(wgsl::GRASS_WGSL.into()),
+        source: wgpu::ShaderSource::Wgsl(
+            format!("{}\n{}", wgsl::GRASS_WGSL, film_wgsl("u.film")).into(),
+        ),
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("relic-grass-blades-layout"),
@@ -373,6 +377,7 @@ impl GrassPass {
             interactor_strengths,
             csm_splits: shadow_info.csm_splits,
             shadow_slots: shadow_info.slots,
+            film: FilmUniforms::new(scene.film.as_ref(), camera.eye),
         };
 
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -419,7 +424,7 @@ mod tests {
     #[test]
     fn grass_uniforms_are_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<GrassUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<GrassUniforms>(), 704);
+        assert_eq!(std::mem::size_of::<GrassUniforms>(), 1008);
     }
 
     #[test]

@@ -471,12 +471,13 @@ impl Renderer {
             crate::upload::BufferUploader::new(&mut self.staging_belt, encoder, queue);
         let volume = lit.irradiance.as_ref();
         let tint_fog = lit.tints_fog();
+        let film = lit.film.as_ref();
         self.offscreen
             .set_mirror_probe_light(device, &mut uploader, lit);
 
         if self.retained_prims.lines.active_this_view {
             if let Some(lines) = &mut self.lines {
-                lines.upload_uniforms_only(&mut uploader, camera, fog);
+                lines.upload_uniforms_only(&mut uploader, camera, fog, film);
                 lines.set_probe_light(device, &mut uploader, volume, tint_fog);
             }
         } else if !self.line_verts.is_empty() {
@@ -484,11 +485,11 @@ impl Renderer {
                 .lines
                 .get_or_insert_with(|| LinePass::new(device, formats, 4096));
             lines.ensure_capacity(device, self.line_verts.len());
-            lines.upload_with(&mut uploader, camera, fog, &self.line_verts);
+            lines.upload_with(&mut uploader, camera, fog, film, &self.line_verts);
             lines.set_probe_light(device, &mut uploader, volume, tint_fog);
             self.retained_prims.lines.valid = self.retained_prims.lines.recorded_this_view;
         } else if let Some(lines) = &mut self.lines {
-            lines.upload_with(&mut uploader, camera, fog, &[]);
+            lines.upload_with(&mut uploader, camera, fog, film, &[]);
             lines.set_probe_light(device, &mut uploader, volume, tint_fog);
             self.retained_prims.lines.valid = false;
         }
@@ -498,10 +499,10 @@ impl Renderer {
                 .sprites
                 .get_or_insert_with(|| SpritePass::new(device, formats, 256));
             sprites.ensure_capacity(device, self.sprite_instances.len());
-            sprites.upload_with(&mut uploader, camera, fog, &self.sprite_instances);
+            sprites.upload_with(&mut uploader, camera, fog, film, &self.sprite_instances);
             sprites.set_probe_light(device, &mut uploader, volume, tint_fog);
         } else if let Some(sprites) = &mut self.sprites {
-            sprites.upload_with(&mut uploader, camera, fog, &[]);
+            sprites.upload_with(&mut uploader, camera, fog, film, &[]);
             sprites.set_probe_light(device, &mut uploader, volume, tint_fog);
         }
 
@@ -522,6 +523,7 @@ impl Renderer {
             ),
             formats,
             fog,
+            film,
         );
         if self.retained_prims.points.active_this_view {
             if let Some(points) = &mut self.points {
@@ -531,6 +533,7 @@ impl Renderer {
                     right_camera,
                     point_viewport,
                     fog,
+                    film,
                 );
                 points.set_probe_light(device, &mut uploader, volume, tint_fog);
             }
@@ -546,6 +549,7 @@ impl Renderer {
                 right_camera,
                 point_viewport,
                 fog,
+                film,
                 &self.point_instances,
             );
             points.set_probe_light(device, &mut uploader, volume, tint_fog);
@@ -557,6 +561,7 @@ impl Renderer {
                 right_camera,
                 point_viewport,
                 fog,
+                film,
                 &[],
             );
             points.set_probe_light(device, &mut uploader, volume, tint_fog);

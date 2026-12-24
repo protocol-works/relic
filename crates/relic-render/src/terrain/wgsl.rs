@@ -31,6 +31,7 @@ struct TerrainUniforms {
     palette_snow: vec4<f32>,
     csm_splits: vec4<f32>,
     shadow_slots: array<ShadowSlot, 4>,
+    film: array<vec4<f32>, 19>,
 };
 
 @group(0) @binding(0) var<uniform> u: TerrainUniforms;
@@ -275,6 +276,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let aerial_t = clamp((1.0 - exp(-view_dist * 0.00032 * height_atten)) * 0.72, 0.0, 0.72);
         color = mix(color, haze_base, aerial_t);
     }
+
+    color = film(color, in.world_pos);
 
     if (u.sun_color_hdr.w < 0.5) {
         color = color / (color + vec3<f32>(1.0));

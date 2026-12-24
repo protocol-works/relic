@@ -21,10 +21,11 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use bytemuck::{Pod, Zeroable};
-use relic_core::Camera;
+use relic_core::{Camera, Film};
 use wgpu::util::DeviceExt;
 
 use crate::context::{TargetFormats, color_target, uniform_entry};
+use crate::film::{FilmUniforms, film_wgsl};
 use crate::texture::sampled_texture_entry;
 
 mod transmission;
@@ -178,6 +179,7 @@ struct SkyboxUniforms {
     params: [f32; 4],
     /// `x` = `cos(rotation_yaw)`, `y` = `sin(rotation_yaw)`, `zw` = `0.0`.
     rotation: [f32; 4],
+    film: FilmUniforms,
 }
 
 #[repr(C)]
@@ -1035,8 +1037,9 @@ impl SkyboxPass {
         multiview_mask: Option<std::num::NonZeroU32>,
     ) -> Self {
         let src = format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
             crate::post::TONEMAP_AGX_WGSL,
+            film_wgsl("u.film"),
             if multiview_mask.is_some() {
                 SKYBOX_WGSL
                     .replace(
@@ -1172,7 +1175,7 @@ impl SkyboxPass {
         environment: &IblEnvironment,
         params: SkyboxParams,
     ) {
-        self.prepare_with_right(device, uploader, camera, None, environment, params);
+        self.prepare_with_right(device, uploader, camera, None, environment, params, None);
     }
 
     pub(crate) fn prepare_with_right(
@@ -1183,6 +1186,7 @@ impl SkyboxPass {
         right_camera: Option<&Camera>,
         environment: &IblEnvironment,
         params: SkyboxParams,
+        film: Option<&Film>,
     ) {
         // A clip plane skews depth, and the shader finds each pixel's ray between the near and
         // far planes: take them from the plain frustum.
@@ -1203,6 +1207,7 @@ impl SkyboxPass {
                 0.0,
                 0.0,
             ],
+            film: FilmUniforms::new(film, camera.eye),
         };
         uploader.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
         let env_view = environment.prefiltered_view();
@@ -1259,7 +1264,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<CubeBakeUniforms>() % 16, 0);
         assert!(std::mem::size_of::<CubeBakeUniforms>() <= 16_384);
 
-        assert_eq!(std::mem::size_of::<SkyboxUniforms>(), 160);
+        assert_eq!(std::mem::size_of::<SkyboxUniforms>(), 464);
         assert_eq!(std::mem::size_of::<SkyboxUniforms>() % 16, 0);
         assert!(std::mem::size_of::<SkyboxUniforms>() <= 16_384);
 

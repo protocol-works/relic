@@ -6,6 +6,7 @@ use glam::Vec3;
 use crate::camera::Camera;
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::environment::EnvPreset;
+use crate::film::Film;
 use crate::geometry::Geometry;
 use crate::lod::Lod;
 use crate::material::{
@@ -315,6 +316,13 @@ impl Scene {
     /// Sets or clears (`None`) linear distance [`Fog`] in place.
     pub fn set_fog(&mut self, fog: Option<Fog>) -> &mut Self {
         self.fog = fog;
+        self
+    }
+
+    /// Sets or clears (`None`) the monochrome [`Film`] in place. Changing it every frame, to move
+    /// a patch or fade the grey in, never compiles a shader.
+    pub fn set_film(&mut self, film: Option<Film>) -> &mut Self {
+        self.film = film;
         self
     }
 

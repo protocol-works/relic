@@ -19,7 +19,9 @@ use crate::irradiance_volume::{LitFrameBindings, ProbeLightGroup, probe_light_wg
 use crate::mesh::{GpuVertex, MeshPipelineKey, VERTEX_ATTRS};
 use crate::texture::{GpuTexture2D, GpuTextureDesc, sampled_texture_entry};
 
+mod film;
 mod multiview;
+use film::{FILM_BINDING, ShaderFilmUniforms};
 use multiview::{DirectShaderMode, RelicSceneStereoUniform, transform_custom_wgsl};
 
 const MODULE_CACHE_SLOTS: usize = 2 * 2 * DirectShaderMode::COUNT;
@@ -406,6 +408,9 @@ pub struct ShaderPass {
     formats: TargetFormats,
     multiview_mask: Option<NonZeroU32>,
     scene_buffer: wgpu::Buffer,
+    film_buffer: wgpu::Buffer,
+    /// What [`Self::film_buffer`] holds, so that a scene without a film writes it once.
+    film_uploaded: ShaderFilmUniforms,
     #[cfg(feature = "audio-reactive")]
     audio_spectrum: crate::audio_spectrum::GpuAudioSpectrum,
     scene_bg: wgpu::BindGroup,
@@ -441,12 +446,21 @@ impl ShaderPass {
             contents: bytemuck::bytes_of(&RelicSceneStereoUniform::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let film_uploaded = ShaderFilmUniforms::zeroed();
+        let film_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-shader-pass-film-ub"),
+            contents: bytemuck::bytes_of(&film_uploaded),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
         #[cfg(feature = "audio-reactive")]
         let audio_spectrum = crate::audio_spectrum::GpuAudioSpectrum::new(device);
         #[cfg(not(feature = "audio-reactive"))]
         let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-shader-pass-scene-bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                uniform_entry(FILM_BINDING, wgpu::ShaderStages::FRAGMENT),
+            ],
         });
         #[cfg(feature = "audio-reactive")]
         let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -470,16 +484,23 @@ impl ShaderPass {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                uniform_entry(FILM_BINDING, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         #[cfg(not(feature = "audio-reactive"))]
         let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-shader-pass-scene-bg"),
             layout: &scene_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: scene_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: scene_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: FILM_BINDING,
+                    resource: film_buffer.as_entire_binding(),
+                },
+            ],
         });
         #[cfg(feature = "audio-reactive")]
         let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -501,6 +522,10 @@ impl ShaderPass {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(audio_spectrum.sampler()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: FILM_BINDING,
+                    resource: film_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -540,6 +565,8 @@ impl ShaderPass {
             formats,
             multiview_mask,
             scene_buffer,
+            film_buffer,
+            film_uploaded,
             #[cfg(feature = "audio-reactive")]
             audio_spectrum,
             scene_bg,
@@ -937,10 +964,14 @@ impl ShaderPass {
         self.audio_spectrum.upload_if_dirty(uploader, spectrum);
     }
 
-    /// [`Self::prepare_stamped`], then points the pass at the probe volume of `lit` for this
-    /// frame (uploading both `left_scene` and optional `right_scene` for `VK_KHR_multiview` eye 1,
-    /// plus optional direct LDR `direct_exposure` applied with AgX on opaque/alpha draws and soft
-    /// highlight rolloff on additive draws).
+    /// [`Self::prepare_stamped`], then points the pass at the probe volume and the film of `lit`
+    /// for this frame, drawn to a target of `viewport` pixels. It uploads `left_scene` and, for
+    /// `VK_KHR_multiview` eye 1, `right_scene`, plus an optional `direct_exposure`, which is
+    /// applied with AgX on opaque and alpha draws and a soft highlight rolloff on additive ones.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one frame of a custom draw: both eyes, scene inputs, lighting and viewport"
+    )]
     pub(crate) fn prepare_stereo_lit_with(
         &mut self,
         device: &wgpu::Device,
@@ -951,6 +982,7 @@ impl ShaderPass {
         calls: &[ShaderDrawCall<'_>],
         frame: u64,
         lit: &LitFrameBindings,
+        viewport: [f32; 2],
     ) {
         self.prepare_stereo_stamped_with(
             device,
@@ -963,6 +995,19 @@ impl ShaderPass {
         );
         self.probe_light
             .set_with(device, uploader, lit.irradiance.as_ref(), lit.tints_fog());
+        let film = ShaderFilmUniforms::new(lit.film.as_ref(), left_scene, right_scene, viewport);
+        self.upload_film(uploader, film);
+    }
+
+    fn upload_film(
+        &mut self,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        film: ShaderFilmUniforms,
+    ) {
+        if self.film_uploaded != film {
+            uploader.write_buffer(&self.film_buffer, 0, bytemuck::bytes_of(&film));
+            self.film_uploaded = film;
+        }
     }
 
     /// Compiles any uncached custom WGSL pipelines, caches any uncached mesh vertex/index buffers,

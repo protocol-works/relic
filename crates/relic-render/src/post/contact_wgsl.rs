@@ -10,6 +10,7 @@ use super::shaders::{
     FULLSCREEN_VS_WGSL, GTSO_BENT_IBL_WGSL, MULTI_BOUNCE_AO_WGSL, SSAO_DEPTH_1X_DECL,
     SSAO_DEPTH_MSAA_DECL, VBGI_RECEIVER_WGSL,
 };
+use crate::film::film_wgsl;
 
 /// Ambient-occlusion mode folded by [`super::contact::OcclusionStage`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -34,6 +35,8 @@ pub(super) enum OcclusionAoMode {
 pub(super) struct OcclusionKey {
     pub(super) contact: bool,
     pub(super) ao_mode: OcclusionAoMode,
+    /// Whether the light that steers bent normals is graded by the scene's film.
+    pub(super) film: bool,
 }
 
 impl OcclusionKey {
@@ -64,7 +67,17 @@ impl OcclusionKey {
                 multi_bounce: ssao.multi_bounce,
             }
         };
-        Self { contact, ao_mode }
+        Self {
+            contact,
+            ao_mode,
+            film: false,
+        }
+    }
+
+    /// The variant for a scene with a `film`, which differs only where bent normals steer light.
+    pub(super) fn with_film(mut self, film: bool) -> Self {
+        self.film = film && self.needs_bent_gtso();
+        self
     }
 
     pub(super) fn needs_depth(self) -> bool {
@@ -116,6 +129,7 @@ struct OcclusionUniforms {
     params3: vec4<f32>,
     ibl_params: vec4<f32>,
     ambient_env: vec4<f32>,
+    film: array<vec4<f32>, 19>,
 };
 
 @group(0) @binding(0) var<uniform> u: OcclusionUniforms;
@@ -410,6 +424,15 @@ fn bilateral_upsample_vbgi_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32) -> vec
 }
 "#;
 
+/// The film functions [`GTSO_BENT_IBL_WGSL`] calls, for a scene without a film. A film on a mere
+/// branch would change how a compiler rounds the bilateral upsample, and with it pixels at depth
+/// edges of scenes that have none.
+const NO_FILM_WGSL: &str = r#"
+fn film_at(world_pos: vec3<f32>) -> vec2<f32> { return vec2<f32>(0.0, 1.0); }
+fn film_filter(factor: vec3<f32>, at: vec2<f32>) -> vec3<f32> { return factor; }
+fn film_grade(rgb: vec3<f32>, at: vec2<f32>) -> vec3<f32> { return rgb; }
+"#;
+
 pub(super) fn build_occlusion_wgsl(key: OcclusionKey, msaa: bool) -> String {
     let mut src = String::with_capacity(3072);
     src.push_str(FULLSCREEN_VS_WGSL);
@@ -479,6 +502,11 @@ pub(super) fn build_occlusion_wgsl(key: OcclusionKey, msaa: bool) -> String {
         OcclusionAoMode::FullBentSsao { .. } | OcclusionAoMode::BilateralBentSsao { .. } => {
             src.push_str(BILATERAL_SSAO_OCC_WGSL);
             src.push('\n');
+            if key.film {
+                src.push_str(&film_wgsl("u.film"));
+            } else {
+                src.push_str(NO_FILM_WGSL);
+            }
             src.push_str(GTSO_BENT_IBL_WGSL);
             src.push('\n');
         }
@@ -690,8 +718,13 @@ mod tests {
         ];
         for msaa in [false, true] {
             for contact in [false, true] {
-                for ao_mode in ao_modes {
-                    let key = OcclusionKey { contact, ao_mode };
+                for (ao_mode, film) in ao_modes.iter().flat_map(|&m| [(m, false), (m, true)]) {
+                    let key = OcclusionKey {
+                        contact,
+                        ao_mode,
+                        film: false,
+                    }
+                    .with_film(film);
                     let src = build_occlusion_wgsl(key, msaa);
                     let module = wgsl::parse_str(&src)
                         .unwrap_or_else(|e| panic!("{key:?} msaa={msaa} parse error: {e}"));

@@ -9,6 +9,7 @@ use glam::{Mat4, Vec3};
 use relic_core::{Camera, DecalEntry, DecalMode, Scene};
 
 use crate::context::TargetFormats;
+use crate::film::{FilmUniforms, film_wgsl};
 
 mod wgsl;
 
@@ -42,6 +43,7 @@ pub struct DecalUniforms {
     pub fog_color_start: [f32; 4],
     /// `x` = fog range (`far - near`, `0.0` if fog disabled).
     pub fog_range: [f32; 4],
+    pub(crate) film: FilmUniforms,
     /// `xyz` = unit world-space `+X` tangent axis of the decal box; `w` = `1.0` when a normal map
     /// is bound else `0.0`.
     pub tangent_x: [f32; 4],
@@ -135,6 +137,7 @@ impl DecalUniforms {
             ambient_ground: [ground[0], ground[1], ground[2], 0.0],
             fog_color_start: [fog_color[0], fog_color[1], fog_color[2], fog_start],
             fog_range: [fog_range, 0.0, 0.0, 0.0],
+            film: FilmUniforms::new(scene.film.as_ref(), camera.eye),
             tangent_x: [
                 tangent_x.x,
                 tangent_x.y,
@@ -270,7 +273,9 @@ impl DecalPass {
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-decal-shader"),
-            source: wgpu::ShaderSource::Wgsl(wgsl::DECAL_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{}\n{}", wgsl::DECAL_WGSL, film_wgsl("u.film")).into(),
+            ),
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-decal-bgl"),
@@ -448,7 +453,7 @@ mod tests {
 
     #[test]
     fn decal_uniforms_layout_is_16_byte_aligned() {
-        assert_eq!(std::mem::size_of::<DecalUniforms>(), 432);
+        assert_eq!(std::mem::size_of::<DecalUniforms>(), 736);
         assert_eq!(std::mem::size_of::<DecalUniforms>() % 16, 0);
     }
 }

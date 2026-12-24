@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
+use relic_core::Film;
 
 use super::config::SsaoConfig;
 use super::contact_wgsl::{OcclusionKey, build_occlusion_wgsl};
@@ -16,6 +17,7 @@ use super::stage::{
     sampler_bind, sampler_entry, uniform_buffer, view_entry,
 };
 use crate::context::uniform_entry;
+use crate::film::FilmUniforms;
 use crate::ibl::sampled_cube_entry;
 use crate::texture::sampled_texture_entry;
 
@@ -37,6 +39,8 @@ pub struct OcclusionIblSources {
     pub ambient_rgb: [f32; 3],
     /// Analytic environment reflection scale.
     pub environment_intensity: f32,
+    /// The film the HDR color was graded by: where it is grey, so is the light that steers.
+    pub film: Option<Film>,
 }
 
 /// Maximum raymarch steps of the contact-shadow pass.
@@ -158,6 +162,7 @@ pub(super) struct OcclusionUniforms {
     ibl_params: [f32; 4],
     /// `[ambient_r, ambient_g, ambient_b, env_scale]`.
     ambient_env: [f32; 4],
+    film: FilmUniforms,
 }
 
 #[derive(Debug)]
@@ -280,9 +285,14 @@ impl OcclusionStage {
             self.bind_group = None;
         }
         if let Some(pipe) = &mut self.pipeline {
-            pipe.ensure_variant(cx.device, OcclusionKey::new(contact, ao_enabled, ssao));
-            if contact {
-                pipe.ensure_variant(cx.device, OcclusionKey::new(false, ao_enabled, ssao));
+            // With and without a film at once, so that switching one on compiles nothing.
+            for film in [false, true] {
+                let key = OcclusionKey::new(contact, ao_enabled, ssao).with_film(film);
+                pipe.ensure_variant(cx.device, key);
+                if contact {
+                    let key = OcclusionKey::new(false, ao_enabled, ssao).with_film(film);
+                    pipe.ensure_variant(cx.device, key);
+                }
             }
         }
         let irr_opt = ibl.and_then(|s| s.irradiance_view.clone());
@@ -357,7 +367,11 @@ impl OcclusionStage {
         let res_div = ssao.resolution_divisor();
         let ao_w = cx.width.div_ceil(res_div).max(1) as f32;
         let ao_h = cx.height.div_ceil(res_div).max(1) as f32;
-        let key = OcclusionKey::new(light_view.is_some(), ao_enabled, ssao);
+        let film = ibl
+            .and_then(|src| src.film.as_ref())
+            .filter(|film| film.effective_grey() > 0.0);
+        let key =
+            OcclusionKey::new(light_view.is_some(), ao_enabled, ssao).with_film(film.is_some());
         let Some(variant_pipeline) = pipe.variants.get(&key) else {
             return;
         };
@@ -426,6 +440,7 @@ impl OcclusionStage {
             ],
             ibl_params: [ibl_intensity, cos_yaw, sin_yaw, gtso_strength],
             ambient_env: [ambient_rgb[0], ambient_rgb[1], ambient_rgb[2], env_scale],
+            film: FilmUniforms::new(film, cx.camera.eye),
         };
         crate::upload::write_buffer_maybe_belt(
             cx.queue,
@@ -466,7 +481,7 @@ mod tests {
 
     #[test]
     fn occlusion_uniforms_are_16_byte_aligned() {
-        assert_eq!(std::mem::size_of::<OcclusionUniforms>(), 304);
+        assert_eq!(std::mem::size_of::<OcclusionUniforms>(), 608);
         assert_eq!(std::mem::size_of::<OcclusionUniforms>() % 16, 0);
     }
 
