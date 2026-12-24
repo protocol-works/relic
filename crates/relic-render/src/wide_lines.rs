@@ -322,7 +322,8 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         let fog = clamp((dist - u.fog_params.x) / u.fog_params.y, 0.0, 1.0);
         rgb = mix(rgb, u.fog_color.rgb, fog);
     }
-    return vec4<f32>(rgb, in.color.a * coverage);
+    //@hook:    return vec4<f32>(_relic_hook(rgb, in.world_pos), in.color.a * coverage);
+    return vec4<f32>(rgb, in.color.a * coverage); //@nohook
 }
 "#;
 
@@ -375,7 +376,10 @@ impl WideLinePass {
         );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-wide-line-bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            ),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-wide-line-pl"),
@@ -446,10 +450,13 @@ impl WideLinePass {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-wide-line-bg"),
             layout: &bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
+            entries: &ColorHookBinding::with_entry(
+                hook,
+                &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                }],
+            ),
         });
 
         Self {

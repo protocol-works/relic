@@ -283,7 +283,8 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
             * clamp(in.fog_weight, 0.0, 1.0);
         rgb = mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, fog);
     }
-    return vec4<f32>(rgb, base.a);
+    //@hook:    return vec4<f32>(_relic_hook(rgb, in.world_pos), base.a);
+    return vec4<f32>(rgb, base.a); //@nohook
 }
 "#;
 
@@ -331,7 +332,10 @@ impl SpritePass {
         });
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-sprite-uniform-bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            ),
         });
         let texture_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-sprite-texture-bgl"),
@@ -442,10 +446,13 @@ impl SpritePass {
         let uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-sprite-uniform-bg"),
             layout: &uniform_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
+            entries: &ColorHookBinding::with_entry(
+                hook,
+                &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                }],
+            ),
         });
 
         let default_sampler = device.create_sampler(&wgpu::SamplerDescriptor {

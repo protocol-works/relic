@@ -252,9 +252,11 @@ fn shade(base: vec3<f32>, in: VertOut) -> vec3<f32> {
     if u.viewport_fog.w > 0.0001 {
         let dist = length(in.world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - u.viewport_fog.z) / u.viewport_fog.w, 0.0, 1.0);
-        return mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, fog);
+    //@hook:        return _relic_hook(mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, fog), in.world_pos);
+        return mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, fog); //@nohook
     }
-    return rgb;
+    //@hook:    return _relic_hook(rgb, in.world_pos);
+    return rgb; //@nohook
 }
 
 @fragment
@@ -372,7 +374,10 @@ impl PointsPass {
     ) -> Self {
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-points-uniform-bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            ),
         });
         let texture_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-points-texture-bgl"),
@@ -436,10 +441,13 @@ impl PointsPass {
         let uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-points-uniform-bg"),
             layout: &uniform_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
+            entries: &ColorHookBinding::with_entry(
+                hook,
+                &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                }],
+            ),
         });
 
         let default_sampler = device.create_sampler(&wgpu::SamplerDescriptor {

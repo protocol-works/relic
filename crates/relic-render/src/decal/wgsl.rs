@@ -186,6 +186,7 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         color = mix(color, u.fog_color_start.rgb, fog_t);
     }
 
+    //@hook:    color = _relic_hook(color, world_pos);
     if (u.camera_hdr.w < 0.5) {
         color = filmic_tonemap(color);
     }
@@ -268,7 +269,8 @@ fn fs_weathering(in: VertOut) -> @location(0) vec4<f32> {
 
     // Optional tinted stain / moss / grime deposit blended without full opaque overwrite.
     let stain_albedo = tex.rgb * u.color_opacity.rgb * mix(1.0, 0.58, wetness * porosity);
-    let stain_lit = stain_albedo * (ambient + direct) * stain_alpha;
+    //@hook:    let stain_lit = stain_albedo * (ambient + direct);
+    let stain_lit = stain_albedo * (ambient + direct) * stain_alpha; //@nohook
 
     // Roughness lowering -> GGX wet direct specular + grazing Fresnel sky sheen.
     let rough = select(mix(0.45, 0.05, wetness), u.sun_color_rough.w, u.sun_color_rough.w >= 0.0);
@@ -290,7 +292,12 @@ fn fs_weathering(in: VertOut) -> @location(0) vec4<f32> {
     let smoothness = 1.0 - rough;
     let env_sheen = refl_sky * (fresnel * wetness * smoothness * smoothness * 0.85);
 
-    var add_rgb = (spec_direct + env_sheen) * mask + stain_lit;
+    //@hook:    // Recoloured before they are weighted by what they cover, or a hook that is not linear would
+    //@hook:    // change the coverage.
+    //@hook:    let hook_here = _relic_hook_at(world_pos);
+    //@hook:    var add_rgb = _relic_hook_grade(spec_direct + env_sheen, hook_here) * mask
+    //@hook:        + _relic_hook_grade(stain_lit, hook_here) * stain_alpha;
+    var add_rgb = (spec_direct + env_sheen) * mask + stain_lit; //@nohook
     if (u.camera_hdr.w < 0.5) {
         add_rgb = filmic_tonemap(add_rgb);
     }
