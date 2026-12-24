@@ -2147,6 +2147,7 @@ mod texture_cache;
 mod vat_encode;
 mod viewport;
 mod warm;
+mod warm_hook;
 mod water;
 mod wireframe;
 

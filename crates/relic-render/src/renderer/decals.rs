@@ -54,6 +54,33 @@ impl DecalState {
         !self.draws.is_empty()
     }
 
+    /// Whether [`Self::ensure_pass`] has nothing left to compile.
+    pub(super) fn is_warm(&self, formats: TargetFormats) -> bool {
+        self.pass.as_ref().is_some_and(|p| p.formats() == formats)
+            && self
+                .depth
+                .as_ref()
+                .is_some_and(|d| d.reads(formats.samples))
+    }
+
+    /// Creates the pipelines for `formats`, unless they are there, and returns the copy of the
+    /// depth that they read.
+    pub(super) fn ensure_pass(
+        &mut self,
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        hook: Option<&ColorHookBinding>,
+    ) -> &mut SceneDepthCopy {
+        if self.pass.as_ref().is_none_or(|p| p.formats() != formats) {
+            self.pass = Some(DecalPass::with_hook(device, formats, hook));
+        }
+        let depth = match self.depth.take() {
+            Some(existing) if existing.reads(formats.samples) => existing,
+            _ => SceneDepthCopy::new(device, formats.samples),
+        };
+        self.depth.insert(depth)
+    }
+
     /// Rebuilds the decal pipeline only if it has already been lazily initialized and `formats`
     /// changed.
     pub(super) fn ensure_formats(
@@ -282,22 +309,8 @@ impl Renderer {
 
         self.decals.last_used = frame;
         let formats = self.formats;
-        if self
-            .decals
-            .pass
-            .as_ref()
-            .is_none_or(|p| p.formats() != formats)
-        {
-            let hook = self.color_hook.as_ref();
-            self.decals.pass = Some(DecalPass::with_hook(device, formats, hook));
-        }
-        let depth = match self.decals.depth.take() {
-            Some(existing) if existing.reads(formats.samples) => existing,
-            _ => SceneDepthCopy::new(device, formats.samples),
-        };
         self.decals
-            .depth
-            .insert(depth)
+            .ensure_pass(device, formats, self.color_hook.as_ref())
             .ensure_size(device, width, height);
     }
 }

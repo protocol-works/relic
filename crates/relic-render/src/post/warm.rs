@@ -135,7 +135,8 @@ impl EffectComposer {
     /// (or via [`crate::ViewportPool::warm_slot`]) eliminates mid-frame shader/pipeline compilation
     /// hitches when toggling VBGI, SSAO, TAA, Bloom, Froxel Fog, SSR, Contact Shadows, Light
     /// Shafts, Bokeh, SMAA, FXAA, or Selection Outlines. Passes of
-    /// [`Self::add_render_pass`] count one each, whether or not they are active.
+    /// [`Self::add_render_pass`] count one each, whether or not they are active, and so do the
+    /// stages that a colour hook changes ([`Self::set_color_hook`]).
     pub fn warm_pipelines(
         &mut self,
         device: &wgpu::Device,
@@ -248,6 +249,12 @@ impl EffectComposer {
             .lazy
             .passes
             .warm(device, hdr_format, multisampled, budget);
+        compiled += built;
+        remaining += left;
+        let budget = max_pipelines.saturating_sub(compiled);
+        let (built, left) = self
+            .lazy
+            .warm_hooked(device, hdr_format, multisampled, cfg, budget);
         compiled += built;
         remaining += left;
 

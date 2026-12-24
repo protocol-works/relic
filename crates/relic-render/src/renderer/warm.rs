@@ -251,6 +251,11 @@ impl Renderer {
     /// On native backends (`Metal`, `Vulkan`, `DX12`), multiple missing render pipelines within
     /// `budget` are compiled concurrently via [`std::thread::scope`]; on `wasm32`, compilation
     /// runs sequentially on the calling thread.
+    ///
+    /// With a colour hook ([`Self::set_color_hook`]) this also compiles the vertex-animated
+    /// meshes, ribbons, wide lines, decals, mirrors, terrain, grass and dust that `scene` has, on
+    /// the calling thread. The hook decides that and not [`Scene::color_hook`], so values may come
+    /// and go later at no cost. Passes that you own compile in their own `set_color_hook`.
     pub fn warm_scene(
         &mut self,
         device: &wgpu::Device,
@@ -1073,6 +1078,13 @@ impl Renderer {
                 }
             }
         }
+
+        let budget = budget
+            .max_pipelines
+            .saturating_sub(tracker.compiled_pipelines);
+        let (compiled, remaining) = self.warm_hooked_passes(device, scene, budget);
+        tracker.compiled_pipelines += compiled;
+        tracker.pending_extra_pipelines += remaining;
 
         self.textures.submit_pending_mips(device, queue);
         tracker.finish()

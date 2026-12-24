@@ -88,9 +88,19 @@ pub(crate) fn create(
     })
 }
 
+/// How many modules with a hook [`create`] has compiled on this thread.
+#[cfg(test)]
+pub(crate) fn hooked_modules_made_here() -> usize {
+    tests::MADE.get()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     /// Checks that no marker is left in a module and that one without a hook knows of none. If
     /// `RELIC_SHADER_DUMP` names a directory, writes a module without a hook there under its label
@@ -100,6 +110,7 @@ mod tests {
         for trace in ["color_hook", "_relic_hook", "@binding(15)"] {
             assert!(hooked || !source.contains(trace), "{label} has {trace}");
         }
+        MADE.set(MADE.get() + usize::from(hooked));
         let Some(dir) = std::env::var_os("RELIC_SHADER_DUMP").filter(|_| !hooked) else {
             return;
         };

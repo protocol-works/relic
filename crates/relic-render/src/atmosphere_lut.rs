@@ -379,66 +379,77 @@ impl AerialPerspectiveStage {
         }
     }
 
+    /// Whether the pipeline for this output is compiled.
+    pub(crate) fn is_warm(&self, hdr_format: wgpu::TextureFormat, msaa: bool) -> bool {
+        self.pipeline
+            .as_ref()
+            .is_some_and(|p| p.msaa == msaa && p.hdr_format == hdr_format)
+    }
+
+    /// Compiles the pipeline unless [`Self::is_warm`].
+    pub(crate) fn ensure_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        hdr_format: wgpu::TextureFormat,
+        msaa: bool,
+        hook: Option<&ColorHookBinding>,
+    ) {
+        if self.is_warm(hdr_format, msaa) {
+            return;
+        }
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-aerial-apply-bgl"),
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[
+                    uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                    depth_entry(1, msaa),
+                    sampled_texture_entry(2),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D3,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    sampler_entry(4),
+                ],
+            ),
+        });
+        let shader = hooked_fullscreen_shader(
+            device,
+            "relic-aerial-apply-shader",
+            Some(msaa),
+            AERIAL_APPLY_BODY_WGSL,
+            hook.map(|hook| hook.shader(0)),
+        );
+        let pipeline = fullscreen_pipeline(
+            device,
+            "relic-aerial-apply-pipeline",
+            &bgl,
+            &shader,
+            "fs_aerial_apply",
+            hdr_format,
+        );
+        self.pipeline = Some(AerialApplyPipeline {
+            msaa,
+            hdr_format,
+            bgl,
+            pipeline,
+        });
+        self.bind_group = None;
+    }
+
     pub(crate) fn prepare(
         &mut self,
         cx: &StageCx<'_>,
         color: &wgpu::TextureView,
         sources: &AerialPerspectiveSources,
     ) -> wgpu::TextureView {
-        if self
-            .pipeline
-            .as_ref()
-            .is_none_or(|p| p.msaa != cx.msaa || p.hdr_format != cx.hdr_format)
-        {
-            let bgl = cx
-                .device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("relic-aerial-apply-bgl"),
-                    entries: &ColorHookBinding::with_layout_entry(
-                        cx.hook_binding(),
-                        &[
-                            uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
-                            depth_entry(1, cx.msaa),
-                            sampled_texture_entry(2),
-                            wgpu::BindGroupLayoutEntry {
-                                binding: 3,
-                                visibility: wgpu::ShaderStages::FRAGMENT,
-                                ty: wgpu::BindingType::Texture {
-                                    sample_type: wgpu::TextureSampleType::Float {
-                                        filterable: true,
-                                    },
-                                    view_dimension: wgpu::TextureViewDimension::D3,
-                                    multisampled: false,
-                                },
-                                count: None,
-                            },
-                            sampler_entry(4),
-                        ],
-                    ),
-                });
-            let shader = hooked_fullscreen_shader(
-                cx.device,
-                "relic-aerial-apply-shader",
-                Some(cx.msaa),
-                AERIAL_APPLY_BODY_WGSL,
-                cx.hook_binding().map(|hook| hook.shader(0)),
-            );
-            let pipeline = fullscreen_pipeline(
-                cx.device,
-                "relic-aerial-apply-pipeline",
-                &bgl,
-                &shader,
-                "fs_aerial_apply",
-                cx.hdr_format,
-            );
-            self.pipeline = Some(AerialApplyPipeline {
-                msaa: cx.msaa,
-                hdr_format: cx.hdr_format,
-                bgl,
-                pipeline,
-            });
-            self.bind_group = None;
-        }
+        self.ensure_pipeline(cx.device, cx.hdr_format, cx.msaa, cx.hook_binding());
         let out = self.out.get_or_insert_with(|| {
             Attachment::new(
                 cx.device,

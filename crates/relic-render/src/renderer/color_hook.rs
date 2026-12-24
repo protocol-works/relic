@@ -8,7 +8,7 @@ use relic_core::{ColorHookValues, Scene};
 use super::Renderer;
 use crate::color_hook::{ColorHook, ColorHookBinding};
 use crate::mesh::SharedMeshPipelines;
-use crate::post::EffectComposer;
+use crate::post::{EffectComposer, HookedScene};
 
 /// What a view of `scene` is cleared to. A colour hook does not change it.
 pub(super) fn clear_color(scene: &Scene) -> wgpu::Color {
@@ -54,8 +54,16 @@ impl Renderer {
 
     /// Hands the hook to the composer that draws `scene` next.
     pub(super) fn feed_color_hook(&self, composer: &mut EffectComposer, scene: &Scene) {
-        let active = self.active_hook_values(scene).is_some();
-        composer.feed_color_hook(self.color_hook.as_ref(), active);
+        let hooked = HookedScene {
+            active: self.active_hook_values(scene).is_some(),
+            #[cfg(feature = "aerial-perspective")]
+            aerial: scene.environment().is_none() && scene.atmosphere().is_some(),
+            #[cfg(feature = "volumetric-clouds")]
+            clouds: scene
+                .volumetric_clouds
+                .is_some_and(|clouds| clouds.sanitized().active()),
+        };
+        composer.feed_color_hook(self.color_hook.as_ref(), hooked);
     }
 
     /// Makes every pass anew for the current formats and multiview mask, or with `hook_changed`

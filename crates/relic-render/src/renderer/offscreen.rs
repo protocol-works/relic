@@ -364,6 +364,24 @@ impl OffscreenViews {
         self.water.release_views();
     }
 
+    #[cfg(feature = "reflector")]
+    pub(super) fn is_mirror_pass_warm(&self) -> bool {
+        self.mirror_pass.is_some()
+    }
+
+    /// Creates the pass that draws mirrors, unless there is one.
+    #[cfg(feature = "reflector")]
+    pub(super) fn warm_mirror_pass(
+        &mut self,
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        hook: Option<&crate::ColorHookBinding>,
+    ) {
+        let _ = self
+            .mirror_pass
+            .get_or_insert_with(|| ReflectorPass::with_hook(device, formats, hook));
+    }
+
     /// Number of offscreen views currently holding GPU targets.
     pub(super) fn live_views(&self) -> usize {
         #[cfg(feature = "reflector")]

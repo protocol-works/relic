@@ -203,6 +203,27 @@ impl CloudStage {
         }
     }
 
+    /// Whether the pipelines for this output are compiled.
+    pub(super) fn is_warm(&self, hdr_format: wgpu::TextureFormat, msaa: bool) -> bool {
+        self.pipelines
+            .as_ref()
+            .is_some_and(|p| p.msaa == msaa && p.hdr_format == hdr_format)
+    }
+
+    /// Compiles the pipelines unless [`Self::is_warm`].
+    pub(super) fn ensure_pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        hdr_format: wgpu::TextureFormat,
+        msaa: bool,
+        hook: Option<&ColorHookBinding>,
+    ) {
+        if !self.is_warm(hdr_format, msaa) {
+            self.pipelines = Some(Self::build_pipelines(device, msaa, hdr_format, hook));
+            self.bind_groups = None;
+        }
+    }
+
     /// Allocates half-res ping-pong history + full-res composite targets and bind groups,
     /// returning the stage's output HDR color view.
     pub(super) fn prepare(
@@ -210,19 +231,7 @@ impl CloudStage {
         cx: &StageCx<'_>,
         color: &wgpu::TextureView,
     ) -> wgpu::TextureView {
-        if self
-            .pipelines
-            .as_ref()
-            .is_none_or(|p| p.msaa != cx.msaa || p.hdr_format != cx.hdr_format)
-        {
-            self.pipelines = Some(Self::build_pipelines(
-                cx.device,
-                cx.msaa,
-                cx.hdr_format,
-                cx.hook_binding(),
-            ));
-            self.bind_groups = None;
-        }
+        self.ensure_pipelines(cx.device, cx.hdr_format, cx.msaa, cx.hook_binding());
         let (hw, hh) = (cx.width.div_ceil(2), cx.height.div_ceil(2));
         let (qw, qh) = (hw.div_ceil(2), hh.div_ceil(2));
         let hdr_format = cx.hdr_format;

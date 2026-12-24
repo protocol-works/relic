@@ -237,11 +237,23 @@ impl OcclusionPipeline {
     /// a version with it and one without, for scenes with and without values: a mere branch would
     /// change how a compiler rounds the bilateral upsample. Both at once, so that giving a scene
     /// values compiles nothing.
-    fn ensure_key(&mut self, cx: &StageCx<'_>, key: OcclusionKey) {
-        self.ensure_variant(cx.device, key, None);
-        if key.needs_bent_gtso() && cx.hook_binding().is_some() {
-            self.ensure_variant(cx.device, key, cx.hook_binding());
+    fn ensure_key(
+        &mut self,
+        device: &wgpu::Device,
+        key: OcclusionKey,
+        hook: Option<&ColorHookBinding>,
+    ) {
+        self.ensure_variant(device, key, None);
+        if key.needs_bent_gtso() && hook.is_some() {
+            self.ensure_variant(device, key, hook);
         }
+    }
+
+    /// Whether [`Self::ensure_key`] has nothing left to compile.
+    fn has_key(&self, key: OcclusionKey, hook: Option<&ColorHookBinding>) -> bool {
+        let hooked = key.needs_bent_gtso() && hook.is_some();
+        self.variants.contains_key(&(key, false))
+            && (!hooked || self.variants.contains_key(&(key, true)))
     }
 }
 
@@ -310,6 +322,41 @@ impl OcclusionStage {
         }
     }
 
+    /// Whether [`Self::ensure_pipelines`] has nothing left to compile.
+    pub(super) fn is_warm(
+        &self,
+        hdr_format: wgpu::TextureFormat,
+        msaa: bool,
+        keys: &[OcclusionKey],
+        hook: Option<&ColorHookBinding>,
+    ) -> bool {
+        self.pipeline.as_ref().is_some_and(|p| {
+            p.msaa == msaa && p.hdr_format == hdr_format && keys.iter().all(|k| p.has_key(*k, hook))
+        })
+    }
+
+    /// Compiles the pipelines of `keys`.
+    pub(super) fn ensure_pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        hdr_format: wgpu::TextureFormat,
+        msaa: bool,
+        keys: &[OcclusionKey],
+        hook: Option<&ColorHookBinding>,
+    ) {
+        let fits = |p: &OcclusionPipeline| p.msaa == msaa && p.hdr_format == hdr_format;
+        if !self.pipeline.as_ref().is_some_and(fits) {
+            self.bind_group = None;
+            self.pipeline = None;
+        }
+        let pipeline = self
+            .pipeline
+            .get_or_insert_with(|| OcclusionPipeline::new(device, msaa, hdr_format, hook));
+        for key in keys {
+            pipeline.ensure_key(device, *key, hook);
+        }
+    }
+
     /// Allocates the output target and bind group, returning the stage's output color view.
     pub(super) fn prepare(
         &mut self,
@@ -322,25 +369,8 @@ impl OcclusionStage {
         ao_enabled: bool,
         ssao: &SsaoConfig,
     ) -> wgpu::TextureView {
-        if self
-            .pipeline
-            .as_ref()
-            .is_none_or(|p| p.msaa != cx.msaa || p.hdr_format != cx.hdr_format)
-        {
-            self.pipeline = Some(OcclusionPipeline::new(
-                cx.device,
-                cx.msaa,
-                cx.hdr_format,
-                cx.hook_binding(),
-            ));
-            self.bind_group = None;
-        }
-        if let Some(pipe) = &mut self.pipeline {
-            pipe.ensure_key(cx, OcclusionKey::new(contact, ao_enabled, ssao));
-            if contact {
-                pipe.ensure_key(cx, OcclusionKey::new(false, ao_enabled, ssao));
-            }
-        }
+        let keys = OcclusionKey::of_frame(contact, ao_enabled, ssao);
+        self.ensure_pipelines(cx.device, cx.hdr_format, cx.msaa, &keys, cx.hook_binding());
         let irr_opt = ibl.and_then(|s| s.irradiance_view.clone());
         let pref_opt = ibl.and_then(|s| s.prefiltered_view.clone());
         if cx.rebuild

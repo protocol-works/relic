@@ -470,12 +470,27 @@ impl VatMeshPass {
         }
     }
 
+    fn pipeline_slot(&self, key: MeshPipelineKey, eval_mode: VatEvalMode) -> usize {
+        key.index()
+            + usize::from(key.covers(self.formats.samples)) * MeshPipelineKey::KEY_COUNT
+            + eval_mode.index() * (MeshPipelineKey::KEY_COUNT * 2)
+    }
+
+    /// Whether the lit pipeline for `key` is compiled.
+    pub(crate) fn has_pipeline(&self, key: MeshPipelineKey, eval_mode: VatEvalMode) -> bool {
+        self.pipelines[self.pipeline_slot(key, eval_mode)]
+            .get()
+            .is_some()
+    }
+
+    /// Compiles the lit pipeline for `key` ahead of its first draw.
+    pub(crate) fn warm_pipeline(&self, key: MeshPipelineKey, eval_mode: VatEvalMode) {
+        let _ = self.pipeline(key, eval_mode);
+    }
+
     fn pipeline(&self, key: MeshPipelineKey, eval_mode: VatEvalMode) -> &wgpu::RenderPipeline {
         let coverage = key.covers(self.formats.samples);
-        let slot = key.index()
-            + usize::from(coverage) * MeshPipelineKey::KEY_COUNT
-            + eval_mode.index() * (MeshPipelineKey::KEY_COUNT * 2);
-        self.pipelines[slot].get_or_init(|| {
+        self.pipelines[self.pipeline_slot(key, eval_mode)].get_or_init(|| {
             let pbr_shader = self.pbr_shader(coverage, eval_mode);
             let pbr_buffers = Self::pbr_buffers();
             let compare = wgpu::CompareFunction::LessEqual;

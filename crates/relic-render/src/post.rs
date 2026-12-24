@@ -92,6 +92,7 @@ pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
 pub use cinematic::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
 #[cfg(feature = "volumetric-clouds")]
 pub use clouds::VolumetricCloudSources;
+pub(crate) use color_hook::HookedScene;
 pub use config::{
     BloomConfig, FroxelFogConfig, MAX_RADIANCE_CASCADES, MIN_RADIANCE_CASCADES, OutlineConfig,
     PostProcessConfig, RadianceCascadesConfig, SsaoConfig, ToneMapping,

@@ -87,6 +87,12 @@ impl OcclusionKey {
         Self { contact, ao_mode }
     }
 
+    /// The variants that a frame may draw: with `contact`, also the one for a scene that has no
+    /// light to cast contact shadows.
+    pub(super) fn of_frame(contact: bool, ao_enabled: bool, ssao: &SsaoConfig) -> [Self; 2] {
+        [contact, false].map(|contact| Self::new(contact, ao_enabled, ssao))
+    }
+
     pub(super) fn needs_depth(self) -> bool {
         self.contact
             || matches!(

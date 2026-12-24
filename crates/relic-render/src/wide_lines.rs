@@ -589,6 +589,22 @@ impl WideLinesState {
         self.pass = None;
     }
 
+    pub(crate) fn is_warm(&self) -> bool {
+        self.pass.is_some()
+    }
+
+    /// Creates the pass, unless there is one.
+    pub(crate) fn warm(
+        &mut self,
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        hook: Option<&ColorHookBinding>,
+    ) {
+        let _ = self
+            .pass
+            .get_or_insert_with(|| WideLinePass::with_hook(device, formats, 512, hook));
+    }
+
     pub(crate) fn clear_frame(&mut self) {
         self.segments.clear();
         self.opaque_draws.clear();
@@ -646,10 +662,10 @@ impl WideLinesState {
     ) {
         if !self.segments.is_empty() {
             let uniforms = WideLineUniforms::new(camera, viewport.0, viewport.1, fog);
-            let pass = self
-                .pass
-                .get_or_insert_with(|| WideLinePass::with_hook(device, formats, 512, hook));
-            pass.prepare_with(device, uploader, &uniforms, &self.segments);
+            self.warm(device, formats, hook);
+            if let Some(pass) = &mut self.pass {
+                pass.prepare_with(device, uploader, &uniforms, &self.segments);
+            }
         } else if let Some(pass) = &mut self.pass {
             let uniforms = WideLineUniforms::new(camera, viewport.0, viewport.1, fog);
             pass.prepare_with(device, uploader, &uniforms, &[]);
