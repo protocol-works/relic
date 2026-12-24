@@ -139,7 +139,10 @@ fn vs_main(@location(0) corner: vec2<f32>, @location(1) index: u32) -> VertOut {
     out.clip_pos = vec4<f32>(clip.xy + offset_clip, clip.z, clip.w);
     // In standard deviations; less than extent_sigma at the corners of a cut quad.
     out.local = corner * extent_sigma * kept;
-    out.color = vec4<f32>(rgb, opacity);
+    //@hook:    // The renderer's inverse matrix takes the centre back to the world.
+    //@hook:    let world = color_hook_data.inv_view_proj[0] * clip;
+    //@hook:    out.color = vec4<f32>(_relic_hook(rgb, world.xyz / world.w), opacity);
+    out.color = vec4<f32>(rgb, opacity); //@nohook
     out.view_depth = max(-view_pos.z, 1e-4);
     return out;
 }

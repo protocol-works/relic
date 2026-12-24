@@ -63,6 +63,7 @@ use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use relic_core::{Aabb, Camera, GaussianSplatCloud, SplatDepthSorter};
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::{RenderError, TargetFormats, color_target, uniform_entry};
 
 /// Texels of the compact `Rgba32Uint` data texture one splat occupies (32 bytes/splat).
@@ -615,6 +616,76 @@ impl SplatMesh {
     }
 }
 
+/// Bind group of the colour hook's block.
+const HOOK_GROUP: u32 = 1;
+
+/// The pipeline that draws sorted splats, with the shader and layout that the
+/// order-independent ones share.
+fn create_pipeline(
+    device: &wgpu::Device,
+    bind_group_layout: &wgpu::BindGroupLayout,
+    formats: TargetFormats,
+    hook: Option<&ColorHookBinding>,
+) -> (
+    wgpu::RenderPipeline,
+    wgpu::ShaderModule,
+    wgpu::PipelineLayout,
+) {
+    let shader = crate::shader_module::create(
+        device,
+        "relic-splat-shader",
+        wgsl::SPLAT_WGSL,
+        hook.map(|hook| hook.shader(HOOK_GROUP)),
+        None,
+    );
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("relic-splat-pl"),
+        bind_group_layouts: &[Some(bind_group_layout), hook.map(ColorHookBinding::layout)]
+            [..if hook.is_some() { 2 } else { 1 }],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("relic-splat-pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: 8,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: 4,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![1 => Uint32],
+                }),
+            ],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &color_target(
+                formats.color,
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: formats.depth_state(false, wgpu::CompareFunction::LessEqual),
+        multisample: formats.multisample(),
+        multiview_mask: None,
+        cache: None,
+    });
+    (pipeline, shader, layout)
+}
+
 /// Instanced elliptical Gaussian splat pass.
 ///
 /// One pass serves any number of [`SplatMesh`]es. Each mesh is sorted on its own, so two meshes
@@ -622,6 +693,8 @@ impl SplatMesh {
 /// [`Self::encode_oit_to_target`] / [`Self::encode_oit_accum`] for order-independent compositing.
 #[derive(Debug)]
 pub struct SplatPass {
+    hook: Option<ColorHookBinding>,
+    formats: TargetFormats,
     pipeline: wgpu::RenderPipeline,
     oit: oit::OitPipelines,
     quad_buf: wgpu::Buffer,
@@ -634,13 +707,6 @@ pub struct SplatPass {
 impl SplatPass {
     /// Builds the pass for targets with `formats`.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
-        let shader = crate::shader_module::create(
-            device,
-            "relic-splat-shader",
-            wgsl::SPLAT_WGSL,
-            None,
-            None,
-        );
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-splat-bgl"),
             entries: &[
@@ -657,50 +723,7 @@ impl SplatPass {
                 },
             ],
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-splat-pl"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("relic-splat-pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: 8,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x2],
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: 4,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![1 => Uint32],
-                    }),
-                ],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &color_target(
-                    formats.color,
-                    Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                ),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: formats.depth_state(false, wgpu::CompareFunction::LessEqual),
-            multisample: formats.multisample(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let (pipeline, shader, layout) = create_pipeline(device, &bind_group_layout, formats, None);
         const CORNERS: [[f32; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]];
         let quad_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-splat-quad"),
@@ -711,6 +734,8 @@ impl SplatPass {
         let oit = oit::OitPipelines::new(device, &shader, &layout, formats);
 
         Self {
+            hook: None,
+            formats,
             pipeline,
             oit,
             quad_buf,
@@ -718,6 +743,30 @@ impl SplatPass {
             max_texture_dimension: device.limits().max_texture_dimension_2d,
             #[cfg(feature = "compute")]
             gpu_sort: gpu_sort::SortPipelines::new(device),
+        }
+    }
+
+    /// Takes over the colour hook of the renderer in whose scene pass the splats are drawn, from
+    /// [`crate::Renderer::color_hook_binding`]; `None` draws them as they are without one. Call it
+    /// again whenever that renderer's hook changes. Each splat is recoloured at its centre, so
+    /// [`Self::prepare`] needs the camera of that scene pass.
+    ///
+    /// Compiles shaders if the code of the hook is another one, so call it while loading. The
+    /// binding of another renderer with the same hook costs nothing.
+    pub fn set_color_hook(&mut self, device: &wgpu::Device, hook: Option<&ColorHookBinding>) {
+        if !ColorHookBinding::same_source(self.hook.as_ref(), hook) {
+            let (pipeline, shader, layout) =
+                create_pipeline(device, &self.bind_group_layout, self.formats, hook);
+            self.oit
+                .set_splat_shader(device, &shader, &layout, self.formats);
+            self.pipeline = pipeline;
+        }
+        self.hook = hook.cloned();
+    }
+
+    fn bind_hook(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let Some(hook) = &self.hook {
+            pass.set_bind_group(HOOK_GROUP, hook.bind_group(), &[]);
         }
     }
 
@@ -1082,6 +1131,7 @@ impl SplatPass {
         {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &mesh.bind_group, &[]);
+            self.bind_hook(pass);
             pass.set_vertex_buffer(0, self.quad_buf.slice(..));
             pass.set_vertex_buffer(1, mesh.order_buf.slice(..));
             pass.draw_indirect(sort.indirect_buffer(), gpu_sort::INDIRECT_ARGS_OFFSET);
@@ -1092,6 +1142,7 @@ impl SplatPass {
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &mesh.bind_group, &[]);
+        self.bind_hook(pass);
         pass.set_vertex_buffer(0, self.quad_buf.slice(..));
         pass.set_vertex_buffer(1, mesh.order_buf.slice(..));
         pass.draw(0..4, 0..mesh.visible_count);
