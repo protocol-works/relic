@@ -92,22 +92,11 @@ jobs:
       - name: Adapter
         run: cargo test -p relic-render --features "${{ matrix.features }}" --test gpu_required -- --nocapture
 
-      # Temporary: why several tests in one process crash.
-      - name: Diagnose crashes
-        continue-on-error: true
-        timeout-minutes: 6
-        run: |
-          sudo apt-get install -y gdb > /dev/null
-          cargo test -p relic-render --features "${{ matrix.features }}" --no-run 2>&1 | grep Executable | sed -E 's/.*\((.*)\)/\1/' > bins
-          cd crates/relic-render
-          set +e +o pipefail
-          for t in shadow_coverage surface_detail; do
-            b=../../$(grep "/$t-" ../../bins)
-            timeout 120 gdb -batch -ex run -ex 'bt 40' -ex 'thread apply all bt 8' --args $b --test-threads=4 2>&1 | grep -vE '^\[(New|Thread)' | tail -150
-          done
-
       - name: Test
         run: scripts/test-isolated.sh --features "${{ matrix.features }}"
+        env:
+          SHARD: ${{ matrix.shard }}
+          EXPECTED_FAILURES: scripts/lavapipe-expected-failures.txt
 
       - name: Doc-tests
         run: cargo test -p relic-render --features "${{ matrix.features }}" --doc

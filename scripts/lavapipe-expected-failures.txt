@@ -1,0 +1,5 @@
+# <test binary> <test> <reason>: GPU tests that pass on a GPU and fail only on lavapipe, Mesa's
+# software adapter, which CI uses. For scripts/test-isolated.sh; keep the assertions as they are.
+vbgi vbgi_half_res_gpu_pass_timings_report_cleanly_at_1080p_and_1440p A time budget for GPUs: 4.8 ms, where a CPU takes about 200 ms.
+surface_detail neutral_detail_and_unshifted_parallax_leave_the_floor_as_it_was Two shader variants must match to the byte: 2 of 65536 channels round to the next value.
+surface_detail an_srgb_flagged_detail_texture_reads_its_bytes_as_data Two shader variants must match to the byte: 2 of 65536 channels round to the next value.
