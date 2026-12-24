@@ -791,7 +791,7 @@ struct CutoutVertIn {
 struct CutoutVertOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) @interpolate(flat) opacity_cutoff: vec2<f32>,
+    @location(1) @interpolate(flat) cutout_params: vec3<f32>,
 };
 
 fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
@@ -812,10 +812,11 @@ fn unpack_alpha_cutoff(packed: f32) -> vec2<f32> {
 fn vs_cutout(v: CutoutVertIn) -> CutoutVertOut {
     let scaled = v.pos * v.inst_scale_fog.xyz;
     let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);
+    let cp = unpack_alpha_cutoff(v.inst_shadow_flags.z);
     var out: CutoutVertOut;
     out.clip_pos = light.view_proj * vec4<f32>(world_pos, 1.0);
     out.uv = v.uv * v.inst_uv_transform.xy + v.inst_uv_transform.zw;
-    out.opacity_cutoff = vec2<f32>(v.inst_material.z, v.inst_shadow_flags.z);
+    out.cutout_params = vec3<f32>(clamp(v.inst_material.z, 0.0, 1.0), cp.x, cp.y);
     return out;
 }
 
@@ -823,14 +824,18 @@ fn vs_cutout(v: CutoutVertIn) -> CutoutVertOut {
 fn fs_cutout(in: CutoutVertOut) {
     let duv1 = dpdx(in.uv);
     let duv2 = dpdy(in.uv);
-    let a = textureSample(albedo_tex, mat_sampler, in.uv).a * clamp(in.opacity_cutoff.x, 0.0, 1.0);
-    let cp = unpack_alpha_cutoff(in.opacity_cutoff.y);
-    let size = vec2<f32>(textureDimensions(albedo_tex, 0));
-    let texels = max(dot(duv1 * size, duv1 * size), dot(duv2 * size, duv2 * size));
-    let mip = max(0.5 * log2(max(texels, 1e-8)), 0.0);
-    let kept = a * (1.0 + cp.y * mip);
-    if cp.x > 0.0 && kept < cp.x {
-        discard;
+    let sample_a = textureSample(albedo_tex, mat_sampler, in.uv).a;
+    if in.cutout_params.y > 0.0 {
+        var kept = sample_a * in.cutout_params.x;
+        if in.cutout_params.z > 0.0 {
+            let size = vec2<f32>(textureDimensions(albedo_tex, 0));
+            let texels = max(dot(duv1 * size, duv1 * size), dot(duv2 * size, duv2 * size));
+            let mip = max(0.5 * log2(max(texels, 1e-8)), 0.0);
+            kept *= 1.0 + in.cutout_params.z * mip;
+        }
+        if kept < in.cutout_params.y {
+            discard;
+        }
     }
 }
 "#;

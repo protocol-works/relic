@@ -9,6 +9,8 @@
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3, Vec4};
+use relic_core::{Aabb, NodeId, Scene};
 
 use super::shaders::{
     FULLSCREEN_VS_WGSL, OUTLINE_OVERLAY_BODY_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL,
@@ -222,6 +224,263 @@ impl OutlineOverlayPipelines {
     }
 }
 
+/// Frame-scoped world-space bounds of outlined geometry observed from [`Scene`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum OutlineScissorState {
+    /// Standalone [`EffectComposer`] caller did not observe a [`Scene`]; shade the full target.
+    #[default]
+    FullTarget,
+    /// All outlined geometry in the observed [`Scene`] lies within `world_aabb`.
+    WorldBounds(Aabb),
+    /// Observed [`Scene`] contains no outlined geometry with vertices.
+    Empty,
+}
+
+impl OutlineScissorState {
+    /// Computes conservative world-space bounds for every outlined node (and VAT mesh marked
+    /// `outlined`) in `scene`.
+    pub(super) fn from_scene(scene: &Scene) -> Self {
+        let has_vat_outlined = scene.vat_meshes().iter().any(|v| v.outlined);
+        if scene.outlined_nodes().is_empty() && !has_vat_outlined {
+            return Self::Empty;
+        }
+        let mut union: Option<Aabb> = None;
+        let mut extend = |aabb: Aabb| {
+            union = Some(match union {
+                None => aabb,
+                Some(acc) => Aabb::new(acc.min.min(aabb.min), acc.max.max(aabb.max)),
+            });
+        };
+        let pad_vat = |node: NodeId, aabb: Aabb| -> Aabb {
+            // Bicubic Catmull-Rom VAT subdivision (`subdivision > 1`) can overshoot control-point
+            // bounds by at most `1/8` (`12.5%`) of the control span; pad by `15%`.
+            let subdiv_vat = scene
+                .vat_meshes()
+                .iter()
+                .any(|v| v.node == node && v.subdivision > 1);
+            if subdiv_vat {
+                let pad = (aabb.max - aabb.min).max(Vec3::ZERO) * 0.15;
+                Aabb::new(aabb.min - pad, aabb.max + pad)
+            } else {
+                aabb
+            }
+        };
+
+        let graph = scene.graph();
+        let mut overflow = Vec::new();
+        for &root in scene.outlined_nodes() {
+            if !graph.is_live(root) {
+                continue;
+            }
+            let direct = scene.node_world_aabb(root);
+            if let Some(aabb) = direct {
+                extend(pad_vat(root, aabb));
+            }
+            // `node_world_aabb` already unions descendants when `root` has no direct attachment;
+            // only walk children explicitly when `root` had both a direct attachment and children.
+            if direct.is_some() && graph.has_children(root) {
+                let mut inline_stack = [root; 32];
+                let mut sp = 0_usize;
+                for kid in graph.children(root) {
+                    if sp < inline_stack.len() && overflow.is_empty() {
+                        inline_stack[sp] = kid;
+                        sp += 1;
+                    } else {
+                        overflow.push(kid);
+                    }
+                }
+                loop {
+                    let cur = if let Some(top) = overflow.pop() {
+                        top
+                    } else if sp > 0 {
+                        sp -= 1;
+                        inline_stack[sp]
+                    } else {
+                        break;
+                    };
+                    if let Some(aabb) = scene.node_world_aabb(cur) {
+                        extend(pad_vat(cur, aabb));
+                    }
+                    if graph.has_children(cur) {
+                        for kid in graph.children(cur) {
+                            if sp < inline_stack.len() && overflow.is_empty() {
+                                inline_stack[sp] = kid;
+                                sp += 1;
+                            } else {
+                                overflow.push(kid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for vat in scene.vat_meshes() {
+            if vat.outlined
+                && let Some(aabb) = scene.node_world_aabb(vat.node)
+            {
+                let pad = if vat.subdivision > 1 {
+                    (aabb.max - aabb.min).max(Vec3::ZERO) * 0.15
+                } else {
+                    Vec3::ZERO
+                };
+                extend(Aabb::new(aabb.min - pad, aabb.max + pad));
+            }
+        }
+        match union {
+            Some(aabb) if aabb.min.is_finite() && aabb.max.is_finite() => Self::WorldBounds(aabb),
+            Some(_) => Self::FullTarget,
+            None => Self::Empty,
+        }
+    }
+}
+
+/// Clips a convex homogeneous polygon `poly[..len]` against the half-space `eval(v) >= 0`.
+fn clip_poly_plane(
+    poly: &[Vec4; 12],
+    len: usize,
+    eval: impl Fn(Vec4) -> f32,
+) -> ([Vec4; 12], usize) {
+    let mut out = [Vec4::ZERO; 12];
+    if len == 0 {
+        return (out, 0);
+    }
+    let mut out_len = 0_usize;
+    let mut prev = poly[len - 1];
+    let mut prev_d = eval(prev);
+    for &curr in &poly[..len] {
+        let curr_d = eval(curr);
+        if (prev_d >= 0.0) != (curr_d >= 0.0) {
+            let denom = prev_d - curr_d;
+            let t = if denom.abs() > 1e-12 {
+                (prev_d / denom).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            if out_len < out.len() {
+                out[out_len] = prev.lerp(curr, t);
+                out_len += 1;
+            }
+        }
+        if curr_d >= 0.0 && out_len < out.len() {
+            out[out_len] = curr;
+            out_len += 1;
+        }
+        prev = curr;
+        prev_d = curr_d;
+    }
+    (out, out_len)
+}
+
+/// Projects `aabb` through `view_proj` into conservative normalized screen UV bounds
+/// `[u_min, v_min, u_max, v_max]` in `[0.0..=1.0]`, returning `None` if `aabb` lies completely
+/// outside the `[0, 1]` clip frustum.
+fn project_aabb_uv_rect(aabb: Aabb, view_proj: Mat4) -> Option<[f32; 4]> {
+    let (mn, mx) = (aabb.min, aabb.max);
+    let corners = [
+        Vec3::new(mn.x, mn.y, mn.z),
+        Vec3::new(mx.x, mn.y, mn.z),
+        Vec3::new(mn.x, mx.y, mn.z),
+        Vec3::new(mx.x, mx.y, mn.z),
+        Vec3::new(mn.x, mn.y, mx.z),
+        Vec3::new(mx.x, mn.y, mx.z),
+        Vec3::new(mn.x, mx.y, mx.z),
+        Vec3::new(mx.x, mx.y, mx.z),
+    ];
+    let clip: [Vec4; 8] = corners.map(|p| view_proj * Vec4::new(p.x, p.y, p.z, 1.0));
+    if clip.iter().all(|c| c.x < -c.w)
+        || clip.iter().all(|c| c.x > c.w)
+        || clip.iter().all(|c| c.y < -c.w)
+        || clip.iter().all(|c| c.y > c.w)
+        || clip.iter().all(|c| c.z < 0.0)
+        || clip.iter().all(|c| c.z > c.w)
+    {
+        return None;
+    }
+
+    let mut u_min = 1.0_f32;
+    let mut v_min = 1.0_f32;
+    let mut u_max = 0.0_f32;
+    let mut v_max = 0.0_f32;
+    let mut any_point = false;
+
+    if clip.iter().all(|c| c.w > 1e-5) {
+        for c in clip {
+            let inv_w = 1.0 / c.w;
+            let u = (c.x * inv_w) * 0.5 + 0.5;
+            let v = 0.5 - (c.y * inv_w) * 0.5;
+            u_min = u_min.min(u);
+            v_min = v_min.min(v);
+            u_max = u_max.max(u);
+            v_max = v_max.max(v);
+        }
+        any_point = true;
+    } else {
+        // Near-plane / w <= 0 straddle (including camera inside the box): clip all 6 quad faces
+        // against the 6 homogeneous frustum half-spaces.
+        const FACES: [[usize; 4]; 6] = [
+            [0, 1, 3, 2],
+            [4, 6, 7, 5],
+            [0, 2, 6, 4],
+            [1, 5, 7, 3],
+            [0, 4, 5, 1],
+            [2, 3, 7, 6],
+        ];
+        for face in FACES {
+            let mut poly = [Vec4::ZERO; 12];
+            for (dst, &idx) in poly.iter_mut().zip(&face) {
+                *dst = clip[idx];
+            }
+            let mut len = 4;
+            (poly, len) = clip_poly_plane(&poly, len, |c| c.w - 1e-5);
+            (poly, len) = clip_poly_plane(&poly, len, |c| c.z);
+            (poly, len) = clip_poly_plane(&poly, len, |c| c.w - c.z);
+            (poly, len) = clip_poly_plane(&poly, len, |c| c.x + c.w);
+            (poly, len) = clip_poly_plane(&poly, len, |c| c.w - c.x);
+            (poly, len) = clip_poly_plane(&poly, len, |c| c.y + c.w);
+            (poly, len) = clip_poly_plane(&poly, len, |c| c.w - c.y);
+            for c in &poly[..len] {
+                let inv_w = 1.0 / c.w.max(1e-5);
+                let u = (c.x * inv_w) * 0.5 + 0.5;
+                let v = 0.5 - (c.y * inv_w) * 0.5;
+                u_min = u_min.min(u);
+                v_min = v_min.min(v);
+                u_max = u_max.max(u);
+                v_max = v_max.max(v);
+                any_point = true;
+            }
+        }
+    }
+    if !any_point || u_max < 0.0 || u_min > 1.0 || v_max < 0.0 || v_min > 1.0 {
+        return None;
+    }
+    let u0 = u_min.clamp(0.0, 1.0);
+    let v0 = v_min.clamp(0.0, 1.0);
+    let u1 = u_max.clamp(0.0, 1.0);
+    let v1 = v_max.clamp(0.0, 1.0);
+    Some([u0, v0, u1, v1])
+}
+
+/// Converts normalized `[u0, v0, u1, v1]` bounds to an integer `(x, y, w, h)` scissor rectangle
+/// on a `(target_w, target_h)` attachment padded by `(pad_x, pad_y)` pixels.
+fn padded_scissor_rect(
+    uv_rect: [f32; 4],
+    target_w: u32,
+    target_h: u32,
+    pad_x: i32,
+    pad_y: i32,
+) -> Option<[u32; 4]> {
+    if target_w == 0 || target_h == 0 {
+        return None;
+    }
+    let tw = target_w as f32;
+    let th = target_h as f32;
+    let x0 = ((uv_rect[0] * tw).floor() as i32 - pad_x).clamp(0, target_w as i32);
+    let y0 = ((uv_rect[1] * th).floor() as i32 - pad_y).clamp(0, target_h as i32);
+    let x1 = ((uv_rect[2] * tw).ceil() as i32 + pad_x).clamp(0, target_w as i32);
+    let y1 = ((uv_rect[3] * th).ceil() as i32 + pad_y).clamp(0, target_h as i32);
+    (x1 > x0 && y1 > y0).then(|| [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
+}
+
 #[derive(Debug)]
 pub(super) struct OutlineAttachments {
     pub(super) width: u32,
@@ -337,7 +596,9 @@ impl EffectComposer {
         (self.hdr_target.width() as f32 / output_w.max(1) as f32).min(1.0)
     }
 
-    /// Draws the outline ring over `dst_view` from the stamped mask.
+    /// Draws the outline ring over `dst_view` (`dst_width × dst_height`) from the stamped mask,
+    /// restricting both the horizontal span pass and the overlay pass to the tight screen-space
+    /// scissor rectangle of the outlined geometry whenever scene bounds are available.
     pub(super) fn encode_outline_overlay(
         &mut self,
         device: &wgpu::Device,
@@ -346,7 +607,57 @@ impl EffectComposer {
         belt: Option<&mut wgpu::util::StagingBelt>,
         dst_view: &wgpu::TextureView,
         dst_format: wgpu::TextureFormat,
+        dst_width: u32,
+        dst_height: u32,
     ) {
+        let mask_w = self.hdr_target.width().max(1);
+        let mask_h = self.hdr_target.height().max(1);
+        let out_w = if dst_width > 0 {
+            dst_width
+        } else {
+            self.output_size().0.max(1)
+        };
+        let out_h = if dst_height > 0 {
+            dst_height
+        } else {
+            self.output_size().1.max(1)
+        };
+        let thickness = self.config.outline.thickness_px.clamp(0.5, 8.0);
+        let scale = self.outline_mask_per_output_pixel().clamp(0.01, 1.0);
+        let reach = (thickness + 0.6) * scale + 0.5 - 0.5 * scale;
+        let search_r = (reach + if scale < 1.0 { 1.0 } else { 0.0 }) as i32;
+
+        let scissors = match self.outline_scissor {
+            OutlineScissorState::Empty => return,
+            OutlineScissorState::WorldBounds(aabb) => {
+                if let Some(vp) = self
+                    .outline_mask_pipeline
+                    .get()
+                    .and_then(OutlineMaskPipeline::last_view_proj)
+                {
+                    let Some(uv_rect) = project_aabb_uv_rect(aabb, vp) else {
+                        return;
+                    };
+                    let mask_pad = search_r + 3;
+                    let out_pad = (((search_r + 3) as f32) / scale).ceil() as i32 + 3;
+                    let Some(span_sc) =
+                        padded_scissor_rect(uv_rect, mask_w, mask_h, mask_pad, mask_pad)
+                    else {
+                        return;
+                    };
+                    let Some(over_sc) =
+                        padded_scissor_rect(uv_rect, out_w, out_h, out_pad, out_pad)
+                    else {
+                        return;
+                    };
+                    Some((span_sc, over_sc))
+                } else {
+                    None
+                }
+            }
+            OutlineScissorState::FullTarget => None,
+        };
+
         let outline_u = OutlineOverlayUniforms {
             color_occluded: [
                 self.config.outline.color[0].max(0.0),
@@ -354,12 +665,7 @@ impl EffectComposer {
                 self.config.outline.color[2].max(0.0),
                 self.config.outline.occluded_opacity.clamp(0.0, 1.0),
             ],
-            params: [
-                self.hdr_target.width().max(1) as f32,
-                self.hdr_target.height().max(1) as f32,
-                self.config.outline.thickness_px.clamp(0.5, 8.0),
-                self.outline_mask_per_output_pixel(),
-            ],
+            params: [mask_w as f32, mask_h as f32, thickness, scale],
         };
         crate::upload::write_buffer_maybe_belt(
             queue,
@@ -399,6 +705,9 @@ impl EffectComposer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
+                if let Some((sc, _)) = scissors {
+                    pass.set_scissor_rect(sc[0], sc[1], sc[2], sc[3]);
+                }
                 pass.set_pipeline(span_pipeline);
                 pass.set_bind_group(0, &outline_att.span_bg, &[]);
                 pass.draw(0..3, 0..1);
@@ -419,6 +728,9 @@ impl EffectComposer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if let Some((_, sc)) = scissors {
+                pass.set_scissor_rect(sc[0], sc[1], sc[2], sc[3]);
+            }
             pass.set_pipeline(outline_pipeline);
             pass.set_bind_group(0, &outline_att.outline_bg, &[]);
             pass.draw(0..3, 0..1);
@@ -591,5 +903,47 @@ mod tests {
                 "thickness {thickness_px}: one tint"
             );
         }
+    }
+
+    #[test]
+    fn outline_scissor_projects_tightly_clips_near_plane_and_skips_offscreen_bounds() {
+        use relic_core::{Aabb, Camera, Scene};
+
+        use super::{OutlineScissorState, padded_scissor_rect, project_aabb_uv_rect};
+
+        let empty_scene = Scene::new();
+        assert_eq!(
+            OutlineScissorState::from_scene(&empty_scene),
+            OutlineScissorState::Empty
+        );
+
+        let cam = Camera::perspective(
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::ZERO,
+            Vec3::Y,
+            60.0_f32.to_radians(),
+            16.0 / 9.0,
+            0.5,
+            100.0,
+        );
+        let vp = cam.view_proj();
+
+        // Small centered object projects to a small central scissor rect.
+        let center_box = Aabb::new(Vec3::splat(-0.5), Vec3::splat(0.5));
+        let uv = project_aabb_uv_rect(center_box, vp).expect("visible center box");
+        let sc = padded_scissor_rect(uv, 2560, 1440, 11, 11).expect("non-empty scissor");
+        assert!(sc[2] < 400 && sc[3] < 400, "tight central scissor: {sc:?}");
+        assert!(sc[0] > 1000 && sc[1] > 500, "centered scissor: {sc:?}");
+
+        // Object completely behind the camera or off to the side is skipped (`None`).
+        let behind_box = Aabb::new(Vec3::new(-1.0, -1.0, 12.0), Vec3::new(1.0, 1.0, 15.0));
+        assert!(project_aabb_uv_rect(behind_box, vp).is_none());
+        let far_right_box = Aabb::new(Vec3::new(80.0, -1.0, -5.0), Vec3::new(85.0, 1.0, -3.0));
+        assert!(project_aabb_uv_rect(far_right_box, vp).is_none());
+
+        // Object straddling the near plane (`z = 9.5`) clips against `z >= 0` cleanly.
+        let straddle_box = Aabb::new(Vec3::new(-0.5, -0.5, 4.0), Vec3::new(0.5, 0.5, 11.0));
+        let straddle_uv = project_aabb_uv_rect(straddle_box, vp).expect("near-plane straddle");
+        assert!(straddle_uv[2] > straddle_uv[0] && straddle_uv[3] > straddle_uv[1]);
     }
 }

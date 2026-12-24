@@ -270,6 +270,31 @@ struct Composer<'a> {
     colors: Option<&'a [[f32; 3]]>,
 }
 
+#[inline]
+fn decompose_fast(m: Mat4) -> (Vec3, Quat, Vec3) {
+    if m.x_axis.y == 0.0
+        && m.x_axis.z == 0.0
+        && m.x_axis.w == 0.0
+        && m.y_axis.x == 0.0
+        && m.y_axis.z == 0.0
+        && m.y_axis.w == 0.0
+        && m.z_axis.x == 0.0
+        && m.z_axis.y == 0.0
+        && m.z_axis.w == 0.0
+        && m.x_axis.x > 0.0
+        && m.y_axis.y > 0.0
+        && m.z_axis.z > 0.0
+        && m.w_axis.w.to_bits() == 1.0_f32.to_bits()
+    {
+        return (
+            Vec3::new(m.x_axis.x, m.y_axis.y, m.z_axis.z),
+            Quat::IDENTITY,
+            m.w_axis.truncate(),
+        );
+    }
+    m.to_scale_rotation_translation()
+}
+
 impl Composer<'_> {
     #[inline]
     fn compose_one(
@@ -283,9 +308,9 @@ impl Composer<'_> {
         let i = index as usize;
         let local = self.matrices.get(i).copied().unwrap_or(Mat4::IDENTITY);
         let (scale, rotation, mut position) = if world_is_identity || world_is_translation {
-            local.to_scale_rotation_translation()
+            decompose_fast(local)
         } else {
-            (self.world * local).to_scale_rotation_translation()
+            decompose_fast(self.world * local)
         };
         if world_is_translation {
             position += world_pos;
@@ -897,6 +922,31 @@ impl Renderer {
         }
         self.instanced.ranges = ranges;
         self.instanced.casters = casters;
+    }
+
+    /// Computes an `O(casters)` deterministic signature over active retained [`InstancedMesh`] and
+    /// [`relic_core::BatchedMesh`] shadow casters for fast per-view shadow-cache memoization.
+    pub(super) fn instanced_shadow_casters_signature(&self, scene: &Scene) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = DeterministicHasher::default();
+        h.mix_u64(self.instanced.casters.len() as u64);
+        for caster in &self.instanced.casters {
+            h.mix_u64(caster.node.index() as u64);
+            h.mix_u64(u64::from(caster.node.generation()));
+            h.mix_u64(u64::from(caster.batch_id.0));
+            caster.key.hash(&mut h);
+            let frustum_culled = instances_of(scene, caster.key).is_some_and(|(_, fc)| fc);
+            h.write_bool(frustum_culled);
+            match caster.cutout {
+                None => h.mix_u64(0),
+                Some((tex_id, double_sided)) => {
+                    h.mix_u64(1 + u64::from(double_sided));
+                    self.material_bgs.albedo_content_id(tex_id).hash(&mut h);
+                }
+            }
+            self.instanced.hash_retained_shadow(caster.key, &mut h);
+        }
+        h.finish()
     }
 }
 

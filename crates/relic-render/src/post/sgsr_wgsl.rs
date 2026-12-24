@@ -97,27 +97,27 @@ fn sgsr_eval_12tap(
     lg: f32,
     lj: f32,
     lk: f32,
-    b: vec4<f32>,
-    c: vec4<f32>,
-    e: vec4<f32>,
+    b: vec3<f32>,
+    c: vec3<f32>,
+    e: vec3<f32>,
     f: vec4<f32>,
     g: vec4<f32>,
-    h: vec4<f32>,
-    i: vec4<f32>,
+    h: vec3<f32>,
+    i: vec3<f32>,
     j: vec4<f32>,
     k: vec4<f32>,
-    l: vec4<f32>,
-    n: vec4<f32>,
-    o: vec4<f32>,
+    l: vec3<f32>,
+    n: vec3<f32>,
+    o: vec3<f32>,
 ) -> vec4<f32> {
-    let lb = sgsr_perceptual_luma(b.rgb);
-    let lc = sgsr_perceptual_luma(c.rgb);
-    let le = sgsr_perceptual_luma(e.rgb);
-    let lh = sgsr_perceptual_luma(h.rgb);
-    let li = sgsr_perceptual_luma(i.rgb);
-    let ll = sgsr_perceptual_luma(l.rgb);
-    let ln = sgsr_perceptual_luma(n.rgb);
-    let lo = sgsr_perceptual_luma(o.rgb);
+    let lb = sgsr_perceptual_luma(b);
+    let lc = sgsr_perceptual_luma(c);
+    let le = sgsr_perceptual_luma(e);
+    let lh = sgsr_perceptual_luma(h);
+    let li = sgsr_perceptual_luma(i);
+    let ll = sgsr_perceptual_luma(l);
+    let ln = sgsr_perceptual_luma(n);
+    let lo = sgsr_perceptual_luma(o);
 
     let wx0 = 1.0 - frac.x;
     let wy0 = 1.0 - frac.y;
@@ -194,7 +194,9 @@ fn sgsr_eval_12tap(
     let wo = sgsr_lanczos2(mx_1 + my_2 + m_xy * dx_1 * dy_2, neg_lobe);
 
     let w_sum = wb + wc + we + wf + wg + wh + wi + wj + wk + wl + wn + wo;
-    let bilin_rgb = f.rgb * wf_b + g.rgb * wg_b + j.rgb * wj_b + k.rgb * wk_b;
+    let fg_x = mix(f.rgb, g.rgb, frac.x);
+    let jk_x = mix(j.rgb, k.rgb, frac.x);
+    let bilin_rgb = mix(fg_x, jk_x, frac.y);
     let bilin_a = f.a * wf_b + g.a * wg_b + j.a * wj_b + k.a * wk_b;
 
     let min4 = min(min(f.rgb, g.rgb), min(j.rgb, k.rgb));
@@ -202,18 +204,18 @@ fn sgsr_eval_12tap(
 
     var rgb = bilin_rgb;
     if abs(w_sum) > 1e-5 {
-        let accum = b.rgb * wb + c.rgb * wc
-            + e.rgb * we + f.rgb * wf + g.rgb * wg + h.rgb * wh
-            + i.rgb * wi + j.rgb * wj + k.rgb * wk + l.rgb * wl
-            + n.rgb * wn + o.rgb * wo;
+        let accum = b * wb + c * wc
+            + e * we + f.rgb * wf + g.rgb * wg + h * wh
+            + i * wi + j.rgb * wj + k.rgb * wk + l * wl
+            + n * wn + o * wo;
         rgb = clamp(accum / w_sum, min4, max4);
     }
 
     if sharpness > 0.0 {
-        let n_sub = mix(mix(b.rgb, c.rgb, frac.x), mix(f.rgb, g.rgb, frac.x), frac.y);
-        let s_sub = mix(mix(f.rgb, g.rgb, frac.x), mix(n.rgb, o.rgb, frac.x), frac.y);
-        let w_sub = mix(mix(e.rgb, f.rgb, frac.x), mix(i.rgb, j.rgb, frac.x), frac.y);
-        let e_sub = mix(mix(g.rgb, h.rgb, frac.x), mix(k.rgb, l.rgb, frac.x), frac.y);
+        let n_sub = mix(mix(b, c, frac.x), fg_x, frac.y);
+        let s_sub = mix(fg_x, mix(n, o, frac.x), frac.y);
+        let w_sub = mix(mix(e, f.rgb, frac.x), mix(i, j.rgb, frac.x), frac.y);
+        let e_sub = mix(mix(g.rgb, h, frac.x), mix(k.rgb, l, frac.x), frac.y);
         rgb = clamp(sgsr_rcas_apply(rgb, n_sub, s_sub, w_sub, e_sub, sharpness), min4, max4);
     }
 
@@ -276,14 +278,14 @@ fn sgsr_sample_2d(
         return vec4<f32>(clamp(sharp_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(bilin.a, 0.0, 1.0));
     }
 
-    let b = textureLoad(tex, clamp(base + vec2<i32>(0, -1), vec2<i32>(0), max_px), 0);
-    let c = textureLoad(tex, clamp(base + vec2<i32>(1, -1), vec2<i32>(0), max_px), 0);
-    let e = textureLoad(tex, clamp(base + vec2<i32>(-1, 0), vec2<i32>(0), max_px), 0);
-    let h = textureLoad(tex, clamp(base + vec2<i32>(2, 0), vec2<i32>(0), max_px), 0);
-    let i = textureLoad(tex, clamp(base + vec2<i32>(-1, 1), vec2<i32>(0), max_px), 0);
-    let l = textureLoad(tex, clamp(base + vec2<i32>(2, 1), vec2<i32>(0), max_px), 0);
-    let n = textureLoad(tex, clamp(base + vec2<i32>(0, 2), vec2<i32>(0), max_px), 0);
-    let o = textureLoad(tex, clamp(base + vec2<i32>(1, 2), vec2<i32>(0), max_px), 0);
+    let b = textureLoad(tex, clamp(base + vec2<i32>(0, -1), vec2<i32>(0), max_px), 0).rgb;
+    let c = textureLoad(tex, clamp(base + vec2<i32>(1, -1), vec2<i32>(0), max_px), 0).rgb;
+    let e = textureLoad(tex, clamp(base + vec2<i32>(-1, 0), vec2<i32>(0), max_px), 0).rgb;
+    let h = textureLoad(tex, clamp(base + vec2<i32>(2, 0), vec2<i32>(0), max_px), 0).rgb;
+    let i = textureLoad(tex, clamp(base + vec2<i32>(-1, 1), vec2<i32>(0), max_px), 0).rgb;
+    let l = textureLoad(tex, clamp(base + vec2<i32>(2, 1), vec2<i32>(0), max_px), 0).rgb;
+    let n = textureLoad(tex, clamp(base + vec2<i32>(0, 2), vec2<i32>(0), max_px), 0).rgb;
+    let o = textureLoad(tex, clamp(base + vec2<i32>(1, 2), vec2<i32>(0), max_px), 0).rgb;
     return sgsr_eval_12tap(frac, sharpness, lf, lg, lj, lk, b, c, e, f, g, h, i, j, k, l, n, o);
 }
 "#;
@@ -410,14 +412,14 @@ fn sgsr_eval_array_layer(frag_xy: vec2<f32>, layer: i32) -> vec4<f32> {
             );
             out_c = vec4<f32>(clamp(sharp_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(bilin.a, 0.0, 1.0));
         } else {
-            let b = textureLoad(src_arr, clamp(base + vec2<i32>(0, -1), vec2<i32>(0), max_px), layer, 0);
-            let c = textureLoad(src_arr, clamp(base + vec2<i32>(1, -1), vec2<i32>(0), max_px), layer, 0);
-            let e = textureLoad(src_arr, clamp(base + vec2<i32>(-1, 0), vec2<i32>(0), max_px), layer, 0);
-            let h = textureLoad(src_arr, clamp(base + vec2<i32>(2, 0), vec2<i32>(0), max_px), layer, 0);
-            let i = textureLoad(src_arr, clamp(base + vec2<i32>(-1, 1), vec2<i32>(0), max_px), layer, 0);
-            let l = textureLoad(src_arr, clamp(base + vec2<i32>(2, 1), vec2<i32>(0), max_px), layer, 0);
-            let n = textureLoad(src_arr, clamp(base + vec2<i32>(0, 2), vec2<i32>(0), max_px), layer, 0);
-            let o = textureLoad(src_arr, clamp(base + vec2<i32>(1, 2), vec2<i32>(0), max_px), layer, 0);
+            let b = textureLoad(src_arr, clamp(base + vec2<i32>(0, -1), vec2<i32>(0), max_px), layer, 0).rgb;
+            let c = textureLoad(src_arr, clamp(base + vec2<i32>(1, -1), vec2<i32>(0), max_px), layer, 0).rgb;
+            let e = textureLoad(src_arr, clamp(base + vec2<i32>(-1, 0), vec2<i32>(0), max_px), layer, 0).rgb;
+            let h = textureLoad(src_arr, clamp(base + vec2<i32>(2, 0), vec2<i32>(0), max_px), layer, 0).rgb;
+            let i = textureLoad(src_arr, clamp(base + vec2<i32>(-1, 1), vec2<i32>(0), max_px), layer, 0).rgb;
+            let l = textureLoad(src_arr, clamp(base + vec2<i32>(2, 1), vec2<i32>(0), max_px), layer, 0).rgb;
+            let n = textureLoad(src_arr, clamp(base + vec2<i32>(0, 2), vec2<i32>(0), max_px), layer, 0).rgb;
+            let o = textureLoad(src_arr, clamp(base + vec2<i32>(1, 2), vec2<i32>(0), max_px), layer, 0).rgb;
             out_c = sgsr_eval_12tap(frac, sharpness, lf, lg, lj, lk, b, c, e, f, g, h, i, j, k, l, n, o);
         }
     }

@@ -933,7 +933,6 @@ impl Scene {
 
     /// Mutates a node's local [`Transform`].
     pub fn transform_mut(&mut self, id: NodeId) -> Option<&mut Transform> {
-        self.invalidate_mesh_pick_tlas();
         self.graph.transform_mut(id)
     }
 

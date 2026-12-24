@@ -7,12 +7,13 @@ use std::sync::RwLock;
 
 use glam::{Mat4, Vec3};
 
+use super::keyed::NodeAttachment;
 use super::{MeshEntry, Scene, raycast_geometry_entry_within, raycast_morphed_mesh_entry};
 use crate::camera::Ray;
 use crate::geometry::{Geometry, MeshData};
 use crate::instanced::radix_sort_morton_keys;
 use crate::raycast::{Aabb, RayHit};
-use crate::scene::NodeId;
+use crate::scene::{NodeId, SceneGraph};
 use crate::transform_aabb;
 
 /// Minimum [`Scene::meshes`] count before building a [`MeshPickTlas`]. Small scenes stay linear
@@ -21,6 +22,9 @@ pub(super) const TLAS_MIN_MESHES: usize = 32;
 
 /// Meshes per leaf chunk in [`MeshPickTlas`].
 const CHUNK: usize = 16;
+
+/// Maximum consecutive incremental refits before refreshing Morton spatial clustering.
+const MAX_INCREMENTAL_REFITS: u32 = 64;
 
 /// Maximum bottom-up binary hierarchy depth (supports up to `CHUNK * 2^28` meshes).
 const MAX_LEVELS: usize = 30;
@@ -187,12 +191,14 @@ impl MeshPickTlasSlot {
 
     pub(super) fn with_valid<R>(
         &self,
-        graph_version: u64,
+        graph: &SceneGraph,
+        node_attachments: &[Option<NodeAttachment>],
         meshes_revision: u64,
         meshes: &[MeshEntry],
         worlds: &[Mat4],
         f: impl FnOnce(&MeshPickTlas) -> R,
     ) -> Option<R> {
+        let graph_version = graph.version();
         if let Ok(read_guard) = self.inner.read()
             && read_guard.is_valid(graph_version, meshes_revision, meshes.len())
         {
@@ -200,7 +206,13 @@ impl MeshPickTlasSlot {
         }
         if let Ok(mut write_guard) = self.inner.write() {
             if !write_guard.is_valid(graph_version, meshes_revision, meshes.len()) {
-                write_guard.rebuild_in_place(graph_version, meshes_revision, meshes, worlds);
+                write_guard.refresh_in_place(
+                    graph,
+                    node_attachments,
+                    meshes_revision,
+                    meshes,
+                    worlds,
+                );
             }
             return Some(f(&write_guard));
         }
@@ -215,11 +227,16 @@ pub(crate) struct MeshPickTlas {
     graph_version: u64,
     meshes_revision: u64,
     mesh_count: usize,
+    refit_count: u32,
     bounded: Vec<(u32, Aabb)>,
     keys: Vec<u64>,
     keys_scratch: Vec<u64>,
     /// Mesh indices ordered by 30-bit Morton code of world AABB centroid.
     order: Vec<u32>,
+    /// Reverse lookup `mesh_idx -> slot in order/slot_bounds` (`u32::MAX` if unbounded).
+    mesh_to_slot: Vec<u32>,
+    /// Scratch buffer of dirty level-0 chunk indices for incremental refits.
+    dirty_chunks: Vec<u32>,
     /// World AABB per leaf slot, parallel to `order` (so leaf tests stay contiguous in L1).
     slot_bounds: Vec<Aabb>,
     /// Bottom-up binary tree AABBs: leaf chunks at level `0`, root last.
@@ -247,10 +264,13 @@ impl MeshPickTlas {
 
     fn clear_all(&mut self) {
         self.built = false;
+        self.refit_count = 0;
         self.bounded.clear();
         self.keys.clear();
         self.keys_scratch.clear();
         self.order.clear();
+        self.mesh_to_slot.clear();
+        self.dirty_chunks.clear();
         self.slot_bounds.clear();
         self.boxes.clear();
         self.level_starts.clear();
@@ -258,6 +278,139 @@ impl MeshPickTlas {
         self.parametric_meshes.clear();
         self.parametric_lookup.clear();
         self.parametric_slot.clear();
+    }
+
+    fn refresh_in_place(
+        &mut self,
+        graph: &SceneGraph,
+        node_attachments: &[Option<NodeAttachment>],
+        meshes_revision: u64,
+        meshes: &[MeshEntry],
+        worlds: &[Mat4],
+    ) {
+        let graph_version = graph.version();
+        let topology_changed = !self.built
+            || self.meshes_revision != meshes_revision
+            || self.mesh_count != meshes.len();
+
+        if !topology_changed
+            && self.refit_count < MAX_INCREMENTAL_REFITS
+            && !self.level_starts.is_empty()
+            && let Some(dirty_entries) = graph.dirty_roots_since(self.graph_version)
+            && !dirty_entries.is_empty()
+            && dirty_entries.len() * 10 <= meshes.len()
+            && self.try_refit_in_place(graph, node_attachments, meshes, worlds, dirty_entries)
+        {
+            self.graph_version = graph_version;
+            self.refit_count += 1;
+            return;
+        }
+
+        self.rebuild_in_place(graph_version, meshes_revision, meshes, worlds);
+    }
+
+    fn try_refit_in_place(
+        &mut self,
+        graph: &SceneGraph,
+        node_attachments: &[Option<NodeAttachment>],
+        meshes: &[MeshEntry],
+        worlds: &[Mat4],
+        dirty_entries: &[(u64, u32)],
+    ) -> bool {
+        let chunk_count = self.level_len(0);
+        let max_dirty_chunks = (chunk_count / 4).max(4);
+        self.dirty_chunks.clear();
+
+        let mut aborted = false;
+        for &(_, root_slot) in dirty_entries {
+            let ok = graph.for_each_slot_in_subtree(root_slot as usize, |slot_idx| {
+                let Some(Some(NodeAttachment::Mesh(mesh_idx))) = node_attachments.get(slot_idx)
+                else {
+                    return true;
+                };
+                let mesh_idx = *mesh_idx;
+                let Some(&tlas_slot) = self.mesh_to_slot.get(mesh_idx) else {
+                    aborted = true;
+                    return false;
+                };
+                let entry = &meshes[mesh_idx];
+                if entry.has_active_morphs() {
+                    return tlas_slot == u32::MAX;
+                }
+                let Some(local_aabb) = entry.geometry.local_aabb() else {
+                    return tlas_slot == u32::MAX;
+                };
+                if tlas_slot == u32::MAX {
+                    aborted = true;
+                    return false;
+                }
+                let world = worlds.get(slot_idx).copied().unwrap_or(Mat4::IDENTITY);
+                let wb = transform_aabb(local_aabb, world);
+                if !wb.min.is_finite() || !wb.max.is_finite() {
+                    aborted = true;
+                    return false;
+                }
+                self.slot_bounds[tlas_slot as usize] = wb;
+                let chunk_idx = tlas_slot / (CHUNK as u32);
+                if self.dirty_chunks.last().copied() != Some(chunk_idx) {
+                    self.dirty_chunks.push(chunk_idx);
+                    if self.dirty_chunks.len() > max_dirty_chunks {
+                        aborted = true;
+                        return false;
+                    }
+                }
+                true
+            });
+            if !ok || aborted {
+                return false;
+            }
+        }
+
+        if self.dirty_chunks.is_empty() {
+            return true;
+        }
+        if self.dirty_chunks.len() > 1 {
+            self.dirty_chunks.sort_unstable();
+            self.dirty_chunks.dedup();
+        }
+
+        let num_levels = self.level_starts.len();
+        for ci in 0..self.dirty_chunks.len() {
+            let chunk_idx = self.dirty_chunks[ci] as usize;
+            let start = chunk_idx * CHUNK;
+            let end = (start + CHUNK).min(self.slot_bounds.len());
+            let new_leaf_box = self.slot_bounds[start..end]
+                .iter()
+                .copied()
+                .reduce(union_aabb)
+                .unwrap_or(ZERO_AABB);
+            if self.boxes[chunk_idx] == new_leaf_box {
+                continue;
+            }
+            self.boxes[chunk_idx] = new_leaf_box;
+
+            let mut cur = chunk_idx;
+            for level in 1..num_levels {
+                let below_start = self.level_starts[level - 1] as usize;
+                let below_len = self.level_len(level - 1);
+                let parent = cur / 2;
+                let left_idx = parent * 2;
+                let left_box = self.boxes[below_start + left_idx];
+                let merged = if left_idx + 1 < below_len {
+                    union_aabb(left_box, self.boxes[below_start + left_idx + 1])
+                } else {
+                    left_box
+                };
+                let dst = self.level_starts[level] as usize + parent;
+                if self.boxes[dst] == merged {
+                    break;
+                }
+                self.boxes[dst] = merged;
+                cur = parent;
+            }
+        }
+
+        true
     }
 
     fn rebuild_in_place(
@@ -272,6 +425,7 @@ impl MeshPickTlas {
             || self.mesh_count != meshes.len();
 
         self.built = true;
+        self.refit_count = 0;
         self.graph_version = graph_version;
         self.meshes_revision = meshes_revision;
         self.mesh_count = meshes.len();
@@ -325,6 +479,8 @@ impl MeshPickTlas {
         }
 
         self.order.clear();
+        self.mesh_to_slot.clear();
+        self.mesh_to_slot.resize(meshes.len(), u32::MAX);
         self.slot_bounds.clear();
         self.boxes.clear();
         self.level_starts.clear();
@@ -348,10 +504,11 @@ impl MeshPickTlas {
 
         self.order.reserve(self.bounded.len());
         self.slot_bounds.reserve(self.bounded.len());
-        for &key in &self.keys {
+        for (slot, &key) in self.keys.iter().enumerate() {
             let (mesh_idx, wb) = self.bounded[key as u32 as usize];
             self.order.push(mesh_idx);
             self.slot_bounds.push(wb);
+            self.mesh_to_slot[mesh_idx as usize] = slot as u32;
         }
 
         let chunk_count = self.order.len().div_ceil(CHUNK);
@@ -550,10 +707,10 @@ impl Scene {
         let initial_limit = best.map_or(max_distance, |bh| bh.distance.min(max_distance));
 
         if self.meshes.len() >= TLAS_MIN_MESHES {
-            let graph_version = self.graph.version();
             let meshes_revision = self.meshes_tlas_revision;
             let used_tlas = self.mesh_pick_tlas.with_valid(
-                graph_version,
+                &self.graph,
+                &self.node_attachments,
                 meshes_revision,
                 &self.meshes,
                 worlds,
@@ -663,12 +820,12 @@ impl Scene {
 
         let mut used_tlas = false;
         if self.meshes.len() >= TLAS_MIN_MESHES {
-            let graph_version = self.graph.version();
             let meshes_revision = self.meshes_tlas_revision;
             used_tlas = self
                 .mesh_pick_tlas
                 .with_valid(
-                    graph_version,
+                    &self.graph,
+                    &self.node_attachments,
                     meshes_revision,
                     &self.meshes,
                     worlds,
@@ -943,5 +1100,35 @@ mod tests {
         assert_eq!(scene.graph().version(), v_before);
         assert!(scene.graph().has_cached_world_matrices());
         let _ = blocker;
+    }
+
+    #[test]
+    fn incremental_tlas_refit_tracks_moved_parent_groups_and_rebuilds_after_refit_cap() {
+        let mut scene = Scene::new();
+        let mat = StandardMaterial::default();
+        let parent = scene.add_group("mover_group", Transform::from_xyz(0.0, 0.0, 0.0));
+        let child = scene.add_mesh_to(
+            parent,
+            Mesh::new(BoxGeometry::cube(1.0), mat).with_xyz(0.0, 0.0, 0.0),
+        );
+        for i in 0..48_usize {
+            let x = 10.0 + (i % 8) as f32 * 3.0;
+            let z = (i / 8) as f32 * 3.0;
+            scene.add_mesh(Mesh::new(BoxGeometry::cube(1.0), mat).with_xyz(x, 0.0, z));
+        }
+
+        let ray_origin = |x: f32| Ray::new(glam::Vec3::new(x, 5.0, 0.0), glam::Vec3::NEG_Y);
+        assert_eq!(scene.pick(&ray_origin(0.0)).map(|h| h.tag), Some(child));
+
+        // Move parent group across 70 consecutive frames (> MAX_INCREMENTAL_REFITS = 64) to exercise
+        // both incremental refit and periodic Morton rebuild fallback.
+        for step in 1..=70_u32 {
+            let x = -(step as f32) * 2.0;
+            if let Some(tf) = scene.transform_mut(parent) {
+                tf.position.x = x;
+            }
+            assert!(scene.pick(&ray_origin(x + 2.0)).is_none());
+            assert_eq!(scene.pick(&ray_origin(x)).map(|h| h.tag), Some(child));
+        }
     }
 }

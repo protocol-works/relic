@@ -2,7 +2,7 @@
 //! composing parent → child world matrices (the same model as Three.js `Object3D` / `Group`).
 
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use glam::{Mat4, Quat, Vec3};
 
@@ -141,6 +141,10 @@ pub struct SceneNode {
 }
 
 const NONE_SLOT: u32 = u32::MAX;
+/// Minimum arena length before using incremental dirty-subtree world-matrix updates.
+const INCREMENTAL_MIN_SLOTS: usize = 64;
+/// Maximum retained sparse mutation log entries for incremental downstream caches (e.g. TLAS refit).
+const DIRTY_LOG_CAP: usize = 256;
 
 #[inline]
 fn vec3_bits_eq(a: Vec3, b: Vec3) -> bool {
@@ -171,7 +175,7 @@ fn transform_srs_bits_eq(a: &Transform, b: &Transform) -> bool {
 /// ([`SceneGraph::world_matrices_slice`], lazily cached and automatically invalidated on transform
 /// or hierarchy mutations). Removed node slots ([`SceneGraph::remove`]) increment their slot
 /// generation counter before being recycled for future nodes whose parent precedes the freed index.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug)]
 pub struct SceneGraph {
     slots: Vec<Option<SceneNode>>,
     generations: Vec<u32>,
@@ -185,8 +189,82 @@ pub struct SceneGraph {
     base_generation: u32,
     max_generation: u32,
     version: u64,
+    dirty_roots: Vec<u32>,
+    full_dirty: bool,
+    dirty_vis_roots: Vec<u32>,
+    full_vis_dirty: bool,
+    dirty_log: Vec<(u64, u32)>,
+    dirty_log_base: u64,
     cached_worlds: OnceLock<Vec<Mat4>>,
+    staged_worlds: Mutex<Vec<Mat4>>,
     cached_visible: OnceLock<Vec<bool>>,
+    staged_visible: Mutex<Vec<bool>>,
+}
+
+impl Default for SceneGraph {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            generations: Vec::new(),
+            child_counts: Vec::new(),
+            first_child: Vec::new(),
+            last_child: Vec::new(),
+            prev_sibling: Vec::new(),
+            next_sibling: Vec::new(),
+            free_slots: BTreeSet::new(),
+            live_count: 0,
+            base_generation: 0,
+            max_generation: 0,
+            version: 0,
+            dirty_roots: Vec::new(),
+            full_dirty: true,
+            dirty_vis_roots: Vec::new(),
+            full_vis_dirty: true,
+            dirty_log: Vec::new(),
+            dirty_log_base: 0,
+            cached_worlds: OnceLock::new(),
+            staged_worlds: Mutex::new(Vec::new()),
+            cached_visible: OnceLock::new(),
+            staged_visible: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Clone for SceneGraph {
+    fn clone(&self) -> Self {
+        let (cached_worlds, full_dirty) = match self.cached_worlds.get() {
+            Some(worlds) => (OnceLock::from(worlds.clone()), false),
+            None => (OnceLock::new(), true),
+        };
+        let (cached_visible, full_vis_dirty) = match self.cached_visible.get() {
+            Some(vis) => (OnceLock::from(vis.clone()), false),
+            None => (OnceLock::new(), true),
+        };
+        Self {
+            slots: self.slots.clone(),
+            generations: self.generations.clone(),
+            child_counts: self.child_counts.clone(),
+            first_child: self.first_child.clone(),
+            last_child: self.last_child.clone(),
+            prev_sibling: self.prev_sibling.clone(),
+            next_sibling: self.next_sibling.clone(),
+            free_slots: self.free_slots.clone(),
+            live_count: self.live_count,
+            base_generation: self.base_generation,
+            max_generation: self.max_generation,
+            version: self.version,
+            dirty_roots: Vec::new(),
+            full_dirty,
+            dirty_vis_roots: Vec::new(),
+            full_vis_dirty,
+            dirty_log: Vec::new(),
+            dirty_log_base: self.version,
+            cached_worlds,
+            staged_worlds: Mutex::new(Vec::new()),
+            cached_visible,
+            staged_visible: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl SceneGraph {
@@ -218,17 +296,112 @@ impl SceneGraph {
         self.version
     }
 
+    /// Returns the sparse list of mutated subtree root slot indices since `since_version`, or
+    /// `None` if structural/bulk mutations occurred or the log rolled past `since_version`.
     #[inline]
-    fn invalidate_worlds(&mut self) {
-        self.version = self.version.wrapping_add(1);
-        let _ = self.cached_worlds.take();
-        let _ = self.cached_visible.take();
+    pub(crate) fn dirty_roots_since(&self, since_version: u64) -> Option<&[(u64, u32)]> {
+        if since_version < self.dirty_log_base || since_version > self.version {
+            return None;
+        }
+        if since_version == self.version {
+            return Some(&[]);
+        }
+        let start = self.dirty_log.partition_point(|&(v, _)| v <= since_version);
+        Some(&self.dirty_log[start..])
     }
 
     #[inline]
-    fn invalidate_matrices_only(&mut self) {
+    fn stash_cached_worlds(&mut self) -> bool {
+        if let Some(prev) = self.cached_worlds.take() {
+            if let Ok(staged) = self.staged_worlds.get_mut() {
+                *staged = prev;
+            }
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn record_dirty_log(&mut self, idx: u32) {
+        if self.dirty_log.len() >= DIRTY_LOG_CAP {
+            let drop_count = DIRTY_LOG_CAP / 2;
+            self.dirty_log.drain(..drop_count);
+            if let Some(&(first_v, _)) = self.dirty_log.first() {
+                self.dirty_log_base = first_v.saturating_sub(1);
+            }
+        }
+        self.dirty_log.push((self.version, idx));
+    }
+
+    #[inline]
+    fn stash_cached_visible(&mut self) -> bool {
+        if let Some(prev) = self.cached_visible.take() {
+            if let Ok(staged) = self.staged_visible.get_mut() {
+                *staged = prev;
+            }
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn mark_node_visible_dirty(&mut self, idx: usize) {
+        if self.stash_cached_visible() {
+            self.dirty_vis_roots.clear();
+            self.full_vis_dirty = false;
+        }
+        let idx_u32 = idx as u32;
+        if !self.full_vis_dirty {
+            let max_sparse = self.slots.len() / 10;
+            if self.slots.len() < INCREMENTAL_MIN_SLOTS || self.dirty_vis_roots.len() >= max_sparse
+            {
+                self.full_vis_dirty = true;
+                self.dirty_vis_roots.clear();
+            } else if self.dirty_vis_roots.last().copied() != Some(idx_u32) {
+                self.dirty_vis_roots.push(idx_u32);
+            }
+        }
+    }
+
+    #[inline]
+    fn invalidate_worlds(&mut self) {
         self.version = self.version.wrapping_add(1);
-        let _ = self.cached_worlds.take();
+        let _ = self.stash_cached_worlds();
+        let _ = self.stash_cached_visible();
+        self.full_dirty = true;
+        self.dirty_roots.clear();
+        self.full_vis_dirty = true;
+        self.dirty_vis_roots.clear();
+        self.dirty_log.clear();
+        self.dirty_log_base = self.version;
+    }
+
+    #[inline]
+    fn mark_node_dirty(&mut self, idx: usize, invalidate_vis: bool, log_for_tlas: bool) {
+        self.version = self.version.wrapping_add(1);
+        if invalidate_vis {
+            self.mark_node_visible_dirty(idx);
+        }
+        if self.stash_cached_worlds() {
+            self.dirty_roots.clear();
+            self.full_dirty = false;
+        }
+        let idx_u32 = idx as u32;
+        if !self.full_dirty {
+            let max_sparse = self.slots.len() / 10;
+            if self.slots.len() < INCREMENTAL_MIN_SLOTS || self.dirty_roots.len() >= max_sparse {
+                self.full_dirty = true;
+                self.dirty_roots.clear();
+            } else if self.dirty_roots.last().copied() != Some(idx_u32) {
+                self.dirty_roots.push(idx_u32);
+            }
+        }
+        if log_for_tlas {
+            self.record_dirty_log(idx_u32);
+        } else {
+            self.dirty_log.clear();
+            self.dirty_log_base = self.version;
+        }
     }
 
     /// Inserts `child_idx` into `parent_idx`'s intrusive doubly-linked child list in ascending
@@ -342,7 +515,6 @@ impl SceneGraph {
             transform,
         };
         self.live_count += 1;
-        self.invalidate_worlds();
         if let Some(reuse_idx) = self.free_slots.range(min_index..).next().copied() {
             self.free_slots.remove(&reuse_idx);
             if let Some(slot) = self.slots.get_mut(reuse_idx) {
@@ -360,6 +532,7 @@ impl SceneGraph {
                     .get(reuse_idx)
                     .copied()
                     .unwrap_or(self.base_generation);
+                self.mark_node_dirty(reuse_idx, true, false);
                 return NodeId::new(reuse_idx, generation);
             }
         }
@@ -379,6 +552,7 @@ impl SceneGraph {
             self.generations.resize(idx + 1, self.base_generation);
             self.base_generation
         };
+        self.mark_node_dirty(idx, true, false);
         NodeId::new(idx, generation)
     }
 
@@ -386,6 +560,70 @@ impl SceneGraph {
     #[inline]
     pub fn has_children(&self, id: NodeId) -> bool {
         self.is_live(id) && self.child_counts.get(id.index()).copied().unwrap_or(0) > 0
+    }
+
+    /// Visits `root_slot` and every live descendant slot index in `O(|subtree|)` using intrusive
+    /// child links (allocation-free up to depth 32). Returning `false` from `f` stops traversal
+    /// early.
+    pub(crate) fn for_each_slot_in_subtree(
+        &self,
+        root_slot: usize,
+        mut f: impl FnMut(usize) -> bool,
+    ) -> bool {
+        if !self.slots.get(root_slot).is_some_and(Option::is_some) {
+            return true;
+        }
+        if !f(root_slot) {
+            return false;
+        }
+        let first = self
+            .first_child
+            .get(root_slot)
+            .copied()
+            .unwrap_or(NONE_SLOT);
+        if first == NONE_SLOT {
+            return true;
+        }
+        let mut inline_stack = [0_u32; 32];
+        let mut sp = 1_usize;
+        inline_stack[0] = first;
+        let mut overflow: Vec<u32> = Vec::new();
+
+        loop {
+            let cur = if let Some(top) = overflow.pop() {
+                top
+            } else if sp > 0 {
+                sp -= 1;
+                inline_stack[sp]
+            } else {
+                break;
+            };
+            let cur_idx = cur as usize;
+            let next_sib = self.next_sibling.get(cur_idx).copied().unwrap_or(NONE_SLOT);
+            if next_sib != NONE_SLOT {
+                if sp < inline_stack.len() && overflow.is_empty() {
+                    inline_stack[sp] = next_sib;
+                    sp += 1;
+                } else {
+                    overflow.push(next_sib);
+                }
+            }
+            if self.slots.get(cur_idx).is_some_and(Option::is_some) {
+                if !f(cur_idx) {
+                    return false;
+                }
+                let kid = self.first_child.get(cur_idx).copied().unwrap_or(NONE_SLOT);
+                if kid != NONE_SLOT {
+                    if sp < inline_stack.len() && overflow.is_empty() {
+                        inline_stack[sp] = kid;
+                        sp += 1;
+                    } else {
+                        overflow.push(kid);
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Visits every descendant of `id` (excluding `id` itself) in `O(|subtree|)` using intrusive
@@ -556,7 +794,7 @@ impl SceneGraph {
         if let Some(new_p) = parent {
             self.link_child(new_p.index(), id.index());
         }
-        self.invalidate_worlds();
+        self.mark_node_dirty(id.index(), true, true);
         true
     }
 
@@ -574,7 +812,7 @@ impl SceneGraph {
         if !self.is_live(id) {
             return None;
         }
-        self.invalidate_worlds();
+        self.mark_node_dirty(id.index(), true, true);
         self.slots
             .get_mut(id.index())
             .and_then(Option::as_mut)
@@ -595,10 +833,9 @@ impl SceneGraph {
         let vis_changed = node.transform.visible != next.visible;
         node.transform = next;
         if srs_changed {
-            self.invalidate_matrices_only();
-        }
-        if vis_changed {
-            let _ = self.cached_visible.take();
+            self.mark_node_dirty(id.index(), vis_changed, true);
+        } else if vis_changed {
+            self.mark_node_visible_dirty(id.index());
         }
         true
     }
@@ -614,7 +851,7 @@ impl SceneGraph {
         };
         if !vec3_bits_eq(node.transform.position, position) {
             node.transform.position = position;
-            self.invalidate_matrices_only();
+            self.mark_node_dirty(id.index(), false, true);
         }
         true
     }
@@ -630,7 +867,7 @@ impl SceneGraph {
         };
         if !quat_bits_eq(node.transform.rotation, rotation) {
             node.transform.rotation = rotation;
-            self.invalidate_matrices_only();
+            self.mark_node_dirty(id.index(), false, true);
         }
         true
     }
@@ -646,7 +883,7 @@ impl SceneGraph {
         };
         if !vec3_bits_eq(node.transform.scale, scale) {
             node.transform.scale = scale;
-            self.invalidate_matrices_only();
+            self.mark_node_dirty(id.index(), false, true);
         }
         true
     }
@@ -687,7 +924,7 @@ impl SceneGraph {
             changed = true;
         }
         if changed {
-            self.invalidate_matrices_only();
+            self.mark_node_dirty(id.index(), false, true);
         }
         true
     }
@@ -706,7 +943,7 @@ impl SceneGraph {
         if let Some(Some(node)) = self.slots.get_mut(id.index()) {
             if node.transform.visible != visible {
                 node.transform.visible = visible;
-                let _ = self.cached_visible.take();
+                self.mark_node_visible_dirty(id.index());
             }
             true
         } else {
@@ -828,50 +1065,215 @@ impl SceneGraph {
         self.cached_worlds.get().is_some()
     }
 
+    #[inline]
+    fn compute_slot_world(slots: &[Option<SceneNode>], worlds: &[Mat4], idx: usize) -> Mat4 {
+        match slots.get(idx).and_then(Option::as_ref) {
+            Some(node) => {
+                let local = node.transform.local_matrix();
+                match node.parent.and_then(|p| worlds.get(p.index())) {
+                    Some(parent) if *parent == Mat4::IDENTITY => local,
+                    Some(parent)
+                        if parent.x_axis == glam::Vec4::X
+                            && parent.y_axis == glam::Vec4::Y
+                            && parent.z_axis == glam::Vec4::Z
+                            && parent.w_axis.w.to_bits() == 1.0_f32.to_bits() =>
+                    {
+                        let mut m = local;
+                        m.w_axis.x += parent.w_axis.x;
+                        m.w_axis.y += parent.w_axis.y;
+                        m.w_axis.z += parent.w_axis.z;
+                        m
+                    }
+                    Some(parent) => *parent * local,
+                    None => local,
+                }
+            }
+            None => Mat4::IDENTITY,
+        }
+    }
+
+    fn update_dirty_subtree(&self, root: usize, out: &mut [Mat4], mut on_visit: impl FnMut(u32)) {
+        if root >= out.len() {
+            return;
+        }
+        out[root] = Self::compute_slot_world(&self.slots, out, root);
+        let first = self.first_child.get(root).copied().unwrap_or(NONE_SLOT);
+        if first == NONE_SLOT {
+            return;
+        }
+        let mut inline_stack = [0_u32; 64];
+        let mut sp = 1_usize;
+        inline_stack[0] = first;
+        let mut overflow: Vec<u32> = Vec::new();
+
+        loop {
+            let cur = if let Some(top) = overflow.pop() {
+                top
+            } else if sp > 0 {
+                sp -= 1;
+                inline_stack[sp]
+            } else {
+                break;
+            };
+            let cur_idx = cur as usize;
+            let next_sib = self.next_sibling.get(cur_idx).copied().unwrap_or(NONE_SLOT);
+            if next_sib != NONE_SLOT {
+                if sp < inline_stack.len() && overflow.is_empty() {
+                    inline_stack[sp] = next_sib;
+                    sp += 1;
+                } else {
+                    overflow.push(next_sib);
+                }
+            }
+            if cur_idx < out.len() {
+                out[cur_idx] = Self::compute_slot_world(&self.slots, out, cur_idx);
+                on_visit(cur);
+            }
+            let kid = self.first_child.get(cur_idx).copied().unwrap_or(NONE_SLOT);
+            if kid != NONE_SLOT {
+                if sp < inline_stack.len() && overflow.is_empty() {
+                    inline_stack[sp] = kid;
+                    sp += 1;
+                } else {
+                    overflow.push(kid);
+                }
+            }
+        }
+    }
+
     fn compute_world_matrices(&self) -> Vec<Mat4> {
-        let mut out: Vec<Mat4> = Vec::with_capacity(self.slots.len());
-        for slot in &self.slots {
-            let world = match slot {
-                Some(node) => {
-                    let local = node.transform.local_matrix();
-                    match node.parent.and_then(|p| out.get(p.index())) {
-                        Some(parent) if *parent == Mat4::IDENTITY => local,
-                        Some(parent)
-                            if parent.x_axis == glam::Vec4::X
-                                && parent.y_axis == glam::Vec4::Y
-                                && parent.z_axis == glam::Vec4::Z
-                                && parent.w_axis.w.to_bits() == 1.0_f32.to_bits() =>
-                        {
-                            let mut m = local;
-                            m.w_axis.x += parent.w_axis.x;
-                            m.w_axis.y += parent.w_axis.y;
-                            m.w_axis.z += parent.w_axis.z;
-                            m
-                        }
-                        Some(parent) => *parent * local,
-                        None => local,
+        let mut out = self
+            .staged_worlds
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+
+        if !self.full_dirty
+            && !out.is_empty()
+            && out.len() <= self.slots.len()
+            && !self.dirty_roots.is_empty()
+        {
+            if out.len() < self.slots.len() {
+                out.resize(self.slots.len(), Mat4::IDENTITY);
+            }
+            if self.dirty_roots.len() == 1 {
+                self.update_dirty_subtree(self.dirty_roots[0] as usize, &mut out, |_| {});
+                return out;
+            }
+            if self.dirty_roots.len() <= 64 {
+                let mut sorted = [0_u32; 64];
+                let raw_len = self.dirty_roots.len();
+                sorted[..raw_len].copy_from_slice(&self.dirty_roots);
+                sorted[..raw_len].sort_unstable();
+                let mut k = 0_usize;
+                for idx in 0..raw_len {
+                    let v = sorted[idx];
+                    if k == 0 || sorted[k - 1] != v {
+                        sorted[k] = v;
+                        k += 1;
                     }
                 }
-                None => Mat4::IDENTITY,
-            };
+                let mut done_mask = 0_u64;
+                let max_dirty = sorted[k - 1];
+                for i in 0..k {
+                    if (done_mask & (1_u64 << i)) != 0 {
+                        continue;
+                    }
+                    let tail = &sorted[i + 1..k];
+                    let next_min = tail.first().copied().unwrap_or(u32::MAX);
+                    self.update_dirty_subtree(sorted[i] as usize, &mut out, |desc| {
+                        if desc >= next_min
+                            && desc <= max_dirty
+                            && let Ok(rel) = tail.binary_search(&desc)
+                        {
+                            done_mask |= 1_u64 << (i + 1 + rel);
+                        }
+                    });
+                }
+                return out;
+            }
+            let mut sorted = self.dirty_roots.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            let k = sorted.len();
+            let mut done = vec![false; k];
+            let max_dirty = sorted[k - 1];
+            for i in 0..k {
+                if done[i] {
+                    continue;
+                }
+                let tail = &sorted[i + 1..k];
+                let next_min = tail.first().copied().unwrap_or(u32::MAX);
+                self.update_dirty_subtree(sorted[i] as usize, &mut out, |desc| {
+                    if desc >= next_min
+                        && desc <= max_dirty
+                        && let Ok(rel) = tail.binary_search(&desc)
+                    {
+                        done[i + 1 + rel] = true;
+                    }
+                });
+            }
+            return out;
+        }
+
+        out.clear();
+        out.reserve(self.slots.len());
+        for i in 0..self.slots.len() {
+            let world = Self::compute_slot_world(&self.slots, &out, i);
             out.push(world);
         }
         out
     }
 
+    #[inline]
+    fn compute_slot_visible(slots: &[Option<SceneNode>], vis: &[bool], idx: usize) -> bool {
+        match slots.get(idx).and_then(Option::as_ref) {
+            Some(node) => {
+                let parent_vis = node
+                    .parent
+                    .and_then(|p| vis.get(p.index()).copied())
+                    .unwrap_or(true);
+                node.transform.visible && parent_vis
+            }
+            None => false,
+        }
+    }
+
     fn compute_world_visibility(&self) -> Vec<bool> {
-        let mut out: Vec<bool> = Vec::with_capacity(self.slots.len());
-        for slot in &self.slots {
-            let vis = match slot {
-                Some(node) => {
-                    let parent_vis = node
-                        .parent
-                        .and_then(|p| out.get(p.index()).copied())
-                        .unwrap_or(true);
-                    node.transform.visible && parent_vis
-                }
-                None => false,
-            };
+        let mut out = self
+            .staged_visible
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+
+        if !self.full_vis_dirty
+            && !out.is_empty()
+            && out.len() <= self.slots.len()
+            && !self.dirty_vis_roots.is_empty()
+        {
+            if out.len() < self.slots.len() {
+                out.resize(self.slots.len(), false);
+            }
+            let mut sorted = self.dirty_vis_roots.clone();
+            if sorted.len() > 1 {
+                sorted.sort_unstable();
+                sorted.dedup();
+            }
+            for &root in &sorted {
+                let _ = self.for_each_slot_in_subtree(root as usize, |slot_idx| {
+                    if slot_idx < out.len() {
+                        out[slot_idx] = Self::compute_slot_visible(&self.slots, &out, slot_idx);
+                    }
+                    true
+                });
+            }
+            return out;
+        }
+
+        out.clear();
+        out.reserve(self.slots.len());
+        for i in 0..self.slots.len() {
+            let vis = Self::compute_slot_visible(&self.slots, &out, i);
             out.push(vis);
         }
         out
@@ -1074,5 +1476,80 @@ mod tests {
         assert_ne!(g.version(), v0);
         assert!(!g.has_cached_world_matrices());
         assert!(g.world_visible(leaf));
+    }
+
+    #[test]
+    fn incremental_dirty_subtree_world_matrices_match_full_sweep_across_sparse_and_bulk_edits() {
+        let mut g = SceneGraph::new();
+        let root = g.add_root("root", Transform::from_xyz(1.0, 2.0, 3.0));
+        let mut groups = Vec::new();
+        let mut leaves = Vec::new();
+        for i in 0..32_usize {
+            let grp = g.add_child(
+                root,
+                format!("grp_{i}"),
+                Transform::from_xyz(i as f32, 0.5, -1.0)
+                    .with_rotation(Quat::from_rotation_y(i as f32 * 0.1)),
+            );
+            groups.push(grp);
+            for j in 0..4_usize {
+                let leaf = g.add_child(
+                    grp,
+                    format!("leaf_{i}_{j}"),
+                    Transform::from_xyz(0.0, j as f32 * 0.5, 0.25),
+                );
+                leaves.push(leaf);
+            }
+        }
+        assert!(g.len() > INCREMENTAL_MIN_SLOTS);
+
+        let assert_matches_fresh = |graph: &SceneGraph| {
+            let cached = graph.world_matrices_slice();
+            let fresh = {
+                let mut clone = graph.clone();
+                clone.invalidate_worlds();
+                clone.world_matrices()
+            };
+            assert_eq!(cached.len(), fresh.len());
+            for (idx, (a, b)) in cached.iter().zip(fresh.iter()).enumerate() {
+                assert!(
+                    a.abs_diff_eq(*b, 1e-6),
+                    "mismatch at slot {idx}: incremental={a:?}, fresh={b:?}"
+                );
+            }
+        };
+
+        // Initial build.
+        let _ = g.world_matrices_slice();
+        assert_matches_fresh(&g);
+
+        // 1. Single dirty leaf node.
+        assert!(g.set_position_if_changed(leaves[7], Vec3::new(9.0, 8.0, 7.0)));
+        assert_matches_fresh(&g);
+
+        // 2. Single dirty parent with children.
+        assert!(g.set_rotation_if_changed(groups[3], Quat::from_rotation_x(0.75)));
+        assert_matches_fresh(&g);
+
+        // 3. Multiple dirty nodes including an ancestor and its own descendant (out-of-order).
+        assert!(g.set_position_if_changed(leaves[12], Vec3::new(-3.0, 1.0, 2.0)));
+        assert!(g.set_position_if_changed(groups[3], Vec3::new(5.0, -2.0, 4.0)));
+        assert!(g.set_scale_if_changed(leaves[90], Vec3::splat(2.5)));
+        assert_matches_fresh(&g);
+
+        // 4. Reparenting a leaf under an earlier group.
+        assert!(g.set_parent(leaves[20], Some(groups[1])));
+        assert_matches_fresh(&g);
+
+        // 5. Adding a new node after cache is populated.
+        let extra = g.add_child(groups[0], "extra", Transform::from_xyz(2.0, 3.0, 4.0));
+        assert_matches_fresh(&g);
+        assert!(g.world_position(extra).is_finite());
+
+        // 6. Bulk mutation (>10% of nodes) cleanly falls back to full linear sweep.
+        for (k, &leaf) in leaves.iter().take(30).enumerate() {
+            assert!(g.set_position_if_changed(leaf, Vec3::new(k as f32, 1.0, -1.0)));
+        }
+        assert_matches_fresh(&g);
     }
 }

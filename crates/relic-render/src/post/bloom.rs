@@ -47,6 +47,8 @@ pub(super) struct BloomAttachments {
     /// `0` unless TAA upscales.
     pub(super) skipped: u32,
     pub(super) uploaded_key: Option<BloomUniformKey>,
+    pub(super) down0_src: wgpu::TextureView,
+    pub(super) down0_alt: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     pub(super) bloom_down_bgs: Vec<wgpu::BindGroup>,
     pub(super) bloom_up_bgs: Vec<wgpu::BindGroup>,
 }
@@ -204,7 +206,39 @@ pub(super) fn wide_prefilter_pipeline(
 
 impl EffectComposer {
     pub(super) fn ensure_bloom_attachments(&mut self, device: &wgpu::Device) {
-        if self.attachments.bloom.is_some() {
+        let cur_src = self.scene_color_view().clone();
+        if let Some(bloom_att) = &mut self.attachments.bloom {
+            if bloom_att.down0_src != cur_src && !bloom_att.bloom_down_bgs.is_empty() {
+                if let Some((alt_v, alt_bg)) = bloom_att.down0_alt.take()
+                    && alt_v == cur_src
+                {
+                    let old_v = std::mem::replace(&mut bloom_att.down0_src, alt_v);
+                    let old_bg = std::mem::replace(&mut bloom_att.bloom_down_bgs[0], alt_bg);
+                    bloom_att.down0_alt = Some((old_v, old_bg));
+                } else {
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("relic-bloom-down-bg"),
+                        layout: &self.bloom_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: self.bloom_down_ubos[0].as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(&cur_src),
+                            },
+                        ],
+                    });
+                    let old_v = std::mem::replace(&mut bloom_att.down0_src, cur_src);
+                    let old_bg = std::mem::replace(&mut bloom_att.bloom_down_bgs[0], bg);
+                    bloom_att.down0_alt = Some((old_v, old_bg));
+                }
+            }
             return;
         }
         let scene = (self.hdr_target.width(), self.hdr_target.height());
@@ -298,6 +332,8 @@ impl EffectComposer {
             bloom_mips,
             skipped,
             uploaded_key: None,
+            down0_src: cur_src,
+            down0_alt: None,
             bloom_down_bgs,
             bloom_up_bgs,
         });
