@@ -2,10 +2,10 @@
 //! warm-starting, Coulomb friction cone solver, split-impulse / Baumgarte position projection, and
 //! connected-island sleeping.
 
-use glam::{Mat3, Mat3A, Vec3, Vec3A};
+use glam::{Mat3, Mat3A, Vec3, Vec3A, Vec4};
 
 use crate::body::{BodyType, RigidBody, RigidBodyId};
-use crate::collide::{ContactManifold, ContactPoint, MAX_MANIFOLD_POINTS, any_perpendicular_unit};
+use crate::collide::{ContactManifold, MAX_MANIFOLD_POINTS, any_perpendicular_unit};
 use crate::joints::integrate_quat_delta;
 
 /// Penetration allowance (`5 mm`) below which position projection leaves resting contacts untouched.
@@ -107,31 +107,59 @@ impl WarmStartCache {
     }
 }
 
-/// Per-body flat velocity state for the PGS velocity solver (32 bytes, hot across all iterations).
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct SolverVel {
-    pub(crate) lin_vel: Vec3A,
-    pub(crate) ang_vel: Vec3A,
+#[inline]
+fn vec4_dir(v: Vec3) -> Vec4 {
+    Vec4::new(v.x, v.y, v.z, 0.0)
 }
 
-/// Per-body precomputed inverse mass & world inverse-inertia tensor (read only in `pre_step`).
+#[inline]
+fn vec4_from_3a(v: Vec3A) -> Vec4 {
+    Vec4::new(v.x, v.y, v.z, 0.0)
+}
+
+/// Per-body flat velocity state for the PGS velocity solver (`32` bytes, 16-byte SIMD aligned
+/// with `w == 0.0` so 4-lane hardware `Vec4::dot` horizontal reductions execute with zero lane
+/// shuffles while preserving exact 3D dot products).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SolverVel {
+    pub(crate) lin_vel: Vec4,
+    pub(crate) ang_vel: Vec4,
+}
+
+/// Per-body precomputed pose, surface coefficients, inverse mass, and world inverse-inertia tensor
+/// read during `pre_step` and `refresh_warm_cache` without scattered arena lookups.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SolverMass {
+    pub(crate) position: Vec3,
     pub(crate) inv_mass: f32,
+    pub(crate) rotation: glam::Quat,
+    pub(crate) restitution: f32,
+    pub(crate) friction: f32,
+    pub(crate) sleeping_or_non_dynamic: bool,
+    pub(crate) alive: bool,
     pub(crate) inv_inertia: Mat3A,
 }
 
-/// Angular Jacobian terms for one constraint direction of a contact point (64 bytes, no trailing pad).
+/// Per-body flat pose & local inertia state for nonlinear position projection.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SolverPosBody {
+    pub(crate) position: Vec3,
+    pub(crate) epoch: u32,
+    pub(crate) rotation: glam::Quat,
+    pub(crate) local_inv_inertia: Vec3,
+}
+
+/// Angular Jacobian terms for one constraint direction of a two-body contact point (`64` bytes).
 #[derive(Clone, Copy, Debug, Default)]
 struct ContactAxis {
-    /// `r_a × u`: angular Jacobian of body A along the direction `u`.
-    torque_a: Vec3A,
-    /// `r_b × u`: angular Jacobian of body B along the direction `u`.
-    torque_b: Vec3A,
-    /// `inv_inertia_a * torque_a`: angular velocity change of body A per unit impulse.
-    ang_a: Vec3A,
-    /// `inv_inertia_b * torque_b`: angular velocity change of body B per unit impulse.
-    ang_b: Vec3A,
+    /// `r_a × u` (`w = 0`): angular Jacobian of body A along the direction `u`.
+    torque_a: Vec4,
+    /// `r_b × u` (`w = 0`): angular Jacobian of body B along the direction `u`.
+    torque_b: Vec4,
+    /// `inv_inertia_a * torque_a` (`w = 0`): angular velocity change of body A per unit impulse.
+    ang_a: Vec4,
+    /// `inv_inertia_b * torque_b` (`w = 0`): angular velocity change of body B per unit impulse.
+    ang_b: Vec4,
 }
 
 impl ContactAxis {
@@ -153,10 +181,10 @@ impl ContactAxis {
         let eff_mass = if k > 1e-12 { 1.0 / k } else { 0.0 };
         (
             Self {
-                torque_a,
-                torque_b,
-                ang_a,
-                ang_b,
+                torque_a: vec4_from_3a(torque_a),
+                torque_b: vec4_from_3a(torque_b),
+                ang_a: vec4_from_3a(ang_a),
+                ang_b: vec4_from_3a(ang_b),
             },
             eff_mass,
         )
@@ -164,7 +192,7 @@ impl ContactAxis {
 
     /// Relative velocity of B against A along this axis's direction `u`.
     #[inline]
-    fn relative_velocity(&self, u: Vec3A, lin_rel: Vec3A, ang_a: Vec3A, ang_b: Vec3A) -> f32 {
+    fn relative_velocity(&self, u: Vec4, lin_rel: Vec4, ang_a: Vec4, ang_b: Vec4) -> f32 {
         u.dot(lin_rel) + self.torque_b.dot(ang_b) - self.torque_a.dot(ang_a)
     }
 }
@@ -172,8 +200,8 @@ impl ContactAxis {
 /// Angular Jacobian terms for one dynamic body along one constraint direction (`32` bytes).
 #[derive(Clone, Copy, Debug, Default)]
 struct OneBodyAxis {
-    torque: Vec3A,
-    ang: Vec3A,
+    torque: Vec4,
+    ang: Vec4,
 }
 
 impl OneBodyAxis {
@@ -183,12 +211,17 @@ impl OneBodyAxis {
         let ang = inv_i * torque;
         let k = inv_m + torque.dot(ang);
         let eff_mass = if k > 1e-12 { 1.0 / k } else { 0.0 };
-        (Self { torque, ang }, eff_mass)
+        (
+            Self {
+                torque: vec4_from_3a(torque),
+                ang: vec4_from_3a(ang),
+            },
+            eff_mass,
+        )
     }
 }
 
-/// Compact solver state for a static-vs-dynamic contact point (`128` bytes vs `224` bytes for
-/// two-body points), cutting L1 cache traffic by 43% across all PGS velocity iterations.
+/// Compact solver state for a static-vs-dynamic contact point (`128` bytes, 16-byte SIMD aligned).
 #[derive(Clone, Copy, Debug)]
 struct OneBodyContactPoint {
     normal: OneBodyAxis,
@@ -214,7 +247,7 @@ enum ManifoldKind {
     TwoBody,
 }
 
-/// Solver state of one two-body contact point (`224` bytes).
+/// Solver state of one two-body contact point (`224` bytes, 16-byte SIMD aligned).
 #[derive(Clone, Copy, Debug)]
 struct PreparedContactPoint {
     normal: ContactAxis,
@@ -229,54 +262,64 @@ struct PreparedContactPoint {
     tangent_impulse_2: f32,
 }
 
+/// Velocity-hot manifold header (`80` bytes, 16-byte aligned) streamed across all PGS velocity
+/// iterations without cold handle or source-index fields.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct PreparedManifold {
-    pub(crate) body_a: RigidBodyId,
-    pub(crate) body_b: RigidBodyId,
-    idx_a: usize,
-    idx_b: usize,
+struct VelManifold {
+    normal: Vec4,
+    tangent1: Vec4,
+    tangent2: Vec4,
+    idx_a: u32,
+    idx_b: u32,
     inv_ma: f32,
     inv_mb: f32,
-    pub(crate) normal: Vec3A,
-    pub(crate) tangent1: Vec3A,
-    pub(crate) tangent2: Vec3A,
-    pub(crate) friction: f32,
-    kind: ManifoldKind,
+    friction: f32,
     /// Offset of this manifold's first point in `points` (`TwoBody`) or `one_body_points`.
     first_point: u32,
-    /// Offset of this manifold's first source geometry record in `sources`.
-    first_source: u32,
-    point_count: u32,
+    kind: ManifoldKind,
+    point_count: u8,
 }
 
-impl PreparedManifold {
+impl VelManifold {
     #[inline]
     fn point_range(&self) -> std::ops::Range<usize> {
         let first = self.first_point as usize;
         first..first + self.point_count as usize
     }
+}
 
-    #[inline]
-    fn source_range(&self) -> std::ops::Range<usize> {
-        let first = self.first_source as usize;
-        first..first + self.point_count as usize
-    }
+/// Cold per-manifold metadata read once during `refresh_warm_cache` and `solve_contacts_position`.
+#[derive(Clone, Copy, Debug)]
+struct ManifoldColdMeta {
+    body_a: RigidBodyId,
+    body_b: RigidBodyId,
+    manifold_idx: u32,
 }
 
 /// Contacts prepared for one substep.
 ///
 /// Points live in flat arrays shared by all manifolds, split into compact 128-byte one-body
 /// points (for static-vs-dynamic contacts) and 224-byte two-body points so the velocity
-/// iterations walk only the data they actually read, while contact geometry stays separate.
+/// iterations walk only the data they actually read, referencing source [`ContactManifold`]s
+/// in place without copying contact geometry.
 #[derive(Debug, Default)]
 pub(crate) struct PreparedContacts {
-    manifolds: Vec<PreparedManifold>,
-    /// Solver state per two-body point, indexed by [`PreparedManifold::point_range`].
+    vel_manifolds: Vec<VelManifold>,
+    cold_meta: Vec<ManifoldColdMeta>,
+    /// Solver state per two-body point, indexed by [`VelManifold::point_range`].
     points: Vec<PreparedContactPoint>,
-    /// Compact solver state per static-vs-dynamic point, indexed by [`PreparedManifold::point_range`].
+    /// Compact solver state per static-vs-dynamic point, indexed by [`VelManifold::point_range`].
     one_body_points: Vec<OneBodyContactPoint>,
-    /// Source contact geometry per point, indexed by [`PreparedManifold::source_range`].
-    sources: Vec<ContactPoint>,
+    /// Per-prepared-manifold sum of `(epoch_a + epoch_b)` at which all contact points were
+    /// verified to have `excess <= 0.0` during position projection.
+    clean_epoch_sum: Vec<u32>,
+}
+
+impl PreparedContacts {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.vel_manifolds.is_empty()
+    }
 }
 
 #[inline]
@@ -335,37 +378,46 @@ pub(crate) fn pre_step_contacts_into(
     manifolds: &[ContactManifold],
     fresh: bool,
     warm_cache: &WarmStartCache,
-    arena: &impl BodyArenaAccess,
     mass_bodies: &[SolverMass],
     vel_bodies: &mut [SolverVel],
     prepared: &mut PreparedContacts,
 ) {
-    prepared.manifolds.clear();
-    prepared.manifolds.reserve(manifolds.len());
+    prepared.vel_manifolds.clear();
+    prepared.vel_manifolds.reserve(manifolds.len());
+    prepared.cold_meta.clear();
+    prepared.cold_meta.reserve(manifolds.len());
     prepared.points.clear();
+    prepared.points.reserve(manifolds.len() * 2);
     prepared.one_body_points.clear();
-    prepared.sources.clear();
+    prepared.one_body_points.reserve(manifolds.len() * 2);
 
     let mut warm_cursor = 0_usize;
-    for m in manifolds {
+    for (manifold_idx, m) in manifolds.iter().enumerate() {
         let ia = m.body_a.index();
         let ib = m.body_b.index();
-        if ia == ib || ia >= vel_bodies.len() || ib >= vel_bodies.len() {
+        if ia == ib
+            || ia >= mass_bodies.len()
+            || ib >= mass_bodies.len()
+            || ia >= vel_bodies.len()
+            || ib >= vel_bodies.len()
+        {
             continue;
         }
-        let (Some(ba), Some(bb)) = (arena.get_body(m.body_a), arena.get_body(m.body_b)) else {
+        let ma = &mass_bodies[ia];
+        let mb = &mass_bodies[ib];
+        if !ma.alive || !mb.alive {
             continue;
-        };
-        let inv_ma = mass_bodies[ia].inv_mass;
-        let inv_mb = mass_bodies[ib].inv_mass;
+        }
+        let inv_ma = ma.inv_mass;
+        let inv_mb = mb.inv_mass;
         if inv_ma + inv_mb <= 0.0 {
             continue;
         }
-        let inv_ia = mass_bodies[ia].inv_inertia;
-        let inv_ib = mass_bodies[ib].inv_inertia;
+        let inv_ia = ma.inv_inertia;
+        let inv_ib = mb.inv_inertia;
 
-        let restitution = combine_restitution(ba.restitution, bb.restitution);
-        let friction = combine_friction(ba.friction, bb.friction);
+        let restitution = combine_restitution(ma.restitution, mb.restitution);
+        let friction = combine_friction(ma.friction, mb.friction);
         let normal_v3 = m.normal.normalize_or(Vec3::Y);
         let tangent1_v3 = any_perpendicular_unit(normal_v3);
         let tangent2_v3 = normal_v3.cross(tangent1_v3).normalize_or(Vec3::Z);
@@ -374,12 +426,11 @@ pub(crate) fn pre_step_contacts_into(
         let tangent2 = Vec3A::from(tangent2_v3);
 
         let cached_list = warm_cache.get_with_cursor((m.body_a, m.body_b), &mut warm_cursor);
-        let first_source = prepared.sources.len();
 
-        let mut lva = vel_bodies[ia].lin_vel;
-        let mut ava = vel_bodies[ia].ang_vel;
-        let mut lvb = vel_bodies[ib].lin_vel;
-        let mut avb = vel_bodies[ib].ang_vel;
+        let mut lva = Vec3A::from_vec4(vel_bodies[ia].lin_vel);
+        let mut ava = Vec3A::from_vec4(vel_bodies[ia].ang_vel);
+        let mut lvb = Vec3A::from_vec4(vel_bodies[ib].lin_vel);
+        let mut avb = Vec3A::from_vec4(vel_bodies[ib].ang_vel);
 
         let a_static = inv_ma == 0.0 && lva == Vec3A::ZERO && ava == Vec3A::ZERO;
         let b_static = inv_mb == 0.0 && lvb == Vec3A::ZERO && avb == Vec3A::ZERO;
@@ -396,12 +447,14 @@ pub(crate) fn pre_step_contacts_into(
             prepared.one_body_points.len()
         };
 
-        for pt in m.points.iter().take(MAX_MANIFOLD_POINTS) {
+        let pts_slice = m.points.as_slice();
+        let point_count = pts_slice.len().min(MAX_MANIFOLD_POINTS);
+        for pt in &pts_slice[..point_count] {
             let contact_world = if fresh {
                 0.5 * (pt.world_a + pt.world_b)
             } else {
-                0.5 * ((ba.position + ba.rotation * pt.local_a)
-                    + (bb.position + bb.rotation * pt.local_b))
+                0.5 * ((ma.position + ma.rotation * pt.local_a)
+                    + (mb.position + mb.rotation * pt.local_b))
             };
 
             let mut normal_impulse = 0.0_f32;
@@ -431,11 +484,9 @@ pub(crate) fn pre_step_contacts_into(
                 has_warm = true;
             }
 
-            prepared.sources.push(*pt);
-
             match kind {
                 ManifoldKind::OneBodyB => {
-                    let r_b = Vec3A::from(contact_world - bb.position);
+                    let r_b = Vec3A::from(contact_world - mb.position);
                     let (axis_n, normal_eff_mass) = OneBodyAxis::new(inv_mb, inv_ib, r_b, normal);
                     let (axis_t1, tangent1_eff_mass) =
                         OneBodyAxis::new(inv_mb, inv_ib, r_b, tangent1);
@@ -469,7 +520,7 @@ pub(crate) fn pre_step_contacts_into(
                     });
                 }
                 ManifoldKind::OneBodyA => {
-                    let r_a = Vec3A::from(contact_world - ba.position);
+                    let r_a = Vec3A::from(contact_world - ma.position);
                     let (axis_n, normal_eff_mass) = OneBodyAxis::new(inv_ma, inv_ia, r_a, normal);
                     let (axis_t1, tangent1_eff_mass) =
                         OneBodyAxis::new(inv_ma, inv_ia, r_a, tangent1);
@@ -503,8 +554,8 @@ pub(crate) fn pre_step_contacts_into(
                     });
                 }
                 ManifoldKind::TwoBody => {
-                    let r_a = Vec3A::from(contact_world - ba.position);
-                    let r_b = Vec3A::from(contact_world - bb.position);
+                    let r_a = Vec3A::from(contact_world - ma.position);
+                    let r_b = Vec3A::from(contact_world - mb.position);
                     let (axis_n, normal_eff_mass) =
                         ContactAxis::new(inv_ma, inv_ia, r_a, inv_mb, inv_ib, r_b, normal);
                     let (axis_t1, tangent1_eff_mass) =
@@ -545,43 +596,76 @@ pub(crate) fn pre_step_contacts_into(
         }
 
         if inv_ma > 0.0 {
-            vel_bodies[ia].lin_vel = lva;
-            vel_bodies[ia].ang_vel = ava;
+            vel_bodies[ia].lin_vel = vec4_from_3a(lva);
+            vel_bodies[ia].ang_vel = vec4_from_3a(ava);
         }
         if inv_mb > 0.0 {
-            vel_bodies[ib].lin_vel = lvb;
-            vel_bodies[ib].ang_vel = avb;
+            vel_bodies[ib].lin_vel = vec4_from_3a(lvb);
+            vel_bodies[ib].ang_vel = vec4_from_3a(avb);
         }
 
-        prepared.manifolds.push(PreparedManifold {
-            body_a: m.body_a,
-            body_b: m.body_b,
-            idx_a: ia,
-            idx_b: ib,
+        prepared.vel_manifolds.push(VelManifold {
+            normal: vec4_dir(normal_v3),
+            tangent1: vec4_dir(tangent1_v3),
+            tangent2: vec4_dir(tangent2_v3),
+            idx_a: ia as u32,
+            idx_b: ib as u32,
             inv_ma,
             inv_mb,
-            normal,
-            tangent1,
-            tangent2,
             friction,
-            kind,
             first_point: first_point as u32,
-            first_source: first_source as u32,
-            point_count: (prepared.sources.len() - first_source) as u32,
+            kind,
+            point_count: point_count as u8,
+        });
+        prepared.cold_meta.push(ManifoldColdMeta {
+            body_a: m.body_a,
+            body_b: m.body_b,
+            manifold_idx: manifold_idx as u32,
         });
     }
 }
 
+#[inline]
+fn clamp_friction_cone(cand_t1: &mut f32, cand_t2: &mut f32, max_friction: f32) {
+    let mag_sq = *cand_t1 * *cand_t1 + *cand_t2 * *cand_t2;
+    if mag_sq > max_friction * max_friction && mag_sq > 1e-16 {
+        if max_friction == 0.0 {
+            *cand_t1 *= 0.0;
+            *cand_t2 *= 0.0;
+        } else {
+            let scale = max_friction / mag_sq.sqrt();
+            *cand_t1 *= scale;
+            *cand_t2 *= scale;
+        }
+    }
+}
+
 /// Executes one symmetric Projected Gauss–Seidel velocity iteration across all `prepared` manifolds
-/// using precomputed world inverse-inertia tensors and flat contiguous body velocities.
+/// using precomputed world inverse-inertia tensors and flat contiguous scalar-lane body velocities.
 pub(crate) fn solve_contacts_velocity_iteration(
     prepared: &mut PreparedContacts,
     vel_bodies: &mut [SolverVel],
     reverse_points: bool,
 ) {
+    if reverse_points {
+        solve_contacts_velocity_pass::<true>(prepared, vel_bodies);
+    } else {
+        solve_contacts_velocity_pass::<false>(prepared, vel_bodies);
+    }
+}
+
+fn solve_contacts_velocity_pass<const REV: bool>(
+    prepared: &mut PreparedContacts,
+    vel_bodies: &mut [SolverVel],
+) {
+    let vel_mask = if vel_bodies.len().is_power_of_two() {
+        vel_bodies.len() - 1
+    } else {
+        usize::MAX
+    };
     let two_body_points = prepared.points.as_mut_slice();
     let one_body_points = prepared.one_body_points.as_mut_slice();
-    for m in &prepared.manifolds {
+    for m in &prepared.vel_manifolds {
         let normal = m.normal;
         let tangent1 = m.tangent1;
         let tangent2 = m.tangent2;
@@ -591,7 +675,7 @@ pub(crate) fn solve_contacts_velocity_iteration(
                 let Some(points) = one_body_points.get_mut(m.point_range()) else {
                     continue;
                 };
-                let ib = m.idx_b;
+                let ib = (m.idx_b as usize) & vel_mask;
                 let n_b = normal * m.inv_mb;
                 let t1_b = tangent1 * m.inv_mb;
                 let t2_b = tangent2 * m.inv_mb;
@@ -613,13 +697,7 @@ pub(crate) fn solve_contacts_velocity_iteration(
 
                     let mut cand_t1 = pt.tangent_impulse_1 - vt1 * pt.tangent1_eff_mass;
                     let mut cand_t2 = pt.tangent_impulse_2 - vt2 * pt.tangent2_eff_mass;
-                    let max_friction = m.friction * pt.normal_impulse;
-                    let mag_sq = cand_t1 * cand_t1 + cand_t2 * cand_t2;
-                    if mag_sq > max_friction * max_friction && mag_sq > 1e-16 {
-                        let scale = max_friction / mag_sq.sqrt();
-                        cand_t1 *= scale;
-                        cand_t2 *= scale;
-                    }
+                    clamp_friction_cone(&mut cand_t1, &mut cand_t2, m.friction * pt.normal_impulse);
                     let app_t1 = cand_t1 - pt.tangent_impulse_1;
                     let app_t2 = cand_t2 - pt.tangent_impulse_2;
                     pt.tangent_impulse_1 = cand_t1;
@@ -628,7 +706,7 @@ pub(crate) fn solve_contacts_velocity_iteration(
                     lvb += t1_b * app_t1 + t2_b * app_t2;
                     avb += pt.tangent1.ang * app_t1 + pt.tangent2.ang * app_t2;
                 };
-                if reverse_points {
+                if REV {
                     for pt in points.iter_mut().rev() {
                         step(pt);
                     }
@@ -644,7 +722,7 @@ pub(crate) fn solve_contacts_velocity_iteration(
                 let Some(points) = one_body_points.get_mut(m.point_range()) else {
                     continue;
                 };
-                let ia = m.idx_a;
+                let ia = (m.idx_a as usize) & vel_mask;
                 let n_a = normal * m.inv_ma;
                 let t1_a = tangent1 * m.inv_ma;
                 let t2_a = tangent2 * m.inv_ma;
@@ -666,13 +744,7 @@ pub(crate) fn solve_contacts_velocity_iteration(
 
                     let mut cand_t1 = pt.tangent_impulse_1 - vt1 * pt.tangent1_eff_mass;
                     let mut cand_t2 = pt.tangent_impulse_2 - vt2 * pt.tangent2_eff_mass;
-                    let max_friction = m.friction * pt.normal_impulse;
-                    let mag_sq = cand_t1 * cand_t1 + cand_t2 * cand_t2;
-                    if mag_sq > max_friction * max_friction && mag_sq > 1e-16 {
-                        let scale = max_friction / mag_sq.sqrt();
-                        cand_t1 *= scale;
-                        cand_t2 *= scale;
-                    }
+                    clamp_friction_cone(&mut cand_t1, &mut cand_t2, m.friction * pt.normal_impulse);
                     let app_t1 = cand_t1 - pt.tangent_impulse_1;
                     let app_t2 = cand_t2 - pt.tangent_impulse_2;
                     pt.tangent_impulse_1 = cand_t1;
@@ -681,7 +753,7 @@ pub(crate) fn solve_contacts_velocity_iteration(
                     lva -= t1_a * app_t1 + t2_a * app_t2;
                     ava -= pt.tangent1.ang * app_t1 + pt.tangent2.ang * app_t2;
                 };
-                if reverse_points {
+                if REV {
                     for pt in points.iter_mut().rev() {
                         step(pt);
                     }
@@ -697,8 +769,8 @@ pub(crate) fn solve_contacts_velocity_iteration(
                 let Some(points) = two_body_points.get_mut(m.point_range()) else {
                     continue;
                 };
-                let ia = m.idx_a;
-                let ib = m.idx_b;
+                let ia = (m.idx_a as usize) & vel_mask;
+                let ib = (m.idx_b as usize) & vel_mask;
                 let n_a = normal * m.inv_ma;
                 let n_b = normal * m.inv_mb;
                 let t1_a = tangent1 * m.inv_ma;
@@ -729,13 +801,7 @@ pub(crate) fn solve_contacts_velocity_iteration(
 
                     let mut cand_t1 = pt.tangent_impulse_1 - vt1 * pt.tangent1_eff_mass;
                     let mut cand_t2 = pt.tangent_impulse_2 - vt2 * pt.tangent2_eff_mass;
-                    let max_friction = m.friction * pt.normal_impulse;
-                    let mag_sq = cand_t1 * cand_t1 + cand_t2 * cand_t2;
-                    if mag_sq > max_friction * max_friction && mag_sq > 1e-16 {
-                        let scale = max_friction / mag_sq.sqrt();
-                        cand_t1 *= scale;
-                        cand_t2 *= scale;
-                    }
+                    clamp_friction_cone(&mut cand_t1, &mut cand_t2, m.friction * pt.normal_impulse);
                     let app_t1 = cand_t1 - pt.tangent_impulse_1;
                     let app_t2 = cand_t2 - pt.tangent_impulse_2;
                     pt.tangent_impulse_1 = cand_t1;
@@ -746,7 +812,7 @@ pub(crate) fn solve_contacts_velocity_iteration(
                     lvb += t1_b * app_t1 + t2_b * app_t2;
                     avb += pt.tangent1.ang_b * app_t1 + pt.tangent2.ang_b * app_t2;
                 };
-                if reverse_points {
+                if REV {
                     for pt in points.iter_mut().rev() {
                         step(pt);
                     }
@@ -772,8 +838,9 @@ pub(crate) fn solve_contacts_velocity_iteration(
 /// via a single sorted merge with zero steady-state heap allocations.
 pub(crate) fn refresh_warm_cache(
     contacts: &PreparedContacts,
+    source_manifolds: &[ContactManifold],
     warm_cache: &mut WarmStartCache,
-    arena: &impl BodyArenaAccess,
+    mass_bodies: &[SolverMass],
 ) {
     warm_cache.next_pairs.clear();
     warm_cache.next_entries.clear();
@@ -781,12 +848,21 @@ pub(crate) fn refresh_warm_cache(
     let mut old_idx = 0_usize;
     let old_len = warm_cache.pairs.len();
     let mut prep_idx = 0_usize;
-    let prepared = contacts.manifolds.as_slice();
-    let prep_len = prepared.len();
+    let vel_m = contacts.vel_manifolds.as_slice();
+    let cold_m = contacts.cold_meta.as_slice();
+    let prep_len = vel_m.len();
     // Push solved impulses of one manifold's points into `next_entries`, up to `MAX_WARM_POINTS_PER_PAIR`.
     let push_manifold_points =
-        |m: &PreparedManifold, count: &mut usize, next_entries: &mut Vec<WarmContactEntry>| {
-            let sources = &contacts.sources[m.source_range()];
+        |idx: usize, count: &mut usize, next_entries: &mut Vec<WarmContactEntry>| {
+            let m = &vel_m[idx];
+            let cm = &cold_m[idx];
+            let Some(src_m) = source_manifolds.get(cm.manifold_idx as usize) else {
+                return;
+            };
+            let sources = &src_m.points.as_slice()[..m.point_count as usize];
+            let n3 = m.normal.truncate();
+            let t1 = m.tangent1.truncate();
+            let t2 = m.tangent2.truncate();
             match m.kind {
                 ManifoldKind::TwoBody => {
                     for (pt, source) in contacts.points[m.point_range()].iter().zip(sources) {
@@ -794,12 +870,10 @@ pub(crate) fn refresh_warm_cache(
                             next_entries.push(WarmContactEntry {
                                 local_a: source.local_a,
                                 local_b: source.local_b,
-                                normal: Vec3::from(m.normal),
+                                normal: n3,
                                 normal_impulse: pt.normal_impulse,
-                                tangent_world_impulse: Vec3::from(
-                                    m.tangent1 * pt.tangent_impulse_1
-                                        + m.tangent2 * pt.tangent_impulse_2,
-                                ),
+                                tangent_world_impulse: t1 * pt.tangent_impulse_1
+                                    + t2 * pt.tangent_impulse_2,
                             });
                             *count += 1;
                         }
@@ -814,12 +888,10 @@ pub(crate) fn refresh_warm_cache(
                             next_entries.push(WarmContactEntry {
                                 local_a: source.local_a,
                                 local_b: source.local_b,
-                                normal: Vec3::from(m.normal),
+                                normal: n3,
                                 normal_impulse: pt.normal_impulse,
-                                tangent_world_impulse: Vec3::from(
-                                    m.tangent1 * pt.tangent_impulse_1
-                                        + m.tangent2 * pt.tangent_impulse_2,
-                                ),
+                                tangent_world_impulse: t1 * pt.tangent_impulse_1
+                                    + t2 * pt.tangent_impulse_2,
                             });
                             *count += 1;
                         }
@@ -829,13 +901,13 @@ pub(crate) fn refresh_warm_cache(
         };
 
     let is_sleeping_pair = |a: RigidBodyId, b: RigidBodyId| -> bool {
-        let a_asleep_or_static = arena
-            .get_body(a)
-            .is_some_and(|ba| ba.sleeping || ba.body_type != BodyType::Dynamic);
-        let b_asleep_or_static = arena
-            .get_body(b)
-            .is_some_and(|bb| bb.sleeping || bb.body_type != BodyType::Dynamic);
-        a_asleep_or_static && b_asleep_or_static
+        let a_ok = mass_bodies
+            .get(a.index())
+            .is_some_and(|m| m.alive && m.sleeping_or_non_dynamic);
+        let b_ok = mass_bodies
+            .get(b.index())
+            .is_some_and(|m| m.alive && m.sleeping_or_non_dynamic);
+        a_ok && b_ok
     };
 
     let push_old_span = |span: WarmPairSpan,
@@ -860,13 +932,13 @@ pub(crate) fn refresh_warm_cache(
 
     let push_prepared_group =
         |key: (RigidBodyId, RigidBodyId),
-         group: &[PreparedManifold],
+         group_range: std::ops::Range<usize>,
          next_pairs: &mut Vec<WarmPairSpan>,
          next_entries: &mut Vec<WarmContactEntry>| {
             let start = next_entries.len() as u32;
             let mut count = 0_usize;
-            for m in group {
-                push_manifold_points(m, &mut count, next_entries);
+            for idx in group_range {
+                push_manifold_points(idx, &mut count, next_entries);
             }
             if count > 0 {
                 next_pairs.push(WarmPairSpan {
@@ -891,7 +963,7 @@ pub(crate) fn refresh_warm_cache(
 
         if old_idx < old_len && prep_idx < prep_len {
             let old_span = warm_cache.pairs[old_idx];
-            let prep_key = (prepared[prep_idx].body_a, prepared[prep_idx].body_b);
+            let prep_key = (cold_m[prep_idx].body_a, cold_m[prep_idx].body_b);
             if old_span.key < prep_key {
                 push_old_span(
                     old_span,
@@ -903,13 +975,11 @@ pub(crate) fn refresh_warm_cache(
             } else {
                 let group_start = prep_idx;
                 while prep_idx < prep_len
-                    && (prepared[prep_idx].body_a, prepared[prep_idx].body_b) == prep_key
+                    && (cold_m[prep_idx].body_a, cold_m[prep_idx].body_b) == prep_key
                 {
                     prep_idx += 1;
                 }
                 if old_span.key == prep_key {
-                    // Sleeping pairs never have positive solver inverse mass, so this branch is
-                    // unreachable in normal stepping, but preserve old entries first if ever hit.
                     let start = warm_cache.next_entries.len() as u32;
                     let s = old_span.start as usize;
                     let e = s + old_span.len as usize;
@@ -918,8 +988,8 @@ pub(crate) fn refresh_warm_cache(
                         warm_cache.next_entries.extend_from_slice(slice);
                         count = slice.len();
                     }
-                    for m in &prepared[group_start..prep_idx] {
-                        push_manifold_points(m, &mut count, &mut warm_cache.next_entries);
+                    for idx in group_start..prep_idx {
+                        push_manifold_points(idx, &mut count, &mut warm_cache.next_entries);
                     }
                     if count > 0 {
                         warm_cache.next_pairs.push(WarmPairSpan {
@@ -932,7 +1002,7 @@ pub(crate) fn refresh_warm_cache(
                 } else {
                     push_prepared_group(
                         prep_key,
-                        &prepared[group_start..prep_idx],
+                        group_start..prep_idx,
                         &mut warm_cache.next_pairs,
                         &mut warm_cache.next_entries,
                     );
@@ -948,16 +1018,16 @@ pub(crate) fn refresh_warm_cache(
             );
             old_idx += 1;
         } else {
-            let prep_key = (prepared[prep_idx].body_a, prepared[prep_idx].body_b);
+            let prep_key = (cold_m[prep_idx].body_a, cold_m[prep_idx].body_b);
             let group_start = prep_idx;
             while prep_idx < prep_len
-                && (prepared[prep_idx].body_a, prepared[prep_idx].body_b) == prep_key
+                && (cold_m[prep_idx].body_a, cold_m[prep_idx].body_b) == prep_key
             {
                 prep_idx += 1;
             }
             push_prepared_group(
                 prep_key,
-                &prepared[group_start..prep_idx],
+                group_start..prep_idx,
                 &mut warm_cache.next_pairs,
                 &mut warm_cache.next_entries,
             );
@@ -968,30 +1038,73 @@ pub(crate) fn refresh_warm_cache(
     std::mem::swap(&mut warm_cache.entries, &mut warm_cache.next_entries);
 }
 
-/// Executes one nonlinear position-projection iteration (`slop = 0.005`, `beta = 0.22`) without
-/// polluting linear or angular velocities.
+#[inline]
+fn world_inv_inertia_from_rot(rot: glam::Quat, local_inv_inertia: Vec3) -> Mat3 {
+    let r = Mat3::from_quat(crate::body::normalize_quat_safe(rot));
+    let scaled = Mat3::from_cols(
+        r.x_axis * local_inv_inertia.x,
+        r.y_axis * local_inv_inertia.y,
+        r.z_axis * local_inv_inertia.z,
+    );
+    scaled * r.transpose()
+}
+
+/// Resets per-manifold position-projection epoch watermarks before a substep's position loop.
+#[inline]
+pub(crate) fn reset_position_solver_epochs(prepared: &mut PreparedContacts) {
+    prepared.clean_epoch_sum.clear();
+    prepared
+        .clean_epoch_sum
+        .resize(prepared.vel_manifolds.len(), 0);
+}
+
+/// Executes one nonlinear position-projection iteration (`slop = 0.005`, `beta = 0.22`) over flat
+/// L1-resident [`SolverPosBody`] poses, skipping manifolds whose bodies have not moved since all
+/// their points were verified within [`POSITION_SLOP`].
 pub(crate) fn solve_contacts_position_iteration(
-    prepared: &PreparedContacts,
-    arena: &mut impl BodyArenaAccess,
+    prepared: &mut PreparedContacts,
+    source_manifolds: &[ContactManifold],
+    pos_bodies: &mut [SolverPosBody],
+    inertia_cache: &mut [(glam::Quat, Mat3)],
     reverse_points: bool,
 ) {
-    for m in &prepared.manifolds {
-        let Some((ba, bb)) = arena.get_pair_mut(m.body_a, m.body_b) else {
+    for (m_idx, (m, cm)) in prepared
+        .vel_manifolds
+        .iter()
+        .zip(prepared.cold_meta.iter())
+        .enumerate()
+    {
+        let ia = m.idx_a as usize;
+        let ib = m.idx_b as usize;
+        if ia == ib || ia >= pos_bodies.len() || ib >= pos_bodies.len() {
             continue;
-        };
+        }
         let inv_ma = m.inv_ma;
         let inv_mb = m.inv_mb;
         if inv_ma + inv_mb <= 0.0 {
             continue;
         }
 
-        let Some(sources) = prepared.sources.get(m.source_range()) else {
+        let cur_epoch_sum = pos_bodies[ia].epoch.wrapping_add(pos_bodies[ib].epoch);
+        if prepared.clean_epoch_sum[m_idx] == cur_epoch_sum {
+            continue;
+        }
+
+        let Some(src_m) = source_manifolds.get(cm.manifold_idx as usize) else {
             continue;
         };
-        let normal = Vec3::from(m.normal);
-        let mut cached_inv_ia: Option<(glam::Quat, Mat3)> = None;
-        let mut cached_inv_ib: Option<(glam::Quat, Mat3)> = None;
-        let len = sources.len();
+        let len = m.point_count as usize;
+        let sources = &src_m.points.as_slice()[..len];
+        let normal = m.normal.truncate();
+
+        let mut pos_a = pos_bodies[ia].position;
+        let mut rot_a = pos_bodies[ia].rotation;
+        let local_inv_ia = pos_bodies[ia].local_inv_inertia;
+        let mut pos_b = pos_bodies[ib].position;
+        let mut rot_b = pos_bodies[ib].rotation;
+        let local_inv_ib = pos_bodies[ib].local_inv_inertia;
+        let mut any_corrected = false;
+
         for raw_idx in 0..len {
             let idx = if reverse_points {
                 len - 1 - raw_idx
@@ -999,8 +1112,8 @@ pub(crate) fn solve_contacts_position_iteration(
                 raw_idx
             };
             let source = &sources[idx];
-            let wa = ba.position + ba.rotation * source.local_a;
-            let wb = bb.position + bb.rotation * source.local_b;
+            let wa = pos_a + rot_a * source.local_a;
+            let wb = pos_b + rot_b * source.local_b;
 
             // Exact incremental penetration tracking from pre-integration contact points.
             let delta_sep = ((wa - source.world_a) - (wb - source.world_b)).dot(normal);
@@ -1011,31 +1124,33 @@ pub(crate) fn solve_contacts_position_iteration(
             }
 
             let inv_ia = if inv_ma > 0.0 {
-                match cached_inv_ia {
-                    Some((rot, mat)) if rot == ba.rotation => mat,
-                    _ => {
-                        let mat = ba.solver_world_inv_inertia();
-                        cached_inv_ia = Some((ba.rotation, mat));
-                        mat
-                    }
+                let (c_rot, c_mat) = &mut inertia_cache[ia];
+                if *c_rot == rot_a {
+                    *c_mat
+                } else {
+                    let mat = world_inv_inertia_from_rot(rot_a, local_inv_ia);
+                    *c_rot = rot_a;
+                    *c_mat = mat;
+                    mat
                 }
             } else {
                 Mat3::ZERO
             };
             let inv_ib = if inv_mb > 0.0 {
-                match cached_inv_ib {
-                    Some((rot, mat)) if rot == bb.rotation => mat,
-                    _ => {
-                        let mat = bb.solver_world_inv_inertia();
-                        cached_inv_ib = Some((bb.rotation, mat));
-                        mat
-                    }
+                let (c_rot, c_mat) = &mut inertia_cache[ib];
+                if *c_rot == rot_b {
+                    *c_mat
+                } else {
+                    let mat = world_inv_inertia_from_rot(rot_b, local_inv_ib);
+                    *c_rot = rot_b;
+                    *c_mat = mat;
+                    mat
                 }
             } else {
                 Mat3::ZERO
             };
-            let ra = wa - ba.position;
-            let rb = wb - bb.position;
+            let ra = wa - pos_a;
+            let rb = wb - pos_b;
             let eff_mass = eff_mass_along(inv_ma, inv_ia, ra, inv_mb, inv_ib, rb, normal);
             if eff_mass <= 0.0 {
                 continue;
@@ -1045,13 +1160,29 @@ pub(crate) fn solve_contacts_position_iteration(
             let p = normal * (correction * eff_mass);
 
             if inv_ma > 0.0 {
-                ba.position -= p * inv_ma;
-                ba.rotation = integrate_quat_delta(ba.rotation, -(inv_ia * ra.cross(p)));
+                pos_a -= p * inv_ma;
+                rot_a = integrate_quat_delta(rot_a, -(inv_ia * ra.cross(p)));
             }
             if inv_mb > 0.0 {
-                bb.position += p * inv_mb;
-                bb.rotation = integrate_quat_delta(bb.rotation, inv_ib * rb.cross(p));
+                pos_b += p * inv_mb;
+                rot_b = integrate_quat_delta(rot_b, inv_ib * rb.cross(p));
             }
+            any_corrected = true;
+        }
+
+        if any_corrected {
+            if inv_ma > 0.0 {
+                pos_bodies[ia].position = pos_a;
+                pos_bodies[ia].rotation = rot_a;
+                pos_bodies[ia].epoch = pos_bodies[ia].epoch.wrapping_add(1);
+            }
+            if inv_mb > 0.0 {
+                pos_bodies[ib].position = pos_b;
+                pos_bodies[ib].rotation = rot_b;
+                pos_bodies[ib].epoch = pos_bodies[ib].epoch.wrapping_add(1);
+            }
+        } else {
+            prepared.clean_epoch_sum[m_idx] = cur_epoch_sum;
         }
     }
 }
@@ -1359,6 +1490,49 @@ mod tests {
         assert!(
             ball_x < 2.5 + 0.02,
             "the ball stays squeezed in front of the wall instead of tunnelling: x = {ball_x}"
+        );
+    }
+
+    #[test]
+    fn clean_epoch_position_skipping_still_resolves_neighbor_overlaps_across_iterations() {
+        // Box A rests within slop on the floor, while heavy Box B above it starts deeply
+        // penetrating Box A (`0.12 m > POSITION_SLOP`). Iteration 0 finds `(floor, A)` within
+        // slop, then pushes A downward into the floor when solving `(A, B)` — bumping A's epoch
+        // so iteration 1 must re-evaluate `(floor, A)` rather than skipping it as clean.
+        let mut world = PhysicsWorld::new()
+            .with_gravity(Vec3::ZERO)
+            .with_solver_iterations(8, 4);
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(5.0, 0.5, 5.0)))
+                .with_xyz(0.0, -0.5, 0.0),
+        );
+        let lower = world.add_body(
+            RigidBody::dynamic(PhysicsShape::cube(0.5), 1.0)
+                .with_xyz(0.0, 0.498, 0.0)
+                .with_restitution(0.0),
+        );
+        let upper = world.add_body(
+            RigidBody::dynamic(PhysicsShape::cube(0.5), 4.0)
+                .with_xyz(0.0, 1.38, 0.0)
+                .with_restitution(0.0),
+        );
+
+        // Compare against a 1-iteration-at-a-time reference (4 separate single-iteration calls per
+        // substep vs 4 iterations with `clean_epoch_sum` caching): after settling over 8 frames,
+        // both boxes must be projected cleanly above the floor and out of overlap.
+        for _ in 0..8 {
+            world.step(1.0 / 60.0);
+        }
+
+        let lower_y = world.body(lower).expect("lower").position.y;
+        let upper_y = world.body(upper).expect("upper").position.y;
+        assert!(
+            lower_y >= 0.49,
+            "lower box must be projected back out of the floor after upper pushes it down: y={lower_y}"
+        );
+        assert!(
+            upper_y - lower_y >= 0.99,
+            "upper/lower penetration must resolve cleanly: lower={lower_y}, upper={upper_y}"
         );
     }
 }

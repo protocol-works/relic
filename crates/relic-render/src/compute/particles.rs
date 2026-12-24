@@ -23,30 +23,36 @@ use super::{
     storage_entry, uniform_ring_stride,
 };
 
+#[path = "particles_wgsl.rs"]
+mod particles_wgsl;
+
+pub(super) use particles_wgsl::PARTICLE_RENDER_WGSL;
+use particles_wgsl::{
+    PARTICLE_COMPUTE_BINDINGS_WGSL, PARTICLE_COMPUTE_BODY_WGSL, PARTICLE_DEPTH_1X_DECL,
+    PARTICLE_DEPTH_MSAA_DECL,
+};
+
 const PARTICLE_WORKGROUP_SIZE: u32 = 256;
 const FLOOR_RESTITUTION: f32 = 0.55;
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub(super) struct UnitQuadVertex {
-    quad: [f32; 2],
-}
+const MASK_QUAD_INDICES: [u16; 6] = [0, 1, 2, 2, 1, 3];
 
-const UNIT_QUAD_VERTICES: [UnitQuadVertex; 4] = [
-    UnitQuadVertex { quad: [-1.0, -1.0] },
-    UnitQuadVertex { quad: [1.0, -1.0] },
-    UnitQuadVertex { quad: [1.0, 1.0] },
-    UnitQuadVertex { quad: [-1.0, 1.0] },
-];
-
-const UNIT_QUAD_INDICES: [u16; 6] = [0, 1, 2, 0, 2, 3];
-
-pub(super) const UNIT_QUAD_ATTRS: [wgpu::VertexAttribute; 1] =
-    wgpu::vertex_attr_array![0 => Float32x2];
-pub(super) const PARTICLE_INSTANCE_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
-    1 => Float32x4,
-    2 => Float32x4,
-    3 => Float32x4
+pub(super) const PARTICLE_INSTANCE_ATTRS: [wgpu::VertexAttribute; 3] = [
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 0,
+        shader_location: 1,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32,
+        offset: 28,
+        shader_location: 2,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 32,
+        shader_location: 3,
+    },
 ];
 
 #[inline]
@@ -303,304 +309,10 @@ pub(super) struct ParticleSimUniforms {
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(super) struct ParticleDrawUniforms {
     pub(super) view_proj: [[f32; 4]; 4],
-    pub(super) camera_right_scale: [f32; 4],
-    pub(super) camera_up: [f32; 4],
-    pub(super) camera_pos: [f32; 4],
+    pub(super) clip_right: [f32; 4],
+    pub(super) clip_up: [f32; 4],
+    pub(super) clip_extent_scale: [f32; 4],
 }
-
-const PARTICLE_DEPTH_1X_DECL: &str = r#"
-@group(1) @binding(0) var scene_depth: texture_depth_2d;
-
-fn load_scene_depth(px: vec2<i32>) -> f32 {
-    return textureLoad(scene_depth, px, 0);
-}
-
-fn scene_depth_dims() -> vec2<u32> {
-    return textureDimensions(scene_depth);
-}
-"#;
-
-const PARTICLE_DEPTH_MSAA_DECL: &str = r#"
-@group(1) @binding(0) var scene_depth: texture_depth_multisampled_2d;
-
-fn load_scene_depth(px: vec2<i32>) -> f32 {
-    return textureLoad(scene_depth, px, 0);
-}
-
-fn scene_depth_dims() -> vec2<u32> {
-    return textureDimensions(scene_depth);
-}
-"#;
-
-const PARTICLE_COMPUTE_BINDINGS_WGSL: &str = r#"
-const TAU: f32 = 6.28318530718;
-
-struct SimParticle {
-    pos_life: vec4<f32>,
-    vel_size: vec4<f32>,
-    color: vec4<f32>,
-};
-
-struct SimUniforms {
-    view_proj: mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
-    emitter_origin_radius: vec4<f32>,
-    attractor_pos_strength: vec4<f32>,
-    gravity_drag: vec4<f32>,
-    curl_time_dt: vec4<f32>,
-    size_floor: vec4<f32>,
-    counts_flags: vec4<u32>,
-};
-
-@group(0) @binding(0) var<uniform> u: SimUniforms;
-@group(0) @binding(1) var<storage, read_write> particles: array<SimParticle>;
-@group(0) @binding(4) var<storage, read> bvh_nodes: array<BvhNode>;
-@group(0) @binding(5) var<storage, read> bvh_tris: array<BvhTri>;
-@group(0) @binding(6) var<uniform> colliders: GpuPrimitiveBank;
-"#;
-
-const PARTICLE_COMPUTE_BODY_WGSL: &str = r#"
-fn pcg_hash(v: u32) -> u32 {
-    let state = v * 747796405u + 2891336453u;
-    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
-
-fn rand01(state: ptr<function, u32>) -> f32 {
-    let next = pcg_hash(*state);
-    *state = next;
-    return f32(next) * (1.0 / 4294967296.0);
-}
-
-fn lattice_potential(cell: vec3<i32>) -> vec3<f32> {
-    let hx = (u32(cell.x) * 73856093u) ^ (u32(cell.y) * 19349663u) ^ (u32(cell.z) * 83492791u);
-    let h0 = pcg_hash(hx);
-    let h1 = pcg_hash(h0 ^ 0x9e3779b9u);
-    let h2 = pcg_hash(h1 ^ 0x85ebca6bu);
-    return vec3<f32>(
-        f32(h0) * (2.0 / 4294967296.0) - 1.0,
-        f32(h1) * (2.0 / 4294967296.0) - 1.0,
-        f32(h2) * (2.0 / 4294967296.0) - 1.0,
-    );
-}
-
-fn curl_noise_3d(p: vec3<f32>) -> vec3<f32> {
-    let i0 = vec3<i32>(floor(p));
-    let f = p - floor(p);
-    let w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    let dw = 30.0 * f * f * (f - vec3<f32>(1.0)) * (f - vec3<f32>(1.0));
-
-    let c000 = lattice_potential(i0 + vec3<i32>(0, 0, 0));
-    let c100 = lattice_potential(i0 + vec3<i32>(1, 0, 0));
-    let c010 = lattice_potential(i0 + vec3<i32>(0, 1, 0));
-    let c110 = lattice_potential(i0 + vec3<i32>(1, 1, 0));
-    let c001 = lattice_potential(i0 + vec3<i32>(0, 0, 1));
-    let c101 = lattice_potential(i0 + vec3<i32>(1, 0, 1));
-    let c011 = lattice_potential(i0 + vec3<i32>(0, 1, 1));
-    let c111 = lattice_potential(i0 + vec3<i32>(1, 1, 1));
-
-    let x00 = mix(c000, c100, w.x);
-    let x10 = mix(c010, c110, w.x);
-    let x01 = mix(c001, c101, w.x);
-    let x11 = mix(c011, c111, w.x);
-
-    let dx00 = c100 - c000;
-    let dx10 = c110 - c010;
-    let dx01 = c101 - c001;
-    let dx11 = c111 - c011;
-
-    let dpsi_dx = mix(mix(dx00, dx10, w.y), mix(dx01, dx11, w.y), w.z) * dw.x;
-    let dpsi_dy = mix(x10 - x00, x11 - x01, w.z) * dw.y;
-    let y0 = mix(x00, x10, w.y);
-    let y1 = mix(x01, x11, w.y);
-    let dpsi_dz = (y1 - y0) * dw.z;
-
-    return vec3<f32>(
-        dpsi_dz.y - dpsi_dy.z,
-        dpsi_dx.z - dpsi_dz.x,
-        dpsi_dy.x - dpsi_dx.y,
-    );
-}
-
-fn cosmic_color(u_pal: f32, bright: f32) -> vec4<f32> {
-    let gold = vec3<f32>(1.00, 0.66, 0.16);
-    let cyan = vec3<f32>(0.14, 0.82, 1.00);
-    let magenta = vec3<f32>(0.96, 0.22, 0.78);
-    var rgb: vec3<f32>;
-    if u_pal < 0.5 {
-        rgb = mix(gold, cyan, u_pal * 2.0);
-    } else {
-        rgb = mix(cyan, magenta, (u_pal - 0.5) * 2.0);
-    }
-    return vec4<f32>(rgb * bright, 0.9);
-}
-
-fn unproject_world(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    let w = u.inv_view_proj * ndc;
-    return w.xyz / max(abs(w.w), 1e-6);
-}
-
-fn respawn_particle(idx: u32, epoch: u32) -> SimParticle {
-    var rng = pcg_hash(idx ^ (epoch * 2654435761u + 1013904223u));
-    let u1 = rand01(&rng);
-    let u2 = rand01(&rng);
-    let u3 = rand01(&rng);
-    let u_life = rand01(&rng);
-    let u_size = rand01(&rng);
-    let u_pal = rand01(&rng);
-    let u_br = rand01(&rng);
-
-    let cos_t = 2.0 * u1 - 1.0;
-    let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
-    let phi = TAU * u2;
-    let dir = vec3<f32>(sin_t * cos(phi), cos_t, sin_t * sin(phi));
-    let rad = max(u.emitter_origin_radius.w, 0.0) * pow(max(u3, 1e-6), 0.33333334);
-    var pos = u.emitter_origin_radius.xyz + dir * rad;
-    let p_radius = max(u.size_floor.x, 1e-4) * (0.75 + 0.5 * u_size);
-
-    if u.counts_flags.y != 0u {
-        pos.y = max(pos.y, u.size_floor.y + p_radius);
-    }
-
-    let tangent = vec3<f32>(-dir.z, 0.25 * dir.y, dir.x);
-    let vel = tangent * 0.65;
-    let life = 1.2 + u_life * 4.8;
-    let col = cosmic_color(u_pal, 0.8 + 0.45 * u_br);
-
-    var out: SimParticle;
-    out.pos_life = vec4<f32>(pos, life);
-    out.vel_size = vec4<f32>(vel, p_radius);
-    out.color = col;
-    return out;
-}
-
-@compute @workgroup_size(256)
-fn cs_step(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if idx >= u.counts_flags.x {
-        return;
-    }
-
-    let dt = clamp(u.curl_time_dt.w, 0.0, 0.1);
-    let time = u.curl_time_dt.z;
-    var p = particles[idx];
-
-    var life = p.pos_life.w - dt;
-    if life <= 0.0 {
-        particles[idx] = respawn_particle(idx, u.counts_flags.w + 1u);
-        return;
-    }
-
-    let pos = p.pos_life.xyz;
-    var vel = p.vel_size.xyz;
-    let radius = max(p.vel_size.w, 1e-4);
-
-    let curl_q = pos * u.curl_time_dt.y + vec3<f32>(0.0, time * 0.22, time * 0.15);
-    let curl_acc = curl_noise_3d(curl_q) * u.curl_time_dt.x;
-
-    let to_attr = u.attractor_pos_strength.xyz - pos;
-    let dist2 = dot(to_attr, to_attr) + 0.12;
-    let inv_dist = inverseSqrt(dist2);
-    let attr_acc = to_attr * (inv_dist * u.attractor_pos_strength.w / max(dist2 * 0.25 + 1.0, 0.25));
-
-    let acc = curl_acc + attr_acc + u.gravity_drag.xyz;
-    let damping = exp(-max(u.gravity_drag.w, 0.0) * dt);
-    vel = (vel + acc * dt) * damping;
-
-    var next_pos = pos + vel * dt;
-    let restitution = u.size_floor.z;
-
-    let p_skin = max(radius, 0.008);
-    var col_state = CollideState(next_pos, vel, vec3<f32>(0.0), 0u, 0.0);
-    col_state = resolve_collider_primitives(col_state, p_skin, false);
-    col_state = resolve_trimesh_bvh(pos, col_state, p_skin, false);
-    next_pos = col_state.pos;
-    vel = col_state.vel;
-
-    if u.counts_flags.z != 0u {
-        let clip = u.view_proj * vec4<f32>(next_pos, 1.0);
-        if clip.w > 1e-4 {
-            let ndc = clip.xyz / clip.w;
-            if abs(ndc.x) < 0.995 && abs(ndc.y) < 0.995 && ndc.z > 0.0 && ndc.z < 1.0 {
-                let dims_u = scene_depth_dims();
-                let dims = vec2<f32>(max(dims_u, vec2<u32>(1u)));
-                let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-                let max_px = max(vec2<i32>(dims_u) - vec2<i32>(1), vec2<i32>(0));
-                let px = clamp(vec2<i32>(uv * dims), vec2<i32>(0), max_px);
-                let scene_d = load_scene_depth(px);
-
-                if scene_d < 0.9999 && ndc.z >= scene_d {
-                    let uv_c = (vec2<f32>(px) + vec2<f32>(0.5)) / dims;
-                    let surf_c = unproject_world(uv_c, scene_d);
-                    let pen = length(next_pos - surf_c);
-                    let thickness = max(length(vel) * dt * 4.0 + radius * 4.0, 0.55);
-
-                    if pen <= thickness {
-                        let px_r = clamp(px + vec2<i32>(1, 0), vec2<i32>(0), max_px);
-                        let px_l = clamp(px + vec2<i32>(-1, 0), vec2<i32>(0), max_px);
-                        let px_d = clamp(px + vec2<i32>(0, 1), vec2<i32>(0), max_px);
-                        let px_u = clamp(px + vec2<i32>(0, -1), vec2<i32>(0), max_px);
-
-                        let d_r = load_scene_depth(px_r);
-                        let d_l = load_scene_depth(px_l);
-                        let d_d = load_scene_depth(px_d);
-                        let d_u = load_scene_depth(px_u);
-
-                        let use_r = abs(d_r - scene_d) <= abs(d_l - scene_d);
-                        let use_d = abs(d_d - scene_d) <= abs(d_u - scene_d);
-
-                        let px_h = select(px_l, px_r, use_r);
-                        let d_h = select(d_l, d_r, use_r);
-                        let px_v = select(px_u, px_d, use_d);
-                        let d_v = select(d_u, d_d, use_d);
-
-                        let surf_h = unproject_world((vec2<f32>(px_h) + vec2<f32>(0.5)) / dims, d_h);
-                        let surf_v = unproject_world((vec2<f32>(px_v) + vec2<f32>(0.5)) / dims, d_v);
-
-                        let dh = select(surf_c - surf_h, surf_h - surf_c, use_r);
-                        let dv = select(surf_c - surf_v, surf_v - surf_c, use_d);
-                        var n = cross(dv, dh);
-                        let n_len2 = dot(n, n);
-                        let to_cam = u.camera_pos.xyz - surf_c;
-                        if n_len2 > 1e-10 {
-                            n = n * inverseSqrt(n_len2);
-                            if dot(n, to_cam) < 0.0 {
-                                n = -n;
-                            }
-                        } else {
-                            n = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, dot(to_cam, to_cam) > 1e-8));
-                        }
-
-                        next_pos = surf_c + n * (radius + 0.006);
-                        let vn = dot(vel, n);
-                        if vn < 0.0 {
-                            vel = vel - (1.0 + restitution) * vn * n;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if u.counts_flags.y != 0u {
-        let min_y = u.size_floor.y + radius;
-        if next_pos.y < min_y {
-            next_pos.y = min_y;
-            if vel.y < 0.0 {
-                vel.y = -vel.y * restitution;
-                vel.x = vel.x * 0.92;
-                vel.z = vel.z * 0.92;
-            }
-        }
-    }
-
-    p.pos_life = vec4<f32>(next_pos, life);
-    p.vel_size = vec4<f32>(vel, p.vel_size.w);
-    particles[idx] = p;
-}
-"#;
 
 /// Zero-copy GPU compute particle simulator and hardware-instanced billboard renderer capable of
 /// stepping and drawing **1,000,000+** particles in a single draw call.
@@ -617,7 +329,6 @@ fn cs_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 pub struct GpuParticleSystem {
     device: wgpu::Device,
     particle_buf: wgpu::Buffer,
-    quad_vb: wgpu::Buffer,
     quad_ib: wgpu::Buffer,
     sim_uniform_buf: wgpu::Buffer,
     sim_uniform_stride: u64,
@@ -692,14 +403,9 @@ impl GpuParticleSystem {
                 | wgpu::BufferUsages::COPY_SRC,
         });
 
-        let quad_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("relic-compute-particle-quad-vb"),
-            contents: bytemuck::cast_slice(&UNIT_QUAD_VERTICES),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
         let quad_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-compute-particle-quad-ib"),
-            contents: bytemuck::cast_slice(&UNIT_QUAD_INDICES),
+            contents: bytemuck::cast_slice(&MASK_QUAD_INDICES),
             usage: wgpu::BufferUsages::INDEX,
         });
 
@@ -863,7 +569,6 @@ impl GpuParticleSystem {
         Some(Self {
             device: device.clone(),
             particle_buf,
-            quad_vb,
             quad_ib,
             sim_uniform_buf,
             sim_uniform_stride,
@@ -1031,6 +736,7 @@ impl GpuParticleSystem {
         }
     }
 
+    /// Temp profiler hook for hardware timestamp writes.
     /// Encodes one `@workgroup_size(256)` GPU compute integration step over `0..self.active_count`.
     ///
     /// Pass `Some((camera, depth_view, sample_count))` (for example
@@ -1072,6 +778,10 @@ impl GpuParticleSystem {
             None => (0_u32, 0.0),
         };
 
+        let clamped_dt = dt.clamp(0.0, 0.1);
+        let drag = self.params.drag.max(0.0);
+        let damping = (-drag * clamped_dt).exp();
+
         let uniforms = ParticleSimUniforms {
             view_proj,
             inv_view_proj,
@@ -1092,19 +802,19 @@ impl GpuParticleSystem {
                 self.params.gravity.x,
                 self.params.gravity.y,
                 self.params.gravity.z,
-                self.params.drag.max(0.0),
+                drag,
             ],
             curl_time_dt: [
                 self.params.curl_strength,
                 self.params.curl_frequency,
                 time,
-                dt.max(0.0),
+                clamped_dt,
             ],
             size_floor: [
                 self.params.point_size.max(1e-4),
                 floor_y,
                 FLOOR_RESTITUTION,
-                0.0,
+                damping,
             ],
             counts_flags: [
                 self.active_count,
@@ -1232,10 +942,9 @@ impl GpuParticleSystem {
         true
     }
 
-    /// Binds the quad and the particle buffer and draws every active particle.
+    /// Binds the particle instance buffer and draws two indexed triangles (`TriangleList`) per active particle.
     fn draw_quads(&self, pass: &mut wgpu::RenderPass<'_>) {
-        pass.set_vertex_buffer(0, self.quad_vb.slice(..));
-        pass.set_vertex_buffer(1, self.particle_buf.slice(..));
+        pass.set_vertex_buffer(0, self.particle_buf.slice(..));
         pass.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
         pass.draw_indexed(0..6, 0, 0..self.active_count);
     }
@@ -1243,15 +952,23 @@ impl GpuParticleSystem {
     /// Writes the billboard uniforms for `camera` into the next ring slot, returning its offset.
     fn write_draw_uniforms(&self, queue: &wgpu::Queue, camera: &Camera) -> u32 {
         let view = camera.view_matrix();
+        let vp = camera.view_proj();
         let right = Vec3::new(view.x_axis.x, view.y_axis.x, view.z_axis.x).normalize_or(Vec3::X);
         let up = Vec3::new(view.x_axis.y, view.y_axis.y, view.z_axis.y).normalize_or(Vec3::Y);
         let size_scale = self.params.point_size.max(1e-4) / self.seed_point_size;
+        let cr = vp * glam::Vec4::new(right.x, right.y, right.z, 0.0);
+        let cu = vp * glam::Vec4::new(up.x, up.y, up.z, 0.0);
 
         let uniforms = ParticleDrawUniforms {
-            view_proj: camera.view_proj().to_cols_array_2d(),
-            camera_right_scale: [right.x, right.y, right.z, size_scale],
-            camera_up: [up.x, up.y, up.z, 0.0],
-            camera_pos: [camera.eye.x, camera.eye.y, camera.eye.z, 1.0],
+            view_proj: vp.to_cols_array_2d(),
+            clip_right: cr.to_array(),
+            clip_up: cu.to_array(),
+            clip_extent_scale: [
+                cr.x.abs() + cu.x.abs(),
+                cr.y.abs() + cu.y.abs(),
+                cr.z.abs() + cu.z.abs(),
+                size_scale,
+            ],
         };
         let dyn_offset = next_ring_offset(&self.draw_slot_cursor, self.draw_uniform_stride);
         queue.write_buffer(

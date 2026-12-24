@@ -302,9 +302,12 @@ fn eval_direct_brdf_h(
     ndotl: f16,
     radiance: vec3<f32>,
 ) -> vec3<f32> {
-    let h = normalize(surf.v + l);
+    let s = surf.v + l;
+    let s2 = max(dot(s, s), 1e-6h);
+    let inv_s = inverseSqrt(s2);
+    let h = s * inv_s;
     let ndoth = max(dot(surf.n, h), 0.0h);
-    let vdoth = max(dot(surf.v, h), 0.0h);
+    let vdoth = clamp(0.5h * s2 * inv_s, 0.0h, 1.0h);
     let nxh = cross(surf.n, h);
     let nxh2 = dot(nxh, nxh);
     let ndoth2 = ndoth * ndoth;
@@ -544,7 +547,9 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         ) + in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
         let rim_factor = rim_strength * rim_global * studio_fill;
         if (rim_factor > 0.0) {
-            lo += pow(1.0 - ndotv, 3.5) * rim_factor
+            let om_nv = max(1.0h - ndotv_h, 0.0h);
+            let rim_p = f32((om_nv * om_nv * om_nv) * sqrt(om_nv));
+            lo += rim_p * rim_factor
                 * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75) * ao;
         }
 

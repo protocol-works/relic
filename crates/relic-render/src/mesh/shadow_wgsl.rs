@@ -44,23 +44,70 @@ fn get_shadow_pcss_radius(idx: u32) -> f32 {
     return u.shadow_pcss_radii[(clamped >> 2u)][(clamped & 3u)];
 }
 
+fn shadow_ign_cs(frag_xy: vec2<f32>) -> vec2<f32> {
+    let px = floor(frag_xy);
+    let ign = fract(52.9829189 * fract(0.06711056 * px.x + 0.00583715 * px.y));
+    let angle = ign * TAU;
+    return vec2<f32>(cos(angle), sin(angle));
+}
+
+fn sample_pcss_penumbra_radius(
+    base_uv: vec2<f32>,
+    uv_min: vec2<f32>,
+    uv_max: vec2<f32>,
+    tile_size: vec2<f32>,
+    ref_depth: f32,
+    atlas_dim: f32,
+    cs: vec2<f32>,
+    pcss_radius: f32,
+    min_radius: vec2<f32>,
+) -> vec2<f32> {
+    let atlas_max_i = max(i32(atlas_dim) - 1, 0);
+    let search_uv = tile_size * pcss_radius;
+    var blocker_sum = 0.0;
+    var blocker_count = 0.0;
+    for (var bi: u32 = 0u; bi < 8u; bi = bi + 1u) {
+        let off = SHADOW_POISSON_8[bi];
+        let rot = vec2<f32>(off.x * cs.x - off.y * cs.y, off.x * cs.y + off.y * cs.x);
+        let buv = clamp(base_uv + rot * search_uv, uv_min, uv_max);
+        let texel = clamp(
+            vec2<i32>(buv * atlas_dim),
+            vec2<i32>(0),
+            vec2<i32>(atlas_max_i),
+        );
+        let d_occ = textureLoad(shadow_atlas, texel, 0);
+        if d_occ < ref_depth {
+            blocker_sum += d_occ;
+            blocker_count += 1.0;
+        }
+    }
+    if blocker_count == 0.0 {
+        return vec2<f32>(-1.0);
+    }
+    let avg_blocker = blocker_sum / blocker_count;
+    let penumbra = clamp(
+        (ref_depth - avg_blocker) / max(avg_blocker, 0.05),
+        0.0,
+        1.0,
+    );
+    return max(min_radius, search_uv * penumbra);
+}
+
 // 9-tap IGN-rotated Poisson PCF on an already-projected tile UV (`local_uv` in `[0..1]^2`,
-// `ndc_z >= 0`), with opt-in PCSS contact-hardening blocker search when `pcss_radius > 0.0`
-// (zero extra taps or ALU when `pcss_radius == 0.0`). Shared by single-map, octahedral point,
-// and cascaded directional shadows.
-fn sample_shadow_projected_pcf(
+// `ndc_z >= 0`) with precomputed `(inv_atlas, cos(angle), sin(angle))`.
+fn sample_shadow_projected_pcf_cs(
     tile_min: vec2<f32>,
     tile_size: vec2<f32>,
     depth_bias: f32,
     local_uv: vec2<f32>,
     ndc_z: f32,
     ndotl: f32,
-    frag_xy: vec2<f32>,
+    atlas_dim: f32,
+    inv_atlas: f32,
+    cs: vec2<f32>,
     pcss_radius: f32,
 ) -> f32 {
     let base_uv = tile_min + local_uv * tile_size;
-    let atlas_dim = max(u.counts.z, 1.0);
-    let inv_atlas = 1.0 / atlas_dim;
     let half_texel = 0.5 * inv_atlas;
     let uv_min = tile_min + vec2<f32>(half_texel);
     let uv_max = tile_min + tile_size - vec2<f32>(half_texel);
@@ -79,15 +126,10 @@ fn sample_shadow_projected_pcf(
         );
     }
 
-    let px = floor(frag_xy);
-    let ign = fract(52.9829189 * fract(0.06711056 * px.x + 0.00583715 * px.y));
-    let angle = ign * TAU;
-    let ca = cos(angle);
-    let sa = sin(angle);
     if pcss_radius < -0.5 {
         let rx = 1.2 * inv_atlas;
-        let ux = vec2<f32>(ca * rx, sa * rx);
-        let uy = vec2<f32>(-sa * rx, ca * rx);
+        let ux = vec2<f32>(cs.x * rx, cs.y * rx);
+        let uy = vec2<f32>(-cs.y * rx, cs.x * rx);
         let tap1 = clamp(base_uv - 0.7071 * ux + 0.2929 * uy, uv_min, uv_max);
         let tap2 = clamp(base_uv + 0.2588 * ux + 0.9659 * uy, uv_min, uv_max);
         let tap3 = clamp(base_uv + 0.8660 * ux - 0.1500 * uy, uv_min, uv_max);
@@ -98,42 +140,19 @@ fn sample_shadow_projected_pcf(
             + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap4, ref_depth);
         return sum * 0.25;
     }
-    var pcf_radius = vec2<f32>(1.35 * inv_atlas);
 
+    var pcf_radius = vec2<f32>(1.35 * inv_atlas);
     if pcss_radius > 0.0 {
-        let atlas_max_i = max(i32(atlas_dim) - 1, 0);
-        let search_uv = tile_size * pcss_radius;
-        var blocker_sum = 0.0;
-        var blocker_count = 0.0;
-        for (var bi: u32 = 0u; bi < 8u; bi = bi + 1u) {
-            let off = SHADOW_POISSON_8[bi];
-            let rot = vec2<f32>(off.x * ca - off.y * sa, off.x * sa + off.y * ca);
-            let buv = clamp(base_uv + rot * search_uv, uv_min, uv_max);
-            let texel = clamp(
-                vec2<i32>(buv * atlas_dim),
-                vec2<i32>(0),
-                vec2<i32>(atlas_max_i),
-            );
-            let d_occ = textureLoad(shadow_atlas, texel, 0);
-            if d_occ < ref_depth {
-                blocker_sum += d_occ;
-                blocker_count += 1.0;
-            }
-        }
-        if blocker_count == 0.0 {
+        pcf_radius = sample_pcss_penumbra_radius(
+            base_uv, uv_min, uv_max, tile_size, ref_depth, atlas_dim, cs, pcss_radius, pcf_radius,
+        );
+        if pcf_radius.x < 0.0 {
             return 1.0;
         }
-        let avg_blocker = blocker_sum / blocker_count;
-        let penumbra = clamp(
-            (ref_depth - avg_blocker) / max(avg_blocker, 0.05),
-            0.0,
-            1.0,
-        );
-        pcf_radius = max(pcf_radius, search_uv * penumbra);
     }
 
-    let ux = vec2<f32>(ca * pcf_radius.x, sa * pcf_radius.y);
-    let uy = vec2<f32>(-sa * pcf_radius.x, ca * pcf_radius.y);
+    let ux = vec2<f32>(cs.x * pcf_radius.x, cs.y * pcf_radius.y);
+    let uy = vec2<f32>(-cs.y * pcf_radius.x, cs.x * pcf_radius.y);
     let tap1 = clamp(base_uv - 0.7071 * ux + 0.2929 * uy, uv_min, uv_max);
     let tap2 = clamp(base_uv + 0.2588 * ux + 0.9659 * uy, uv_min, uv_max);
     let tap3 = clamp(base_uv + 0.8660 * ux - 0.1500 * uy, uv_min, uv_max);
@@ -158,6 +177,40 @@ fn sample_shadow_projected_pcf(
         + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap7, ref_depth)
         + textureSampleCompareLevel(shadow_atlas, shadow_sampler, tap8, ref_depth);
     return sum * (1.0 / 9.0);
+}
+
+// 9-tap IGN-rotated Poisson PCF on an already-projected tile UV (`local_uv` in `[0..1]^2`,
+// `ndc_z >= 0`), with opt-in PCSS contact-hardening blocker search when `pcss_radius > 0.0`
+// (zero extra taps or ALU when `pcss_radius == 0.0`). Shared by single-map, octahedral point,
+// and cascaded directional shadows.
+fn sample_shadow_projected_pcf(
+    tile_min: vec2<f32>,
+    tile_size: vec2<f32>,
+    depth_bias: f32,
+    local_uv: vec2<f32>,
+    ndc_z: f32,
+    ndotl: f32,
+    frag_xy: vec2<f32>,
+    pcss_radius: f32,
+) -> f32 {
+    let atlas_dim = max(u.counts.z, 1.0);
+    let inv_atlas = 1.0 / atlas_dim;
+    var cs = vec2<f32>(1.0, 0.0);
+    if pcss_radius > -1.5 {
+        cs = shadow_ign_cs(frag_xy);
+    }
+    return sample_shadow_projected_pcf_cs(
+        tile_min,
+        tile_size,
+        depth_bias,
+        local_uv,
+        ndc_z,
+        ndotl,
+        atlas_dim,
+        inv_atlas,
+        cs,
+        pcss_radius,
+    );
 }
 
 // Fraction of light reaching `offset_pos` through shadow slot `slot_idx`. Beside the slot's box
@@ -251,21 +304,31 @@ fn sample_csm_shadow_pcf(
         let offset_pos = world_pos + base_bias * (1.0 + 0.5 * f32(c));
         let clip = slot.light_view_proj * vec4<f32>(offset_pos, 1.0);
         if clip.w > 1e-6 {
-            let inv_w = 1.0 / clip.w;
-            let ndc = clip.xyz * inv_w;
+            let ndc = clip.xyz * (1.0 / clip.w);
             if max(abs(ndc.x), abs(ndc.y)) <= ndc_xy_max {
                 let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
                 if ndc.z >= CSM_EDGE_MIN && ndc.z <= 1.0 - CSM_EDGE_MIN {
                     let rb = slot.atlas_rect_bias;
-                    let s0 = sample_shadow_projected_pcf(
+                    let atlas_dim = max(u.counts.z, 1.0);
+                    let inv_atlas = 1.0 / atlas_dim;
+                    let pcss0 = get_shadow_pcss_radius(slot_idx);
+                    var cs = vec2<f32>(1.0, 0.0);
+                    var have_cs = false;
+                    if pcss0 > -1.5 {
+                        cs = shadow_ign_cs(frag_xy);
+                        have_cs = true;
+                    }
+                    let s0 = sample_shadow_projected_pcf_cs(
                         rb.xy,
                         vec2<f32>(rb.z),
                         rb.w,
                         local_uv,
                         ndc.z,
                         ndotl,
-                        frag_xy,
-                        get_shadow_pcss_radius(slot_idx),
+                        atlas_dim,
+                        inv_atlas,
+                        cs,
+                        pcss0,
                     );
                     let edge_margin = min(
                         min(local_uv.x, 1.0 - local_uv.x),
@@ -289,15 +352,21 @@ fn sample_csm_shadow_pcf(
                                     let blend =
                                         1.0 - smoothstep(CSM_EDGE_MIN, CSM_BLEND_END, edge_margin);
                                     let nrb = next_slot.atlas_rect_bias;
-                                    let s1 = sample_shadow_projected_pcf(
+                                    let pcss1 = get_shadow_pcss_radius(next_idx);
+                                    if !have_cs && pcss1 > -1.5 {
+                                        cs = shadow_ign_cs(frag_xy);
+                                    }
+                                    let s1 = sample_shadow_projected_pcf_cs(
                                         nrb.xy,
                                         vec2<f32>(nrb.z),
                                         nrb.w,
                                         next_uv,
                                         next_ndc.z,
                                         ndotl,
-                                        frag_xy,
-                                        get_shadow_pcss_radius(next_idx),
+                                        atlas_dim,
+                                        inv_atlas,
+                                        cs,
+                                        pcss1,
                                     );
                                     return mix(s0, s1, blend);
                                 }

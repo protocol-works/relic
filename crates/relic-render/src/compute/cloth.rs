@@ -8,7 +8,6 @@ use std::num::NonZeroU64;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
 use relic_core::{Camera, MeshData};
 use relic_physics::PhysicsWorld;
@@ -17,9 +16,22 @@ use wgpu::util::DeviceExt;
 use crate::context::{RenderError, TargetFormats, supports_compute};
 use crate::mesh::Lighting;
 
+#[path = "cloth_state.rs"]
+mod cloth_state;
+
+pub(super) use cloth_state::{
+    ClothDrawUniforms, ClothPackUniforms, ClothSimUniforms, GpuClothSimNode,
+};
+pub use cloth_state::{ClothParams, ClothPins, GpuClothVertex};
+use cloth_state::{
+    build_initial_cloth_sim_nodes, cloth_pins_code, create_subdivided_index_buffer,
+    reconstruct_cloth_vertices,
+};
+
 use super::cloth_draw::ClothPipelines;
 use super::cloth_wgsl::{
-    CLOTH_COMPUTE_BINDINGS_WGSL, CLOTH_COMPUTE_BODY_WGSL, CLOTH_PACK_GEOM_WGSL,
+    CLOTH_COMPUTE_BINDINGS_WGSL, CLOTH_COMPUTE_BODY_WGSL, CLOTH_FINALIZE_PACK_WGSL,
+    CLOTH_PACK_GEOM_WGSL, CLOTH_TILED_WGSL,
 };
 use super::colliders::{
     COLLIDER_COMMON_FUNCS_WGSL, COLLIDER_COMMON_STRUCTS_WGSL, GpuBvhNode, GpuBvhTri,
@@ -31,272 +43,22 @@ use super::{
 };
 
 const CLOTH_WORKGROUP_SIZE: u32 = 64;
+const TILED_CLOTH_WG_MAX_X: u32 = 8;
+const TILED_CLOTH_WG_MAX_Y: u32 = 8;
+const TILED_CLOTH_WG_INVOCATIONS: u32 = 64;
+const TILED_CLOTH_WG_BYTES: u32 = 10_372;
 
-/// Packed CPU-readback vertex & simulation record for one [`GpuSpringCloth`] control-grid node
-/// (64 bytes, 16-byte aligned).
-///
-/// Reconstructed on demand by [`GpuSpringCloth::read_vertices`] from the compact `32 B` GPU
-/// simulation state with smooth area-weighted unit normals, implicit `(u, v)` coordinates, and
-/// border-trimmed linear RGB vertex colors.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
-pub struct GpuClothVertex {
-    /// `xyz` = world-space vertex position; `w` = inverse mass (`0.0` = pinned, `1.0` = free).
-    pub pos_inv_mass: [f32; 4],
-    /// `xyz` = world-space vertex velocity; `w` = reserved (`0.0`).
-    pub prev_or_vel: [f32; 4],
-    /// `xyz` = smooth area-weighted unit world normal; `w` = `u` texture coordinate (`0.0..=1.0`).
-    pub normal_u: [f32; 4],
-    /// `xyz` = **linear** RGB vertex color tint; `w` = `v` texture coordinate (`0.0..=1.0`).
-    pub color_v: [f32; 4],
-}
-
-impl GpuClothVertex {
-    /// World-space vertex position.
-    #[inline]
-    pub fn position(&self) -> Vec3 {
-        Vec3::new(
-            self.pos_inv_mass[0],
-            self.pos_inv_mass[1],
-            self.pos_inv_mass[2],
-        )
-    }
-
-    /// Inverse mass (`0.0` when pinned).
-    #[inline]
-    pub fn inv_mass(&self) -> f32 {
-        self.pos_inv_mass[3]
-    }
-
-    /// Smooth unit world normal.
-    #[inline]
-    pub fn normal(&self) -> Vec3 {
-        Vec3::new(self.normal_u[0], self.normal_u[1], self.normal_u[2])
-    }
-}
-
-/// Compact `32 B` hot GPU PBD ping-pong state (`50%` smaller than [`GpuClothVertex`]).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
-pub(super) struct GpuClothSimNode {
-    /// `xyz` = world-space control-node position; `w` = inverse mass (`0.0` = pinned, `1.0` = free).
-    pub(super) pos_inv_mass: [f32; 4],
-    /// Substep scratch (`xyz` = strain-damped reference position, `w` = encoded contact/friction)
-    /// finalized to (`xyz` = world velocity, `w` = active collider support flag `0.0` or `1.0`).
-    pub(super) prev_or_vel: [f32; 4],
-}
-
-/// Boundary pinning constraint mode for [`GpuSpringCloth`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ClothPins {
-    /// Pins every vertex along the top edge (`row == 0`), forming a hanging curtain.
-    #[default]
-    TopEdge,
-    /// Pins only the top-left `(0, 0)` and top-right `(cols - 1, 0)` corners, forming a draped
-    /// canopy or cape.
-    TopCorners,
-    /// Pins every vertex along the vertical left edge (`col == 0`), forming a banner waving
-    /// horizontally from a flagpole.
-    LeftFlagpole,
-}
-
-/// Physical simulation, world placement, collision skin, anti-kink bending, bicubic upsampling,
-/// and Cook-Torrance PBR material settings for [`GpuSpringCloth`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ClothParams {
-    /// World-space translation offset applied when seeding initial cloth vertices
-    /// (default [`Vec3::ZERO`]).
-    pub origin: Vec3,
-    /// Constant world-space gravitational acceleration (default `Vec3::new(0.0, -9.81, 0.0)`).
-    pub gravity: Vec3,
-    /// Mean world-space wind velocity driving aerodynamic pressure and drag
-    /// (default `Vec3::new(4.5, 0.0, 0.6)`).
-    pub wind: Vec3,
-    /// Amplitude of traveling sinusoidal wind-gust turbulence (default `1.25`).
-    pub wind_turbulence: f32,
-    /// Structural Hooke spring stiffness coefficient (shear uses `0.45×`, bend uses `0.18×`;
-    /// default `380.0`).
-    pub stiffness: f32,
-    /// Exponential velocity damping coefficient in `1/s` (default `2.8`).
-    pub damping: f32,
-    /// Surface collision skin offset in world units maintained above `TriMesh` triangles and
-    /// rigid-body primitives so cloth facets never poke through colliders (default `0.035`).
-    pub collision_margin: f32,
-    /// Optional 3D sphere obstacle `(center, radius)` around which the cloth drapes smoothly
-    /// (default `None`).
-    pub sphere_collider: Option<(Vec3, f32)>,
-    /// Out-of-plane 2D Laplacian anti-kink bending filter strength in `[0.0, 1.0]`
-    /// (default `0.22`). Suppresses 1-vertex Nyquist `(-1)^c` sawtooth kinks while leaving
-    /// macroscopic billowing wind waves undamped.
-    pub bend_smoothing: f32,
-    /// Vertex-shader Catmull-Rom bicubic render subdivision factor per control cell (`1..=4`,
-    /// default `2` — rendering a `48×32` control grid as a silky `95×63` = `11,656`-triangle mesh
-    /// at zero extra PBD compute cost).
-    pub render_subdivision: u32,
-    /// **Linear** RGB surface albedo for double-sided Cook-Torrance GGX shading
-    /// (default `[0.82, 0.16, 0.22]`).
-    pub albedo: [f32; 3],
-    /// Metallic factor in `[0.0, 1.0]` (default `0.08`).
-    pub metallic: f32,
-    /// Perceptual roughness in `[0.04, 1.0]` (default `0.42`).
-    pub roughness: f32,
-}
-
-impl Default for ClothParams {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ClothParams {
-    /// Default crimson fabric preset under Earth gravity, gentle breeze, `render_subdivision = 2`,
-    /// and `bend_smoothing = 0.22`.
-    #[inline]
-    pub const fn new() -> Self {
-        Self {
-            origin: Vec3::ZERO,
-            gravity: Vec3::new(0.0, -9.81, 0.0),
-            wind: Vec3::new(4.5, 0.0, 0.6),
-            wind_turbulence: 1.25,
-            stiffness: 380.0,
-            damping: 2.8,
-            collision_margin: 0.035,
-            sphere_collider: None,
-            bend_smoothing: 0.22,
-            render_subdivision: 2,
-            albedo: [0.82, 0.16, 0.22],
-            metallic: 0.08,
-            roughness: 0.42,
-        }
-    }
-
-    /// Sets [`Self::origin`] world-space initial translation offset.
-    #[inline]
-    #[must_use]
-    pub const fn with_origin(mut self, origin: Vec3) -> Self {
-        self.origin = origin;
-        self
-    }
-
-    /// Sets [`Self::gravity`].
-    #[inline]
-    #[must_use]
-    pub const fn with_gravity(mut self, gravity: Vec3) -> Self {
-        self.gravity = gravity;
-        self
-    }
-
-    /// Sets [`Self::wind`] and [`Self::wind_turbulence`].
-    #[inline]
-    #[must_use]
-    pub const fn with_wind(mut self, wind: Vec3, turbulence: f32) -> Self {
-        self.wind = wind;
-        self.wind_turbulence = turbulence;
-        self
-    }
-
-    /// Sets [`Self::stiffness`] and [`Self::damping`].
-    #[inline]
-    #[must_use]
-    pub const fn with_springs(mut self, stiffness: f32, damping: f32) -> Self {
-        self.stiffness = stiffness;
-        self.damping = damping;
-        self
-    }
-
-    /// Sets [`Self::collision_margin`] surface skin offset above `TriMesh` and rigid-body
-    /// colliders.
-    #[inline]
-    #[must_use]
-    pub const fn with_collision_margin(mut self, collision_margin: f32) -> Self {
-        self.collision_margin = collision_margin;
-        self
-    }
-
-    /// Sets [`Self::sphere_collider`] (`Some((center, radius))` enables smooth 3D sphere repulsion).
-    #[inline]
-    #[must_use]
-    pub const fn with_sphere_collider(mut self, collider: Option<(Vec3, f32)>) -> Self {
-        self.sphere_collider = collider;
-        self
-    }
-
-    /// Sets [`Self::bend_smoothing`] (`0.0..=1.0`) out-of-plane 2D Laplacian anti-kink factor.
-    #[inline]
-    #[must_use]
-    pub const fn with_bend_smoothing(mut self, factor: f32) -> Self {
-        self.bend_smoothing = factor.clamp(0.0, 1.0);
-        self
-    }
-
-    /// Sets [`Self::render_subdivision`] (`1..=4`) Geometry-Image Catmull-Rom bicubic render
-    /// upsampling factor.
-    #[inline]
-    #[must_use]
-    pub const fn with_render_subdivision(mut self, subdiv: u32) -> Self {
-        self.render_subdivision = if subdiv < 1 {
-            1
-        } else if subdiv > 4 {
-            4
-        } else {
-            subdiv
-        };
-        self
-    }
-
-    /// Sets PBR [`Self::albedo`], [`Self::metallic`], and [`Self::roughness`].
-    #[inline]
-    #[must_use]
-    pub const fn with_material(mut self, albedo: [f32; 3], metallic: f32, roughness: f32) -> Self {
-        self.albedo = albedo;
-        self.metallic = metallic;
-        self.roughness = roughness;
-        self
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub(super) struct ClothSimUniforms {
-    pub(super) grid_counts: [u32; 4],
-    pub(super) rest_stiff_damp: [f32; 4],
-    pub(super) gravity_dt: [f32; 4],
-    pub(super) wind_turb: [f32; 4],
-    pub(super) sphere: [f32; 4],
-    pub(super) time_sweep: [f32; 4],
-    pub(super) origin_frame_dt: [f32; 4],
-    /// `[width, height, pins_code, bend_smoothing]`.
-    pub(super) extent_pins: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub(super) struct ClothPackUniforms {
-    /// `[cols, rows, vertex_count, row_stride_texels]`.
-    pub(super) grid_stride: [u32; 4],
-}
-
-const fn cloth_pins_code(pins: ClothPins) -> f32 {
-    match pins {
-        ClothPins::TopEdge => 0.0,
-        ClothPins::TopCorners => 1.0,
-        ClothPins::LeftFlagpole => 2.0,
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub(super) struct ClothDrawUniforms {
-    pub(super) view_proj: [[f32; 4]; 4],
-    pub(super) camera_pos: [f32; 4],
-    pub(super) sun_dir_diffuse: [f32; 4],
-    pub(super) sun_color_spec: [f32; 4],
-    pub(super) ambient_rim: [f32; 4],
-    pub(super) albedo_metallic: [f32; 4],
-    pub(super) mat_fog: [f32; 4],
-    pub(super) fog_color: [f32; 4],
-    /// `[cols, rows, subdiv, render_cols]`.
-    pub(super) grid_subdiv: [u32; 4],
+#[derive(Debug)]
+struct TiledClothState {
+    predict_flagged_pipeline: wgpu::ComputePipeline,
+    project_flagged_pipeline: wgpu::ComputePipeline,
+    relax_flagged_pipeline: wgpu::ComputePipeline,
+    polish_tagged_pipeline: wgpu::ComputePipeline,
+    finalize_predict_pipeline: wgpu::ComputePipeline,
+    finalize_pack_pipeline: wgpu::ComputePipeline,
+    fin_pack_bg_ab: wgpu::BindGroup,
+    fin_pack_bg_ba: wgpu::BindGroup,
+    staging_uniforms: Vec<u8>,
 }
 
 /// Zero-copy GPU Position-Based Dynamics (PBD) cloth simulator, `Rgba32Float` Geometry-Image
@@ -326,6 +88,7 @@ pub struct GpuSpringCloth {
     bg_a_to_b: wgpu::BindGroup,
     bg_b_to_a: wgpu::BindGroup,
     pack_bg: wgpu::BindGroup,
+    tiled: Option<TiledClothState>,
     colliders: GpuColliderState,
     predict_pipeline: wgpu::ComputePipeline,
     project_pipeline: wgpu::ComputePipeline,
@@ -531,7 +294,7 @@ impl GpuSpringCloth {
         );
         let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-compute-cloth-cs"),
-            source: wgpu::ShaderSource::Wgsl(cloth_wgsl.into()),
+            source: wgpu::ShaderSource::Wgsl(cloth_wgsl.as_str().into()),
         });
         let compute_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-compute-cloth-cs-pl"),
@@ -604,6 +367,125 @@ impl GpuSpringCloth {
             cache: None,
         });
 
+        let tiled = if limits.max_compute_invocations_per_workgroup >= TILED_CLOTH_WG_INVOCATIONS
+            && limits.max_compute_workgroup_size_x >= TILED_CLOTH_WG_MAX_X
+            && limits.max_compute_workgroup_size_y >= TILED_CLOTH_WG_MAX_Y
+            && limits.max_compute_workgroup_storage_size >= TILED_CLOTH_WG_BYTES
+        {
+            let tiled_wgsl = format!("{cloth_wgsl}\n{CLOTH_TILED_WGSL}");
+            let tiled_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("relic-compute-cloth-tiled-cs"),
+                source: wgpu::ShaderSource::Wgsl(tiled_wgsl.into()),
+            });
+            let make_tiled = |label: &str, entry: &str| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&compute_pl),
+                    module: &tiled_shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            };
+            let fin_pack_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("relic-compute-cloth-fin-pack-bgl"),
+                entries: &[
+                    dynamic_uniform_entry(0, wgpu::ShaderStages::COMPUTE, sim_struct_size),
+                    storage_entry(
+                        1,
+                        wgpu::ShaderStages::COMPUTE,
+                        true,
+                        std::mem::size_of::<GpuClothSimNode>(),
+                    ),
+                    storage_entry(
+                        2,
+                        wgpu::ShaderStages::COMPUTE,
+                        false,
+                        std::mem::size_of::<GpuClothSimNode>(),
+                    ),
+                    storage_entry(3, wgpu::ShaderStages::COMPUTE, false, 16),
+                ],
+            });
+            let build_fin_pack_bg = |label: &str, src: &wgpu::Buffer, dst: &wgpu::Buffer| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &fin_pack_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &sim_uniform_buf,
+                                offset: 0,
+                                size: NonZeroU64::new(sim_struct_size as u64),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: src.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: dst.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: geom_staging_buf.as_entire_binding(),
+                        },
+                    ],
+                })
+            };
+            let fin_pack_bg_ab =
+                build_fin_pack_bg("relic-compute-cloth-fin-pack-ab", &buf_a, &buf_b);
+            let fin_pack_bg_ba =
+                build_fin_pack_bg("relic-compute-cloth-fin-pack-ba", &buf_b, &buf_a);
+            let fin_pack_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("relic-compute-cloth-fin-pack-cs"),
+                source: wgpu::ShaderSource::Wgsl(CLOTH_FINALIZE_PACK_WGSL.into()),
+            });
+            let fin_pack_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("relic-compute-cloth-fin-pack-pl"),
+                bind_group_layouts: &[Some(&fin_pack_bgl)],
+                immediate_size: 0,
+            });
+            let finalize_pack_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("relic-compute-cloth-fin-pack-pipeline"),
+                    layout: Some(&fin_pack_pl),
+                    module: &fin_pack_shader,
+                    entry_point: Some("cs_finalize_and_pack"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
+            Some(TiledClothState {
+                predict_flagged_pipeline: make_tiled(
+                    "relic-compute-cloth-pred-flagged",
+                    "cs_predict_flagged",
+                ),
+                project_flagged_pipeline: make_tiled(
+                    "relic-compute-cloth-project-flagged",
+                    "cs_project_flagged",
+                ),
+                relax_flagged_pipeline: make_tiled(
+                    "relic-compute-cloth-relax-flagged",
+                    "cs_relax_flagged",
+                ),
+                polish_tagged_pipeline: make_tiled(
+                    "relic-compute-cloth-polish-tagged",
+                    "cs_polish_tagged",
+                ),
+                finalize_predict_pipeline: make_tiled(
+                    "relic-compute-cloth-fin-pred",
+                    "cs_finalize_and_predict",
+                ),
+                finalize_pack_pipeline,
+                fin_pack_bg_ab,
+                fin_pack_bg_ba,
+                staging_uniforms: vec![0_u8; (sim_uniform_stride as usize) * 32],
+            })
+        } else {
+            None
+        };
+
         let draw_struct_size = std::mem::size_of::<ClothDrawUniforms>();
         let draw_uniform_stride = uniform_ring_stride(device, draw_struct_size);
         let draw_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -664,6 +546,7 @@ impl GpuSpringCloth {
             bg_a_to_b,
             bg_b_to_a,
             pack_bg,
+            tiled,
             colliders,
             predict_pipeline,
             project_pipeline,
@@ -991,6 +874,9 @@ impl GpuSpringCloth {
         let workgroups = self.vertex_count.div_ceil(CLOTH_WORKGROUP_SIZE);
         let polish_wg_x = self.cols.div_ceil(8);
         let polish_wg_y = self.rows.div_ceil(8);
+        let row_stride = self.geom_bytes_per_row / 16;
+        let flags = has_sphere | (row_stride << 1);
+        let mut swapped_buffers = false;
 
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -998,90 +884,207 @@ impl GpuSpringCloth {
                 timestamp_writes: None,
             });
 
-            for s in 0..n_sub {
-                let sub_time = time + (s as f32) * sub_dt;
-                let alpha_0 = (s as f32) / (n_sub as f32);
-                let alpha_1 = ((s + 1) as f32) / (n_sub as f32);
-                let uniforms = ClothSimUniforms {
-                    grid_counts: [self.cols, self.rows, self.vertex_count, has_sphere],
-                    rest_stiff_damp: [
-                        self.rest_dx,
-                        self.rest_dy,
-                        self.params.stiffness.max(0.0),
-                        self.params.damping.max(0.0),
-                    ],
-                    gravity_dt: [
-                        self.params.gravity.x,
-                        self.params.gravity.y,
-                        self.params.gravity.z,
-                        sub_dt,
-                    ],
-                    wind_turb: [
-                        self.params.wind.x,
-                        self.params.wind.y,
-                        self.params.wind.z,
-                        self.params.wind_turbulence,
-                    ],
-                    sphere,
-                    time_sweep: [
-                        sub_time,
-                        self.params.collision_margin.max(0.002),
-                        alpha_0,
-                        alpha_1,
-                    ],
-                    origin_frame_dt: [
-                        self.seed_origin.x,
-                        self.seed_origin.y,
-                        self.seed_origin.z,
-                        clamped_dt,
-                    ],
-                    extent_pins: [self.width, self.height, pins_code, bend_smoothing],
+            if let Some(tiled) = &mut self.tiled {
+                let stride_usize = self.sim_uniform_stride as usize;
+                let struct_bytes = std::mem::size_of::<ClothSimUniforms>();
+                let raw_slot =
+                    self.sim_slot_cursor.fetch_add(n_sub, Ordering::Relaxed) % UNIFORM_RING_SLOTS;
+                let base_slot = if raw_slot + n_sub <= UNIFORM_RING_SLOTS {
+                    raw_slot
+                } else {
+                    self.sim_slot_cursor.store(n_sub, Ordering::Relaxed);
+                    0
                 };
-                let dyn_offset = next_ring_offset(&self.sim_slot_cursor, self.sim_uniform_stride);
+                let base_byte_offset = u64::from(base_slot) * self.sim_uniform_stride;
+                let total_bytes = (n_sub as usize) * stride_usize;
+
+                for s in 0..n_sub {
+                    let sub_time = time + (s as f32) * sub_dt;
+                    let alpha_0 = (s as f32) / (n_sub as f32);
+                    let alpha_1 = ((s + 1) as f32) / (n_sub as f32);
+                    let uniforms = ClothSimUniforms {
+                        grid_counts: [self.cols, self.rows, self.vertex_count, flags],
+                        rest_stiff_damp: [
+                            self.rest_dx,
+                            self.rest_dy,
+                            self.params.stiffness.max(0.0),
+                            self.params.damping.max(0.0),
+                        ],
+                        gravity_dt: [
+                            self.params.gravity.x,
+                            self.params.gravity.y,
+                            self.params.gravity.z,
+                            sub_dt,
+                        ],
+                        wind_turb: [
+                            self.params.wind.x,
+                            self.params.wind.y,
+                            self.params.wind.z,
+                            self.params.wind_turbulence,
+                        ],
+                        sphere,
+                        time_sweep: [
+                            sub_time,
+                            self.params.collision_margin.max(0.002),
+                            alpha_0,
+                            alpha_1,
+                        ],
+                        origin_frame_dt: [
+                            self.seed_origin.x,
+                            self.seed_origin.y,
+                            self.seed_origin.z,
+                            clamped_dt,
+                        ],
+                        extent_pins: [self.width, self.height, pins_code, bend_smoothing],
+                    };
+                    let dst_off = (s as usize) * stride_usize;
+                    tiled.staging_uniforms[dst_off..dst_off + struct_bytes]
+                        .copy_from_slice(bytemuck::bytes_of(&uniforms));
+                }
                 queue.write_buffer(
                     &self.sim_uniform_buf,
-                    u64::from(dyn_offset),
-                    bytemuck::bytes_of(&uniforms),
+                    base_byte_offset,
+                    &tiled.staging_uniforms[..total_bytes],
                 );
 
-                cpass.set_pipeline(&self.predict_pipeline);
-                cpass.set_bind_group(0, &self.bg_a_to_b, &[dyn_offset]);
+                let bgs = [&self.bg_a_to_b, &self.bg_b_to_a];
+                let mut cur = 0_usize;
+                let mut last_dyn_offset = 0_u32;
+
+                for s in 0..n_sub {
+                    let dyn_offset = (base_slot + s) * (self.sim_uniform_stride as u32);
+                    last_dyn_offset = dyn_offset;
+
+                    if s == 0 {
+                        cpass.set_pipeline(&tiled.predict_flagged_pipeline);
+                    } else {
+                        cpass.set_pipeline(&tiled.finalize_predict_pipeline);
+                    }
+                    cpass.set_bind_group(0, bgs[cur], &[dyn_offset]);
+                    cpass.dispatch_workgroups(workgroups, 1, 1);
+                    cur = 1 - cur;
+
+                    cpass.set_pipeline(&tiled.project_flagged_pipeline);
+                    for _ in 0..8 {
+                        cpass.set_bind_group(0, bgs[cur], &[dyn_offset]);
+                        cpass.dispatch_workgroups(polish_wg_x, polish_wg_y, 1);
+                        cur = 1 - cur;
+                    }
+
+                    cpass.set_pipeline(&tiled.relax_flagged_pipeline);
+                    for _ in 0..12 {
+                        cpass.set_bind_group(0, bgs[cur], &[dyn_offset]);
+                        cpass.dispatch_workgroups(polish_wg_x, polish_wg_y, 1);
+                        cur = 1 - cur;
+                    }
+
+                    cpass.set_pipeline(&tiled.polish_tagged_pipeline);
+                    for _ in 0..4 {
+                        cpass.set_bind_group(0, bgs[cur], &[dyn_offset]);
+                        cpass.dispatch_workgroups(polish_wg_x, polish_wg_y, 1);
+                        cur = 1 - cur;
+                    }
+                }
+
+                let fin_pack_bgs = [&tiled.fin_pack_bg_ab, &tiled.fin_pack_bg_ba];
+                cpass.set_pipeline(&tiled.finalize_pack_pipeline);
+                cpass.set_bind_group(0, fin_pack_bgs[cur], &[last_dyn_offset]);
                 cpass.dispatch_workgroups(workgroups, 1, 1);
+                swapped_buffers = cur == 0;
+            } else {
+                for s in 0..n_sub {
+                    let sub_time = time + (s as f32) * sub_dt;
+                    let alpha_0 = (s as f32) / (n_sub as f32);
+                    let alpha_1 = ((s + 1) as f32) / (n_sub as f32);
+                    let uniforms = ClothSimUniforms {
+                        grid_counts: [self.cols, self.rows, self.vertex_count, has_sphere],
+                        rest_stiff_damp: [
+                            self.rest_dx,
+                            self.rest_dy,
+                            self.params.stiffness.max(0.0),
+                            self.params.damping.max(0.0),
+                        ],
+                        gravity_dt: [
+                            self.params.gravity.x,
+                            self.params.gravity.y,
+                            self.params.gravity.z,
+                            sub_dt,
+                        ],
+                        wind_turb: [
+                            self.params.wind.x,
+                            self.params.wind.y,
+                            self.params.wind.z,
+                            self.params.wind_turbulence,
+                        ],
+                        sphere,
+                        time_sweep: [
+                            sub_time,
+                            self.params.collision_margin.max(0.002),
+                            alpha_0,
+                            alpha_1,
+                        ],
+                        origin_frame_dt: [
+                            self.seed_origin.x,
+                            self.seed_origin.y,
+                            self.seed_origin.z,
+                            clamped_dt,
+                        ],
+                        extent_pins: [self.width, self.height, pins_code, bend_smoothing],
+                    };
+                    let dyn_offset =
+                        next_ring_offset(&self.sim_slot_cursor, self.sim_uniform_stride);
+                    queue.write_buffer(
+                        &self.sim_uniform_buf,
+                        u64::from(dyn_offset),
+                        bytemuck::bytes_of(&uniforms),
+                    );
 
-                cpass.set_pipeline(&self.project_pipeline);
-                for _ in 0..4 {
-                    cpass.set_bind_group(0, &self.bg_b_to_a, &[dyn_offset]);
-                    cpass.dispatch_workgroups(workgroups, 1, 1);
+                    cpass.set_pipeline(&self.predict_pipeline);
                     cpass.set_bind_group(0, &self.bg_a_to_b, &[dyn_offset]);
                     cpass.dispatch_workgroups(workgroups, 1, 1);
-                }
 
-                cpass.set_pipeline(&self.relax_pipeline);
-                for _ in 0..6 {
+                    cpass.set_pipeline(&self.project_pipeline);
+                    for _ in 0..4 {
+                        cpass.set_bind_group(0, &self.bg_b_to_a, &[dyn_offset]);
+                        cpass.dispatch_workgroups(workgroups, 1, 1);
+                        cpass.set_bind_group(0, &self.bg_a_to_b, &[dyn_offset]);
+                        cpass.dispatch_workgroups(workgroups, 1, 1);
+                    }
+
+                    cpass.set_pipeline(&self.relax_pipeline);
+                    for _ in 0..6 {
+                        cpass.set_bind_group(0, &self.bg_b_to_a, &[dyn_offset]);
+                        cpass.dispatch_workgroups(workgroups, 1, 1);
+                        cpass.set_bind_group(0, &self.bg_a_to_b, &[dyn_offset]);
+                        cpass.dispatch_workgroups(workgroups, 1, 1);
+                    }
+
+                    cpass.set_pipeline(&self.polish_pipeline);
+                    for _ in 0..2 {
+                        cpass.set_bind_group(0, &self.bg_b_to_a, &[dyn_offset]);
+                        cpass.dispatch_workgroups(polish_wg_x, polish_wg_y, 1);
+                        cpass.set_bind_group(0, &self.bg_a_to_b, &[dyn_offset]);
+                        cpass.dispatch_workgroups(polish_wg_x, polish_wg_y, 1);
+                    }
+
+                    cpass.set_pipeline(&self.finalize_pipeline);
                     cpass.set_bind_group(0, &self.bg_b_to_a, &[dyn_offset]);
                     cpass.dispatch_workgroups(workgroups, 1, 1);
-                    cpass.set_bind_group(0, &self.bg_a_to_b, &[dyn_offset]);
-                    cpass.dispatch_workgroups(workgroups, 1, 1);
                 }
-
-                cpass.set_pipeline(&self.polish_pipeline);
-                for _ in 0..2 {
-                    cpass.set_bind_group(0, &self.bg_b_to_a, &[dyn_offset]);
-                    cpass.dispatch_workgroups(polish_wg_x, polish_wg_y, 1);
-                    cpass.set_bind_group(0, &self.bg_a_to_b, &[dyn_offset]);
-                    cpass.dispatch_workgroups(polish_wg_x, polish_wg_y, 1);
-                }
-
-                cpass.set_pipeline(&self.finalize_pipeline);
-                cpass.set_bind_group(0, &self.bg_b_to_a, &[dyn_offset]);
+                // Once per step (after the final substep finishes), pack 256B-row-aligned control
+                // texels (pos.xyz, contact_support_flag) for copy_buffer_to_texture.
+                cpass.set_pipeline(&self.pack_pipeline);
+                cpass.set_bind_group(0, &self.pack_bg, &[]);
                 cpass.dispatch_workgroups(workgroups, 1, 1);
             }
+        }
 
-            // Once per step (after the final substep finishes), pack 256B-row-aligned control
-            // texels (pos.xyz, contact_support_flag) for copy_buffer_to_texture.
-            cpass.set_pipeline(&self.pack_pipeline);
-            cpass.set_bind_group(0, &self.pack_bg, &[]);
-            cpass.dispatch_workgroups(workgroups, 1, 1);
+        if swapped_buffers {
+            self.buffers.swap(0, 1);
+            std::mem::swap(&mut self.bg_a_to_b, &mut self.bg_b_to_a);
+            if let Some(tiled) = &mut self.tiled {
+                std::mem::swap(&mut tiled.fin_pack_bg_ab, &mut tiled.fin_pack_bg_ba);
+            }
         }
 
         encoder.copy_buffer_to_texture(
@@ -1270,127 +1273,6 @@ impl GpuSpringCloth {
             .collect();
         self.geom_tex_initialized.store(false, Ordering::Release);
     }
-}
-
-fn build_initial_cloth_sim_nodes(
-    cols: u32,
-    rows: u32,
-    width: f32,
-    height: f32,
-    origin: Vec3,
-    pins: ClothPins,
-) -> Vec<GpuClothSimNode> {
-    let mut nodes = Vec::with_capacity((cols * rows) as usize);
-    let flag_cos = 0.5_f32;
-    let flag_sin = 0.866_025_4_f32;
-
-    for r in 0..rows {
-        let v = (r as f32) / ((rows - 1) as f32);
-        for c in 0..cols {
-            let u = (c as f32) / ((cols - 1) as f32);
-            let pinned = match pins {
-                ClothPins::TopEdge => r == 0,
-                ClothPins::TopCorners => r == 0 && (c == 0 || c + 1 == cols),
-                ClothPins::LeftFlagpole => c == 0,
-            };
-            let inv_mass = if pinned { 0.0 } else { 1.0 };
-            let local_pos = match pins {
-                ClothPins::LeftFlagpole => Vec3::new(
-                    -0.5 * width + u * width * flag_cos,
-                    (0.5 - v) * height,
-                    u * width * flag_sin,
-                ),
-                ClothPins::TopEdge | ClothPins::TopCorners => {
-                    Vec3::new((u - 0.5) * width, (0.5 - v) * height, 0.0)
-                }
-            };
-            let pos = local_pos + origin;
-            nodes.push(GpuClothSimNode {
-                pos_inv_mass: [pos.x, pos.y, pos.z, inv_mass],
-                prev_or_vel: [0.0; 4],
-            });
-        }
-    }
-    nodes
-}
-
-fn reconstruct_cloth_vertices(
-    nodes: &[GpuClothSimNode],
-    cols: u32,
-    rows: u32,
-) -> Vec<GpuClothVertex> {
-    let cols_usize = cols as usize;
-    let rows_usize = rows as usize;
-    let pos_at = |c: usize, r: usize| -> Vec3 {
-        let p = nodes[r * cols_usize + c].pos_inv_mass;
-        Vec3::new(p[0], p[1], p[2])
-    };
-
-    let mut out = Vec::with_capacity(nodes.len());
-    for r in 0..rows_usize {
-        let v = (r as f32) / ((rows - 1).max(1) as f32);
-        for c in 0..cols_usize {
-            let u = (c as f32) / ((cols - 1).max(1) as f32);
-            let node = &nodes[r * cols_usize + c];
-            let pl = pos_at(c.saturating_sub(1), r);
-            let pr = pos_at((c + 1).min(cols_usize - 1), r);
-            let pu = pos_at(c, r.saturating_sub(1));
-            let pd = pos_at(c, (r + 1).min(rows_usize - 1));
-            let n_sum = (pr - pl).cross(pu - pd);
-            let unit_n = if n_sum.length_squared() > 1e-12 {
-                n_sum.normalize()
-            } else {
-                Vec3::Z
-            };
-            let border = (u.min(1.0 - u).min(v.min(1.0 - v)) * 14.0).clamp(0.0, 1.0);
-            let tint = 0.88 + 0.12 * border;
-
-            out.push(GpuClothVertex {
-                pos_inv_mass: node.pos_inv_mass,
-                prev_or_vel: [
-                    node.prev_or_vel[0],
-                    node.prev_or_vel[1],
-                    node.prev_or_vel[2],
-                    0.0,
-                ],
-                normal_u: [unit_n.x, unit_n.y, unit_n.z, u],
-                color_v: [tint, tint, tint, v],
-            });
-        }
-    }
-    out
-}
-
-fn create_subdivided_index_buffer(
-    device: &wgpu::Device,
-    cols: u32,
-    rows: u32,
-    subdiv: u32,
-) -> wgpu::Buffer {
-    let s = subdiv.clamp(1, 4);
-    let r_cols = (cols - 1) * s + 1;
-    let r_rows = (rows - 1) * s + 1;
-    let indices = build_cloth_grid_indices(r_cols, r_rows);
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("relic-compute-cloth-ib"),
-        contents: bytemuck::cast_slice(&indices),
-        usage: wgpu::BufferUsages::INDEX,
-    })
-}
-
-fn build_cloth_grid_indices(cols: u32, rows: u32) -> Vec<u32> {
-    let quads = ((cols - 1) * (rows - 1)) as usize;
-    let mut indices = Vec::with_capacity(quads * 6);
-    for r in 0..(rows - 1) {
-        for c in 0..(cols - 1) {
-            let i00 = r * cols + c;
-            let i10 = i00 + 1;
-            let i01 = i00 + cols;
-            let i11 = i01 + 1;
-            indices.extend_from_slice(&[i00, i01, i10, i10, i01, i11]);
-        }
-    }
-    indices
 }
 
 #[cfg(test)]
@@ -2688,6 +2570,71 @@ mod bicubic_laplacian_tests {
             top_y - bot_y,
             size.y
         );
+
+        assert!(pollster::block_on(error_scope.pop()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn large_over_2048_and_unaligned_cloth_grids_step_and_drape_without_boundary_glitches()
+    -> Result<(), RenderError> {
+        let Ok(gpu) = GpuContext::headless_compute() else {
+            return Ok(());
+        };
+        let error_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let sphere_center = Vec3::new(0.0, -0.35, 0.28);
+        let sphere_radius = 0.42_f32;
+        let mut world = PhysicsWorld::new();
+        world.add_body(
+            RigidBody::fixed(PhysicsShape::sphere(sphere_radius)).with_position(sphere_center),
+        );
+
+        for (cols, rows) in [(64_u32, 40_u32), (50_u32, 33_u32)] {
+            let params = ClothParams::new()
+                .with_wind(Vec3::new(3.5, 0.2, 2.5), 0.9)
+                .with_springs(400.0, 2.6);
+            let Some(mut cloth) = GpuSpringCloth::try_new(
+                &gpu.device,
+                TargetFormats::default(),
+                cols,
+                rows,
+                Vec2::new(2.4, 1.6),
+                ClothPins::TopEdge,
+                params,
+            ) else {
+                continue;
+            };
+            assert_eq!(cloth.vertex_count(), cols * rows);
+            cloth.sync_physics_world(&gpu.device, &gpu.queue, &world);
+
+            for frame in 0..12_u32 {
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                cloth.step(&gpu.queue, &mut enc, 1.0 / 60.0, (frame as f32) / 60.0);
+                gpu.queue.submit([enc.finish()]);
+            }
+
+            let verts = cloth.read_vertices(&gpu.queue)?;
+            assert_eq!(verts.len(), (cols * rows) as usize);
+            for (idx, v) in verts.iter().enumerate() {
+                let p = v.position();
+                let n = v.normal();
+                assert!(
+                    p.is_finite() && n.is_finite(),
+                    "grid {cols}x{rows} vert {idx} non-finite"
+                );
+                assert!(
+                    (n.length() - 1.0).abs() < 1e-2,
+                    "grid {cols}x{rows} vert {idx} normal {n:?}"
+                );
+                if idx >= cols as usize {
+                    let d = p.distance(sphere_center);
+                    assert!(
+                        d >= sphere_radius - 5e-3,
+                        "grid {cols}x{rows} vert {idx} penetrated sphere: d={d:.4} < r={sphere_radius}"
+                    );
+                }
+            }
+        }
 
         assert!(pollster::block_on(error_scope.pop()).is_none());
         Ok(())

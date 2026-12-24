@@ -92,7 +92,70 @@ const LEAN_TRANSMISSIVE_GRAB_BINDING_WGSL: &str = r#"
 @group(0) @binding(7) var transmission_grab: texture_2d<f32>;
 "#;
 
-const LEAN_TRANSMISSIVE_VERTEX_WGSL: &str = r#"
+const LEAN_TRANSMISSIVE_SOLID_VERTEX_WGSL: &str = r#"
+struct VertIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal_oct: vec2<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) inst_pos_emissive: vec4<f32>,
+    @location(4) inst_scale_fog: vec4<f32>,
+    @location(5) inst_rot: vec4<f32>,
+    @location(6) inst_color_metallic: vec4<f32>,
+    @location(7) inst_material: vec4<f32>,
+    @location(8) inst_uv_transform: vec4<f32>,
+    @location(9) inst_shadow_flags: vec4<f32>,
+    @location(10) inst_physical: vec4<f32>,
+    @location(12) inst_volume_iridescence: vec4<f32>,
+    @location(14) inst_lightmap: vec4<f32>,
+    @location(15) lightmap_uv: vec2<f32>,
+};
+
+struct VertOut {
+    @invariant @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) @interpolate(flat) color_metallic: vec4<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) @interpolate(flat) emissive_fog_shadow_ao: vec4<f32>,
+    @location(5) @interpolate(flat) mat_params: vec4<f32>,
+    @location(6) @interpolate(flat) trans_ior_thick: vec3<f32>,
+    @location(7) @interpolate(flat) sigma_a: vec3<f32>,
+    @location(8) lightmap_uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(v: VertIn) -> VertOut {
+    let scaled = v.pos * v.inst_scale_fog.xyz;
+    let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);
+    let safe_scale = max(abs(v.inst_scale_fog.xyz), vec3<f32>(1e-5));
+    let local_normal = decode_oct_normal(v.normal_oct);
+    let world_normal = normalize(quat_rotate(v.inst_rot, local_normal / safe_scale));
+
+    var out: VertOut;
+    out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.world_normal = world_normal;
+    out.color_metallic = v.inst_color_metallic;
+    out.uv = v.uv * v.inst_uv_transform.xy + v.inst_uv_transform.zw;
+    out.emissive_fog_shadow_ao = vec4<f32>(
+        v.inst_pos_emissive.w,
+        v.inst_scale_fog.w,
+        v.inst_shadow_flags.x,
+        v.inst_shadow_flags.y,
+    );
+    out.mat_params = v.inst_material;
+    out.trans_ior_thick = vec3<f32>(
+        clamp(v.inst_physical.z, 0.0, 1.0),
+        max(v.inst_physical.w, 1.0),
+        max(v.inst_shadow_flags.w, 0.0),
+    );
+    out.sigma_a = max(v.inst_volume_iridescence.xyz, vec3<f32>(0.0));
+    out.lightmap_uv = lightmap_atlas_uv(v.lightmap_uv, v.inst_lightmap);
+    return out;
+}
+"#;
+
+const LEAN_TRANSMISSIVE_CUTOUT_VERTEX_WGSL: &str = r#"
 struct VertIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal_oct: vec2<f32>,
@@ -367,17 +430,18 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let studio_fill = max(u.irr_fog.z, 0.0);
 
         let f_env_h = f_schlick_roughness_h(ndotv_h, f0_h, roughness_h);
-        let kd_env = vec3<f32>((vec3<f16>(1.0h) - f_env_h) * (1.0h - metallic_h));
+        let kd_env_h = (vec3<f16>(1.0h) - f_env_h) * (1.0h - metallic_h);
+        let kd_env = vec3<f32>(kd_env_h);
 
         var lo = vec3<f32>(0.0);
         lo = baked_diffuse(
-            lightmap_sample, kd_env * diff_albedo * ao,
+            lightmap_sample, vec3<f32>(kd_env_h * diff_albedo_h) * ao,
             in.world_pos, n, geom_n,
         ) + in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
         let rim_factor = rim_strength * rim_global * studio_fill;
         if (rim_factor > 0.0) {
-            lo += pow(1.0 - f32(ndotv_h), 3.5) * rim_factor
-                * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75);
+            lo += grazing_rim_3p5_h(ndotv_h) * rim_factor
+                * vec3<f32>(mix(vec3<f16>(0.55h, 0.65h, 0.8h), albedo_h, metallic_h * 0.75h));
         }
 
         var hemi_extra = vec3<f32>(0.0);
@@ -398,32 +462,34 @@ const LEAN_TRANSMISSIVE_MID_F16_WGSL: &str = r#"
             }
         }
 
-        let refl = reflect(-v, n);
-        let ms_comp = vec3<f32>(vec3<f16>(1.0h) + f0_h * ms_k_h);
+        let n_env = vec3<f32>(surf.n);
+        let v_env = vec3<f32>(surf.v);
+        let refl = reflect(-v_env, n_env);
+        let ms_comp_h = vec3<f16>(1.0h) + f0_h * ms_k_h;
         var ambient_diff = vec3<f32>(0.0);
         var env_spec = vec3<f32>(0.0);
-        let f_env = vec3<f32>(f_env_h);
+        let diff_env = vec3<f32>(kd_env_h * diff_albedo_h) * ao;
 
         if (ibl_intensity > 0.0) {
-            let rot_n = rotate_env_y(n, u.ibl_params.y, u.ibl_params.z);
+            let rot_n = rotate_env_y(n_env, u.ibl_params.y, u.ibl_params.z);
             let rot_refl = rotate_env_y(refl, u.ibl_params.y, u.ibl_params.z);
             let irradiance = textureSampleLevel(ibl_irradiance, ibl_sampler, rot_n, 0.0).rgb * ibl_intensity;
             let prefiltered = textureSampleLevel(ibl_prefiltered, ibl_sampler, rot_refl, roughness * 5.0).rgb * ibl_intensity;
 
-            ambient_diff = kd_env * diff_albedo * (irradiance + u.ambient.rgb * u.ambient.w + hemi_extra) * ao;
-            env_spec = prefiltered * (f_env * f32(brdf_xy.x) + vec3<f32>(f32(brdf_xy.y))) * ms_comp * ao;
+            ambient_diff = diff_env * (irradiance + u.ambient.rgb * u.ambient.w + hemi_extra);
+            env_spec = prefiltered * vec3<f32>((f_env_h * brdf_xy.x + vec3<f16>(brdf_xy.y)) * ms_comp_h) * ao;
         } else {
-            let hemi = mix(vec3<f32>(0.32, 0.30, 0.28), vec3<f32>(0.88, 0.92, 1.0), n.y * 0.5 + 0.5);
-            ambient_diff = kd_env * diff_albedo * (hemi * u.ambient.rgb * u.ambient.w + hemi_extra) * ao;
+            let hemi = mix(vec3<f32>(0.32, 0.30, 0.28), vec3<f32>(0.88, 0.92, 1.0), n_env.y * 0.5 + 0.5);
+            ambient_diff = diff_env * (hemi * u.ambient.rgb * u.ambient.w + hemi_extra);
             env_spec = studio_env(refl, vec3<f32>(primary_key_dir), vec3<f32>(primary_key_tint), roughness)
-                * f_env * ms_comp * env_scale * ao;
+                * vec3<f32>(f_env_h * ms_comp_h) * (env_scale * ao);
         }
 
         var transmitted = vec3<f32>(0.0);
         if (transmission > 0.001) {
             let eta = 1.0 / ior;
-            let raw_refr = refract(-v, n, eta);
-            let refr_dir = select(-v, normalize(raw_refr), dot(raw_refr, raw_refr) > 1e-6);
+            let raw_refr = refract(-v_env, n_env, eta);
+            let refr_dir = select(-v_env, normalize(raw_refr), dot(raw_refr, raw_refr) > 1e-6);
             let exit_pos = in.world_pos + refr_dir * thickness;
             let refr_clip = u.view_proj * vec4<f32>(exit_pos, 1.0);
             let refr_ndc = refr_clip.xy / max(refr_clip.w, 1e-5);
@@ -484,9 +550,13 @@ pub(crate) fn build_lean_transmissive_mesh_wgsl_with(
             LEAN_CUTOUT_HELPERS_WGSL,
         )
     };
+    let raw_vertex = if solid {
+        LEAN_TRANSMISSIVE_SOLID_VERTEX_WGSL
+    } else {
+        LEAN_TRANSMISSIVE_CUTOUT_VERTEX_WGSL
+    };
     #[cfg(not(feature = "foliage-wind"))]
-    let (header, wind_helpers, vertex) =
-        (LEAN_SCENE_HEADER_WGSL, "", LEAN_TRANSMISSIVE_VERTEX_WGSL);
+    let (header, wind_helpers, vertex) = (LEAN_SCENE_HEADER_WGSL, "", raw_vertex);
     #[cfg(feature = "foliage-wind")]
     let (header, wind_helpers, vertex) = {
         use super::super::wind_wgsl::{WIND_HELPERS_WGSL, WIND_UNIFORM_FIELDS_WGSL};
@@ -498,7 +568,7 @@ pub(crate) fn build_lean_transmissive_mesh_wgsl_with(
                 ),
             ),
             WIND_HELPERS_WGSL,
-            LEAN_TRANSMISSIVE_VERTEX_WGSL
+            raw_vertex
                 .replace(
                     "    let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);",
                     "    let rw = unpack_rim_wind(v.inst_material.y);\n    let base_world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);\n    let world_pos = apply_foliage_wind(v.pos, v.uv, base_world_pos, v.inst_pos_emissive.xyz, rw.y);",

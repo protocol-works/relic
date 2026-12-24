@@ -178,6 +178,69 @@ fn decode_oct_normal(e: vec2<f32>) -> vec3<f32> {
 }
 "#;
 
+const COATED_SOLID_VERTEX_WGSL: &str = r#"
+struct VertIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal_oct: vec2<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) inst_pos_emissive: vec4<f32>,
+    @location(4) inst_scale_fog: vec4<f32>,
+    @location(5) inst_rot: vec4<f32>,
+    @location(6) inst_color_metallic: vec4<f32>,
+    @location(7) inst_material: vec4<f32>,
+    @location(8) inst_uv_transform: vec4<f32>,
+    @location(9) inst_shadow_flags: vec4<f32>,
+    @location(10) inst_physical: vec4<f32>,
+    @location(11) inst_sheen: vec4<f32>,
+    @location(14) inst_lightmap: vec4<f32>,
+    @location(15) lightmap_uv: vec2<f32>,
+};
+
+struct VertOut {
+    @invariant @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) @interpolate(flat) color_metallic: vec4<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) @interpolate(flat) emissive_fog_shadow_ao: vec3<f32>,
+    @location(5) @interpolate(flat) mat_params: vec4<f32>,
+    @location(6) @interpolate(flat) physical_params: vec3<f32>,
+    @location(7) @interpolate(flat) sheen_params: vec4<f32>,
+    @location(8) @interpolate(flat) ao_glint: vec3<f32>,
+    @location(9) lightmap_uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(v: VertIn) -> VertOut {
+    let scaled = v.pos * v.inst_scale_fog.xyz;
+    let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);
+    let safe_scale = max(abs(v.inst_scale_fog.xyz), vec3<f32>(1e-5));
+    let local_normal = decode_oct_normal(v.normal_oct);
+    let world_normal = normalize(quat_rotate(v.inst_rot, local_normal / safe_scale));
+    let ior = clamp(v.inst_physical.w, 1.0, 2.5);
+    let ior_r = (ior - 1.0) / (ior + 1.0);
+    let base_dielec_f0 = clamp(ior_r * ior_r, 0.0, 0.25);
+
+    var out: VertOut;
+    out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.world_normal = world_normal;
+    out.color_metallic = v.inst_color_metallic;
+    out.uv = v.uv * v.inst_uv_transform.xy + v.inst_uv_transform.zw;
+    out.emissive_fog_shadow_ao = vec3<f32>(
+        v.inst_pos_emissive.w,
+        v.inst_scale_fog.w,
+        v.inst_shadow_flags.x,
+    );
+    out.mat_params = v.inst_material;
+    out.physical_params = vec3<f32>(v.inst_physical.x, v.inst_physical.y, base_dielec_f0);
+    out.sheen_params = v.inst_sheen;
+    out.ao_glint = unpack_ao_glint(v.inst_shadow_flags.y);
+    out.lightmap_uv = lightmap_atlas_uv(v.lightmap_uv, v.inst_lightmap);
+    return out;
+}
+"#;
+
 const COATED_VERTEX_WGSL: &str = r#"
 struct VertIn {
     @location(0) pos: vec3<f32>,
@@ -202,12 +265,13 @@ struct VertOut {
     @location(1) world_normal: vec3<f32>,
     @location(2) @interpolate(flat) color_metallic: vec4<f32>,
     @location(3) uv: vec2<f32>,
-    @location(4) @interpolate(flat) emissive_fog_shadow_ao: vec4<f32>,
+    @location(4) @interpolate(flat) emissive_fog_shadow_ao: vec3<f32>,
     @location(5) @interpolate(flat) mat_params: vec4<f32>,
     @location(6) @interpolate(flat) physical_params: vec3<f32>,
     @location(7) @interpolate(flat) sheen_params: vec4<f32>,
     @location(8) @interpolate(flat) packed_cutoff: f32,
     @location(9) lightmap_uv: vec2<f32>,
+    @location(10) @interpolate(flat) ao_glint: vec3<f32>,
 };
 
 @vertex
@@ -217,6 +281,9 @@ fn vs_main(v: VertIn) -> VertOut {
     let safe_scale = max(abs(v.inst_scale_fog.xyz), vec3<f32>(1e-5));
     let local_normal = decode_oct_normal(v.normal_oct);
     let world_normal = normalize(quat_rotate(v.inst_rot, local_normal / safe_scale));
+    let ior = clamp(v.inst_physical.w, 1.0, 2.5);
+    let ior_r = (ior - 1.0) / (ior + 1.0);
+    let base_dielec_f0 = clamp(ior_r * ior_r, 0.0, 0.25);
 
     var out: VertOut;
     out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
@@ -224,17 +291,17 @@ fn vs_main(v: VertIn) -> VertOut {
     out.world_normal = world_normal;
     out.color_metallic = v.inst_color_metallic;
     out.uv = v.uv * v.inst_uv_transform.xy + v.inst_uv_transform.zw;
-    out.emissive_fog_shadow_ao = vec4<f32>(
+    out.emissive_fog_shadow_ao = vec3<f32>(
         v.inst_pos_emissive.w,
         v.inst_scale_fog.w,
         v.inst_shadow_flags.x,
-        v.inst_shadow_flags.y,
     );
     out.mat_params = v.inst_material;
-    out.physical_params = vec3<f32>(v.inst_physical.x, v.inst_physical.y, v.inst_physical.w);
+    out.physical_params = vec3<f32>(v.inst_physical.x, v.inst_physical.y, base_dielec_f0);
     out.sheen_params = v.inst_sheen;
     out.packed_cutoff = v.inst_shadow_flags.z;
     out.lightmap_uv = lightmap_atlas_uv(v.lightmap_uv, v.inst_lightmap);
+    out.ao_glint = unpack_ao_glint(v.inst_shadow_flags.y);
     return out;
 }
 "#;
@@ -510,20 +577,18 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let rim_strength = max(in.mat_params.y, 0.0);
         let normal_scale = in.mat_params.w;
         let receive_shadow = (shadow_mode >= 0.5) && (u.counts.y > 0.0);
-        let ao_intensity = unpack_ao_glint(in.emissive_fog_shadow_ao.w).x;
+        let ao_intensity = in.ao_glint.x;
         let ao = clamp(mix(1.0, ao_sample.r, ao_intensity), 0.0, 1.0);
 
         let base_clearcoat = clamp(in.physical_params.x, 0.0, 1.0);
         let base_cc_rough = clamp(in.physical_params.y, 0.04, 1.0);
-        let ior = clamp(in.physical_params.z, 1.0, 2.5);
+        let base_dielec_f0 = in.physical_params.z;
         let sheen_rgb = max(in.sheen_params.rgb, vec3<f32>(0.0));
         let sheen_rough = clamp(in.sheen_params.w, 0.04, 1.0);
 
         let face_sign = select(-1.0, 1.0, front_facing);
         let geom_n = unit_world_n * face_sign;
 /*NORMAL*/
-        let ior_ratio = (ior - 1.0) / (ior + 1.0);
-        let base_dielec_f0 = clamp(ior_ratio * ior_ratio, 0.0, 0.25);
         let wetness_amount = decode_instance_wetness(in.emissive_fog_shadow_ao.y);
         var wet_n = mapped_n;
         var wet_raw_rough = base_raw_roughness;
@@ -768,7 +833,7 @@ const COATED_POINT_BODY_F32_WGSL: &str = r#"                            let to_l
 
 const COATED_FRAGMENT_MID_F32_WGSL: &str = r#"
         var post_direct = vec3<f32>(0.0);
-        let ao_glint_tail = unpack_ao_glint(in.emissive_fog_shadow_ao.w);
+        let ao_glint_tail = in.ao_glint;
         if (ao_glint_tail.y > 0.0) {
             post_direct += eval_glint_direct_params(
                 surf.n, surf.v, surf.f0, surf.ndotv, surf.a2, surf.k_direct, surf.gv,
@@ -901,8 +966,13 @@ pub(crate) fn build_coated_surface_mesh_wgsl_with(
     } else {
         (BASE_SAMPLES_WGSL, BASE_ALBEDO_WGSL, BASE_NORMAL_WGSL, "")
     };
+    let base_vertex = if solid {
+        COATED_SOLID_VERTEX_WGSL
+    } else {
+        COATED_VERTEX_WGSL
+    };
     #[cfg(not(feature = "foliage-wind"))]
-    let (header, wind_helpers, vertex) = (COATED_HEADER_WGSL, "", COATED_VERTEX_WGSL);
+    let (header, wind_helpers, vertex) = (COATED_HEADER_WGSL, "", base_vertex);
     #[cfg(feature = "foliage-wind")]
     let (header, wind_helpers, vertex) = {
         use super::super::wind_wgsl::{WIND_HELPERS_WGSL, WIND_UNIFORM_FIELDS_WGSL};
@@ -914,7 +984,7 @@ pub(crate) fn build_coated_surface_mesh_wgsl_with(
                 ),
             ),
             WIND_HELPERS_WGSL,
-            COATED_VERTEX_WGSL
+            base_vertex
                 .replace(
                     "    let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);",
                     "    let rw = unpack_rim_wind(v.inst_material.y);\n    let base_world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);\n    let world_pos = apply_foliage_wind(v.pos, v.uv, base_world_pos, v.inst_pos_emissive.xyz, rw.y);",
@@ -948,7 +1018,7 @@ pub(crate) fn build_coated_surface_mesh_wgsl_with(
             )
         };
     format!(
-        "{enables}{header}\n{LIGHTMAP_WGSL}\n{wind_helpers}\n{vertex}\n{}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{brdf_core}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{LIGHTING_EXT_WGSL}\n{GLINT_CORE_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{cutout_helpers}{detail_helpers}\n{}{}{frag_mid}{}{COATED_FRAGMENT_TAIL_WGSL}",
+        "{enables}{header}\n{LIGHTMAP_WGSL}\n{GLINT_CORE_WGSL}\n{wind_helpers}\n{vertex}\n{}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{brdf_core}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{LIGHTING_EXT_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{cutout_helpers}{detail_helpers}\n{}{}{frag_mid}{}{COATED_FRAGMENT_TAIL_WGSL}",
         crate::post::TONEMAP_AGX_WGSL,
         lit_irradiance_volume_wgsl(),
         frag_head

@@ -62,6 +62,24 @@ const QUAD_VERTICES: [QuadVertex; 4] = [
 
 const QUAD_INDICES: [u16; 6] = [0, 1, 2, 0, 2, 3];
 
+/// Tight equilateral triangle circumscribing the unit disc (`dot(p, p) <= 1.0`).
+/// `quad` is half-scale (`p * 0.5`) to match `QUAD_VERTICES`' `[-0.5, 0.5]` diameter; `uv`
+/// stores `p` directly so `fs_disc` computes `dot(in.uv, in.uv)` with zero remap ALU.
+const DISC_TRI_VERTICES: [QuadVertex; 3] = [
+    QuadVertex {
+        quad: [0.0, 1.0],
+        uv: [0.0, 2.0],
+    },
+    QuadVertex {
+        quad: [-0.866_025_4, -0.5],
+        uv: [-1.732_050_8, -1.0],
+    },
+    QuadVertex {
+        quad: [0.866_025_4, -0.5],
+        uv: [1.732_050_8, -1.0],
+    },
+];
+
 /// One instanced 3D point or particle draw record (32 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -214,10 +232,11 @@ struct VertIn {
 
 struct VertOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) world_pos: vec3<f32>,
+    @location(0) @interpolate(flat) fog_factor: f32,
     @location(1) uv: vec2<f32>,
-    @location(2) color: vec4<f32>,
+    @location(2) @interpolate(flat) color: vec4<f32>,
     //PROBE_VARYINGS
+    //@hook:    @location(5) @interpolate(flat) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -226,22 +245,37 @@ fn vs_main(v: VertIn) -> VertOut {
     let size = v.inst_pos_size.w;
 
     var out: VertOut;
-    if size >= 0.0 {
+    out.fog_factor = 0.0;
+    out.uv = v.uv;
+    out.color = v.inst_color;
+    //@hook:    out.world_pos = world_center;
+
+    if v.inst_color.a < 0.004 || size == 0.0 {
+        out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+        //PROBE_VERTEX
+        return out;
+    }
+
+    if size > 0.0 {
         let world_pos = world_center
             + u.camera_right.xyz * (v.quad.x * size)
             + u.camera_up.xyz * (v.quad.y * size);
         out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
-        out.world_pos = world_pos;
     } else {
         var clip = u.view_proj * vec4<f32>(world_center, 1.0);
+        if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w {
+            out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+            //PROBE_VERTEX
+            return out;
+        }
         let vp = max(u.viewport_fog.xy, vec2<f32>(1.0, 1.0));
         let offset = v.quad * ((abs(size) * 2.0) / vp) * clip.w;
-        clip = vec4<f32>(clip.xy + offset, clip.z, clip.w);
-        out.clip_pos = clip;
-        out.world_pos = world_center;
+        out.clip_pos = vec4<f32>(clip.xy + offset, clip.z, clip.w);
     }
-    out.uv = v.uv;
-    out.color = v.inst_color;
+    if u.viewport_fog.w > 0.0001 {
+        let dist = length(world_center - u.camera_pos.xyz);
+        out.fog_factor = clamp((dist - u.viewport_fog.z) / u.viewport_fog.w, 0.0, 1.0);
+    }
     //PROBE_VERTEX
     return out;
 }
@@ -249,11 +283,9 @@ fn vs_main(v: VertIn) -> VertOut {
 // The colour `base` of a point after probe light and distance fog.
 fn shade(base: vec3<f32>, in: VertOut) -> vec3<f32> {
     let rgb = base/*PROBE_SURFACE*/;
-    if u.viewport_fog.w > 0.0001 {
-        let dist = length(in.world_pos - u.camera_pos.xyz);
-        let fog = clamp((dist - u.viewport_fog.z) / u.viewport_fog.w, 0.0, 1.0);
-    //@hook:        return _relic_hook(mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, fog), in.world_pos);
-        return mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, fog); //@nohook
+    if in.fog_factor > 0.0 {
+    //@hook:        return _relic_hook(mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, in.fog_factor), in.world_pos);
+        return mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, in.fog_factor); //@nohook
     }
     //@hook:    return _relic_hook(rgb, in.world_pos);
     return rgb; //@nohook
@@ -261,8 +293,7 @@ fn shade(base: vec3<f32>, in: VertOut) -> vec3<f32> {
 
 @fragment
 fn fs_disc(in: VertOut) -> @location(0) vec4<f32> {
-    let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
-    let r2 = dot(p, p);
+    let r2 = dot(in.uv, in.uv);
     if r2 >= 1.0 {
         discard;
     }
@@ -311,6 +342,7 @@ pub struct PointsPass {
     /// first draw or [`Renderer::warm_scene`].
     pipelines: [[[[OnceLock<wgpu::RenderPipeline>; 2]; 2]; 2]; 2],
     vertex_buf: wgpu::Buffer,
+    disc_vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     instance_buf: wgpu::Buffer,
     uniform_buf: wgpu::Buffer,
@@ -327,8 +359,8 @@ pub struct PointsPass {
 
 fn patch_points_wgsl_for_multiview(src: &str) -> String {
     src.replacen(
-        "    @location(2) color: vec4<f32>,",
-        "    @location(2) color: vec4<f32>,\n    @location(7) @interpolate(flat) view_index: u32,",
+        "    @location(2) @interpolate(flat) color: vec4<f32>,",
+        "    @location(2) @interpolate(flat) color: vec4<f32>,\n    @location(7) @interpolate(flat) view_index: u32,",
         1,
     )
     .replacen(
@@ -352,8 +384,8 @@ fn patch_points_wgsl_for_multiview(src: &str) -> String {
         1,
     )
     .replacen(
-        "let dist = length(in.world_pos - u.camera_pos.xyz);",
-        "let cam_pos = select(u.camera_pos.xyz, u.camera_pos_right.xyz, in.view_index != 0u);\n        let dist = length(in.world_pos - cam_pos);",
+        "let dist = length(world_center - u.camera_pos.xyz);",
+        "let cam_pos = select(u.camera_pos.xyz, u.camera_pos_right.xyz, view_index != 0u);\n        let dist = length(world_center - cam_pos);",
         1,
     )
 }
@@ -421,6 +453,11 @@ impl PointsPass {
             contents: bytemuck::cast_slice(&QUAD_VERTICES),
             usage: wgpu::BufferUsages::VERTEX,
         });
+        let disc_vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-points-disc-tri-vb"),
+            contents: bytemuck::cast_slice(&DISC_TRI_VERTICES),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
         let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-points-quad-ib"),
             contents: bytemuck::cast_slice(&QUAD_INDICES),
@@ -484,6 +521,7 @@ impl PointsPass {
             pipeline_layouts,
             pipelines,
             vertex_buf,
+            disc_vertex_buf,
             index_buf,
             instance_buf,
             uniform_buf,
@@ -799,10 +837,16 @@ impl PointsPass {
             self.probe_light
                 .bind_for_draw(pass, PROBE_SHADER.group, probe_lit);
         }
-        pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
-        pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-        pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(0..6, 0, start..end);
+        if textured {
+            pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+            pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+            pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..6, 0, start..end);
+        } else {
+            pass.set_vertex_buffer(0, self.disc_vertex_buf.slice(..));
+            pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+            pass.draw(0..3, start..end);
+        }
     }
 }
 

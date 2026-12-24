@@ -103,33 +103,36 @@ pub(in crate::post) fn vbgi_raymarch_f16_wgsl() -> String {
 @group(0) @binding(4) var lin_sampler: sampler;
 @group(0) @binding(5) var norm_half_tex: texture_2d<f32>;
 
-const PI_H: f16 = 3.1415927h;
 const N_SLICES: u32 = 3u;
 const N_STEPS: u32 = 4u;
 
-fn hemisphere_u_h(dx: f16, dy: f16, positive_side: bool) -> f16 {
-    if dy <= 0.0h {
-        return select(1.0h, 0.0h, positive_side);
-    }
-    let len2 = dx * dx + dy * dy;
-    if len2 <= 1e-6h {
-        return 0.5h;
-    }
-    let cos_theta = clamp(dx * inverseSqrt(len2), -1.0h, 1.0h);
-    return clamp(0.5h * (1.0h - cos_theta), 0.0h, 1.0h);
+fn hemisphere_u_pos_h(dx: f16, dy: f16) -> f16 {
+    return clamp(0.5h - (0.5h * dx) * inverseSqrt(max(dx * dx + dy * dy, 1e-6h)), 0.0h, 1.0h);
+}
+
+fn hemisphere_u_h(dx: f16, dy: f16, neg_side_u: f16) -> f16 {
+    return select(neg_side_u, hemisphere_u_pos_h(dx, dy), dy > 0.0h);
 }
 
 fn u_sector_bitmask_h(u_min: f16, u_max: f16) -> u32 {
-    let b_start = u32(clamp(u_min * 32.0h + 0.5h, 0.0h, 32.0h));
-    let b_end = u32(clamp(u_max * 32.0h + 0.5h, 0.0h, 32.0h));
-    let start_mask = select(0u, 0xffffffffu << (b_start & 31u), b_start < 32u);
-    let end_mask = select(0u, 0xffffffffu << (b_end & 31u), b_end < 32u);
-    return select(0u, start_mask ^ end_mask, b_end > b_start);
+    let b_start = min(u32(max(f32(u_min) * 32.0 + 0.5, 0.0)), 32u);
+    let b_end = min(u32(max(f32(u_max) * 32.0 + 0.5, 0.0)), 32u);
+    let count = b_end - b_start;
+    return select(
+        0u,
+        (0xffffffffu >> ((32u - count) & 31u)) << (b_start & 31u),
+        b_end > b_start,
+    );
 }
 
 @fragment
 fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
-    let ao_px = clamp_ao_px(vec2<i32>(in.position.xy));
+    let vp_dims_i = max(vec2<i32>(u.viewport.xy), vec2<i32>(1));
+    let max_vp_i = vp_dims_i - vec2<i32>(1);
+    let ao_dims_f = max(u.params2.zw, vec2<f32>(1.0));
+    let ao_dims_i = max(vec2<i32>(ao_dims_f), vec2<i32>(1));
+    let max_ao_i = ao_dims_i - vec2<i32>(1);
+    let ao_px = clamp(vec2<i32>(in.position.xy), vec2<i32>(0), max_ao_i);
     let n_packed = textureLoad(norm_tex, ao_px, 0);
     if n_packed.w >= -1e-4 {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
@@ -148,13 +151,13 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
     let p23 = u.proj[2].w;
     let p33 = u.proj[3].w;
 
-    let vp_dims_i = max(vec2<i32>(u.viewport.xy), vec2<i32>(1));
-    let ao_dims_f = max(u.params2.zw, vec2<f32>(1.0));
-    let ao_dims_i = max(vec2<i32>(ao_dims_f), vec2<i32>(1));
     let same_res = all(ao_dims_i == vp_dims_i);
     let ao_to_vp = u.inv_dims.xy * u.viewport.xy;
     let c_uv = ao_px_to_uv(ao_px);
-    let c_px = select(clamp_px(vec2<i32>(c_uv * u.viewport.xy)), clamp_px(ao_px), same_res);
+    var c_px = clamp(ao_px, vec2<i32>(0), max_vp_i);
+    if !same_res {
+        c_px = clamp(vec2<i32>(c_uv * u.viewport.xy), vec2<i32>(0), max_vp_i);
+    }
     let c_cw = z_c * p23 + p33;
     let p_c = vec3<f32>(
         (vec2<f32>(c_px) * px_scale + px_bias) * c_cw - z_c * p2_xy - p3_xy,
@@ -172,13 +175,15 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
     let inv_r_ao_fade = 1.0 / r_ao_fade;
     let r_gi = r_ao * 2.6;
     let r_gi2 = r_gi * r_gi;
+    let r_gi_fade_start = r_gi * 0.60;
+    let inv_r_gi_fade_span = 1.0 / max(r_gi - r_gi_fade_start, 1e-5);
     let bias = max(u.params.y, 0.0) + 5e-4 * abs(z_c);
     let ao_intensity_h = f16(clamp(u.params.z, 0.0, 64.0));
     let gi_enabled = u.params2.x > 1e-5;
-    let thickness_h = f16(clamp(u.params2.y, 0.005, 64.0));
-    let max_ao_i = ao_dims_i - vec2<i32>(1);
+    let thickness = clamp(u.params2.y, 0.005, 64.0);
     let max_half_i = max((ao_dims_i >> vec2<u32>(1u)) - vec2<i32>(1), vec2<i32>(0));
     let max_pyr_mip = max(i32(u.temporal.w), 0);
+    let use_half_norm = max_pyr_mip > 0;
 
     let z_dist = select(1.0, max(-z_c, 1e-3), is_persp);
     let raw_uv_rad = vec2<f32>(
@@ -193,7 +198,7 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
     let frame_f = u.temporal.x;
     let px_f = vec2<f32>(ao_px);
     let px_t = px_f + vec2<f32>(5.588238 * frame_f);
-    let ign_phi_h = f16(fract(52.9829189 * fract(0.06711056 * px_t.x + 0.00583715 * px_t.y)));
+    let ign_phi = fract(52.9829189 * fract(0.06711056 * px_t.x + 0.00583715 * px_t.y));
     let ign_step = fract(0.754877666 * px_f.x + 0.569840291 * px_f.y + 0.618033989 * frame_f);
 
     let base_j = 0.35 + 0.50 * ign_step;
@@ -208,13 +213,13 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
         max(uv_rad_gi * (t3 * t3), min_step_uv * 4.0),
     );
 
-    let phi0 = ign_phi_h * (PI_H / 3.0h);
-    let c60 = cos(phi0);
-    let s60 = sin(phi0);
+    let phi0 = ign_phi * 1.04719755;
+    let c60_f = cos(phi0);
+    let s60_f = sin(phi0);
     let omegas = array<vec2<f16>, 3>(
-        vec2<f16>(c60, s60),
-        vec2<f16>(0.5h * c60 - 0.8660254h * s60, 0.8660254h * c60 + 0.5h * s60),
-        vec2<f16>(-0.5h * c60 - 0.8660254h * s60, 0.8660254h * c60 - 0.5h * s60),
+        vec2<f16>(f16(c60_f), f16(s60_f)),
+        vec2<f16>(f16(0.5 * c60_f - 0.8660254 * s60_f), f16(0.8660254 * c60_f + 0.5 * s60_f)),
+        vec2<f16>(f16(-0.5 * c60_f - 0.8660254 * s60_f), f16(0.8660254 * c60_f - 0.5 * s60_f)),
     );
 
     var occ_accum: f16 = 0.0h;
@@ -226,6 +231,7 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
         let omega = omegas[slice];
         let dir_v = vec3<f16>(omega.x, omega.y, 0.0h);
         let screen_dir = vec2<f32>(f32(omega.x), -f32(omega.y));
+        let abs_dir_ao = abs(screen_dir) * ao_dims_f;
 
         let ortho_dir = dir_v - dot(dir_v, view_dir) * view_dir;
         let ortho_len2 = dot(ortho_dir, ortho_dir);
@@ -246,27 +252,26 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
         let vd_pn = dot(proj_n, view_dir);
         let pn_v = max(vd_pn, 0.0h);
         let s_tangent = pn_v * t_slice - pn_t * view_dir;
-        let thick_dx = dot(view_dir, s_tangent) * thickness_h;
-        let thick_dy = vd_pn * thickness_h;
 
         var ao_bitmask: u32 = 0u;
         var gi_bitmask: u32 = 0u;
 
         for (var side: u32 = 0u; side < 2u; side = side + 1u) {
             let positive_side = side == 0u;
-            let side_sign = select(-1.0, 1.0, positive_side);
-            let step_dir_uv = screen_dir * side_sign;
+            let neg_side_u = select(1.0h, 0.0h, positive_side);
+            let step_dir_uv = select(-screen_dir, screen_dir, positive_side);
 
             for (var step: u32 = 0u; step < N_STEPS; step = step + 1u) {
                 if ao_bitmask == 0xffffffffu && (!gi_enabled || gi_bitmask == 0xffffffffu) {
                     break;
                 }
-                let s_uv = c_uv + step_dir_uv * step_rad[step];
+                let rad_uv = step_rad[step];
+                let s_uv = c_uv + step_dir_uv * rad_uv;
                 if s_uv.x < 0.0 || s_uv.x > 1.0 || s_uv.y < 0.0 || s_uv.y > 1.0 {
                     break;
                 }
 
-                let d_ao = abs(s_uv - c_uv) * ao_dims_f;
+                let d_ao = abs_dir_ao * rad_uv;
                 let dist_ao_px = max(d_ao.x, d_ao.y);
                 let raw_mip = select(
                     select(0, 1, dist_ao_px >= 8.0),
@@ -282,11 +287,14 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
                     mip_dims - vec2<i32>(1),
                 );
                 let orig_ao_px = min(s_mip_px << shift, max_ao_i);
-                let s_px = select(
-                    clamp_px(vec2<i32>((vec2<f32>(orig_ao_px) + vec2<f32>(0.5)) * ao_to_vp)),
-                    orig_ao_px,
-                    same_res,
-                );
+                var s_px = orig_ao_px;
+                if !same_res {
+                    s_px = clamp(
+                        vec2<i32>((vec2<f32>(orig_ao_px) + vec2<f32>(0.5)) * ao_to_vp),
+                        vec2<i32>(0),
+                        max_vp_i,
+                    );
+                }
                 if all(s_px == c_px) {
                     continue;
                 }
@@ -316,17 +324,17 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
                 }
 
                 let v_dir_h = vec3<f16>(v_f * inv_dist);
-                let dist_h = f16(min(dist, 4096.0));
-                let dx_f = dot(v_dir_h, s_tangent) * dist_h;
-                let dy_f = dot(v_dir_h, proj_n) * dist_h;
+                let dx_f = dot(v_dir_h, s_tangent);
+                let dy_f = dot(v_dir_h, proj_n);
                 if dy_f <= 0.0h {
                     continue;
                 }
-                let dx_b = dx_f - thick_dx;
-                let dy_b = dy_f - thick_dy;
+                let thick_scale = f16(min(thickness * inv_dist, 1024.0));
+                let dx_b = dx_f + pn_t * thick_scale;
+                let dy_b = dy_f - vd_pn * thick_scale;
 
-                let u_f = hemisphere_u_h(dx_f, dy_f, positive_side);
-                let u_b = hemisphere_u_h(dx_b, dy_b, positive_side);
+                let u_f = hemisphere_u_pos_h(dx_f, dy_f);
+                let u_b = hemisphere_u_h(dx_b, dy_b, neg_side_u);
                 let u_min = min(u_f, u_b);
                 let u_max = max(u_f, u_b);
 
@@ -344,7 +352,7 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
                     if new_bits != 0u {
                         var n_s: vec3<f16>;
                         var valid_emitter: bool;
-                        if max_pyr_mip > 0 {
+                        if use_half_norm {
                             let half_px = min(orig_ao_px >> vec2<u32>(1u), max_half_i);
                             let sn_h = textureLoad(norm_half_tex, half_px, 0);
                             n_s = vec3<f16>(sn_h.xyz) * 2.0h - vec3<f16>(1.0h);
@@ -362,7 +370,8 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
                                     vec3<f16>(textureSampleLevel(gi_rad_tex, lin_sampler, s_full_uv, 0.0).rgb),
                                     vec3<f16>(0.0h),
                                 );
-                                let dist_fade = f16(1.0 - smoothstep(r_gi * 0.60, r_gi, dist));
+                                let t_fade = f16(clamp((dist - r_gi_fade_start) * inv_r_gi_fade_span, 0.0, 1.0));
+                                let dist_fade = 1.0h - t_fade * t_fade * (3.0h - 2.0h * t_fade);
                                 let sector_w = (f16(countOneBits(new_bits)) * (1.0h / 32.0h))
                                     * proj_n_len
                                     * emitter_facing
@@ -376,17 +385,19 @@ fn fs_vbgi_raymarch(in: FsOut) -> @location(0) vec4<f32> {
             }
         }
 
-        let slice_occ = f16(countOneBits(ao_bitmask)) * (1.0h / 32.0h);
+        let open_q = vec4<f16>(
+            countOneBits(
+                vec4<u32>(~ao_bitmask)
+                    & vec4<u32>(0x000000ffu, 0x0000ff00u, 0x00ff0000u, 0xff000000u),
+            ),
+        );
+        let open_total = open_q.x + open_q.y + open_q.z + open_q.w;
+        let slice_occ = 1.0h - open_total * (1.0h / 32.0h);
         occ_accum += slice_occ * proj_n_len;
         weight_accum += proj_n_len;
 
-        let open_mask = ~ao_bitmask;
-        let q0 = f16(countOneBits(open_mask & 0x000000ffu));
-        let q1 = f16(countOneBits(open_mask & 0x0000ff00u));
-        let q2 = f16(countOneBits(open_mask & 0x00ff0000u));
-        let q3 = f16(countOneBits(open_mask & 0xff000000u));
-        let bent_s = (0.75h * (q0 - q3) + 0.25h * (q1 - q2)) * (1.0h / 32.0h);
-        let bent_n = (0.62h * (q0 + q3) + 0.96h * (q1 + q2)) * (1.0h / 32.0h);
+        let bent_s = (0.75h * (open_q.x - open_q.w) + 0.25h * (open_q.y - open_q.z)) * (1.0h / 32.0h);
+        let bent_n = (0.62h * (open_q.x + open_q.w) + 0.96h * (open_q.y + open_q.z)) * (1.0h / 32.0h);
         bent_accum += (s_tangent * bent_s + proj_n * bent_n) * proj_n_len;
     }
 
@@ -499,16 +510,22 @@ fn blur_vbgi_1d_h(in_pos: vec2<f32>, step_dir: vec2<i32>) -> vec4<f32> {
     let wgi4 = w4 * kw4;
     let wgi2 = w2 * kw2;
 
-    let c_w_gi = gi_karis_weight_h(c_val.rgb);
-    let sum_gi = c_val.rgb * c_w_gi
-        + sm1.rgb * wgi4.x + sp1.rgb * wgi4.y
-        + sm2.rgb * wgi4.z + sp2.rgb * wgi4.w
-        + sm3.rgb * wgi2.x + sp3.rgb * wgi2.y;
-    let sum_w_gi = c_w_gi + dot(wgi4, vec4<f16>(1.0h)) + wgi2.x + wgi2.y;
-    let sum_ao = c_val.a + dot(vec4<f16>(sm1.a, sp1.a, sm2.a, sp2.a), w4) + sm3.a * w2.x + sp3.a * w2.y;
-    let sum_w_ao = 1.0h + dot(w4, vec4<f16>(1.0h)) + w2.x + w2.y;
+    let c_w_gi = f32(gi_karis_weight_h(c_val.rgb));
+    let wgi4_f = vec4<f32>(wgi4);
+    let wgi2_f = vec2<f32>(wgi2);
+    let w4_f = vec4<f32>(w4);
+    let w2_f = vec2<f32>(w2);
+    let sum_gi = vec3<f32>(c_val.rgb) * c_w_gi
+        + vec3<f32>(sm1.rgb) * wgi4_f.x + vec3<f32>(sp1.rgb) * wgi4_f.y
+        + vec3<f32>(sm2.rgb) * wgi4_f.z + vec3<f32>(sp2.rgb) * wgi4_f.w
+        + vec3<f32>(sm3.rgb) * wgi2_f.x + vec3<f32>(sp3.rgb) * wgi2_f.y;
+    let sum_w_gi = c_w_gi + dot(wgi4_f, vec4<f32>(1.0)) + wgi2_f.x + wgi2_f.y;
+    let sum_ao = f32(c_val.a)
+        + dot(vec4<f32>(f32(sm1.a), f32(sp1.a), f32(sm2.a), f32(sp2.a)), w4_f)
+        + f32(sm3.a) * w2_f.x + f32(sp3.a) * w2_f.y;
+    let sum_w_ao = 1.0 + dot(w4_f, vec4<f32>(1.0)) + w2_f.x + w2_f.y;
 
-    return vec4<f32>(vec3<f32>(sum_gi) / max(f32(sum_w_gi), 1e-5), f32(sum_ao) / f32(sum_w_ao));
+    return vec4<f32>(sum_gi / max(sum_w_gi, 1e-5), sum_ao / sum_w_ao);
 }
 
 @fragment
@@ -619,8 +636,8 @@ fn fs_vbgi_temporal(in: FsOut) -> @location(0) vec4<f32> {
         vec4<f16>(0.0h),
     );
     let clamped_hist = clamp(hist_val, lo, hi);
-    let alpha = f16(clamp(u.temporal.z, 0.05, 1.0));
-    return vec4<f32>(mix(clamped_hist, cur_val, alpha));
+    let alpha = clamp(u.temporal.z, 0.05, 1.0);
+    return mix(vec4<f32>(clamped_hist), vec4<f32>(cur_val), alpha);
 }
 "#
     )

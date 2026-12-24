@@ -235,7 +235,7 @@ fn create_accum_pipelines(
             layout: Some(splat_layout),
             vertex: wgpu::VertexState {
                 module: splat_shader,
-                entry_point: Some("vs_main"),
+                entry_point: Some("vs_oit"),
                 compilation_options: Default::default(),
                 buffers: &[
                     Some(wgpu::VertexBufferLayout {
@@ -439,7 +439,7 @@ impl SplatPass {
             }
             pass.set_bind_group(0, &mesh.bind_group, &[]);
             pass.set_vertex_buffer(1, mesh.order_buf.slice(..));
-            pass.draw(0..4, 0..mesh.count);
+            pass.draw(0..6, 0..mesh.count);
         }
     }
 

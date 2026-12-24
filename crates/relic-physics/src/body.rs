@@ -308,13 +308,13 @@ impl PhysicsShape {
         rotation: Quat,
         cached_bvh: Option<&TriMeshBvh>,
     ) -> Aabb {
-        let rot = normalize_quat_safe(rotation);
         match self {
             Self::Sphere { radius } => {
                 let r = radius.abs();
                 Aabb::from_center_half(position, Vec3::splat(r))
             }
             Self::Box { half_extents } => {
+                let rot = normalize_quat_safe(rotation);
                 let m = Mat3::from_quat(rot);
                 let he = half_extents.abs();
                 let world_half =
@@ -325,6 +325,7 @@ impl PhysicsShape {
                 radius,
                 half_height,
             } => {
+                let rot = normalize_quat_safe(rotation);
                 let axis = rot * Vec3::Y;
                 let offset = axis * half_height.abs();
                 let p0 = position - offset;
@@ -336,6 +337,7 @@ impl PhysicsShape {
                 }
             }
             Self::TriMesh { mesh, scale } => {
+                let rot = normalize_quat_safe(rotation);
                 let local = match cached_bvh {
                     Some(bvh) => bvh.root_aabb(),
                     None => mesh.local_aabb(),

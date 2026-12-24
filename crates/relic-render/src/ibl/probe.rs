@@ -1,19 +1,19 @@
 //! Reflection probes ([`CubeProbe`]): six rendered faces filtered into an [`IblEnvironment`]
 //! entirely on the GPU.
 //!
-//! The faces are copied into a six-layer texture, unwrapped into an equirectangular image, and
-//! that image goes through the same GGX and irradiance convolutions as a loaded environment
-//! map. Nothing is read back.
+//! The faces are copied into a six-layer texture and convolved directly into the GGX prefiltered
+//! specular cubemap and cosine-weighted irradiance cubemap — avoiding an intermediate
+//! equirectangular unwrap pass and per-sample `atan2`/`acos` trigonometry. Nothing is read back.
 
 use super::convolve::begin_color_pass;
-use super::{CUBE_FACES, IBL_FORMAT, IblCache, IblEnvironment, create_fullscreen_ibl_pipeline};
-/// Widest equirectangular image a probe is unwrapped into.
-const MAX_EQUIRECT_WIDTH: u32 = 2048;
+use super::{
+    CUBE_FACES, IBL_FORMAT, IBL_SPECULAR_MIPS, IblCache, IblEnvironment, create_cube_face_mip_view,
+    create_fullscreen_ibl_pipeline,
+};
 
-/// Unwraps six faces rendered by `relic_core::CubeCamera::face_camera` into the equirectangular
-/// layout the IBL convolutions sample. The face table matches `relic_core::CUBE_CAMERA_FACES`.
-const FACES_TO_EQUIRECT_WGSL: &str = r#"
-const PI: f32 = 3.14159265359;
+/// Direct cubemap-array GGX prefilter and cosine-irradiance convolution matching
+/// `relic_core::CUBE_CAMERA_FACES` (no equirectangular unwrap or `atan2`/`acos` per sample).
+const PROBE_CONVOLVE_WGSL: &str = r#"
 const TAU: f32 = 6.28318530718;
 
 struct FsOut {
@@ -31,66 +31,164 @@ fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> FsOut {
     return out;
 }
 
-@group(0) @binding(0) var face_sampler: sampler;
-@group(0) @binding(1) var faces: texture_2d_array<f32>;
+struct BakeUniforms {
+    face_roughness: vec4<f32>,
+};
 
-@fragment
-fn fs_equirect(in: FsOut) -> @location(0) vec4<f32> {
-    let phi = (in.uv.x - 0.5) * TAU;
-    let theta = in.uv.y * PI;
-    let d = vec3<f32>(sin(theta) * cos(phi), cos(theta), sin(theta) * sin(phi));
+@group(0) @binding(0) var<uniform> u: BakeUniforms;
+@group(1) @binding(0) var face_sampler: sampler;
+@group(1) @binding(1) var faces: texture_2d_array<f32>;
+
+fn radical_inverse_vdc(bits_in: u32) -> f32 {
+    var bits = (bits_in << 16u) | (bits_in >> 16u);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    return f32(bits) * 2.3283064365386963e-10;
+}
+
+fn hammersley(i: u32, n: u32) -> vec2<f32> {
+    return vec2<f32>(f32(i) / f32(n), radical_inverse_vdc(i));
+}
+
+// WebGPU cubemap face direction matching `TextureViewDimension::Cube`:
+// +X (0), -X (1), +Y (2), -Y (3), +Z (4), -Z (5).
+fn cube_face_dir(face: u32, uv: vec2<f32>) -> vec3<f32> {
+    let s = uv.x * 2.0 - 1.0;
+    let t = 1.0 - uv.y * 2.0;
+    var d = vec3<f32>(0.0, 0.0, 1.0);
+    switch face {
+        case 0u: { d = vec3<f32>( 1.0,  t, -s); }
+        case 1u: { d = vec3<f32>(-1.0,  t,  s); }
+        case 2u: { d = vec3<f32>( s,  1.0, -t); }
+        case 3u: { d = vec3<f32>( s, -1.0,  t); }
+        case 4u: { d = vec3<f32>( s,  t,  1.0); }
+        default: { d = vec3<f32>(-s,  t, -1.0); }
+    }
+    return normalize(d);
+}
+
+// Samples the 6 captured `CubeCamera` faces directly along `d` (matching `CUBE_CAMERA_FACES`).
+fn sample_faces(d: vec3<f32>) -> vec3<f32> {
     let a = abs(d);
-
     var face = 0;
-    var forward = vec3<f32>(1.0, 0.0, 0.0);
-    var up = vec3<f32>(0.0, 1.0, 0.0);
+    var uv = vec2<f32>(0.5);
     if a.x >= a.y && a.x >= a.z {
-        if d.x < 0.0 {
+        let inv = 0.5 / max(a.x, 1e-6);
+        if d.x >= 0.0 {
+            face = 0;
+            uv = vec2<f32>(0.5 + d.z * inv, 0.5 - d.y * inv);
+        } else {
             face = 1;
-            forward = vec3<f32>(-1.0, 0.0, 0.0);
+            uv = vec2<f32>(0.5 - d.z * inv, 0.5 - d.y * inv);
         }
     } else if a.y >= a.z {
+        let inv = 0.5 / max(a.y, 1e-6);
         if d.y >= 0.0 {
             face = 2;
-            forward = vec3<f32>(0.0, 1.0, 0.0);
-            up = vec3<f32>(0.0, 0.0, 1.0);
+            uv = vec2<f32>(0.5 + d.x * inv, 0.5 - d.z * inv);
         } else {
             face = 3;
-            forward = vec3<f32>(0.0, -1.0, 0.0);
-            up = vec3<f32>(0.0, 0.0, -1.0);
+            uv = vec2<f32>(0.5 + d.x * inv, 0.5 + d.z * inv);
         }
-    } else if d.z >= 0.0 {
-        face = 4;
-        forward = vec3<f32>(0.0, 0.0, 1.0);
     } else {
-        face = 5;
-        forward = vec3<f32>(0.0, 0.0, -1.0);
+        let inv = 0.5 / max(a.z, 1e-6);
+        if d.z >= 0.0 {
+            face = 4;
+            uv = vec2<f32>(0.5 - d.x * inv, 0.5 - d.y * inv);
+        } else {
+            face = 5;
+            uv = vec2<f32>(0.5 + d.x * inv, 0.5 - d.y * inv);
+        }
+    }
+    let rgb = textureSampleLevel(faces, face_sampler, uv, face, 0.0).rgb;
+    return clamp(rgb, vec3<f32>(0.0), vec3<f32>(65500.0));
+}
+
+fn tangent_basis(n: vec3<f32>) -> mat3x3<f32> {
+    let up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.999);
+    let t = normalize(cross(up, n));
+    let b = cross(n, t);
+    return mat3x3<f32>(t, b, n);
+}
+
+@fragment
+fn fs_prefilter(in: FsOut) -> @location(0) vec4<f32> {
+    let face = u32(u.face_roughness.x + 0.5);
+    let roughness = clamp(u.face_roughness.y, 0.0, 1.0);
+    let n = cube_face_dir(face, in.uv);
+
+    if roughness <= 0.005 {
+        return vec4<f32>(sample_faces(n), 1.0);
     }
 
-    let right = cross(forward, up);
-    let along = max(dot(d, forward), 1e-6);
-    let uv = vec2<f32>(0.5 + 0.5 * dot(d, right) / along, 0.5 - 0.5 * dot(d, up) / along);
-    let rgb = textureSampleLevel(faces, face_sampler, uv, face, 0.0).rgb;
-    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(65500.0)), 1.0);
+    let basis = tangent_basis(n);
+    let a = roughness * roughness;
+    let a2_minus_1 = a * a - 1.0;
+    var acc = vec3<f32>(0.0);
+    var total_w = 0.0;
+
+    const SAMPLES: u32 = 32u;
+    for (var i: u32 = 0u; i < SAMPLES; i = i + 1u) {
+        let xi = hammersley(i, SAMPLES);
+        let phi = TAU * xi.x;
+        let cos_theta = sqrt(max((1.0 - xi.y) / max(1.0 + a2_minus_1 * xi.y, 1e-6), 0.0));
+        let sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+        let h_local = vec3<f32>(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
+        let h = normalize(basis * h_local);
+        let l = normalize(2.0 * dot(n, h) * h - n);
+        let ndotl = max(dot(n, l), 0.0);
+        if ndotl > 0.0 {
+            acc += sample_faces(l) * ndotl;
+            total_w += ndotl;
+        }
+    }
+
+    let out_rgb = select(sample_faces(n), acc / total_w, total_w > 1e-5);
+    return vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(65500.0)), 1.0);
+}
+
+@fragment
+fn fs_irradiance(in: FsOut) -> @location(0) vec4<f32> {
+    let face = u32(u.face_roughness.x + 0.5);
+    let n = cube_face_dir(face, in.uv);
+    let basis = tangent_basis(n);
+
+    var acc = vec3<f32>(0.0);
+    const SAMPLES: u32 = 64u;
+    for (var i: u32 = 0u; i < SAMPLES; i = i + 1u) {
+        let xi = hammersley(i, SAMPLES);
+        let phi = TAU * xi.x;
+        let cos_theta = sqrt(max(1.0 - xi.y, 0.0));
+        let sin_theta = sqrt(max(xi.y, 0.0));
+        let l_local = vec3<f32>(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
+        let l = normalize(basis * l_local);
+        acc += sample_faces(l);
+    }
+
+    let irradiance = clamp(acc * (1.0 / f32(SAMPLES)), vec3<f32>(0.0), vec3<f32>(65500.0));
+    return vec4<f32>(irradiance, 1.0);
 }
 "#;
 
-/// The pipeline that unwraps probe faces, shared by every [`CubeProbe`] of a renderer.
+/// The direct-from-faces convolution pipelines shared by every [`CubeProbe`] of a renderer.
 #[derive(Debug)]
 pub(crate) struct ProbeBaker {
     bgl: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
+    prefilter_pipeline: wgpu::RenderPipeline,
+    irradiance_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
 }
 
 impl ProbeBaker {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, cache: &IblCache) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-probe-equirect-shader"),
-            source: wgpu::ShaderSource::Wgsl(FACES_TO_EQUIRECT_WGSL.into()),
+            label: Some("relic-probe-convolve-shader"),
+            source: wgpu::ShaderSource::Wgsl(PROBE_CONVOLVE_WGSL.into()),
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-probe-equirect-bgl"),
+            label: Some("relic-probe-faces-bgl"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -111,16 +209,24 @@ impl ProbeBaker {
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-probe-equirect-pl"),
-            bind_group_layouts: &[Some(&bgl)],
+            label: Some("relic-probe-convolve-pl"),
+            bind_group_layouts: &[Some(&cache.slot_bgl), Some(&bgl)],
             immediate_size: 0,
         });
-        let pipeline = create_fullscreen_ibl_pipeline(
+        let prefilter_pipeline = create_fullscreen_ibl_pipeline(
             device,
-            "relic-probe-equirect-pipeline",
+            "relic-probe-prefilter-pipeline",
             &layout,
             &shader,
-            "fs_equirect",
+            "fs_prefilter",
+            IBL_FORMAT,
+        );
+        let irradiance_pipeline = create_fullscreen_ibl_pipeline(
+            device,
+            "relic-probe-irradiance-pipeline",
+            &layout,
+            &shader,
+            "fs_irradiance",
             IBL_FORMAT,
         );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -134,22 +240,23 @@ impl ProbeBaker {
         });
         Self {
             bgl,
-            pipeline,
+            prefilter_pipeline,
+            irradiance_pipeline,
             sampler,
         }
     }
 }
 
-/// GPU storage of one reflection probe: the six captured faces, their equirectangular unwrap,
-/// and the [`IblEnvironment`] filtered from it. Re-baking reuses every texture.
+/// GPU storage of one reflection probe: the six captured faces, cached convolution render-target
+/// views, and the [`IblEnvironment`] filtered from them. Re-baking reuses every texture and view.
 #[derive(Debug)]
 pub(crate) struct CubeProbe {
     resolution: u32,
     format: wgpu::TextureFormat,
     faces: wgpu::Texture,
     faces_bg: wgpu::BindGroup,
-    equirect_view: wgpu::TextureView,
-    equirect_bg: wgpu::BindGroup,
+    prefilter_views: Vec<wgpu::TextureView>,
+    irradiance_views: [wgpu::TextureView; CUBE_FACES as usize],
     env: IblEnvironment,
 }
 
@@ -198,32 +305,35 @@ impl CubeProbe {
             ],
         });
 
-        let width = (resolution * 4).min(MAX_EQUIRECT_WIDTH);
-        let equirect = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("relic-probe-equirect"),
-            size: wgpu::Extent3d {
-                width,
-                height: (width / 2).max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: IBL_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+        let env = cache.new_environment(device);
+        let mut prefilter_views = Vec::with_capacity((IBL_SPECULAR_MIPS * CUBE_FACES) as usize);
+        for mip in 0..IBL_SPECULAR_MIPS {
+            for face in 0..CUBE_FACES {
+                prefilter_views.push(create_cube_face_mip_view(
+                    &env._prefiltered_tex,
+                    "relic-probe-prefilter-face-mip",
+                    face,
+                    mip,
+                ));
+            }
+        }
+        let irradiance_views = std::array::from_fn(|face| {
+            create_cube_face_mip_view(
+                &env._irradiance_tex,
+                "relic-probe-irradiance-face",
+                face as u32,
+                0,
+            )
         });
-        let equirect_view = equirect.create_view(&Default::default());
-        let equirect_bg = cache.equirect_bind_group(device, &equirect_view);
 
         Self {
             resolution,
             format,
             faces,
             faces_bg,
-            equirect_view,
-            equirect_bg,
-            env: cache.new_environment(device),
+            prefilter_views,
+            irradiance_views,
+            env,
         }
     }
 
@@ -265,20 +375,27 @@ impl CubeProbe {
         );
     }
 
-    /// Unwraps the six faces and filters them into [`Self::env`].
+    /// Filters the six captured faces directly into [`Self::env`].
     pub(crate) fn encode_bake(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         cache: &IblCache,
         baker: &ProbeBaker,
     ) {
-        {
-            let mut pass =
-                begin_color_pass(encoder, "relic-probe-equirect-pass", &self.equirect_view);
-            pass.set_pipeline(&baker.pipeline);
-            pass.set_bind_group(0, &self.faces_bg, &[]);
+        for (slot, dst) in self.prefilter_views.iter().enumerate() {
+            let mut pass = begin_color_pass(encoder, "relic-probe-prefilter-pass", dst);
+            pass.set_pipeline(&baker.prefilter_pipeline);
+            pass.set_bind_group(0, &cache.slot_bgs[slot], &[]);
+            pass.set_bind_group(1, &self.faces_bg, &[]);
             pass.draw(0..3, 0..1);
         }
-        cache.encode_convolution(encoder, &self.equirect_bg, &self.env);
+        let irradiance_slot = (IBL_SPECULAR_MIPS * CUBE_FACES) as usize;
+        for (face, dst) in self.irradiance_views.iter().enumerate() {
+            let mut pass = begin_color_pass(encoder, "relic-probe-irradiance-pass", dst);
+            pass.set_pipeline(&baker.irradiance_pipeline);
+            pass.set_bind_group(0, &cache.slot_bgs[irradiance_slot + face], &[]);
+            pass.set_bind_group(1, &self.faces_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 }

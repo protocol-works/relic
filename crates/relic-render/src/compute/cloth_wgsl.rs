@@ -1,6 +1,11 @@
 //! WGSL compute, Geometry-Image pack, and Catmull-Rom bicubic render shaders for
 //! [`super::cloth::GpuSpringCloth`].
 
+#[path = "cloth_wgsl_fused.rs"]
+mod cloth_wgsl_fused;
+
+pub(super) use cloth_wgsl_fused::{CLOTH_FINALIZE_PACK_WGSL, CLOTH_TILED_WGSL};
+
 pub(super) const CLOTH_COMPUTE_BINDINGS_WGSL: &str = r#"
 struct ClothSimNode {
     pos_inv_mass: vec4<f32>,
@@ -320,7 +325,7 @@ fn cs_project(@builtin(global_invocation_id) gid: vec3<u32>) {
     pos = apply_provot_pin_tether(pos, c, r, cols, rows, 1.045);
     substep_start_pos = substep_start_pos + (pos - before_span);
 
-    if u.grid_counts.w != 0u {
+    if (u.grid_counts.w & 1u) != 0u {
         let center = u.sphere.xyz;
         let min_r = u.sphere.w + 0.02;
         let to_vert = pos - center;
@@ -435,7 +440,7 @@ fn cs_relax_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
     pos = apply_provot_pin_tether(pos, c, r, cols, rows, 1.055);
     substep_start_pos = substep_start_pos + (pos - before_strain);
 
-    if u.grid_counts.w != 0u {
+    if (u.grid_counts.w & 1u) != 0u {
         let center = u.sphere.xyz;
         let min_r = u.sphere.w + 0.022;
         let to_vert = pos - center;

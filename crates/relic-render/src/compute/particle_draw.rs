@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use super::particle_probe_light::PROBE_SHADER;
-use super::particles::{GpuSimParticle, PARTICLE_INSTANCE_ATTRS, UNIT_QUAD_ATTRS, UnitQuadVertex};
+use super::particles::{GpuSimParticle, PARTICLE_INSTANCE_ATTRS, PARTICLE_RENDER_WGSL};
 use super::taa_mask::reactive_mask_pipeline;
 use crate::color_hook::ColorHookBinding;
 use crate::context::{TargetFormats, color_target};
@@ -21,74 +21,6 @@ const ADDITIVE_BLENDING: wgpu::BlendState = wgpu::BlendState {
         operation: wgpu::BlendOperation::Add,
     },
 };
-
-const PARTICLE_RENDER_WGSL: &str = r#"
-struct DrawUniforms {
-    view_proj: mat4x4<f32>,
-    camera_right_scale: vec4<f32>,
-    camera_up: vec4<f32>,
-    camera_pos: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> u: DrawUniforms;
-
-struct VertIn {
-    @location(0) quad: vec2<f32>,
-    @location(1) pos_life: vec4<f32>,
-    @location(2) vel_size: vec4<f32>,
-    @location(3) color: vec4<f32>,
-};
-
-struct VertOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) local_xy: vec2<f32>,
-    @location(1) color: vec4<f32>,
-    //PROBE_VARYINGS
-    //@hook:    @location(4) @interpolate(flat) center: vec3<f32>,
-};
-
-@vertex
-fn vs_main(v: VertIn) -> VertOut {
-    let radius = max(v.vel_size.w * u.camera_right_scale.w, 1e-4);
-    let world_pos = v.pos_life.xyz
-        + (u.camera_right_scale.xyz * v.quad.x + u.camera_up.xyz * v.quad.y) * radius;
-    let life_fade = clamp(v.pos_life.w * 2.5, 0.0, 1.0);
-
-    var out: VertOut;
-    out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
-    out.local_xy = v.quad;
-    out.color = vec4<f32>(v.color.rgb, v.color.a * life_fade);
-    //@hook:    out.center = v.pos_life.xyz;
-    //PROBE_VERTEX
-    return out;
-}
-
-@fragment
-fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
-    let r2 = dot(in.local_xy, in.local_xy);
-    if r2 > 1.0 {
-        discard;
-    }
-    let falloff = exp(-r2 * 3.0) * (1.0 - r2);
-    let core = exp(-r2 * 9.5) * 0.45;
-    let alpha = clamp(in.color.a * (falloff + core), 0.0, 1.0);
-    if alpha < 0.003 {
-        discard;
-    }
-    let rgb = in.color.rgb/*PROBE_SURFACE*/ * (1.0 + core);
-    //@hook:    return vec4<f32>(_relic_hook(rgb, in.center), alpha);
-    return vec4<f32>(rgb, alpha); //@nohook
-}
-
-/// TAA reactive mask: the whole disc a particle may cover.
-@fragment
-fn fs_mask(in: VertOut) -> @location(0) vec4<f32> {
-    if dot(in.local_xy, in.local_xy) > 1.0 {
-        discard;
-    }
-    return vec4<f32>(1.0);
-}
-"#;
 
 /// Everything that depends on the colour hook. The hook's block follows the other bind groups of a
 /// variant.
@@ -241,18 +173,11 @@ impl ParticlePipelines {
     }
 }
 
-/// The unit quad per vertex and one [`GpuSimParticle`] per instance.
-fn particle_vertex_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
-    [
-        Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<UnitQuadVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &UNIT_QUAD_ATTRS,
-        }),
-        Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<GpuSimParticle>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &PARTICLE_INSTANCE_ATTRS,
-        }),
-    ]
+/// One [`GpuSimParticle`] per hardware-instanced billboard quad.
+fn particle_vertex_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 1] {
+    [Some(wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<GpuSimParticle>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &PARTICLE_INSTANCE_ATTRS,
+    })]
 }
