@@ -11,8 +11,8 @@ use std::f32::consts::{PI, TAU};
 use glam::Vec3;
 use relic_core::math::smoothstep;
 
-use super::GaitParams;
 use super::curve::{Curve, hermite};
+use super::{FOOT_PLANTS, GaitParams};
 use crate::clip::{AnimEvent, PoseClip};
 use crate::clip_builder::clip_from_frames;
 use crate::foot::{FootTarget, Leg};
@@ -331,10 +331,11 @@ pub(super) fn build(humanoid: &HumanoidRig, cycle: &GaitCycle, params: &GaitPara
         GaitKind::Run => "run",
     };
     let mut clip = clip_from_frames(rig, name, cycle.duration, &frames);
-    for (u, event) in [(0.02, "foot_plant_l"), (0.52, "foot_plant_r")] {
+    for (u, event) in [(0.02, FOOT_PLANTS[0]), (0.52, FOOT_PLANTS[1])] {
         clip.add_event(AnimEvent::new(u * cycle.duration, event));
     }
-    clip
+    clip.with_sync_markers(&FOOT_PLANTS)
+        .with_travel(Vec3::Z * cycle.speed)
 }
 
 /// Motion of everything above the legs.

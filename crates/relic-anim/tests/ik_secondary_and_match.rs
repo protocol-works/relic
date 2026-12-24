@@ -4,7 +4,7 @@
 use glam::{Quat, Vec2, Vec3};
 use relic_anim::{
     BoneTrack, FabrikConfig, Inertializer, LocalPose, LookAtBone, LookAtConfig, ModelPose,
-    MotionDatabase, MotionQuery, OrientationWarpConfig, PoseClip, Rig, SpringBoneChain,
+    MotionDatabase, MotionQuery, OrientationWarpConfig, PoseClip, PoseMotion, Rig, SpringBoneChain,
     SpringBoneCollider, SpringBoneConfig, StrideWarpConfig, TrajectoryPredictor, TwoBoneIkConfig,
     apply_orientation_warp, apply_stride_warp, apply_twist_bone, search_best_frame, solve_fabrik,
     solve_look_at_chain, solve_two_bone_ik,
@@ -448,7 +448,7 @@ fn motion_matching_selects_nearest_locomotion_clip_and_pairs_with_inertializer()
     let mut target_pose = LocalPose::from_rig(&rig);
     clips[m_sprint.clip_index].sample_into(&rig, m_sprint.time, LoopMode::Loop, &mut target_pose);
     let mut inertial = Inertializer::new(rig.bone_count(), 0.08);
-    inertial.transition(&local, &local, 1.0 / 60.0, &target_pose);
+    inertial.transition(PoseMotion::still(&local), PoseMotion::still(&target_pose));
     inertial.apply(&mut target_pose);
     assert!(
         (target_pose.get(hips).expect("hips").position - local.get(hips).expect("hips").position)

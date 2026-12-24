@@ -1,16 +1,16 @@
-//! Inertialized `AnimStateMachine<LocomotionState>` + `BlendSpace1D` / `MotionDatabase`
-//! evaluation, stride warping, forearm twist redistribution, analytic Two-Bone Foot IK onto stone
+//! `AnimGraph` with blend spaces, clips and a motion matching state, stride warping, forearm twist redistribution, analytic Two-Bone Foot IK onto stone
 //! steps, distributed Look-At IK, and deterministic 5-bone spring cloak simulation.
 
 mod clips;
 
+use std::sync::Arc;
+
 use relic_anim::math::{decay_spring_damper_exact_f32, wrap_angle_pi};
 use relic_anim::{
-    AnimParams, AnimStateMachine, AnimStateSource, BlendSpace1D, Inertializer, LocalPose,
-    LookAtBone, LookAtConfig, ModelPose, MotionDatabase, MotionQuery, PoseClip, Rig,
-    SpringBoneChain, SpringBoneCollider, SpringBoneConfig, StrideWarpConfig, TrajectoryPredictor,
-    TransitionKind, TwoBoneIkConfig, apply_stride_warp, apply_twist_bone, solve_look_at_chain,
-    solve_two_bone_ik,
+    AnimGraph, AnimParams, AnimStateMachine, AnimStateSource, BlendSpace1D, LocalPose, LookAtBone,
+    LookAtConfig, ModelPose, MotionDatabase, MotionMatching, PoseClip, Rig, SpringBoneChain,
+    SpringBoneCollider, SpringBoneConfig, StrideWarpConfig, TransitionRules, TwoBoneIkConfig,
+    apply_stride_warp, apply_twist_bone, solve_look_at_chain, solve_two_bone_ik,
 };
 use relic_core::glam::{Quat, Vec2, Vec3};
 use relic_core::{LoopMode, Scene, Skeleton, Transform};
@@ -23,7 +23,7 @@ use super::path::{LocomotionState, PatrolPath, stage_height, stage_normal};
 use super::{
     ANKLE_HEIGHT, B_CAPE_0, B_CAPE_1, B_CAPE_2, B_CAPE_3, B_CAPE_4, B_CHEST, B_HEAD, B_HIPS,
     B_L_CALF, B_L_FOOT, B_L_FOREARM, B_L_THIGH, B_L_TWIST, B_NECK, B_R_CALF, B_R_FOOT, B_R_FOREARM,
-    B_R_THIGH, B_R_TWIST, B_SPINE, BONE_COUNT, BONE_SPECS, DEFAULT_SPEED, PatrolMode,
+    B_R_THIGH, B_R_TWIST, B_SPINE, BONE_SPECS, DEFAULT_SPEED, PatrolMode,
 };
 
 const MAX_COMFORT_LEG_REACH: f32 = 0.834;
@@ -60,7 +60,6 @@ pub(super) struct AnimTelemetry {
     pub(super) active_state: LocomotionState,
     pub(super) prev_state: LocomotionState,
     pub(super) transitioning: bool,
-    pub(super) inertial_pct: f32,
     pub(super) ground_speed: f32,
     pub(super) terrain_y: f32,
     pub(super) left_sole_y: f32,
@@ -74,7 +73,6 @@ impl Default for AnimTelemetry {
             active_state: LocomotionState::Walk,
             prev_state: LocomotionState::Idle,
             transitioning: false,
-            inertial_pct: 0.0,
             ground_speed: WALK_SPEED,
             terrain_y: 0.0,
             left_sole_y: 0.0,
@@ -84,13 +82,38 @@ impl Default for AnimTelemetry {
     }
 }
 
+/// State of the animation graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    /// Plays the clips made for a gait.
+    Gait(LocomotionState),
+    /// Picks the best frames of standing, walking and running.
+    Matching,
+}
+
+/// What the patrol asks of the animation graph.
+#[derive(Clone, Copy, Debug)]
+struct Wish {
+    gait: LocomotionState,
+    speed: f32,
+    matching: bool,
+}
+
+impl Wish {
+    /// Stairs have a clip of their own, also with motion matching.
+    fn act(&self) -> Act {
+        if self.matching && self.gait != LocomotionState::Climb {
+            Act::Matching
+        } else {
+            Act::Gait(self.gait)
+        }
+    }
+}
+
 pub(super) struct AnimRuntime {
     rig: Rig,
     clips: Vec<PoseClip>,
-    fsm: AnimStateMachine<LocomotionState>,
-    motion_db: MotionDatabase,
-    trajectory: TrajectoryPredictor,
-    mm_inertial: Inertializer,
+    graph: AnimGraph<Act, Wish>,
     cape: SpringBoneChain,
     path: PatrolPath,
     patrol_u: f32,
@@ -100,21 +123,9 @@ pub(super) struct AnimRuntime {
     character_yaw_vel: f32,
     hips_y: f32,
     hips_y_vel: f32,
-    last_from_state: LocomotionState,
-    peak_transition_angle: f32,
-    scratch_pose: LocalPose,
-    raw_pose: LocalPose,
-    prev_pose: LocalPose,
-    prev_prev_pose: LocalPose,
     local_pose: LocalPose,
-    prev_char_model: ModelPose,
     char_model: ModelPose,
     model_pose: ModelPose,
-    mm_clip: usize,
-    mm_time: f32,
-    mm_search_accum: f32,
-    last_motion_match: bool,
-    last_dt: f32,
     telemetry: AnimTelemetry,
 }
 
@@ -132,7 +143,7 @@ impl AnimRuntime {
             }
         }
         let rig = builder.build().ok()?;
-        let (_humanoid, clips) = build_locomotion_clips(&rig);
+        let (humanoid, clips) = build_locomotion_clips(&rig);
 
         let walk_blend = BlendSpace1D::new()
             .with_sample(0.0, CLIP_IDLE)
@@ -142,27 +153,41 @@ impl AnimRuntime {
             .with_sample(WALK_SPEED * 0.7, CLIP_WALK)
             .with_sample(RUN_SPEED, CLIP_RUN);
 
-        let fsm = AnimStateMachine::new(
-            &rig,
-            LocomotionState::Walk,
-            AnimStateSource::Blend1D(walk_blend),
-        )
-        .with_state(
-            LocomotionState::Idle,
-            AnimStateSource::looping_clip(CLIP_IDLE),
-        )
-        .with_state(
-            LocomotionState::Climb,
-            AnimStateSource::looping_clip(CLIP_CLIMB),
-        )
-        .with_state(LocomotionState::Run, AnimStateSource::Blend1D(run_blend));
-
-        let mut db_builder =
+        let mut database =
             MotionDatabase::builder(B_HIPS, B_L_FOOT, B_R_FOOT).with_sample_fps(20.0);
-        for (idx, clip) in clips.iter().enumerate() {
-            db_builder.add_clip(idx, clip, LoopMode::Loop, &rig);
+        for clip in [CLIP_IDLE, CLIP_WALK, CLIP_RUN] {
+            database.add_clip(clip, &clips[clip], LoopMode::Loop, &rig);
         }
-        let motion_db = db_builder.build();
+        let matching = MotionMatching::new(Arc::new(database.build()), &rig);
+        let states = [
+            (
+                LocomotionState::Idle,
+                AnimStateSource::looping_clip(CLIP_IDLE),
+            ),
+            (LocomotionState::Walk, AnimStateSource::Blend1D(walk_blend)),
+            (
+                LocomotionState::Climb,
+                AnimStateSource::looping_clip(CLIP_CLIMB),
+            ),
+            (LocomotionState::Run, AnimStateSource::Blend1D(run_blend)),
+        ];
+        let mut machine = AnimStateMachine::new(
+            &rig,
+            Act::Matching,
+            AnimStateSource::Motion(Box::new(matching)),
+        );
+        let mut rules = TransitionRules::new()
+            .rule_from_any(Act::Matching)
+            .when(|wish: &Wish| wish.act() == Act::Matching);
+        for (gait, source) in states {
+            machine.add_state(Act::Gait(gait), source);
+            rules = rules
+                .rule_from_any(Act::Gait(gait))
+                .when(move |wish| wish.act() == Act::Gait(gait));
+        }
+        let graph = AnimGraph::new(machine.with_prepared_entries(&humanoid, &clips), rules)
+            .ok()?
+            .with_drive(|wish| AnimParams::from_scalar(wish.speed));
 
         let cape = SpringBoneChain::new(
             vec![B_CAPE_0, B_CAPE_1, B_CAPE_2, B_CAPE_3, B_CAPE_4],
@@ -184,20 +209,12 @@ impl AnimRuntime {
         model_pose.compute_from(&rig, &local_pose);
 
         Some(Self {
-            scratch_pose: local_pose.clone(),
-            raw_pose: local_pose.clone(),
-            prev_pose: local_pose.clone(),
-            prev_prev_pose: local_pose.clone(),
             local_pose,
-            prev_char_model: model_pose.clone(),
             char_model: model_pose.clone(),
             model_pose,
             rig,
             clips,
-            fsm,
-            motion_db,
-            trajectory: TrajectoryPredictor::new().with_half_lives(0.20, 0.14),
-            mm_inertial: Inertializer::new(BONE_COUNT, 0.11),
+            graph,
             cape,
             path,
             patrol_u: 0.0,
@@ -207,13 +224,6 @@ impl AnimRuntime {
             character_yaw_vel: 0.0,
             hips_y: start_y,
             hips_y_vel: 0.0,
-            last_from_state: LocomotionState::Idle,
-            peak_transition_angle: 0.25,
-            mm_clip: CLIP_WALK,
-            mm_time: 0.0,
-            mm_search_accum: 0.0,
-            last_motion_match: false,
-            last_dt: 1.0 / 60.0,
             telemetry: AnimTelemetry::default(),
         })
     }
@@ -286,57 +296,32 @@ impl AnimRuntime {
             self.manual_s = self.nearest_arc_s(target_xz);
         }
 
-        // 2. Evaluate AnimStateMachine<LocomotionState> (or MotionDatabase + Inertializer).
-        if desired_state != self.fsm.current_state() {
-            self.last_from_state = self.fsm.current_state();
-            let hl = match desired_state {
-                LocomotionState::Idle => 0.14,
-                LocomotionState::Climb => 0.12,
-                LocomotionState::Walk | LocomotionState::Run => 0.11,
-            };
-            let _ = self.fsm.transition_to(
-                desired_state,
-                TransitionKind::Inertialized { half_life: hl },
-            );
-            self.peak_transition_angle = 0.05;
-        }
-
-        if p.motion_match != self.last_motion_match {
-            self.last_motion_match = p.motion_match;
-            self.mm_search_accum = 1.0;
-        }
-
-        let anim_dt = if p.advance_patrol {
-            safe_dt * speed_scale.clamp(0.45, 1.85)
+        // 2. Let the graph pick a state and play it. A blend goes on while the patrol is paused.
+        let blend_dt = if self.graph.machine().is_transitioning() {
+            safe_dt
         } else {
             0.0
         };
-
-        let displayed_state = if p.motion_match {
-            self.evaluate_motion_matching(safe_dt, anim_dt, ground_speed, desired_state)
+        let anim_dt = if p.advance_patrol {
+            safe_dt * speed_scale.clamp(0.45, 1.85)
         } else {
-            let step_dt = anim_dt.max(if self.fsm.is_transitioning() {
-                safe_dt
-            } else {
-                0.0
-            });
-            self.fsm.step(
-                step_dt,
-                AnimParams::from_scalar(ground_speed),
-                &self.rig,
-                &self.clips,
-                &mut self.local_pose,
-            );
-            let cur_ang = max_inertial_angle(self.fsm.inertializer());
-            if cur_ang > self.peak_transition_angle {
-                self.peak_transition_angle = cur_ang;
-            }
-            self.fsm.current_state()
+            blend_dt
         };
-
-        self.prev_prev_pose.copy_from(&self.prev_pose);
-        self.prev_pose.copy_from(&self.local_pose);
-        self.last_dt = safe_dt;
+        let wish = Wish {
+            gait: desired_state,
+            speed: ground_speed,
+            matching: p.motion_match,
+        };
+        let _changed =
+            self.graph
+                .step(anim_dt, &wish, &self.rig, &self.clips, &mut self.local_pose);
+        let displayed_state = match self.graph.current_state() {
+            Act::Gait(gait) => gait,
+            Act::Matching => {
+                let clip = self.graph.machine().playing_clip();
+                clip.map_or(desired_state, state_for_clip)
+            }
+        };
 
         // 3. Forearm twist-bone redistribution (swing-twist) + character-local Stride Warping.
         apply_twist_bone(
@@ -356,7 +341,6 @@ impl AnimRuntime {
             0.55,
         );
 
-        self.prev_char_model.copy_from(&self.char_model);
         self.char_model.compute_from(&self.rig, &self.local_pose);
 
         if ground_speed > 0.06 {
@@ -403,85 +387,23 @@ impl AnimRuntime {
         // 7. Write final solved world-space pose into Scene's Skeleton nodes & update telemetry.
         self.model_pose.apply_to_scene(&self.rig, skeleton, scene);
 
-        let active_inertial = if p.motion_match {
-            &self.mm_inertial
+        let last = self.telemetry;
+        let prev_state = if last.active_state == displayed_state {
+            last.prev_state
         } else {
-            self.fsm.inertializer()
-        };
-        let cur_angle = max_inertial_angle(active_inertial);
-        let inertial_pct = if active_inertial.is_settled() || self.peak_transition_angle <= 1e-4 {
-            0.0
-        } else {
-            ((cur_angle / self.peak_transition_angle) * 100.0).clamp(0.0, 100.0)
+            last.active_state
         };
 
         self.telemetry = AnimTelemetry {
             active_state: displayed_state,
-            prev_state: self.last_from_state,
-            transitioning: inertial_pct >= 2.0,
-            inertial_pct,
+            prev_state,
+            transitioning: self.graph.machine().is_transitioning(),
             ground_speed,
             terrain_y: base_terrain_y,
             left_sole_y,
             right_sole_y,
             orb_pos,
         };
-    }
-
-    fn evaluate_motion_matching(
-        &mut self,
-        safe_dt: f32,
-        anim_dt: f32,
-        ground_speed: f32,
-        desired_state: LocomotionState,
-    ) -> LocomotionState {
-        let desired_vel = Vec2::new(0.0, ground_speed);
-        self.trajectory.step(safe_dt, desired_vel, 0.0);
-        self.mm_search_accum += safe_dt;
-        if self.mm_search_accum >= 0.16 {
-            self.mm_search_accum = 0.0;
-            let query = MotionQuery::from_poses_and_predictor(
-                &self.motion_db,
-                &self.rig,
-                &self.prev_char_model,
-                &self.char_model,
-                self.last_dt,
-                &self.trajectory,
-                desired_vel,
-                0.0,
-            );
-            let target_hit = self.motion_db.search(&query).map(|mut h| {
-                if desired_state == LocomotionState::Climb && ground_speed > 0.15 {
-                    h.clip_index = CLIP_CLIMB;
-                }
-                h
-            });
-            if let Some(hit) = target_hit
-                && (hit.clip_index != self.mm_clip || (hit.time - self.mm_time).abs() > 0.18)
-            {
-                self.last_from_state = state_for_clip(self.mm_clip);
-                if let Some(clip) = self.clips.get(hit.clip_index) {
-                    clip.sample_into(&self.rig, hit.time, LoopMode::Loop, &mut self.scratch_pose);
-                    self.mm_inertial.transition(
-                        &self.prev_pose,
-                        &self.prev_prev_pose,
-                        self.last_dt,
-                        &self.scratch_pose,
-                    );
-                    self.peak_transition_angle = max_inertial_angle(&self.mm_inertial).max(0.05);
-                }
-                self.mm_clip = hit.clip_index;
-                self.mm_time = hit.time;
-            }
-        }
-        if let Some(clip) = self.clips.get(self.mm_clip) {
-            self.mm_time = (self.mm_time + anim_dt).rem_euclid(clip.duration.max(1e-4));
-            clip.sample_into(&self.rig, self.mm_time, LoopMode::Loop, &mut self.raw_pose);
-        }
-        self.local_pose.copy_from(&self.raw_pose);
-        self.mm_inertial
-            .update_and_apply(safe_dt, &mut self.local_pose);
-        state_for_clip(self.mm_clip)
     }
 
     fn solve_world_placement_and_foot_ik(
@@ -674,14 +596,4 @@ const fn state_for_clip(clip_index: usize) -> LocomotionState {
         CLIP_RUN => LocomotionState::Run,
         _ => LocomotionState::Walk,
     }
-}
-
-#[inline]
-fn max_inertial_angle(inertial: &Inertializer) -> f32 {
-    let mut max_sq = 0.0_f32;
-    for b in inertial.bone_states() {
-        max_sq = max_sq
-            .max(b.rot_offset_axis_angle.length_squared() + b.pos_offset.length_squared() * 4.0);
-    }
-    max_sq.sqrt()
 }

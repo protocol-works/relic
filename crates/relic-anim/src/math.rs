@@ -25,7 +25,7 @@ pub fn quat_abs(q: Quat) -> Quat {
     if n.w < 0.0 { -n } else { n }
 }
 
-///Shortest-arc spherical linear interpolation between unit quaternions `a` and `b`.
+/// Shortest-arc spherical linear interpolation between unit quaternions `a` and `b`.
 #[inline]
 pub fn quat_slerp_shortest(a: Quat, b: Quat, t: f32) -> Quat {
     let na = safe_normalize_quat(a);
@@ -48,6 +48,19 @@ pub fn quat_to_scaled_angle_axis(q: Quat) -> Vec3 {
     } else {
         let half_angle = sin_half.atan2(pos.w.max(0.0));
         v * ((2.0 * half_angle) / sin_half)
+    }
+}
+
+/// Like [`quat_to_scaled_angle_axis`], but goes the way round that `q` stands for: a negative `w`
+/// gives an angle beyond half a turn.
+#[inline]
+pub(crate) fn quat_log(q: Quat) -> Vec3 {
+    let v = Vec3::new(q.x, q.y, q.z);
+    let sin_half = v.length();
+    if sin_half < 1e-6 {
+        v * 2.0
+    } else {
+        v * (2.0 * sin_half.atan2(q.w) / sin_half)
     }
 }
 

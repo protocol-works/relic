@@ -1,8 +1,8 @@
 //! Phase-synchronized 1D and 2D (Polar Gradient-Band & Shepard Inverse-Distance) blend spaces.
 
 use glam::Vec2;
-use relic_core::LoopMode;
 
+use super::mix::Mix;
 use crate::clip::PoseClip;
 use crate::math::wrap_angle_pi;
 use crate::pose::LocalPose;
@@ -87,13 +87,22 @@ impl BlendSpace1D {
         self
     }
 
+    /// Moves playback to `phase`, a share of the cycle.
+    pub fn set_phase(&mut self, phase: f32) {
+        self.phase = if phase.is_finite() {
+            phase.rem_euclid(1.0)
+        } else {
+            0.0
+        };
+    }
+
     /// Resets normalized playback phase (`[0.0, 1.0)`) to `0.0`.
     #[inline]
     pub fn reset_phase(&mut self) {
         self.phase = 0.0;
     }
 
-    /// Current normalized cycle phase in `[0.0, 1.0)`.
+    /// Place in the cycle in `[0.0, 1.0)`, starting at the first sync marker of the clips.
     #[inline]
     pub fn phase(&self) -> f32 {
         self.phase
@@ -145,8 +154,24 @@ impl BlendSpace1D {
         })
     }
 
-    /// Advances synchronized normalized phase by `dt` and evaluates the blended pose into `out`
-    /// (`0` allocations).
+    /// Clips of all samples.
+    pub(super) fn clips(&self) -> impl Iterator<Item = usize> + '_ {
+        self.samples.iter().map(|s| s.clip_index)
+    }
+
+    /// The clips at `param` with their weights.
+    pub(super) fn mix(&self, param: f32) -> Mix {
+        let mut mix = Mix::default();
+        if let Some(w) = self.resolve_weights(param) {
+            mix.add(w.clip_a, 1.0 - w.alpha, w.speed_scale);
+            mix.add(w.clip_b, w.alpha, w.speed_scale);
+        }
+        mix
+    }
+
+    /// Advances by `dt` and evaluates the blended pose into `out` (`0` allocations).
+    ///
+    /// Clips with [sync markers](PoseClip::with_sync_markers) reach them together.
     pub fn evaluate(
         &mut self,
         dt: f32,
@@ -156,29 +181,13 @@ impl BlendSpace1D {
         scratch: &mut LocalPose,
         out: &mut LocalPose,
     ) {
-        let Some(w) = self.resolve_weights(param) else {
-            out.reset_to_bind(rig);
-            return;
-        };
-        let dur_a = clips.get(w.clip_a).map_or(1.0, |c| c.duration.max(1e-4));
-        let dur_b = clips.get(w.clip_b).map_or(dur_a, |c| c.duration.max(1e-4));
-        let eff_dur = dur_a + (dur_b - dur_a) * w.alpha;
-        if dt.is_finite() && dt > 0.0 && eff_dur > 1e-5 {
-            self.phase = (self.phase + (dt * w.speed_scale) / eff_dur).rem_euclid(1.0);
-        }
+        let mix = self.mix(param);
+        mix.evaluate(&mut self.phase, dt, rig, clips, scratch, out);
+    }
 
-        if let Some(ca) = clips.get(w.clip_a) {
-            ca.sample_into(rig, self.phase * ca.duration, LoopMode::Loop, out);
-        } else {
-            out.reset_to_bind(rig);
-        }
-        if w.alpha > 1e-6
-            && w.clip_b != w.clip_a
-            && let Some(cb) = clips.get(w.clip_b)
-        {
-            cb.sample_into(rig, self.phase * cb.duration, LoopMode::Loop, scratch);
-            out.blend_lerp(scratch, w.alpha);
-        }
+    /// Place in the cycle, for the player.
+    pub(super) const fn cycle_mut(&mut self) -> &mut f32 {
+        &mut self.phase
     }
 }
 
@@ -264,13 +273,22 @@ impl BlendSpace2D {
         self
     }
 
+    /// Moves playback to `phase`, a share of the cycle.
+    pub fn set_phase(&mut self, phase: f32) {
+        self.phase = if phase.is_finite() {
+            phase.rem_euclid(1.0)
+        } else {
+            0.0
+        };
+    }
+
     /// Resets normalized playback phase to `0.0`.
     #[inline]
     pub fn reset_phase(&mut self) {
         self.phase = 0.0;
     }
 
-    /// Current normalized cycle phase in `[0.0, 1.0)`.
+    /// Place in the cycle in `[0.0, 1.0)`, starting at the first sync marker of the clips.
     #[inline]
     pub fn phase(&self) -> f32 {
         self.phase
@@ -388,8 +406,27 @@ impl BlendSpace2D {
         count
     }
 
-    /// Advances synchronized normalized phase by `dt` and evaluates up to 4 active directional
-    /// clips into `out` (`0` allocations).
+    /// Clips of all samples.
+    pub(super) fn clips(&self) -> impl Iterator<Item = usize> + '_ {
+        self.samples.iter().map(|s| s.clip_index)
+    }
+
+    /// The clips at `query` with their weights.
+    pub(super) fn mix(&self, query: Vec2) -> Mix {
+        let mut active = [(0_usize, 0.0_f32); MAX_BLEND2D_ACTIVE];
+        let count = self.compute_weights(query, &mut active);
+        let mut mix = Mix::default();
+        for (index, weight) in &active[..count] {
+            let sample = self.samples[*index];
+            mix.add(sample.clip_index, *weight, sample.speed_scale);
+        }
+        mix
+    }
+
+    /// Advances by `dt` and evaluates up to 4 active directional clips into `out`
+    /// (`0` allocations).
+    ///
+    /// Clips with [sync markers](PoseClip::with_sync_markers) reach them together.
     pub fn evaluate(
         &mut self,
         dt: f32,
@@ -399,47 +436,13 @@ impl BlendSpace2D {
         scratch: &mut LocalPose,
         out: &mut LocalPose,
     ) {
-        let mut active = [(0_usize, 0.0_f32); MAX_BLEND2D_ACTIVE];
-        let count = self.compute_weights(query, &mut active);
-        if count == 0 {
-            out.reset_to_bind(rig);
-            return;
-        }
+        let mix = self.mix(query);
+        mix.evaluate(&mut self.phase, dt, rig, clips, scratch, out);
+    }
 
-        let mut eff_dur = 0.0_f32;
-        let mut eff_speed = 0.0_f32;
-        for &(s_idx, w) in &active[..count] {
-            let sample = self.samples[s_idx];
-            let dur = clips
-                .get(sample.clip_index)
-                .map_or(1.0, |c| c.duration.max(1e-4));
-            eff_dur += dur * w;
-            eff_speed += sample.speed_scale * w;
-        }
-        if dt.is_finite() && dt > 0.0 && eff_dur > 1e-5 {
-            self.phase = (self.phase + (dt * eff_speed) / eff_dur).rem_euclid(1.0);
-        }
-
-        let first_sample = self.samples[active[0].0];
-        if let Some(c0) = clips.get(first_sample.clip_index) {
-            c0.sample_into(rig, self.phase * c0.duration, LoopMode::Loop, out);
-        } else {
-            out.reset_to_bind(rig);
-        }
-
-        let mut accum_w = active[0].1;
-        for &(s_idx, w) in &active[1..count] {
-            if w <= 1e-6 {
-                continue;
-            }
-            let sample = self.samples[s_idx];
-            if let Some(ck) = clips.get(sample.clip_index) {
-                ck.sample_into(rig, self.phase * ck.duration, LoopMode::Loop, scratch);
-                accum_w += w;
-                let alpha = (w / accum_w).clamp(0.0, 1.0);
-                out.blend_lerp(scratch, alpha);
-            }
-        }
+    /// Place in the cycle, for the player.
+    pub(super) const fn cycle_mut(&mut self) -> &mut f32 {
+        &mut self.phase
     }
 }
 

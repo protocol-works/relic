@@ -3,8 +3,9 @@
 //! Implements David Bollo (GDC 2018) / Daniel Holden ("Spring-It-On") single-clip transition
 //! blending: on an instant animation switch, [`Inertializer::transition`] captures the pose and
 //! velocity discontinuity `(pos_offset, pos_vel, rot_offset_axis_angle, rot_vel)` between the
-//! outgoing displayed pose and the newly selected target pose, then analytically decays those
-//! offsets toward zero using a critically-damped spring parameterized by `half_life`.
+//! motion shown so far and the newly selected one, then analytically decays those offsets toward
+//! zero using a critically-damped spring parameterized by `half_life`. The velocity of the new
+//! motion counts: switching to a clip that does the same thing changes nothing.
 //!
 //! Only **one** target clip is evaluated per frame, and rapid mid-transition re-interrupts preserve
 //! both `C^0` pose and `C^1` velocity continuity with zero popping and zero steady-state allocations.
@@ -12,10 +13,11 @@
 use glam::Vec3;
 
 use crate::math::{
-    decay_spring_damper_exact_vec3, quat_abs, quat_from_scaled_angle_axis,
-    quat_to_scaled_angle_axis, safe_normalize_quat,
+    decay_spring_damper_exact_vec3, quat_abs, quat_from_scaled_angle_axis, quat_log,
+    safe_normalize_quat,
 };
 use crate::pose::LocalPose;
+use crate::pose_motion::{BoneMotion, PoseMotion};
 
 /// Default inertialization decay half-life in seconds (`90 ms` — crisp locomotion/action transitions).
 pub const DEFAULT_INERTIAL_HALF_LIFE: f32 = 0.09;
@@ -117,134 +119,27 @@ impl Inertializer {
         self.active = false;
     }
 
-    /// Captures the pose and velocity discontinuity when transitioning instantaneously from
-    /// `prev_pose` (the previous frame's displayed pose, preceded by `prev_prev_pose` `prev_dt`
-    /// seconds earlier) to `new_pose` (the newly selected animation's pose at the transition instant).
+    /// Captures how far apart `from`, the motion shown so far, and `to`, the new one, are in pose
+    /// and in velocity.
     ///
-    /// Calling [`Self::apply`] immediately after `transition` (at `dt = 0`) reproduces `prev_pose`
-    /// without any discontinuity, including on rapid mid-transition re-interrupts.
-    pub fn transition(
-        &mut self,
-        prev_pose: &LocalPose,
-        prev_prev_pose: &LocalPose,
-        prev_dt: f32,
-        new_pose: &LocalPose,
-    ) {
-        let n = new_pose.bone_count();
-        if self.bones.len() != n {
-            self.bones.resize(n, BoneInertialState::default());
-        }
-        let inv_dt = if prev_dt.is_finite() && prev_dt > 1e-6 {
-            1.0 / prev_dt
-        } else {
-            0.0
-        };
-
-        let prev_tfs = prev_pose.transforms();
-        let prev2_tfs = prev_prev_pose.transforms();
-        let new_tfs = new_pose.transforms();
-
-        let mut any_active = false;
-        for (i, &new_tf) in new_tfs.iter().enumerate().take(n) {
-            let prev_tf = prev_tfs.get(i).copied().unwrap_or(new_tf);
-            let prev2_tf = prev2_tfs.get(i).copied().unwrap_or(prev_tf);
-
-            let pos_offset = prev_tf.position - new_tf.position;
-            let pos_vel = (prev_tf.position - prev2_tf.position) * inv_dt;
-
-            // Rotation offset q_off satisfies q_off * new_rot == prev_rot.
-            let q_off =
-                quat_abs(prev_tf.rotation * safe_normalize_quat(new_tf.rotation).conjugate());
-            let rot_offset_axis_angle = quat_to_scaled_angle_axis(q_off);
-
-            let q_vel_step =
-                quat_abs(prev_tf.rotation * safe_normalize_quat(prev2_tf.rotation).conjugate());
-            let rot_vel = quat_to_scaled_angle_axis(q_vel_step) * inv_dt;
-
-            let scale_offset = prev_tf.scale - new_tf.scale;
-            let scale_vel = (prev_tf.scale - prev2_tf.scale) * inv_dt;
-
-            let state = BoneInertialState {
-                pos_offset,
-                pos_vel,
-                rot_offset_axis_angle,
-                rot_vel,
-                scale_offset,
-                scale_vel,
-            };
-            if !state.is_settled() {
-                any_active = true;
-            }
-            self.bones[i] = state;
-        }
-        self.active = any_active;
-    }
-
-    /// Variant of [`Self::transition`] for callers passing **un-inertialized** raw source poses
-    /// (`raw_prev_source`, `raw_prev_prev_source`): folds any still-active offset and velocity in
-    /// `self` onto `raw_prev_source` before computing the new discontinuity against `new_pose`.
-    pub fn transition_from_raw_source(
-        &mut self,
-        raw_prev_source: &LocalPose,
-        raw_prev_prev_source: &LocalPose,
-        prev_dt: f32,
-        new_pose: &LocalPose,
-    ) {
-        if !self.active {
-            self.transition(raw_prev_source, raw_prev_prev_source, prev_dt, new_pose);
-            return;
-        }
-        let n = new_pose.bone_count();
-        if self.bones.len() != n {
-            self.bones.resize(n, BoneInertialState::default());
-        }
-        let inv_dt = if prev_dt.is_finite() && prev_dt > 1e-6 {
-            1.0 / prev_dt
-        } else {
-            0.0
-        };
-
-        let prev_tfs = raw_prev_source.transforms();
-        let prev2_tfs = raw_prev_prev_source.transforms();
-        let new_tfs = new_pose.transforms();
-
-        let mut any_active = false;
-        for (i, &new_tf) in new_tfs.iter().enumerate().take(n) {
-            let cur = self.bones[i];
-            let prev_src = prev_tfs.get(i).copied().unwrap_or(new_tf);
-            let prev2_src = prev2_tfs.get(i).copied().unwrap_or(prev_src);
-
-            let displayed_pos = prev_src.position + cur.pos_offset;
-            let pos_offset = displayed_pos - new_tf.position;
-            let pos_vel = (prev_src.position - prev2_src.position) * inv_dt + cur.pos_vel;
-
-            let cur_q_off = quat_from_scaled_angle_axis(cur.rot_offset_axis_angle);
-            let displayed_rot = safe_normalize_quat(cur_q_off * prev_src.rotation);
-            let q_off = quat_abs(displayed_rot * safe_normalize_quat(new_tf.rotation).conjugate());
-            let rot_offset_axis_angle = quat_to_scaled_angle_axis(q_off);
-
-            let q_src_step =
-                quat_abs(prev_src.rotation * safe_normalize_quat(prev2_src.rotation).conjugate());
-            let rot_vel = quat_to_scaled_angle_axis(q_src_step) * inv_dt + cur.rot_vel;
-
-            let displayed_scale = prev_src.scale + cur.scale_offset;
-            let scale_offset = displayed_scale - new_tf.scale;
-            let scale_vel = (prev_src.scale - prev2_src.scale) * inv_dt + cur.scale_vel;
-
-            let state = BoneInertialState {
-                pos_offset,
-                pos_vel,
-                rot_offset_axis_angle,
-                rot_vel,
-                scale_offset,
-                scale_vel,
-            };
-            if !state.is_settled() {
-                any_active = true;
-            }
-            self.bones[i] = state;
-        }
-        self.active = any_active;
+    /// Calling [`Self::apply`] right afterwards reproduces the pose of `from`, and the motion goes
+    /// on at its velocity. Since what was shown includes any offset that is still decaying, a new
+    /// transition may interrupt a running one.
+    pub fn transition(&mut self, from: PoseMotion<'_>, to: PoseMotion<'_>) {
+        self.bones.clear();
+        self.bones
+            .extend(from.bones().zip(to.bones()).map(|(from, to)| {
+                let (rot_offset_axis_angle, rot_vel) = rotation_offset(&from, &to);
+                BoneInertialState {
+                    pos_offset: from.position - to.position,
+                    pos_vel: from.velocity - to.velocity,
+                    rot_offset_axis_angle,
+                    rot_vel,
+                    scale_offset: from.scale - to.scale,
+                    scale_vel: from.scale_velocity - to.scale_velocity,
+                }
+            }));
+        self.active = self.bones.iter().any(|b| !b.is_settled());
     }
 
     /// Analytically advances all active spring offsets by `dt` seconds without modifying a pose.
@@ -301,6 +196,20 @@ impl Inertializer {
         self.update(dt);
         self.apply(pose);
     }
+}
+
+/// Turn that leads from `to` to `from`, as a scaled axis, and how fast it changes.
+fn rotation_offset(from: &BoneMotion, to: &BoneMotion) -> (Vec3, Vec3) {
+    /// Seconds over which the change is measured.
+    const STEP: f32 = 0.01;
+    let offset = quat_abs(from.rotation * to.rotation.conjugate());
+    let next = quat_from_scaled_angle_axis(from.spin * STEP)
+        * offset
+        * quat_from_scaled_angle_axis(to.spin * STEP).conjugate();
+    // The same side as before, or an offset of about half a turn would flip over.
+    let next = if next.dot(offset) < 0.0 { -next } else { next };
+    let start = quat_log(offset);
+    (start, (quat_log(next) - start) / STEP)
 }
 
 #[inline]

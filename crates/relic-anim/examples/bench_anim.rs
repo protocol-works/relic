@@ -15,7 +15,7 @@ use std::time::Instant;
 use glam::{Mat4, Quat, Vec2, Vec3};
 use relic_anim::{
     BoneTrack, FabrikConfig, Inertializer, LocalPose, LookAtBone, LookAtConfig, ModelPose,
-    MotionDatabase, MotionQuery, PoseClip, Rig, SpringBoneChain, SpringBoneCollider,
+    MotionDatabase, MotionQuery, PoseClip, PoseMotion, Rig, SpringBoneChain, SpringBoneCollider,
     SpringBoneConfig, TrajectoryPredictor, TwoBoneIkConfig, search_best_frame, solve_fabrik,
     solve_look_at_chain, solve_two_bone_ik,
 };
@@ -294,7 +294,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 active_clip = matched.clip_index;
                 active_time = matched.time;
                 clips[active_clip].sample_into(&h.rig, active_time, LoopMode::Loop, &mut local);
-                inertial.transition(&prev_local, &prev2_local, dt, &local);
+                inertial.transition(
+                    PoseMotion::since(&prev_local, &prev2_local, dt),
+                    PoseMotion::still(&local),
+                );
             }
         }
 

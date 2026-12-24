@@ -1,8 +1,8 @@
 //! Feature scene `character-rig`: stylized multi-material Astral Wayfarer patrolling a closed
 //! twilight courtyard path, climbing a 3-step stone-and-brass staircase, pausing on an upper
 //! overlook, and running down a sloped stone ramp while tracking an orbiting golden astrolabe wisp.
-//! Showcases `relic-anim` (`AnimStateMachine`, `BlendSpace1D`, Bollo/Holden `Inertializer`,
-//! `MotionDatabase` matching, `StrideWarpConfig`, analytic Two-Bone Foot IK, distributed Look-At
+//! Showcases `relic-anim` (`AnimGraph` with `TransitionRules`, `BlendSpace1D` and `MotionMatching`
+//! states and adaptive blends, `StrideWarpConfig`, analytic Two-Bone Foot IK, distributed Look-At
 //! IK, swing-twist forearm bones, and deterministic `SpringBoneChain` velvet cloak) alongside GPU
 //! Dual-Quaternion Skinning (`SkinningMode::DualQuaternion` vs `LinearBlend`).
 
@@ -141,8 +141,8 @@ pub(super) fn bind_world_positions() -> [Vec3; BONE_COUNT] {
     pos
 }
 
-/// Interactive Wave 13 showcase for `relic-anim` (`AnimStateMachine`, Two-Bone Foot IK on stone
-/// steps, inertialization, spring cloak) + GPU Dual-Quaternion Skinning (`DQS`).
+/// Interactive Wave 13 showcase for `relic-anim` (`AnimGraph`, Two-Bone Foot IK on stone
+/// steps, spring cloak) + GPU Dual-Quaternion Skinning (`DQS`).
 pub struct CharacterRig {
     scene: Scene,
     skeleton: Skeleton,
@@ -168,7 +168,7 @@ impl CharacterRig {
     pub const INFO: FeatureInfo = FeatureInfo {
         id: "character-rig",
         title: "Character Rig",
-        summary: "Courtyard patrol & stair-climb: AnimStateMachine, Foot IK, spring cape & DQS",
+        summary: "Courtyard patrol & stair-climb: AnimGraph, Foot IK, spring cape & DQS",
         background_hex: BACKGROUND_HEX,
         home: CameraPreset {
             focus: Vec3::new(0.08, 0.92, -0.06),
@@ -481,10 +481,9 @@ impl FeatureScene for CharacterRig {
             let t = anim.telemetry();
             let transition = if t.transitioning {
                 format!(
-                    "{} → {} · Inertial {:>2.0}%",
+                    "{} → {} · Blending",
                     t.prev_state.label(),
-                    t.active_state.label(),
-                    t.inertial_pct
+                    t.active_state.label()
                 )
             } else if self.motion_match {
                 format!(
@@ -557,7 +556,15 @@ mod tests {
     #[cfg(feature = "anim")]
     #[test]
     fn auto_patrol_traverses_walk_climb_idle_and_run_with_grounded_step_ik() {
+        for motion_match in [false, true] {
+            patrol(motion_match);
+        }
+    }
+
+    #[cfg(feature = "anim")]
+    fn patrol(motion_match: bool) {
         let mut s = CharacterRig::new();
+        s.motion_match = motion_match;
         let mut seen = [false; 4];
         let mut saw_split_step_boots = false;
         let dt = 1.0 / 60.0;

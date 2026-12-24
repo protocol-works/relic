@@ -1,6 +1,9 @@
 //! Agent self-inspection and biomechanical quality auditing ([`audit_clip`],
 //! [`audit_clip_with_thresholds`], [`ClipAuditReport`], [`ClipAuditThresholds`],
-//! [`ClipAuditIssue`], [`JointLimitViolation`]).
+//! [`ClipAuditIssue`], [`JointLimitViolation`]) and of the transitions between clips
+//! ([`audit_transitions`]).
+
+mod transitions;
 
 use std::fmt;
 
@@ -10,6 +13,11 @@ use crate::clip::PoseClip;
 use crate::humanoid::{HumanoidBone, HumanoidRig, JointAngleRange};
 use crate::math::safe_normalize_quat;
 use crate::pose::{LocalPose, ModelPose};
+
+pub use transitions::{
+    AuditedState, GroundMotion, TransitionAuditConfig, TransitionAuditReport, TransitionQuality,
+    audit_transitions,
+};
 
 /// Configurable biomechanical quality thresholds for [`audit_clip_with_thresholds`].
 #[derive(Clone, Copy, Debug, PartialEq)]

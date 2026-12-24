@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Features — Animation Graphs (`relic-anim`)
+
+- Added `AnimGraph` with `TransitionRules` (conditions, triggers, phase windows, priorities, locks),
+  `AnimLayer` for masked and additive graphs, and `MotionMatching` as a state
+  (`AnimStateSource::Motion`).
+- Transitions can start in the frame that fits best (`Entry::BestMatch`) and pick their own length
+  (`TransitionKind::ADAPTIVE`). Clips stay in step by sync markers, and root motion and events go
+  through blends (`AnimStateMachine::root_motion`, `collect_events`).
+- Added `audit_transitions`, which measures pops, jolts and foot slide of every transition. Between
+  idle, walk, run and jump, the mean jolt drops from `141` to `35 °/s` with the adaptive default.
+- Inertialization counts the velocity of the target motion, a crossfade that interrupts another one
+  no longer pops, and motion matching no longer ignores a change of speed when it has few clips.
+- A step takes about `1 us` for a 19-bone humanoid, without allocations (`bench_graph`).
+- `character-rig` runs on `AnimGraph`, with motion matching as one of its states.
+- **Breaking:** `Inertializer::transition` and `DeadBlender::start` take `PoseMotion`s,
+  `PoseClip::sample_with_root_motion` needs no scratch pose, `AnimStateSource` gained `Empty` and
+  `Motion` and is no longer `PartialEq`, `AnimParams` gained `facing`, and
+  `MotionFeatureWeights::trajectory_position` defaults to `8.0`.
+
 ### Features — Realistic Humanoids & Contact-Driven Animation Builders (`relic-character`, `relic-anim`)
 
 - **`relic-character`:**

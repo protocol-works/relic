@@ -16,6 +16,9 @@ use crate::hand_pose::HandPose;
 use crate::humanoid::{HumanoidBone, HumanoidRig, Side};
 use crate::pose_builder::{ArmPose, LegPose};
 
+/// Events at which the left and the right foot are planted. They keep gaits in step.
+const FOOT_PLANTS: [&str; 2] = ["foot_plant_l", "foot_plant_r"];
+
 pub use action::{JumpParams, SitParams};
 pub use cycle::{GaitCycle, GaitKind};
 pub use set::LocomotionSet;

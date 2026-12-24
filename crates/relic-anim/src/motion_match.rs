@@ -86,7 +86,8 @@ impl MotionFeature {
 /// Relative importance weights applied per feature group during [`MotionDatabase`] normalization.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionFeatureWeights {
-    /// Weight on future 2D trajectory positions (responsiveness to desired path; default `1.25`).
+    /// Weight on future 2D trajectory positions (default `8.0`). If it is too low, a character with
+    /// few clips keeps standing when it is asked to walk, because its feet match better.
     pub trajectory_position: f32,
     /// Weight on future 2D trajectory facing vectors (strafe/turn responsiveness; default `1.0`).
     pub trajectory_facing: f32,
@@ -101,7 +102,7 @@ pub struct MotionFeatureWeights {
 impl Default for MotionFeatureWeights {
     fn default() -> Self {
         Self {
-            trajectory_position: 1.25,
+            trajectory_position: 8.0,
             trajectory_facing: 1.0,
             foot_position: 1.0,
             foot_velocity: 1.0,
@@ -143,6 +144,7 @@ pub struct MotionDatabaseBuilder {
     sample_fps: f32,
     horizons: [f32; 3],
     weights: MotionFeatureWeights,
+    clips: Vec<(usize, LoopMode)>,
     metas: Vec<MotionFrameMeta>,
     raw_features: Vec<[f32; MOTION_FEATURE_DIM]>,
 }
@@ -157,6 +159,7 @@ impl MotionDatabaseBuilder {
             sample_fps: 30.0,
             horizons: DEFAULT_TRAJECTORY_HORIZONS,
             weights: MotionFeatureWeights::default(),
+            clips: Vec::new(),
             metas: Vec::new(),
             raw_features: Vec::new(),
         }
@@ -200,6 +203,8 @@ impl MotionDatabaseBuilder {
         if clip.duration <= 1e-5 || rig.is_empty() {
             return;
         }
+        self.clips.retain(|(clip, _)| *clip != clip_index);
+        self.clips.push((clip_index, loop_mode));
         let dt = 1.0 / self.sample_fps;
         let frame_count = ((clip.duration * self.sample_fps).round() as usize).max(1);
         let fd_eps = (0.5 * dt).max(1e-3);
@@ -325,6 +330,7 @@ impl MotionDatabaseBuilder {
                 right_foot_bone: self.right_foot_bone,
                 mean,
                 scale,
+                clips: self.clips,
                 metas: Vec::new(),
                 normalized_features: Vec::new(),
             };
@@ -346,20 +352,23 @@ impl MotionDatabaseBuilder {
         }
 
         // Compute group-averaged standard deviations so 2D/3D vector axes remain isotropic!
-        let group_ranges: &[(usize, usize)] = &[
-            (0, 6),   // trajectory positions
-            (6, 12),  // trajectory facings
-            (12, 15), // left foot pos
-            (15, 18), // left foot vel
-            (18, 21), // right foot pos
-            (21, 24), // right foot vel
-            (24, 27), // hip vel
+        // Differences smaller than the last number, in meters, meters per second or as part of a
+        // unit vector, are noise such as the sway of the pelvis. Clips that hardly differ in a
+        // feature must not blow it up.
+        let groups: &[(usize, usize, f32)] = &[
+            (0, 6, 0.10),   // trajectory positions
+            (6, 12, 0.25),  // trajectory facings
+            (12, 15, 0.05), // left foot pos
+            (15, 18, 0.25), // left foot vel
+            (18, 21, 0.05), // right foot pos
+            (21, 24, 0.25), // right foot vel
+            (24, 27, 0.10), // hip vel
         ];
         let weight_sqrt = self.weights.per_dim_sqrt();
-        for &(lo, hi) in group_ranges {
+        for &(lo, hi, least) in groups {
             let group_len = (hi - lo) as f32;
             let avg_var: f32 = variance[lo..hi].iter().sum::<f32>() / group_len;
-            let std = avg_var.sqrt().max(1e-2);
+            let std = avg_var.sqrt().max(least);
             for d in lo..hi {
                 scale[d] = weight_sqrt[d] / std;
             }
@@ -377,6 +386,7 @@ impl MotionDatabaseBuilder {
             right_foot_bone: self.right_foot_bone,
             mean,
             scale,
+            clips: self.clips,
             metas: self.metas,
             normalized_features,
         }
@@ -471,7 +481,13 @@ fn sample_future_trajectory(
             (tf.position, tf.rotation)
         };
 
-        let local_p = world_to_root_local_point(cur_root_tf, fut_pos_w);
+        // A clip that plays in place still leads somewhere.
+        let played = if loop_mode == LoopMode::Loop {
+            h.max(0.0)
+        } else {
+            raw_t.min(clip.duration) - t_cur
+        };
+        let local_p = world_to_root_local_point(cur_root_tf, fut_pos_w) + clip.travel() * played;
         positions[k] = Vec2::new(local_p.x, local_p.z);
 
         let fut_fwd_w = fut_rot_w * Vec3::Z;
@@ -522,6 +538,7 @@ pub struct MotionDatabase {
     right_foot_bone: usize,
     mean: [f32; MOTION_FEATURE_DIM],
     scale: [f32; MOTION_FEATURE_DIM],
+    clips: Vec<(usize, LoopMode)>,
     metas: Vec<MotionFrameMeta>,
     normalized_features: Vec<[f32; MOTION_FEATURE_DIM]>,
 }
@@ -564,6 +581,30 @@ impl MotionDatabase {
     #[inline]
     pub fn frame_meta(&self, frame_index: usize) -> Option<MotionFrameMeta> {
         self.metas.get(frame_index).copied()
+    }
+
+    /// Clips added with [`MotionDatabaseBuilder::add_clip`] and how each of them is played.
+    pub fn clips(&self) -> &[(usize, LoopMode)] {
+        &self.clips
+    }
+
+    /// How a clip is played. Clips that are only known by raw frames loop.
+    pub fn clip_mode(&self, clip_index: usize) -> LoopMode {
+        self.clips
+            .iter()
+            .find(|(clip, _)| *clip == clip_index)
+            .map_or(LoopMode::Loop, |(_, mode)| *mode)
+    }
+
+    /// Frame of a clip that is closest to `time` in seconds.
+    pub fn frame_at(&self, clip_index: usize, time: f32) -> Option<usize> {
+        let gap = |meta: &MotionFrameMeta| (meta.time - time).abs();
+        self.metas
+            .iter()
+            .enumerate()
+            .filter(|(_, meta)| meta.clip_index == clip_index)
+            .min_by(|a, b| gap(a.1).total_cmp(&gap(b.1)))
+            .map(|(frame, _)| frame)
     }
 
     /// Slice of all indexed frame metadata entries.

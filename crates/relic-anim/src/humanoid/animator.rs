@@ -4,14 +4,16 @@
 
 mod contact;
 mod gaze;
+mod overlay;
 
 use glam::{Mat4, Quat, Vec3};
-use relic_core::math::smoothstep;
 use relic_core::{DualQuat, LoopMode, Scene, Skeleton, Transform};
 
 use crate::clip::PoseClip;
 use crate::foot::Leg;
-use crate::graph::{AnimParams, AnimStateMachine, AnimStateSource, TransitionKind};
+use crate::graph::{
+    AnimParams, AnimStateMachine, AnimStateSource, Transition, TransitionKind, TransitionRules,
+};
 use crate::humanoid::{HumanoidBone, HumanoidRig, Side};
 use crate::ik::{TwoBoneIkConfig, solve_two_bone_ik};
 use crate::inertialize::Inertializer;
@@ -21,43 +23,7 @@ use crate::rig::Rig;
 use crate::secondary::{SpringBoneChain, SpringBoneCollider, apply_twist_bone};
 use contact::FootContact;
 use gaze::Gaze;
-
-#[derive(Clone, Debug)]
-struct UpperBodyOverlay {
-    clip_index: usize,
-    loop_mode: LoopMode,
-    weight: f32,
-    cursor_time: f32,
-    fade: Fade,
-}
-
-/// Coming in or going out, with the current share of the overlay.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Fade {
-    In(f32),
-    Out(f32),
-}
-
-impl Fade {
-    /// Seconds for a full fade.
-    const TIME: f32 = 0.22;
-
-    const fn level(self) -> f32 {
-        match self {
-            Self::In(level) | Self::Out(level) => level,
-        }
-    }
-
-    /// Next step of the fade; `None` once the overlay is gone.
-    fn advance(self, dt: f32) -> Option<Self> {
-        let step = dt / Self::TIME;
-        match self {
-            Self::In(level) => Some(Self::In((level + step).min(1.0))),
-            Self::Out(level) if level > step => Some(Self::Out(level - step)),
-            Self::Out(_) => None,
-        }
-    }
-}
+use overlay::UpperBodyOverlay;
 
 /// High-level, zero-steady-state-allocation character animation controller wrapping
 /// [`HumanoidRig`], [`AnimStateMachine`], [`Inertializer`], terrain Two-Bone Foot IK, distributed
@@ -154,8 +120,8 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
     /// Registers an automatic transition fired when a [`LoopMode::Once`] state finishes.
     #[inline]
     #[must_use]
-    pub fn with_on_finish_transition(mut self, from: S, to: S, kind: TransitionKind) -> Self {
-        self.state_machine.add_on_finish_transition(from, to, kind);
+    pub fn with_on_finish_transition(mut self, from: S, to: S, how: impl Into<Transition>) -> Self {
+        self.state_machine.add_on_finish_transition(from, to, how);
         self
     }
 
@@ -263,24 +229,38 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
             .transition_to(state, TransitionKind::default())
     }
 
-    /// Requests a transition to `state` using an explicit [`TransitionKind`].
+    /// Lets `rules` change the state. Call it once per frame, before stepping by the same `dt`.
+    /// Returns the new state if a rule has fired.
+    pub fn apply_rules<P, T: Copy + Eq>(
+        &mut self,
+        dt: f32,
+        rules: &mut TransitionRules<S, P, T>,
+        input: &P,
+    ) -> Option<S> {
+        rules.update(dt, input, &mut self.state_machine, &self.clips)
+    }
+
+    /// Compares all clips of the states added so far for [`crate::Entry::BestMatch`]; see
+    /// [`AnimStateMachine::prepare_entries`].
+    #[must_use]
+    pub fn with_prepared_entries(mut self) -> Self {
+        self.state_machine
+            .prepare_entries(&self.humanoid, &self.clips);
+        self
+    }
+
+    /// Requests a transition to `state` with an explicit blend ([`TransitionKind`]), entry
+    /// ([`crate::Entry`]) or both ([`Transition`]).
     #[inline]
-    pub fn set_state_with(&mut self, state: S, kind: TransitionKind) -> bool {
-        self.state_machine.transition_to(state, kind)
+    pub fn set_state_with(&mut self, state: S, how: impl Into<Transition>) -> bool {
+        self.state_machine.transition_to(state, how)
     }
 
     /// Layers a masked upper-body gesture clip (such as [`crate::GaitGenerator::wave`]) over locomotion.
     pub fn play_upper_body_overlay(&mut self, clip_index: usize, loop_mode: LoopMode, weight: f32) {
         if clip_index < self.clips.len() && weight > 0.0 {
-            // A gesture that replaces another one takes over at the level that was reached.
-            let level = self.overlay.as_ref().map_or(0.0, |o| o.fade.level());
-            self.overlay = Some(UpperBodyOverlay {
-                clip_index,
-                loop_mode,
-                weight: weight.clamp(0.0, 1.0),
-                cursor_time: 0.0,
-                fade: Fade::In(level),
-            });
+            let last = self.overlay.as_ref();
+            self.overlay = Some(UpperBodyOverlay::start(last, clip_index, loop_mode, weight));
         } else {
             self.clear_upper_body_overlay();
         }
@@ -290,7 +270,7 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
     #[inline]
     pub fn clear_upper_body_overlay(&mut self) {
         if let Some(overlay) = &mut self.overlay {
-            overlay.fade = Fade::Out(overlay.fade.level());
+            overlay.fade_out();
         }
     }
 
@@ -314,6 +294,19 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
         params: AnimParams,
         ground_height: impl Fn(f32, f32) -> f32,
     ) {
+        self.step_layered(dt, params, ground_height, |_, _, _, _| {});
+    }
+
+    /// Variant of [`Self::step_with_params`] that lets `layers` change the pose before the feet
+    /// are placed. It is given the time step, the rig, the clips and the pose, as
+    /// [`crate::AnimLayer::step`] needs them.
+    pub fn step_layered(
+        &mut self,
+        dt: f32,
+        params: AnimParams,
+        ground_height: impl Fn(f32, f32) -> f32,
+        layers: impl FnOnce(f32, &Rig, &[PoseClip], &mut LocalPose),
+    ) {
         let safe_dt = if dt.is_finite() && dt > 0.0 {
             dt.min(0.1)
         } else {
@@ -331,6 +324,12 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
 
         // 2. Optional masked upper-body overlay (e.g. waving while walking).
         self.apply_overlay(safe_dt);
+        layers(
+            safe_dt,
+            self.humanoid.rig(),
+            &self.clips,
+            &mut self.local_pose,
+        );
 
         // 3. Automatic forearm swing-twist redistribution.
         if self.twist_weight.abs() > 1e-4 {
@@ -402,35 +401,18 @@ impl<S: Copy + Eq> HumanoidAnimator<S> {
     }
 
     fn apply_overlay(&mut self, dt: f32) {
-        let Some(overlay) = &mut self.overlay else {
-            return;
-        };
-        let (Some(clip), Some(fade)) =
-            (self.clips.get(overlay.clip_index), overlay.fade.advance(dt))
-        else {
-            self.overlay = None;
-            return;
-        };
-        overlay.fade = fade;
-        overlay.cursor_time += dt;
-        if overlay.loop_mode == LoopMode::Once
-            && matches!(fade, Fade::In(_))
-            && overlay.cursor_time >= clip.duration - Fade::TIME
+        if let Some(overlay) = &mut self.overlay
+            && !overlay.apply(
+                dt,
+                self.humanoid.rig(),
+                &self.clips,
+                &self.upper_body_mask,
+                &mut self.overlay_pose,
+                &mut self.local_pose,
+            )
         {
-            overlay.fade = Fade::Out(fade.level());
+            self.overlay = None;
         }
-        clip.sample_into(
-            self.humanoid.rig(),
-            overlay.cursor_time,
-            overlay.loop_mode,
-            &mut self.overlay_pose,
-        );
-        let level = smoothstep(0.0, 1.0, fade.level());
-        self.local_pose.blend_masked(
-            &self.overlay_pose,
-            &self.upper_body_mask,
-            overlay.weight * level,
-        );
     }
 
     fn solve_world_and_foot_ik(&mut self, safe_dt: f32, ground_height: &impl Fn(f32, f32) -> f32) {

@@ -109,12 +109,14 @@ pub mod math;
 pub mod motion_match;
 pub mod pose;
 pub mod pose_builder;
+mod pose_motion;
 pub mod rig;
 pub mod secondary;
 
 pub use audit::{
-    ClipAuditIssue, ClipAuditReport, ClipAuditThresholds, JointAxis, JointLimitViolation,
-    audit_clip, audit_clip_with_thresholds,
+    AuditedState, ClipAuditIssue, ClipAuditReport, ClipAuditThresholds, GroundMotion, JointAxis,
+    JointLimitViolation, TransitionAuditConfig, TransitionAuditReport, TransitionQuality,
+    audit_clip, audit_clip_with_thresholds, audit_transitions,
 };
 pub use clip::{AnimEvent, BoneTrack, PoseClip};
 pub use clip_builder::{ClipBuilder, Ease};
@@ -124,8 +126,10 @@ pub use gait::{
     SitParams, StairParams,
 };
 pub use graph::{
-    AnimParams, AnimStateMachine, AnimStateSource, BlendMode2D, BlendSample1D, BlendSample2D,
-    BlendSpace1D, BlendSpace2D, BlendWeights1D, MAX_BLEND2D_ACTIVE, TransitionKind,
+    AnimGraph, AnimLayer, AnimParams, AnimStateMachine, AnimStateSource, BlendMode2D,
+    BlendSample1D, BlendSample2D, BlendSpace1D, BlendSpace2D, BlendWeights1D, Entry, LayerMode,
+    MAX_BLEND2D_ACTIVE, MotionMatching, RuleBuilder, RuleError, Transition, TransitionKind,
+    TransitionRules,
 };
 pub use hand_pose::{Finger, HandPose};
 pub use humanoid::{
@@ -145,6 +149,7 @@ pub use motion_match::{
 };
 pub use pose::{BoneMask, LocalPose, ModelPose, RootMotionDelta, RootMotionMode};
 pub use pose_builder::{ArmPose, LegPose, PoseBuilder};
+pub use pose_motion::PoseMotion;
 pub use rig::{Rig, RigBuilder, RigError};
 pub use secondary::{
     SpringBoneChain, SpringBoneCollider, SpringBoneConfig, TwistHelper, apply_twist_bone,

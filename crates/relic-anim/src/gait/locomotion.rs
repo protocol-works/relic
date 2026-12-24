@@ -2,7 +2,7 @@
 
 use glam::Vec3;
 
-use super::StairParams;
+use super::{FOOT_PLANTS, StairParams};
 use crate::clip::PoseClip;
 use crate::clip_builder::ClipBuilder;
 use crate::hand_pose::HandPose;
@@ -123,8 +123,9 @@ pub(super) fn build_climb_stairs(humanoid: &HumanoidRig, params: &StairParams) -
         .with_overlap(HumanoidBone::RightForearm, 0.04)
         .with_overlap(HumanoidBone::LeftHand, 0.07)
         .with_overlap(HumanoidBone::RightHand, 0.07)
-        .event(0.03, "foot_plant_l")
-        .event(0.53, "foot_plant_r")
+        .event(0.03, FOOT_PLANTS[0])
+        .event(0.53, FOOT_PLANTS[1])
         .clamped()
         .build_looping()
+        .with_sync_markers(&FOOT_PLANTS)
 }

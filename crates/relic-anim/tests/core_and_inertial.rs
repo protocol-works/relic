@@ -4,8 +4,8 @@
 use glam::{Mat4, Quat, Vec2, Vec3};
 use relic_anim::{
     AnimEvent, AnimParams, AnimStateMachine, AnimStateSource, BlendMode2D, BlendSpace1D,
-    BlendSpace2D, BoneMask, BoneTrack, Inertializer, LocalPose, ModelPose, PoseClip, Rig, RigError,
-    RootMotionMode, TransitionKind,
+    BlendSpace2D, BoneMask, BoneTrack, Inertializer, LocalPose, ModelPose, PoseClip, PoseMotion,
+    Rig, RigError, RootMotionMode, TransitionKind,
 };
 use relic_core::{AnimationClip, KeyframeTrack, LoopMode, Scene, Skeleton, Transform};
 
@@ -164,7 +164,6 @@ fn pose_clip_events_wrap_safe_and_animation_clip_bridge() {
     assert_eq!(names, vec!["cycle_end", "foot_l"]);
 
     // Wrap-safe root motion across `0.90 -> 0.10` moves forward (`+0.20` Z), never backward `-0.80`!
-    let mut scratch = LocalPose::from_rig(&rig);
     let mut out = LocalPose::from_rig(&rig);
     let rm = clip.sample_with_root_motion(
         &rig,
@@ -172,7 +171,6 @@ fn pose_clip_events_wrap_safe_and_animation_clip_bridge() {
         0.10,
         LoopMode::Loop,
         RootMotionMode::PlanarXz,
-        &mut scratch,
         &mut out,
     );
     assert!((rm.translation.z - 0.20).abs() < 1e-4);
@@ -194,7 +192,10 @@ fn inertializer_zero_pop_mid_transition_reinterrupt_and_settle() {
     target_a.get_mut(1).expect("spine").rotation = Quat::from_rotation_x(-0.7);
 
     let mut inertial = Inertializer::new(rig.bone_count(), 0.08);
-    inertial.transition(&prev, &prev2, 1.0 / 60.0, &target_a);
+    inertial.transition(
+        PoseMotion::since(&prev, &prev2, 1.0 / 60.0),
+        PoseMotion::still(&target_a),
+    );
     assert!(!inertial.is_settled());
 
     // Zero pop at `dt = 0`: `apply` onto `target_a` must match `prev` exactly!
@@ -216,7 +217,10 @@ fn inertializer_zero_pop_mid_transition_reinterrupt_and_settle() {
     target_b.get_mut(1).expect("spine").position = Vec3::new(0.4, 0.35, -0.4);
     target_b.get_mut(1).expect("spine").rotation = Quat::from_rotation_z(1.1);
 
-    inertial.transition(&f2, &f1, dt, &target_b);
+    inertial.transition(
+        PoseMotion::since(&f2, &f1, dt),
+        PoseMotion::still(&target_b),
+    );
     let mut at_reinterrupt = target_b.clone();
     inertial.apply(&mut at_reinterrupt);
     let s_f2 = f2.get(1).expect("spine");

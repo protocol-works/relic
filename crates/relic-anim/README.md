@@ -34,7 +34,7 @@ let mut animator = HumanoidAnimator::new(
 .with_state(Loco::Walk, AnimStateSource::looping_clip(1))
 .with_state(Loco::Run, AnimStateSource::looping_clip(2));
 
-animator.set_state(Loco::Walk); // critically-damped spring inertialization
+animator.set_state(Loco::Walk); // blends from whatever is on screen
 animator.set_transform(Vec3::new(0.0, 0.0, 1.5), 0.0);
 animator.set_look_at(Some(Vec3::new(0.6, 1.5, 3.0)));
 animator.step(1.0 / 60.0, 1.2, |x, z| terrain_height(x, z)); // 0 steady-state heap allocations
@@ -117,9 +117,8 @@ let mut animator = HumanoidAnimator::new(humanoid, set.clips, Loco::Move, source
 - **Dead blending (`dead_blend`):** Daniel Holden's [dead blending](https://theorangeduck.com/page/dead-blending)
   carries the old motion on with fading velocity while blending into the new one, which suits
   transitions between very different motions (`TransitionKind::DeadBlend`).
-- **State machines & blend spaces (`graph`):** `enum`-typed `AnimStateMachine<S>` with
-  inertialized, dead-blended or crossfaded transitions, phase-synchronized `BlendSpace1D` (`Idle -> Walk -> Run`),
-  and `BlendSpace2D` (`PolarGradientBand` directional locomotion and Shepard `InverseDistance`).
+- **State machines & blend spaces (`graph`):** `enum`-typed `AnimStateMachine<S>`, whose states play
+  clips, `BlendSpace1D`, `BlendSpace2D` or motion matching. See [Animation graphs](#animation-graphs).
 - **Inverse kinematics & locomotion warping (`ik`):** closed-form analytic `solve_two_bone_ik`
   (pole target, axial twist, soft hyper-extension cushion, end-effector rotation), multi-bone
   `solve_fabrik` with angular cone limits, distributed spine/neck/head `solve_look_at_chain`, and
@@ -128,8 +127,33 @@ let mut animator = HumanoidAnimator::new(humanoid, set.clips, Loco::Move, source
   `apply_twist_chain`) and fixed-substep `SpringBoneChain` with gravity, wind, root-movement
   inertia, cone limits, and `SpringBoneCollider::{Sphere, Capsule}` push-out.
 - **Lightweight motion matching (`motion_match`):** z-score normalized 27-float `MotionDatabase`,
-  analytical spring-damped `TrajectoryPredictor`, and branch-and-bound `search_best_frame` paired
-  directly with `Inertializer`.
+  analytical spring-damped `TrajectoryPredictor`, and branch-and-bound `search_best_frame`. As a
+  state of a graph it needs no more than the database.
+
+## Animation graphs
+
+`AnimGraph` is a state machine plus rules. The documentation of the `graph` module has a complete
+example with a motion matching state and a jump.
+
+- **Rules (`TransitionRules`)** say when to change the state: by a condition on your own input type,
+  a trigger, the time or the place in a clip. They have priorities and can be locked against
+  interruption. `AnimGraph::new` reports rules that name unknown states or would always fire.
+- **Blends (`TransitionKind`)** start from what is on screen, so any transition may interrupt another.
+  `ADAPTIVE` is the default of rules: it blends for longer the further apart the poses are, and lets
+  the old motion last only where it leads towards the new one. Choose `Inertialized` for the
+  quickest response, and `Crossfade` with `Entry::SamePhase` between gaits.
+- **Entries (`Entry`)** say where the new clip starts. `BestMatch` finds the frame closest to the
+  pose and its velocity in a table that `with_prepared_entries` makes in advance.
+- **Layers (`AnimLayer`)** play a graph of their own on some bones, or add it to the pose below. A
+  layer in an `Empty` state fades out.
+- **Sync markers, events and root motion:** clips that share markers, such as the foot plants of all
+  gaits, stay in step while they blend, although their steps are unevenly long. Events come from the
+  clip that counts most, so that no footstep is heard twice, and `root_motion` blends as well.
+- **Motion matching (`AnimStateSource::Motion`)** picks its frames by pose and wanted path, and starts
+  where the state before it has left off.
+- **Audit (`audit_transitions`)** plays each transition from many moments and reports how far bones
+  jump, how much their velocity does, and how far the standing foot slides, beyond what the two
+  clips do by themselves. Assert `is_clean()` in a test of your own graph.
 
 ## Usage
 
@@ -142,5 +166,6 @@ relic = { version = "0.1.0-dev", features = ["anim"] }
 ## Micro-benchmark
 
 ```bash
-cargo run -p relic-anim --example bench_anim --release
+cargo run -p relic-anim --example bench_anim --release   # a whole character
+cargo run -p relic-anim --example bench_graph --release  # states, transitions, rules and layers
 ```

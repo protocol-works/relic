@@ -1,6 +1,9 @@
 //! Rig-indexed [`PoseClip`], [`BoneTrack`], deterministic wrap-safe [`AnimEvent`] timeline
 //! firing, and conversion from [`relic_core::AnimationClip`].
 
+mod root_motion;
+mod sync;
+
 use std::collections::HashMap;
 
 use glam::{Quat, Vec3, Vec4};
@@ -9,7 +12,7 @@ use relic_core::{
 };
 
 use crate::math::{quat_slerp_shortest, safe_normalize_quat};
-use crate::pose::{LocalPose, RootMotionDelta, RootMotionMode};
+use crate::pose::LocalPose;
 use crate::rig::Rig;
 
 /// Deterministic timeline marker fired when clip playback crosses [`Self::time`].
@@ -147,6 +150,8 @@ pub struct PoseClip {
     pub duration: f32,
     tracks: Vec<BoneTrack>,
     events: Vec<AnimEvent>,
+    sync: Vec<f32>,
+    travel: Vec3,
 }
 
 impl PoseClip {
@@ -161,6 +166,8 @@ impl PoseClip {
             },
             tracks: Vec::new(),
             events: Vec::new(),
+            sync: Vec::new(),
+            travel: Vec3::ZERO,
         }
     }
 
@@ -176,6 +183,8 @@ impl PoseClip {
             duration,
             tracks,
             events: Vec::new(),
+            sync: Vec::new(),
+            travel: Vec3::ZERO,
         }
     }
 
@@ -239,6 +248,8 @@ impl PoseClip {
             duration,
             tracks,
             events: Vec::new(),
+            sync: Vec::new(),
+            travel: Vec3::ZERO,
         }
     }
 
@@ -346,80 +357,6 @@ impl PoseClip {
                 dst.scale = scale;
             }
         }
-    }
-
-    /// Evaluates `cur_time` into `out`, locks the root-motion bone in `out`, and returns the
-    /// wrap-safe [`RootMotionDelta`] accumulated between `prev_time` and `cur_time` (`0` allocations).
-    pub fn sample_with_root_motion(
-        &self,
-        rig: &Rig,
-        prev_time: f32,
-        cur_time: f32,
-        loop_mode: LoopMode,
-        mode: RootMotionMode,
-        scratch: &mut LocalPose,
-        out: &mut LocalPose,
-    ) -> RootMotionDelta {
-        let Some(root_bone) = rig.root_motion_bone() else {
-            self.sample_into(rig, cur_time, loop_mode, out);
-            return RootMotionDelta::IDENTITY;
-        };
-
-        if loop_mode == LoopMode::Loop && self.duration > 1e-6 {
-            let p_wrapped = prev_time.rem_euclid(self.duration);
-            let c_wrapped = cur_time.rem_euclid(self.duration);
-            let wrapped = (cur_time > prev_time && (cur_time - prev_time) >= self.duration - 1e-6)
-                || (cur_time >= 0.0
-                    && prev_time >= 0.0
-                    && prev_time <= self.duration
-                    && cur_time < prev_time)
-                || (cur_time > prev_time && c_wrapped < p_wrapped);
-
-            if wrapped {
-                self.sample_into(rig, p_wrapped, LoopMode::Once, scratch);
-                let tf_prev = scratch
-                    .get(root_bone)
-                    .copied()
-                    .unwrap_or_else(|| rig.bind_transform(root_bone));
-
-                self.sample_into(rig, self.duration, LoopMode::Once, scratch);
-                let tf_end = scratch
-                    .get(root_bone)
-                    .copied()
-                    .unwrap_or_else(|| rig.bind_transform(root_bone));
-
-                self.sample_into(rig, 0.0, LoopMode::Once, scratch);
-                let tf_start = scratch
-                    .get(root_bone)
-                    .copied()
-                    .unwrap_or_else(|| rig.bind_transform(root_bone));
-
-                self.sample_into(rig, c_wrapped, LoopMode::Once, out);
-                let tf_cur = out
-                    .get(root_bone)
-                    .copied()
-                    .unwrap_or_else(|| rig.bind_transform(root_bone));
-
-                let d1 = RootMotionDelta::extract_between(tf_prev, tf_end, mode);
-                let d2 = RootMotionDelta::extract_between(tf_start, tf_cur, mode);
-                out.lock_root_motion_bone(rig, mode);
-                return d1.then(d2);
-            }
-        }
-
-        self.sample_into(rig, prev_time, loop_mode, scratch);
-        let tf_prev = scratch
-            .get(root_bone)
-            .copied()
-            .unwrap_or_else(|| rig.bind_transform(root_bone));
-        self.sample_into(rig, cur_time, loop_mode, out);
-        let tf_cur = out
-            .get(root_bone)
-            .copied()
-            .unwrap_or_else(|| rig.bind_transform(root_bone));
-        let delta = RootMotionDelta::extract_between(tf_prev, tf_cur, mode);
-        out.lock_root_motion_bone(rig, mode);
-        delta
     }
 
     /// Collects all [`AnimEvent`]s firing on the half-open playback window `[prev_t, cur_t)`
