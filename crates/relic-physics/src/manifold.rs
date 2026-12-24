@@ -128,6 +128,7 @@ impl ManifoldPoints {
     }
 
     /// Copies up to [`MAX_MANIFOLD_POINTS`] points from `slice`.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn from_slice(slice: &[ContactPoint]) -> Self {
         let mut out = Self::new();

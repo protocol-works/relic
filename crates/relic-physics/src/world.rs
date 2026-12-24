@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use glam::{Mat3A, Quat, Vec3, Vec3A};
+use glam::{Mat3, Mat3A, Quat, Vec3, Vec4};
 use relic_core::{Aabb, MeshData, Ray, Scene};
 
 use crate::body::{BodyType, PhysicsShape, RigidBody, RigidBodyId, normalize_quat_safe};
@@ -19,10 +19,10 @@ use crate::query::{
     sweep_sphere_shape,
 };
 use crate::solver::{
-    BodyArenaAccess, PreparedContacts, SolverMass, SolverVel, WarmStartCache,
+    BodyArenaAccess, PreparedContacts, SolverMass, SolverPosBody, SolverVel, WarmStartCache,
     pre_step_contacts_into, propagate_wake_across_links_with_scratch, refresh_warm_cache,
-    solve_contacts_position_iteration, solve_contacts_velocity_iteration,
-    update_island_sleeping_with_scratch,
+    reset_position_solver_epochs, solve_contacts_position_iteration,
+    solve_contacts_velocity_iteration, update_island_sleeping_with_scratch,
 };
 
 mod body_bvh;
@@ -230,6 +230,8 @@ struct PhysicsScratch {
     joint_pairs: Vec<(RigidBodyId, RigidBodyId)>,
     vel_bodies: Vec<SolverVel>,
     mass_bodies: Vec<SolverMass>,
+    pos_bodies: Vec<SolverPosBody>,
+    pos_inertia_cache: Vec<(Quat, Mat3)>,
     prepared_contacts: PreparedContacts,
     uf_parent: Vec<usize>,
     uf_awake_dynamic: Vec<bool>,
@@ -242,6 +244,10 @@ struct PhysicsScratch {
     pre_projection: Vec<(Vec3, Quat)>,
     /// Per body slot: how far the body reaches from its origin, for travel due to rotation.
     bound_radius: Vec<f32>,
+    /// Per body slot: pre-normalized orientation for the current detect pass.
+    norm_rots: Vec<Quat>,
+    /// Per body slot: whether the body exceeded `CONTACT_REFRESH_TRAVEL` in `MovedBodies`.
+    body_moved: Vec<bool>,
     /// Manifolds of the previous detection pass, and which pair each run of them belongs to.
     prev_manifolds: Vec<ContactManifold>,
     pair_spans: Vec<PairSpan>,
@@ -726,24 +732,32 @@ impl PhysicsWorld {
     fn solve_substep(&mut self, h: f32, fresh_contacts: bool) {
         // 4. Precompute flat body velocity & world inverse-inertia state once per substep, then
         //    pre-step contacts (warm-starting) and joints.
+        let vel_cap = self.slots.len().next_power_of_two();
         self.scratch.vel_bodies.clear();
-        self.scratch.vel_bodies.reserve(self.slots.len());
+        self.scratch.vel_bodies.reserve(vel_cap);
         self.scratch.mass_bodies.clear();
         self.scratch.mass_bodies.reserve(self.slots.len());
         for entry in &self.slots {
             if let Some(slot) = &entry.slot {
-                let inv_mass = slot.body.solver_inv_mass();
+                let b = &slot.body;
+                let inv_mass = b.solver_inv_mass();
                 let inv_inertia = if inv_mass > 0.0 {
-                    Mat3A::from(slot.body.solver_world_inv_inertia())
+                    Mat3A::from(b.solver_world_inv_inertia())
                 } else {
                     Mat3A::ZERO
                 };
                 self.scratch.vel_bodies.push(SolverVel {
-                    lin_vel: Vec3A::from(slot.body.linear_velocity),
-                    ang_vel: Vec3A::from(slot.body.angular_velocity),
+                    lin_vel: Vec4::from((b.linear_velocity, 0.0)),
+                    ang_vel: Vec4::from((b.angular_velocity, 0.0)),
                 });
                 self.scratch.mass_bodies.push(SolverMass {
+                    position: b.position,
                     inv_mass,
+                    rotation: b.rotation,
+                    restitution: b.restitution,
+                    friction: b.friction,
+                    sleeping_or_non_dynamic: b.sleeping || b.body_type != BodyType::Dynamic,
+                    alive: true,
                     inv_inertia,
                 });
             } else {
@@ -751,19 +765,18 @@ impl PhysicsWorld {
                 self.scratch.mass_bodies.push(SolverMass::default());
             }
         }
+        self.scratch
+            .vel_bodies
+            .resize(vel_cap, SolverVel::default());
 
-        {
-            let arena = SlotArena(&mut self.slots);
-            pre_step_contacts_into(
-                &self.manifolds,
-                fresh_contacts,
-                &self.warm_cache,
-                &arena,
-                &self.scratch.mass_bodies,
-                &mut self.scratch.vel_bodies,
-                &mut self.scratch.prepared_contacts,
-            );
-        }
+        pre_step_contacts_into(
+            &self.manifolds,
+            fresh_contacts,
+            &self.warm_cache,
+            &self.scratch.mass_bodies,
+            &mut self.scratch.vel_bodies,
+            &mut self.scratch.prepared_contacts,
+        );
 
         if self.live_joints > 0 {
             for joint in self.joints.iter_mut().filter_map(|e| e.joint.as_mut()) {
@@ -775,16 +788,16 @@ impl PhysicsWorld {
                     && let Some(sa) = &mut ea.slot
                     && let Some(va) = self.scratch.vel_bodies.get(ia)
                 {
-                    sa.body.linear_velocity = Vec3::from(va.lin_vel);
-                    sa.body.angular_velocity = Vec3::from(va.ang_vel);
+                    sa.body.linear_velocity = va.lin_vel.truncate();
+                    sa.body.angular_velocity = va.ang_vel.truncate();
                 }
                 if let Some(eb) = self.slots.get_mut(ib)
                     && eb.generation == jb.generation()
                     && let Some(sb) = &mut eb.slot
                     && let Some(vb) = self.scratch.vel_bodies.get(ib)
                 {
-                    sb.body.linear_velocity = Vec3::from(vb.lin_vel);
-                    sb.body.angular_velocity = Vec3::from(vb.ang_vel);
+                    sb.body.linear_velocity = vb.lin_vel.truncate();
+                    sb.body.angular_velocity = vb.ang_vel.truncate();
                 }
                 let (Some(sa), Some(sb)) = (
                     self.slots
@@ -813,21 +826,21 @@ impl PhysicsWorld {
                     let ib = jb.index();
                     if let Some((ba, bb)) = arena.get_pair_mut(ja, jb) {
                         if let Some(va) = self.scratch.vel_bodies.get(ia) {
-                            ba.linear_velocity = Vec3::from(va.lin_vel);
-                            ba.angular_velocity = Vec3::from(va.ang_vel);
+                            ba.linear_velocity = va.lin_vel.truncate();
+                            ba.angular_velocity = va.ang_vel.truncate();
                         }
                         if let Some(vb) = self.scratch.vel_bodies.get(ib) {
-                            bb.linear_velocity = Vec3::from(vb.lin_vel);
-                            bb.angular_velocity = Vec3::from(vb.ang_vel);
+                            bb.linear_velocity = vb.lin_vel.truncate();
+                            bb.angular_velocity = vb.ang_vel.truncate();
                         }
                         joint.solve_velocity(ba, bb, h);
                         if let Some(va) = self.scratch.vel_bodies.get_mut(ia) {
-                            va.lin_vel = Vec3A::from(ba.linear_velocity);
-                            va.ang_vel = Vec3A::from(ba.angular_velocity);
+                            va.lin_vel = Vec4::from((ba.linear_velocity, 0.0));
+                            va.ang_vel = Vec4::from((ba.angular_velocity, 0.0));
                         }
                         if let Some(vb) = self.scratch.vel_bodies.get_mut(ib) {
-                            vb.lin_vel = Vec3A::from(bb.linear_velocity);
-                            vb.ang_vel = Vec3A::from(bb.angular_velocity);
+                            vb.lin_vel = Vec4::from((bb.linear_velocity, 0.0));
+                            vb.ang_vel = Vec4::from((bb.angular_velocity, 0.0));
                         }
                     }
                 }
@@ -841,19 +854,17 @@ impl PhysicsWorld {
 
         for (entry, vb) in self.slots.iter_mut().zip(self.scratch.vel_bodies.iter()) {
             if let Some(slot) = &mut entry.slot {
-                slot.body.linear_velocity = Vec3::from(vb.lin_vel);
-                slot.body.angular_velocity = Vec3::from(vb.ang_vel);
+                slot.body.linear_velocity = vb.lin_vel.truncate();
+                slot.body.angular_velocity = vb.ang_vel.truncate();
             }
         }
 
-        {
-            let arena = SlotArena(&mut self.slots);
-            refresh_warm_cache(
-                &self.scratch.prepared_contacts,
-                &mut self.warm_cache,
-                &arena,
-            );
-        }
+        refresh_warm_cache(
+            &self.scratch.prepared_contacts,
+            &self.manifolds,
+            &mut self.warm_cache,
+            &self.scratch.mass_bodies,
+        );
 
         // 6. Position and quaternion orientation integration (`dq = 0.5 * Quat(w, 0) * q`),
         //    noting how far each body's surface can have moved.
@@ -881,58 +892,121 @@ impl PhysicsWorld {
 
         // 7. Split-impulse / Baumgarte nonlinear position projection (`slop = 0.005`, `beta = 0.22`).
         //    Projection moves bodies too, which counts toward their travel.
-        let track_projection =
-            self.contact_refresh == ContactRefresh::MovedBodies && self.position_iterations > 0;
-        if track_projection {
-            self.scratch.pre_projection.clear();
+        if self.position_iterations > 0
+            && (!self.scratch.prepared_contacts.is_empty() || self.live_joints > 0)
+        {
+            let track_projection = self.contact_refresh == ContactRefresh::MovedBodies;
+            if track_projection && self.live_joints > 0 {
+                self.scratch.pre_projection.clear();
+                self.scratch
+                    .pre_projection
+                    .extend(self.slots.iter().map(|entry| {
+                        entry
+                            .slot
+                            .as_ref()
+                            .map_or((Vec3::ZERO, Quat::IDENTITY), |slot| {
+                                (slot.body.position, slot.body.rotation)
+                            })
+                    }));
+            }
+
+            let invalid_quat = Quat::from_xyzw(f32::NAN, 0.0, 0.0, 0.0);
+            self.scratch.pos_bodies.clear();
+            self.scratch.pos_bodies.reserve(self.slots.len());
+            self.scratch.pos_inertia_cache.clear();
             self.scratch
-                .pre_projection
-                .extend(self.slots.iter().map(|entry| {
-                    entry
-                        .slot
-                        .as_ref()
-                        .map_or((Vec3::ZERO, Quat::IDENTITY), |slot| {
-                            (slot.body.position, slot.body.rotation)
-                        })
-                }));
-        }
-        for iter in 0..self.position_iterations {
-            if self.live_joints > 0 {
-                let mut arena = SlotArena(&mut self.slots);
-                for joint in self.joints.iter().filter_map(|e| e.joint.as_ref()) {
-                    let (ja, jb) = joint.bodies();
-                    if let Some((ba, bb)) = arena.get_pair_mut(ja, jb) {
-                        joint.solve_position(ba, bb);
-                    }
+                .pos_inertia_cache
+                .resize(self.slots.len(), (invalid_quat, Mat3::ZERO));
+            for entry in &self.slots {
+                if let Some(slot) = &entry.slot {
+                    let b = &slot.body;
+                    self.scratch.pos_bodies.push(SolverPosBody {
+                        position: b.position,
+                        epoch: 1,
+                        rotation: b.rotation,
+                        local_inv_inertia: b.local_inv_inertia(),
+                    });
+                } else {
+                    self.scratch.pos_bodies.push(SolverPosBody::default());
                 }
             }
-            {
-                let mut arena = SlotArena(&mut self.slots);
+            reset_position_solver_epochs(&mut self.scratch.prepared_contacts);
+
+            for iter in 0..self.position_iterations {
+                if self.live_joints > 0 {
+                    let mut arena = SlotArena(&mut self.slots);
+                    for joint in self.joints.iter().filter_map(|e| e.joint.as_ref()) {
+                        let (ja, jb) = joint.bodies();
+                        let ia = ja.index();
+                        let ib = jb.index();
+                        if let Some((ba, bb)) = arena.get_pair_mut(ja, jb) {
+                            if let Some(pa) = self.scratch.pos_bodies.get(ia) {
+                                ba.position = pa.position;
+                                ba.rotation = pa.rotation;
+                            }
+                            if let Some(pb) = self.scratch.pos_bodies.get(ib) {
+                                bb.position = pb.position;
+                                bb.rotation = pb.rotation;
+                            }
+                            joint.solve_position(ba, bb);
+                            if let Some(pa) = self.scratch.pos_bodies.get_mut(ia)
+                                && (pa.position != ba.position || pa.rotation != ba.rotation)
+                            {
+                                pa.position = ba.position;
+                                pa.rotation = ba.rotation;
+                                pa.epoch = pa.epoch.wrapping_add(1);
+                            }
+                            if let Some(pb) = self.scratch.pos_bodies.get_mut(ib)
+                                && (pb.position != bb.position || pb.rotation != bb.rotation)
+                            {
+                                pb.position = bb.position;
+                                pb.rotation = bb.rotation;
+                                pb.epoch = pb.epoch.wrapping_add(1);
+                            }
+                        }
+                    }
+                }
                 solve_contacts_position_iteration(
-                    &self.scratch.prepared_contacts,
-                    &mut arena,
+                    &mut self.scratch.prepared_contacts,
+                    &self.manifolds,
+                    &mut self.scratch.pos_bodies,
+                    &mut self.scratch.pos_inertia_cache,
                     iter % 2 == 1,
                 );
             }
-        }
 
-        if track_projection {
-            for (i, entry) in self.slots.iter().enumerate() {
-                let (Some(slot), Some(&(pos, rot))) =
-                    (&entry.slot, self.scratch.pre_projection.get(i))
-                else {
-                    continue;
-                };
-                if slot.body.position == pos && slot.body.rotation == rot {
+            for (i, (entry, pb)) in self
+                .slots
+                .iter_mut()
+                .zip(self.scratch.pos_bodies.iter())
+                .enumerate()
+            {
+                if pb.epoch == 1 {
                     continue;
                 }
-                // For the small turns projection makes, the angle is twice the distance between
-                // the two unit quaternions (taking the nearer of `rot` and `-rot`).
-                let now = slot.body.rotation;
-                let turn = 2.0 * (now - rot).length().min((now + rot).length());
-                let reach = self.scratch.bound_radius.get(i).copied().unwrap_or(0.0);
-                let moved = (slot.body.position - pos).length() + turn * reach;
-                Self::add_travel(&mut self.scratch.travel, i, moved);
+                let Some(slot) = &mut entry.slot else {
+                    continue;
+                };
+                if track_projection {
+                    let (pre_pos, pre_rot) = if self.live_joints > 0 {
+                        self.scratch
+                            .pre_projection
+                            .get(i)
+                            .copied()
+                            .unwrap_or((slot.body.position, slot.body.rotation))
+                    } else {
+                        (slot.body.position, slot.body.rotation)
+                    };
+                    if pb.position != pre_pos || pb.rotation != pre_rot {
+                        let now = pb.rotation;
+                        let turn = 2.0 * (now - pre_rot).length().min((now + pre_rot).length());
+                        let reach = self.scratch.bound_radius.get(i).copied().unwrap_or(0.0);
+                        let moved = (pb.position - pre_pos).length() + turn * reach;
+                        Self::add_travel(&mut self.scratch.travel, i, moved);
+                    }
+                }
+                slot.body.position = pb.position;
+                slot.body.rotation = pb.rotation;
             }
         }
 

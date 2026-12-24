@@ -4,9 +4,9 @@
 use glam::Vec3;
 
 use super::{ContactRefresh, PhysicsWorld};
-use crate::body::{BodyType, RigidBodyId};
+use crate::body::{BodyType, RigidBodyId, normalize_quat_safe};
 use crate::broadphase::{BROADPHASE_AABB_MARGIN, BroadphaseProxy, sweep_and_prune};
-use crate::collide::{ShapeQueryRef, collide_shapes_into_with_scratch};
+use crate::collide::{ShapeQueryRef, collide_shapes_prenormalized_into};
 use crate::solver::POSITION_SLOP;
 
 /// How far any point of a body may travel within a step before [`ContactRefresh::MovedBodies`]
@@ -41,6 +41,20 @@ pub(super) enum DetectScope {
     MovedBodies,
 }
 
+impl super::PhysicsScratch {
+    #[inline]
+    fn manifolds_clear_prep(&mut self, scope: DetectScope, slot_count: usize) {
+        if scope == DetectScope::AllPairs {
+            self.travel.clear();
+        }
+        self.travel.resize(slot_count, 0.0);
+        self.expected_travel.resize(slot_count, 0.0);
+        self.bound_radius.clear();
+        self.bound_radius.resize(slot_count, 0.0);
+        self.norm_rots.resize(slot_count, glam::Quat::IDENTITY);
+    }
+}
+
 impl PhysicsWorld {
     /// Whether body slot `index` is due for its contacts to be detected again: what it has
     /// travelled since they were, plus what the coming substep will add, passes the limit.
@@ -72,15 +86,21 @@ impl PhysicsWorld {
     /// `self.manifolds` and the contact and joint pair lists the wake and sleep passes read.
     pub(super) fn detect_contacts(&mut self, scope: DetectScope) {
         let slot_count = self.slots.len();
-        if scope == DetectScope::AllPairs {
-            self.scratch.travel.clear();
+        self.scratch.manifolds_clear_prep(scope, slot_count);
+        let is_moved_scope = scope == DetectScope::MovedBodies;
+        if is_moved_scope {
+            self.scratch.body_moved.clear();
+            self.scratch.body_moved.reserve(slot_count);
+            for i in 0..slot_count {
+                self.scratch.body_moved.push(Self::needs_contact_refresh(
+                    &self.scratch.travel,
+                    &self.scratch.expected_travel,
+                    i,
+                ));
+            }
         }
-        self.scratch.travel.resize(slot_count, 0.0);
-        self.scratch.expected_travel.resize(slot_count, 0.0);
-        self.scratch.bound_radius.clear();
-        self.scratch.bound_radius.resize(slot_count, 0.0);
 
-        // Deterministic `+X` sweep-and-prune broadphase.
+        // Deterministic `+X` sweep-and-prune broadphase + once-per-body quaternion normalization.
         self.scratch.proxies.clear();
         self.scratch.proxies.reserve(self.live_bodies);
         let margin = Vec3::splat(BROADPHASE_AABB_MARGIN);
@@ -88,6 +108,7 @@ impl PhysicsWorld {
             let Some(slot) = &mut entry.slot else {
                 continue;
             };
+            self.scratch.norm_rots[i] = normalize_quat_safe(slot.body.rotation);
             let mut aabb = slot.world_aabb();
             if slot.body.body_type != BodyType::Static {
                 // Farthest the box reaches from the body origin: how far a point of the body
@@ -155,14 +176,10 @@ impl PhysicsWorld {
             let key = pair_key(id_a, id_b);
             let start = self.manifolds.len();
 
-            let moved = |id: RigidBodyId| {
-                Self::needs_contact_refresh(
-                    &self.scratch.travel,
-                    &self.scratch.expected_travel,
-                    id.index(),
-                )
-            };
-            if scope == DetectScope::MovedBodies && !moved(id_a) && !moved(id_b) {
+            if is_moved_scope
+                && !self.scratch.body_moved[id_a.index()]
+                && !self.scratch.body_moved[id_b.index()]
+            {
                 while self
                     .scratch
                     .prev_pair_spans
@@ -197,12 +214,12 @@ impl PhysicsWorld {
                 {
                     self.scratch.narrowphase_pairs += 1;
                 }
-                collide_shapes_into_with_scratch(
+                collide_shapes_prenormalized_into(
                     ShapeQueryRef {
                         id: id_a,
                         shape: &sa.body.shape,
                         pos: sa.body.position,
-                        rot: sa.body.rotation,
+                        rot: self.scratch.norm_rots[id_a.index()],
                         bvh: sa.valid_cached_bvh(),
                         world_aabb: sa.cached_unpadded_aabb(),
                     },
@@ -210,7 +227,7 @@ impl PhysicsWorld {
                         id: id_b,
                         shape: &sb.body.shape,
                         pos: sb.body.position,
-                        rot: sb.body.rotation,
+                        rot: self.scratch.norm_rots[id_b.index()],
                         bvh: sb.valid_cached_bvh(),
                         world_aabb: sb.cached_unpadded_aabb(),
                     },
@@ -229,9 +246,11 @@ impl PhysicsWorld {
         }
 
         // Every pair of a moved body was just detected, so its travel starts over.
-        for i in 0..self.scratch.travel.len() {
-            if Self::needs_contact_refresh(&self.scratch.travel, &self.scratch.expected_travel, i) {
-                self.scratch.travel[i] = 0.0;
+        if is_moved_scope {
+            for (i, &moved) in self.scratch.body_moved.iter().enumerate() {
+                if moved {
+                    self.scratch.travel[i] = 0.0;
+                }
             }
         }
 
@@ -245,10 +264,10 @@ impl PhysicsWorld {
 
 #[cfg(test)]
 mod tests {
-    use glam::{Mat3A, Vec3, Vec3A};
+    use glam::{Mat3A, Vec3, Vec4};
 
-    use super::super::{ContactRefresh, PhysicsWorld, SlotArena};
-    use crate::body::{PhysicsShape, RigidBody, RigidBodyId};
+    use super::super::{ContactRefresh, PhysicsWorld};
+    use crate::body::{BodyType, PhysicsShape, RigidBody, RigidBodyId};
     use crate::collide::ContactManifold;
     use crate::joints::DistanceJoint;
     use crate::manifold::{ContactPoint, ManifoldPoints};
@@ -497,14 +516,14 @@ mod tests {
         let detected_earlier = manifold(Vec3::ZERO);
         let detected_now = manifold(slid);
 
-        let mut solve = |manifold: ContactManifold, fresh: bool| {
+        let solve = |manifold: ContactManifold, fresh: bool| {
             let mut vel_bodies: Vec<SolverVel> = world
                 .slots
                 .iter()
                 .filter_map(|entry| entry.slot.as_ref())
                 .map(|slot| SolverVel {
-                    lin_vel: Vec3A::from(slot.body.linear_velocity),
-                    ang_vel: Vec3A::from(slot.body.angular_velocity),
+                    lin_vel: Vec4::from((slot.body.linear_velocity, 0.0)),
+                    ang_vel: Vec4::from((slot.body.angular_velocity, 0.0)),
                 })
                 .collect();
             let mass_bodies: Vec<SolverMass> = world
@@ -512,23 +531,28 @@ mod tests {
                 .iter()
                 .filter_map(|entry| entry.slot.as_ref())
                 .map(|slot| SolverMass {
+                    position: slot.body.position,
                     inv_mass: slot.body.solver_inv_mass(),
+                    rotation: slot.body.rotation,
+                    restitution: slot.body.restitution,
+                    friction: slot.body.friction,
+                    sleeping_or_non_dynamic: slot.body.sleeping
+                        || slot.body.body_type != BodyType::Dynamic,
+                    alive: true,
                     inv_inertia: Mat3A::from(slot.body.solver_world_inv_inertia()),
                 })
                 .collect();
             let mut prepared = PreparedContacts::default();
-            let arena = SlotArena(&mut world.slots);
             pre_step_contacts_into(
                 &[manifold],
                 fresh,
                 &WarmStartCache::new(),
-                &arena,
                 &mass_bodies,
                 &mut vel_bodies,
                 &mut prepared,
             );
             solve_contacts_velocity_iteration(&mut prepared, &mut vel_bodies, false);
-            Vec3::from(vel_bodies[cube.index()].ang_vel)
+            vel_bodies[cube.index()].ang_vel.truncate()
         };
 
         let reused = solve(detected_earlier, false);

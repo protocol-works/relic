@@ -37,6 +37,16 @@ pub struct CachedTriangle {
     pub c: Vec3,
 }
 
+/// Precomputed 16-byte-aligned local-space triangle bounds and unnormalized plane normal stored
+/// alongside [`CachedTriangle`] inside [`TriMeshBvh`] for branchless SIMD narrowphase culling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TriPrecomp {
+    pub(crate) min: Vec3A,
+    pub(crate) max: Vec3A,
+    pub(crate) cross: Vec3,
+    pub(crate) cross_len_sq: f32,
+}
+
 #[derive(Clone, Copy)]
 struct BuildTri {
     tri: CachedTriangle,
@@ -189,6 +199,7 @@ impl RaySlabPrecomp {
 pub struct TriMeshBvh {
     nodes: Vec<TriBvhNode>,
     tris: Vec<CachedTriangle>,
+    tri_meta: Vec<TriPrecomp>,
 }
 
 impl TriMeshBvh {
@@ -249,6 +260,7 @@ impl TriMeshBvh {
         let mut bvh = Self {
             nodes: Vec::with_capacity(build_tris.len() * 2),
             tris: Vec::with_capacity(build_tris.len()),
+            tri_meta: Vec::with_capacity(build_tris.len()),
         };
         bvh.build_recursive(&mut build_tris, 1);
         bvh
@@ -288,6 +300,16 @@ impl TriMeshBvh {
     /// Visits every triangle whose local-space bounding box overlaps `query_aabb` in `O(log N)`
     /// deterministic pre-order traversal.
     pub fn query_aabb(&self, query_aabb: &Aabb, mut visit: impl FnMut(CachedTriangle)) {
+        self.query_aabb_with_meta(query_aabb, |tri, _| visit(tri));
+    }
+
+    /// Visits every overlapping triangle together with its precomputed local bounds and
+    /// unnormalized face cross product.
+    pub(crate) fn query_aabb_with_meta(
+        &self,
+        query_aabb: &Aabb,
+        mut visit: impl FnMut(CachedTriangle, TriPrecomp),
+    ) {
         let Some(root) = self.nodes.first() else {
             return;
         };
@@ -312,15 +334,12 @@ impl TriMeshBvh {
             if node.tri_count > 0 {
                 let start = node.right_or_first as usize;
                 let end = start.saturating_add(node.tri_count as usize);
-                if let Some(leaf) = self.tris.get(start..end) {
-                    for &tri in leaf {
-                        let a = Vec3A::from(tri.a);
-                        let b = Vec3A::from(tri.b);
-                        let c = Vec3A::from(tri.c);
-                        let tri_min = a.min(b).min(c);
-                        let tri_max = a.max(b).max(c);
-                        if (tri_min.cmple(qmax) & tri_max.cmpge(qmin)).all() {
-                            visit(tri);
+                if let (Some(leaf), Some(meta_leaf)) =
+                    (self.tris.get(start..end), self.tri_meta.get(start..end))
+                {
+                    for (&tri, &meta) in leaf.iter().zip(meta_leaf.iter()) {
+                        if (meta.min.cmple(qmax) & meta.max.cmpge(qmin)).all() {
+                            visit(tri, meta);
                         }
                     }
                 }
@@ -514,7 +533,14 @@ impl TriMeshBvh {
     fn make_leaf(&mut self, node_idx: u32, aabb: Aabb, tris: &[BuildTri]) -> u32 {
         let first = self.tris.len() as u32;
         for t in tris {
+            let cross = (t.tri.b - t.tri.a).cross(t.tri.c - t.tri.a);
             self.tris.push(t.tri);
+            self.tri_meta.push(TriPrecomp {
+                min: Vec3A::from(t.aabb.min),
+                max: Vec3A::from(t.aabb.max),
+                cross,
+                cross_len_sq: cross.length_squared(),
+            });
         }
         if let Some(slot) = self.nodes.get_mut(node_idx as usize) {
             slot.aabb = aabb;
