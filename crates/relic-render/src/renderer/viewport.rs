@@ -111,7 +111,8 @@ impl EmbeddedViewport {
     }
 
     /// [`EffectComposer::add_render_pass`]. The viewport keeps the pass when it makes a new
-    /// composer. It runs only while [`Self::post_processing`] is `Some`, and not in stereo frames.
+    /// composer. It runs only while [`Self::post_processing`] is `Some`, and not in frames that show
+    /// both eyes.
     pub fn add_render_pass(
         &mut self,
         stage: RenderPassStage,
@@ -293,7 +294,14 @@ impl EmbeddedViewport {
         scene: &Scene,
         budget: WarmBudget,
     ) -> WarmProgress {
+        // The formats and the kind of output that the next frame draws with: `active_post_config`
+        // may have changed since the last one.
+        let formats = self.active_scene_formats();
+        self.renderer.ensure_formats(device, formats);
+        let output = self.renderer.hdr_output;
+        self.renderer.hdr_output |= self.active_post_config().is_some();
         let mut progress = self.renderer.warm_scene(device, queue, scene, budget);
+        self.renderer.hdr_output = output;
         if let Some(cfg) = self.active_post_config() {
             let remaining_budget = budget
                 .max_pipelines

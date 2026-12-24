@@ -251,17 +251,20 @@ Without them every shader module, layout and buffer is the same as if they did n
   `set_color_hook(renderer.color_hook_binding())`, and again whenever it changes.
 - **`RenderPassHook`** is a full-screen pass of the project in the HDR chain, with colour and depth
   to read, added with `add_render_pass` on an `EffectComposer` or `EmbeddedViewport`. It runs only
-  where a composer runs: not in direct output, multiview or a viewport's stereo frames.
+  where a composer runs: not in direct output, multiview or a viewport's frames that show both
+  eyes.
 
-What a hook compiles, `Renderer::warm_scene` warms from the renderer's hook alone, so a scene may
-get its values later. A `StereoComposer` has to be warmed by its owner.
+`Renderer::warm_scene` warms what a hook changes in the renderer's own passes, from the hook alone,
+so a scene may get its values later. `EmbeddedViewport::warm_scene` also warms its composer. An
+`EffectComposer` or `StereoComposer` of your own needs
+`set_color_hook(renderer.color_hook_binding())` and then `warm_pipelines`.
 
-Known gaps of the colour hook: light shafts, lens flares, froxel fog, rain, the light spread by
-VBGI, Radiance Cascades and subsurface scattering, and `Scene::clear_color` keep their colour;
-pictures of cube cameras and render targets are recoloured twice, when taken and when shown; a
-`RefreshPolicy::Once` view is not redrawn for new values, and values of a scene inside a render
-target are not noticed by TAA. A scene without values costs one comparison per call while a hook is
-installed.
+Known gaps of the colour hook: light shafts, lens flares, froxel fog, rain, selection outlines, the
+light spread by VBGI, Radiance Cascades and subsurface scattering, and `Scene::clear_color` keep
+their colour; pictures of cube cameras and render targets are recoloured twice, when taken and when
+shown; a `RefreshPolicy::Once` view is not redrawn for new values, and values of a scene inside a
+render target are not noticed by TAA. A scene without values costs one comparison per call while a
+hook is installed.
 
 ### Embedding
 

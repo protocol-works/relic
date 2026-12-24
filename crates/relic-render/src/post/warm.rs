@@ -254,7 +254,7 @@ impl EffectComposer {
         let budget = max_pipelines.saturating_sub(compiled);
         let (built, left) = self
             .lazy
-            .warm_hooked(device, hdr_format, multisampled, cfg, budget);
+            .warm_for_hooks(device, hdr_format, multisampled, cfg, budget);
         compiled += built;
         remaining += left;
 

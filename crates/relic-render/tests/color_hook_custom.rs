@@ -229,23 +229,16 @@ fn render<const N: usize>(
 #[test]
 fn custom_shaders_are_grey_outside_a_region_without_knowing_about_it() {
     let Some(gpu) = gpu() else { return };
-    let everywhere = &[Output::Display, Output::Direct, Output::Composer][..];
-    for (what, material, outputs) in [
+    for (what, material) in [
         (
             "fragment shader",
             ShaderMaterial::from_fragment(FRAGMENT_WGSL),
-            everywhere,
         ),
-        ("full shader", ShaderMaterial::new(FULL_WGSL), everywhere),
-        // Direct exposure takes no struct from `fs_main`, with a hook or without.
-        (
-            "depth writer",
-            ShaderMaterial::new(STRUCT_WGSL),
-            &[Output::Display, Output::Composer],
-        ),
+        ("full shader", ShaderMaterial::new(FULL_WGSL)),
+        ("depth writer", ShaderMaterial::new(STRUCT_WGSL)),
     ] {
         let scene = tiles(&material).with_color_hook_values(region());
-        for &output in outputs {
+        for output in [Output::Display, Output::Direct, Output::Composer] {
             let hooks = [None, hook(REGION), hook(IDENTITY), None];
             let [plain, region, identity, removed] = render(&gpu, &scene, output, hooks);
             let what = format!("{what}, {output:?}");
@@ -639,6 +632,7 @@ mod multiview {
             ("full", ShaderMaterial::new(FULL_WGSL), 0.0),
             ("full", ShaderMaterial::new(FULL_WGSL), 0.9),
             ("depth writer", ShaderMaterial::new(STRUCT_WGSL), 0.0),
+            ("depth writer", ShaderMaterial::new(STRUCT_WGSL), 0.9),
         ] {
             let scene = tiles(&material).with_color_hook_values(region());
             let mut renderer = Renderer::new(device, formats);

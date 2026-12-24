@@ -75,10 +75,10 @@ impl LazyStages {
         self.dirty = true;
     }
 
-    /// Compiles what the hook changes in the stages that otherwise compile when they first run,
-    /// one unit of `budget` for each stage that `cfg` and the scene need. Returns how many were
-    /// compiled and how many are left. Without a hook there are none.
-    pub(super) fn warm_hooked(
+    /// Compiles the stages that otherwise compile when they first run and that a project hook
+    /// changes or switches on, one unit of `budget` for each that `cfg` and the scene need. Returns
+    /// how many were compiled and how many are left. Without a hook or a pass there are none.
+    pub(super) fn warm_for_hooks(
         &mut self,
         device: &wgpu::Device,
         hdr_format: wgpu::TextureFormat,
@@ -86,10 +86,8 @@ impl LazyStages {
         cfg: &PostProcessConfig,
         budget: usize,
     ) -> (usize, usize) {
-        let Some(FedHook { binding, scene }) = &self.color_hook else {
-            return (0, 0);
-        };
-        let (hook, mut compiled, mut remaining) = (Some(binding), 0, 0);
+        let hook = self.color_hook.as_ref().map(|fed| &fed.binding);
+        let (mut compiled, mut remaining) = (0, 0);
         let mut unit = |cold: bool, compile: &mut dyn FnMut()| {
             if cold && compiled < budget {
                 compile();
@@ -98,7 +96,9 @@ impl LazyStages {
                 remaining += 1;
             }
         };
-        if cfg.ssao.bent_normals_active() {
+        // While a pass of the project runs, this stage applies ambient occlusion ahead of it.
+        let occludes_first = !self.passes.is_empty() && cfg.ssao.active();
+        if occludes_first || (hook.is_some() && cfg.ssao.bent_normals_active()) {
             let keys = OcclusionKey::of_frame(cfg.contact_shadows.active(), true, &cfg.ssao);
             let stage = &mut self.occlusion;
             let cold = stage
@@ -110,6 +110,9 @@ impl LazyStages {
                     .ensure_pipelines(device, hdr_format, msaa, &keys, hook);
             });
         }
+        let Some(FedHook { scene, .. }) = &self.color_hook else {
+            return (compiled, remaining);
+        };
         #[cfg(feature = "aerial-perspective")]
         if scene.aerial {
             let stage = &mut self.aerial;
@@ -152,6 +155,9 @@ impl EffectComposer {
     /// nothing yet, such as both halves of a `StereoComposer`: call it before
     /// [`Self::warm_pipelines`], which then compiles every stage that the hook changes and that
     /// some scene may need. Does nothing to a scene without [`relic_core::Scene::color_hook`].
+    ///
+    /// Give every renderer with a hook a composer of its own: each time a composer changes hands,
+    /// it compiles the stages with the hook again, even when both renderers have the same code.
     pub fn set_color_hook(&mut self, hook: Option<&ColorHookBinding>) {
         self.feed_color_hook(hook, HookedScene::UNKNOWN);
     }
@@ -177,5 +183,48 @@ impl EffectComposer {
         if !same_source {
             self.reset_taa_history();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::post::{RenderPassFrame, RenderPassHook, RenderPassSetup, RenderPassStage};
+
+    struct Off;
+
+    impl RenderPassHook for Off {
+        fn label(&self) -> &'static str {
+            "off"
+        }
+        fn build(&mut self, _: &wgpu::Device, _: &RenderPassSetup<'_>) {}
+        fn encode(&mut self, _: &mut RenderPassFrame<'_>) {}
+        fn active(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_pass_warms_the_occlusion_that_runs_ahead_of_it() {
+        let Ok(gpu) = crate::GpuContext::headless() else {
+            return;
+        };
+        let cfg = PostProcessConfig::new();
+        assert!(cfg.ssao.active() && !cfg.ssao.bent_normals_active());
+        let formats = crate::TargetFormats::default();
+        let warmed = |pass: bool| {
+            let mut composer = EffectComposer::with_config(&gpu.device, 4, 4, formats.samples, cfg);
+            if pass {
+                composer.add_render_pass(RenderPassStage::BeforeBloom, Off);
+            }
+            let (color, depth) = (formats.color, formats.depth);
+            composer.warm_pipelines(&gpu.device, color, depth, formats.samples, &cfg, usize::MAX);
+            let keys = OcclusionKey::of_frame(false, true, &cfg.ssao);
+            let (hdr, msaa) = (composer.hdr_format(), formats.samples > 1);
+            let stage = composer.lazy.occlusion.as_ref();
+            stage.is_some_and(|stage| stage.is_warm(hdr, msaa, &keys, None))
+        };
+        assert!(warmed(true));
+        assert!(!warmed(false), "nothing more without a pass");
     }
 }

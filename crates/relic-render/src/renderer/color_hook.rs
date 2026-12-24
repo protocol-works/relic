@@ -26,6 +26,8 @@ impl Renderer {
     ///
     /// Does nothing to a scene without [`Scene::color_hook`]. Rebuilds the shaders of every pass,
     /// so call it while loading, before [`Self::warm_scene`]. The same source again does nothing.
+    /// An [`EffectComposer`] has to be warmed with [`EffectComposer::set_color_hook`], and should
+    /// not be shared between renderers with a hook.
     pub fn set_color_hook(&mut self, hook: Option<ColorHook>) {
         if self.color_hook() == hook.as_ref() {
             return;

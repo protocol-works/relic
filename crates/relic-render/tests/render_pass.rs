@@ -786,6 +786,8 @@ fn nothing_is_built_once_the_warm_up_is_complete() {
             }
         }
         assert!(max_pipelines > 1 || calls > 2, "{calls} calls");
+        let (viewport, formats) = (&view.viewport, view.viewport.active_scene_formats());
+        assert_eq!(viewport.renderer().formats(), formats, "for these formats");
         for id in ids {
             assert_eq!(view.sample(id).builds.len(), 1, "built by the warm-up");
         }

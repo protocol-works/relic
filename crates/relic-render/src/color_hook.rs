@@ -138,9 +138,9 @@ fn _relic_hook_check(p: vec3<f32>) -> vec4<f32> {
 ///
 /// # What it does not reach
 ///
-/// - Light shafts, lens flares, froxel fog, rain, and the light that screen-space global
-///   illumination, Radiance Cascades and subsurface scattering spread keep their colour. So does
-///   the colour a view is cleared to ([`relic_core::Scene::clear_color`]) and light baked from an
+/// - Light shafts, lens flares, froxel fog, rain, selection outlines, and the light that
+///   screen-space global illumination, Radiance Cascades and subsurface scattering spread keep
+///   their colour. So does the colour a view is cleared to ([`relic_core::Scene::clear_color`]) and light baked from an
 ///   atmosphere.
 /// - The picture of a cube camera or a render target is recoloured when it is taken, and again as
 ///   part of the surface that shows it.
