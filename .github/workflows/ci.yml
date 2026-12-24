@@ -60,3 +60,43 @@ jobs:
         run: cargo doc -p relic-image -p relic --features relic/ktx2,relic/webp --no-deps
         env:
           RUSTDOCFLAGS: -Dwarnings
+
+  # The runner of the job above has no GPU, so every GPU test there returns early and passes.
+  gpu:
+    name: GPU tests (${{ matrix.adapter }}, ${{ matrix.features || 'default' }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        features: ["", compute]
+        adapter: [metal, lavapipe]
+        include:
+          - adapter: metal
+            os: macos-latest
+          - adapter: lavapipe
+            os: ubuntu-latest
+    env:
+      # Turns "no adapter" from a skip into a failure (crates/relic-render/tests/gpu_required.rs).
+      RELIC_REQUIRE_GPU: 1
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.features }}
+
+      - name: Install a software Vulkan adapter
+        if: matrix.adapter == 'lavapipe'
+        run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+
+      - name: Adapter
+        run: cargo test -p relic-render --features "${{ matrix.features }}" --test gpu_required -- --nocapture
+
+      - name: Test
+        run: cargo test -p relic-render --features "${{ matrix.features }}" --no-fail-fast
