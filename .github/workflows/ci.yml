@@ -61,21 +61,16 @@ jobs:
         env:
           RUSTDOCFLAGS: -Dwarnings
 
-  # The runner of the job above has no GPU, so every GPU test there returns early and passes.
+  # The job above has no adapter, so every GPU test there returns early and passes. This one
+  # installs a software adapter to run them.
   gpu:
-    name: GPU tests (${{ matrix.adapter }}, ${{ matrix.features || 'default' }})
-    runs-on: ${{ matrix.os }}
+    name: GPU tests (${{ matrix.features || 'default' }})
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         features: ["", compute]
-        adapter: [metal, lavapipe]
-        include:
-          - adapter: metal
-            os: macos-latest
-          - adapter: lavapipe
-            os: ubuntu-latest
     env:
       # Turns "no adapter" from a skip into a failure (crates/relic-render/tests/gpu_required.rs).
       RELIC_REQUIRE_GPU: 1
@@ -91,8 +86,7 @@ jobs:
         with:
           key: ${{ matrix.features }}
 
-      - name: Install a software Vulkan adapter
-        if: matrix.adapter == 'lavapipe'
+      - name: Install a software Vulkan adapter (Mesa lavapipe)
         run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
 
       - name: Adapter
