@@ -29,10 +29,22 @@ fn gpu() -> Option<GpuContext> {
 struct Frame(Vec<u8>);
 
 impl Frame {
+    /// The frame as displayed: tone mapped by the direct output path.
     fn render(gpu: &GpuContext, scene: &Scene, camera: &Camera) -> Self {
+        Self::render_with(gpu, scene, camera, false)
+    }
+
+    /// The frame's radiance, clipped to `[0, 1]`: light and material colours as they add up, before
+    /// the display transform mixes the channels.
+    fn radiance(gpu: &GpuContext, scene: &Scene, camera: &Camera) -> Self {
+        Self::render_with(gpu, scene, camera, true)
+    }
+
+    fn render_with(gpu: &GpuContext, scene: &Scene, camera: &Camera, linear: bool) -> Self {
         let formats = TargetFormats::default();
         let target = OffscreenTarget::new(&gpu.device, W, H, formats);
         let mut renderer = Renderer::new(&gpu.device, formats);
+        renderer.set_hdr_output(linear);
         renderer.render(&gpu.device, &gpu.queue, scene, camera, &target);
         Self(target.read_rgba(&gpu.device, &gpu.queue).expect("readback"))
     }
@@ -139,7 +151,7 @@ fn spot_light_projects_rgba_gobo_cookie_combines_with_shadows_and_detail_maps() 
     .with_angles(0.55, 0.65);
     scene.add_spot_light(spot_base.with_gobo(gobo_id));
 
-    let frame = Frame::render(&gpu, &scene, &cam);
+    let frame = Frame::radiance(&gpu, &scene, &cam);
     // Spot looks down -Y with up = +Z, so camera right is -X and camera up is +Z:
     // check the 4 quadrants symmetrically and verify Red, Green, Blue, and Black (alpha = 0) all appear!
     let corners = [
@@ -175,7 +187,7 @@ fn spot_light_projects_rgba_gobo_cookie_combines_with_shadows_and_detail_maps() 
 
     // Invalid / missing gobo TextureId falls back cleanly to white 1x1 dummy texture.
     scene.spot_lights_mut()[0].gobo = Some(TextureId::from_raw(999));
-    let fallback = Frame::render(&gpu, &scene, &cam);
+    let fallback = Frame::radiance(&gpu, &scene, &cam);
     for &corner in &corners {
         let px = fallback.patch(&cam, corner, 2);
         assert!(
@@ -193,7 +205,7 @@ fn spot_light_projects_rgba_gobo_cookie_combines_with_shadows_and_detail_maps() 
     let persp = PerspectiveCamera::new(0.85, 1.0, 0.1, 40.0)
         .look_at(Vec3::new(0.0, 4.5, 5.5), Vec3::ZERO)
         .into_camera();
-    let shadowed = Frame::render(&gpu, &scene, &persp);
+    let shadowed = Frame::radiance(&gpu, &scene, &persp);
     let under_box = shadowed.patch(&persp, Vec3::ZERO, 2);
     let lit_beside = shadowed.patch(&persp, Vec3::new(1.1, 0.0, 0.0), 2);
     assert!(
@@ -241,7 +253,7 @@ fn multiple_spot_lights_with_distinct_gobo_textures_pack_without_bleeding() {
         .with_gobo(blue_gobo),
     );
 
-    let frame = Frame::render(&gpu, &scene, &cam);
+    let frame = Frame::radiance(&gpu, &scene, &cam);
     let left = frame.patch(&cam, Vec3::new(-2.0, 0.0, 0.0), 2);
     let right = frame.patch(&cam, Vec3::new(2.0, 0.0, 0.0), 2);
     assert!(
@@ -285,8 +297,8 @@ fn studio_fill_intensity_decouples_from_environment_intensity_and_notifies_taa()
 
     // 1) Matte sphere with rim: disabling `studio_fill_intensity` removes the cool studio
     //    counter-fill and Fresnel rim even while `environment_intensity = 1.0` stays active.
-    let matte_with_fill = Frame::render(&gpu, &build(1.0, 1.0, false), &cam);
-    let matte_no_fill = Frame::render(&gpu, &build(1.0, 0.0, false), &cam);
+    let matte_with_fill = Frame::radiance(&gpu, &build(1.0, 1.0, false), &cam);
+    let matte_no_fill = Frame::radiance(&gpu, &build(1.0, 0.0, false), &cam);
     let center_with = matte_with_fill.patch(&cam, Vec3::new(0.0, 0.0, 1.0), 2);
     let center_without = matte_no_fill.patch(&cam, Vec3::new(0.0, 0.0, 1.0), 2);
     let rim_with = matte_with_fill.patch(&cam, Vec3::new(0.82, 0.0, 0.57), 1);
@@ -298,8 +310,8 @@ fn studio_fill_intensity_decouples_from_environment_intensity_and_notifies_taa()
 
     // 2) Mirror-chrome sphere (`rim = 0`): `studio_fill_intensity = 0.0` preserves HDR IBL
     //    reflections when `environment_intensity = 1.0`.
-    let chrome_ibl_only = Frame::render(&gpu, &build(1.0, 0.0, true), &cam);
-    let chrome_dark = Frame::render(&gpu, &build(0.0, 0.0, true), &cam);
+    let chrome_ibl_only = Frame::radiance(&gpu, &build(1.0, 0.0, true), &cam);
+    let chrome_dark = Frame::radiance(&gpu, &build(0.0, 0.0, true), &cam);
     let refl_on = luma(chrome_ibl_only.patch(&cam, Vec3::new(0.0, 0.35, 0.93), 2));
     let refl_off = luma(chrome_dark.patch(&cam, Vec3::new(0.0, 0.35, 0.93), 2));
     assert!(
@@ -309,7 +321,7 @@ fn studio_fill_intensity_decouples_from_environment_intensity_and_notifies_taa()
 
     // 3) Backwards compatibility: `environment_intensity = 0.0` with default
     //    `studio_fill_intensity = 1.0` produces zero cool studio counter-fill and zero rim.
-    let fill_without_env = Frame::render(&gpu, &build(0.0, 1.0, false), &cam);
+    let fill_without_env = Frame::radiance(&gpu, &build(0.0, 1.0, false), &cam);
     let fill_only_center = luma(fill_without_env.patch(&cam, Vec3::new(0.0, 0.0, 1.0), 2));
     let fill_only_rim = luma(fill_without_env.patch(&cam, Vec3::new(0.82, 0.0, 0.57), 1));
     assert!(

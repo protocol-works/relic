@@ -1,0 +1,11 @@
+# <test binary> <test> <fails|skip> <reason>: GPU tests that pass on a GPU but not on lavapipe,
+# Mesa's software adapter, which CI uses. "fails" still runs the test, and reports a failure
+# without counting it. "skip" is for benchmarks that take most of an hour on a CPU.
+# For scripts/test-isolated.sh; list a test here rather than loosen its assertions.
+gpu_cull_hiz fifty_thousand_instanced_scene_benchmarks_cpu_vs_gpu_hiz_culling skip A GPU benchmark: 20 minutes on a CPU.
+hiz_tbdr_occlusion_parity paired_hiz_tbdr_detailed_timings_and_occlusion_benchmark skip A GPU benchmark: 54 minutes on a CPU.
+instanced an_instanced_node_draws_the_same_image_as_one_mesh_per_prop fails With `compute`, a shader places the instances instead of the CPU: rounding moves 10 edge pixels, where 8 are allowed.
+splat_oit_spd spd_mipgen_matches_fragment_mipgen_rgba8_and_rgba16f fails The fragment path rounds every mip to 8 bits and the compute path every fourth: they end up 2 steps apart, where 1 is allowed.
+surface_detail an_srgb_flagged_detail_texture_reads_its_bytes_as_data fails Two shader variants must match to the byte: 2 of 65536 channels round to the next value.
+surface_detail neutral_detail_and_unshifted_parallax_leave_the_floor_as_it_was fails Two shader variants must match to the byte: 2 of 65536 channels round to the next value.
+vbgi vbgi_half_res_gpu_pass_timings_report_cleanly_at_1080p_and_1440p fails A time budget for GPUs: 4.8 ms, where a CPU takes about 200 ms.

@@ -280,10 +280,8 @@ const BILATERAL_SSAO_OCC_WGSL: &str = r#"
 const LOG2_E_OCC: f32 = 1.44269504;
 
 fn unpack_ao_depth_occ(texel: vec4<f32>) -> f32 {
-    return dot(
-        texel.gba,
-        vec3<f32>(255.0 / 256.0, 255.0 / 65536.0, 255.0 / 16777216.0),
-    );
+    let channels = floor(texel.gba * 255.0 + vec3<f32>(0.5));
+    return dot(channels, vec3<f32>(1.0 / 256.0, 1.0 / 65536.0, 1.0 / 16777216.0));
 }
 
 fn bilateral_upsample_ao_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32) -> f32 {

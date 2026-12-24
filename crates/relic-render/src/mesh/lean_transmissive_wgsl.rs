@@ -170,7 +170,6 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
 //@hook:    var hook_here = vec4<f32>(0.0);
-//@hook:    var hook_seen = vec3<f32>(0.0);
 
     if glow >= 0.0 {
         let metallic = clamp(in.color_metallic.w, 0.0, 1.0);
@@ -288,11 +287,10 @@ const LEAN_TRANSMISSIVE_MID_F32_WGSL: &str = r#"
             }
 //@hook:            if color_hook_data.eye.w != 0.0 {
 //@hook:                // The hook has recoloured the scene behind the surface where it stands, so only the
-//@hook:                // surface's filter is recoloured; the tail adds this to the surface's own light.
+//@hook:                // surface's filter is recoloured; the tail adds it to the surface's own light.
 //@hook:                hook_here = _relic_hook_at(in.world_pos);
 //@hook:                let through = albedo * transmission * kd_env * exp(-in.sigma_a * thickness);
-//@hook:                hook_seen = grab_rgb * _relic_hook_filter(through, hook_here);
-//@hook:                transmitted = vec3<f32>(0.0);
+//@hook:                transmitted = grab_rgb * _relic_hook_filter(through, hook_here);
 //@hook:            }
         }
 
@@ -303,7 +301,7 @@ const LEAN_TRANSMISSIVE_MID_F32_WGSL: &str = r#"
             let b = (1.0 - smoothstep(0.0, 0.07, edge)) * bevel_strength * (0.35 + 0.65 * ndl);
             bevel = mix(albedo, vec3<f32>(1.0, 0.97, 0.9), 0.45) * b;
         }
-        lo += ambient_diff + env_spec + transmitted + bevel + post_direct;
+        lo += ambient_diff + env_spec + bevel + post_direct;
 "#;
 
 const LEAN_TRANSMISSIVE_HEAD_F16_WGSL: &str = r#"
@@ -319,7 +317,6 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
 //@hook:    var hook_here = vec4<f32>(0.0);
-//@hook:    var hook_seen = vec3<f32>(0.0);
 
     if (glow >= 0.0) {
         let metallic = clamp(in.color_metallic.w, 0.0, 1.0);
@@ -446,11 +443,10 @@ const LEAN_TRANSMISSIVE_MID_F16_WGSL: &str = r#"
             }
 //@hook:            if color_hook_data.eye.w != 0.0 {
 //@hook:                // The hook has recoloured the scene behind the surface where it stands, so only the
-//@hook:                // surface's filter is recoloured; the tail adds this to the surface's own light.
+//@hook:                // surface's filter is recoloured; the tail adds it to the surface's own light.
 //@hook:                hook_here = _relic_hook_at(in.world_pos);
 //@hook:                let through = albedo * transmission * kd_env * exp(-in.sigma_a * thickness);
-//@hook:                hook_seen = grab_rgb * _relic_hook_filter(through, hook_here);
-//@hook:                transmitted = vec3<f32>(0.0);
+//@hook:                transmitted = grab_rgb * _relic_hook_filter(through, hook_here);
 //@hook:            }
         }
 
@@ -461,7 +457,7 @@ const LEAN_TRANSMISSIVE_MID_F16_WGSL: &str = r#"
             let b = (1.0 - smoothstep(0.0, 0.07, edge)) * bevel_strength * (0.35 + 0.65 * ndl);
             bevel = mix(albedo, vec3<f32>(1.0, 0.97, 0.9), 0.45) * b;
         }
-        lo += ambient_diff + env_spec + transmitted + bevel + post_direct;
+        lo += ambient_diff + env_spec + bevel + post_direct;
 "#;
 
 /// Builds the complete WGSL module for [`super::MeshShadingProfile::LeanTransmissive`] with
@@ -532,10 +528,17 @@ pub(crate) fn build_lean_transmissive_mesh_wgsl_with(
             MESH_PLAIN_POINT_BODY_WGSL,
         )
     };
-    // The shared tail does not know what this profile sees through the surface.
-    let graded = "_relic_hook_grade(lo, hook_here)";
-    debug_assert!(LEAN_FRAGMENT_TAIL_WGSL.contains(graded));
-    let tail = LEAN_FRAGMENT_TAIL_WGSL.replace(graded, &format!("{graded} + hook_seen"));
+    // The shared tail does not know what this profile sees through the surface. That scene already
+    // took the target's highlight roll-off, so it is added to the surface's own light afterwards.
+    let mut tail = LEAN_FRAGMENT_TAIL_WGSL.to_owned();
+    for own_light in [
+        "shaded = lo;",
+        "shaded = tonemap_agx(max(exposed, vec3<f32>(0.0)));",
+    ] {
+        debug_assert!(tail.contains(own_light));
+        let with_scene = format!("{} + transmitted;", own_light.trim_end_matches(';'));
+        tail = tail.replace(own_light, &with_scene);
+    }
     format!(
         "{enables}{header}\n{LEAN_TRANSMISSIVE_GRAB_BINDING_WGSL}\n{LEAN_MATERIAL_GROUP_WGSL}\n{LIGHTMAP_WGSL}\n{wind_helpers}\n{vertex}\n{}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{brdf_core}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{helpers}\n{}{}{frag_mid}{}{tail}",
         crate::post::TONEMAP_AGX_WGSL,

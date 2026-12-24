@@ -295,8 +295,7 @@ const F16_DIRECT_BRDF_PATCHED: &str = r#"fn eval_direct_brdf_h(
     }
     let h = normalize(surf.v + l);"#;
 
-const AMBIENT_ACCUM_ANCHOR: &str =
-    "        lo += ambient_diff + env_spec + transmitted + bevel + post_direct;";
+const AMBIENT_ACCUM_ANCHOR: &str = "        lo += ambient_diff + env_spec + bevel + post_direct;";
 
 const AMBIENT_ACCUM_PATCHED: &str = r#"        if (surf.strand_p1.w > 1e-4) {
             ambient_diff += eval_strand_ambient_velvet(
@@ -308,7 +307,7 @@ const AMBIENT_ACCUM_PATCHED: &str = r#"        if (surf.strand_p1.w > 1e-4) {
                 ao,
             );
         }
-        lo += ambient_diff + env_spec + transmitted + bevel + post_direct;"#;
+        lo += ambient_diff + env_spec + bevel + post_direct;"#;
 
 /// Rewrites a `FullPhysical` fragment shader (`f32` or `f16`) to unpack `StrandParams` from
 /// `volume_iridescence` / `aniso_film` and evaluate dual-lobe Kajiya–Kay / Marschner anisotropic
