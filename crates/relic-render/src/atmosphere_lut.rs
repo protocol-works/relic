@@ -21,7 +21,7 @@ use crate::context::{color_target, uniform_entry};
 use crate::ibl::create_trilinear_clamp_sampler;
 use crate::post::stage::{
     Attachment, StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline,
-    fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer, view_entry,
+    hooked_fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer, view_entry,
 };
 use crate::texture::sampled_texture_entry;
 use crate::timing::{PassTimer, pass_writes};
@@ -410,11 +410,12 @@ impl AerialPerspectiveStage {
                         sampler_entry(4),
                     ],
                 });
-            let shader = fullscreen_shader(
+            let shader = hooked_fullscreen_shader(
                 cx.device,
                 "relic-aerial-apply-shader",
                 Some(cx.msaa),
                 AERIAL_APPLY_BODY_WGSL,
+                cx.hook_binding().map(|hook| hook.shader(0)),
             );
             let pipeline = fullscreen_pipeline(
                 cx.device,

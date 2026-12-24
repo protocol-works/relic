@@ -634,8 +634,13 @@ pub struct SplatPass {
 impl SplatPass {
     /// Builds the pass for targets with `formats`.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
-        let shader =
-            crate::shader_module::create(device, "relic-splat-shader", wgsl::SPLAT_WGSL, None);
+        let shader = crate::shader_module::create(
+            device,
+            "relic-splat-shader",
+            wgsl::SPLAT_WGSL,
+            None,
+            None,
+        );
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-splat-bgl"),
             entries: &[

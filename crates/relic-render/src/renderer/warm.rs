@@ -325,7 +325,12 @@ impl Renderer {
                     let shader_meshes = &mut self.shader_meshes;
                     let shader_pass = &mut self.shader_pass;
                     let pass = shader_pass.get_or_insert_with(|| {
-                        crate::ShaderPass::new_with_multiview(device, formats, multiview_mask)
+                        crate::ShaderPass::with_hook(
+                            device,
+                            formats,
+                            multiview_mask,
+                            self.color_hook.as_ref(),
+                        )
                     });
                     if let Some(cached) = shader_meshes.get_mut(&geo_key) {
                         cached.last_used = frame;
@@ -352,7 +357,12 @@ impl Renderer {
                     }
                 }
                 let pass = self.shader_pass.get_or_insert_with(|| {
-                    crate::ShaderPass::new_with_multiview(device, formats, multiview_mask)
+                    crate::ShaderPass::with_hook(
+                        device,
+                        formats,
+                        multiview_mask,
+                        self.color_hook.as_ref(),
+                    )
                 });
                 pass.ensure_formats_with_multiview(formats, multiview_mask);
                 if !pass.touch_warm_pipeline(
@@ -605,6 +615,7 @@ impl Renderer {
                     self.formats,
                     1024,
                     self.multiview_mask,
+                    self.color_hook.as_ref(),
                 ));
                 self.points_bgs.clear();
             }
@@ -908,6 +919,7 @@ impl Renderer {
         if !tasks.is_empty() {
             let mesh_shared = &self.mesh_shared;
             let points_pass = self.points.as_ref();
+            let color_hook = self.color_hook.as_ref();
             let formats = self.formats;
             let multiview_mask = self.multiview_mask;
             #[cfg(feature = "atmosphere")]
@@ -931,18 +943,28 @@ impl Renderer {
                         WarmPipelineResult::None
                     }
                     WarmPipelineTask::Sprites => WarmPipelineResult::Sprites(Box::new(
-                        crate::sprite::SpritePass::new(device, formats, 256),
+                        crate::sprite::SpritePass::with_hook(device, formats, 256, color_hook),
                     )),
                     WarmPipelineTask::Lines => WarmPipelineResult::Lines(Box::new(
-                        crate::line::LinePass::new(device, formats, 4096),
+                        crate::line::LinePass::with_hook(device, formats, 4096, color_hook),
                     )),
                     WarmPipelineTask::Skybox => WarmPipelineResult::Skybox(Box::new(
-                        crate::ibl::SkyboxPass::new_with_multiview(device, formats, multiview_mask),
+                        crate::ibl::SkyboxPass::new_with_multiview(
+                            device,
+                            formats,
+                            multiview_mask,
+                            color_hook,
+                        ),
                     )),
                     #[cfg(feature = "water")]
-                    WarmPipelineTask::Water => WarmPipelineResult::Water(Box::new(
-                        super::water::WaterState::build_pass(device, formats, multiview_mask),
-                    )),
+                    WarmPipelineTask::Water => {
+                        WarmPipelineResult::Water(Box::new(super::water::WaterState::build_pass(
+                            device,
+                            formats,
+                            multiview_mask,
+                            color_hook,
+                        )))
+                    }
                     #[cfg(feature = "water-ripples")]
                     WarmPipelineTask::WaterRippleSim => WarmPipelineResult::WaterRippleSim(
                         super::water::WaterState::build_ripple_sim(device),
@@ -952,7 +974,7 @@ impl Renderer {
                     }
                     #[cfg(feature = "atmosphere")]
                     WarmPipelineTask::AtmosphereSky => WarmPipelineResult::AtmosphereSky(
-                        AtmosphereState::build_sky(device, formats, multiview_mask),
+                        AtmosphereState::build_sky(device, formats, multiview_mask, color_hook),
                     ),
                     #[cfg(feature = "atmosphere")]
                     WarmPipelineTask::AtmosphereIblBaker => {

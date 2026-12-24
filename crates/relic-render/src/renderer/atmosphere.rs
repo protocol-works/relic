@@ -14,6 +14,7 @@ use relic_core::{Camera, Scene};
 #[cfg(feature = "atmosphere")]
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::TargetFormats;
 #[cfg(feature = "atmosphere")]
 use crate::context::{color_target, uniform_entry};
@@ -139,11 +140,17 @@ impl AtmosphereSkyPass {
         device: &wgpu::Device,
         formats: TargetFormats,
         multiview_mask: Option<NonZeroU32>,
+        hook: Option<&ColorHookBinding>,
     ) -> Self {
         let src = format!("{}\n{ATMOSPHERE_WGSL}", crate::post::TONEMAP_AGX_WGSL);
         let patch: Option<Patch<'_>> = multiview_mask.map(|_| &patch_sky_wgsl_for_multiview as _);
-        let shader =
-            crate::shader_module::create(device, "relic-atmosphere-sky-shader", &src, patch);
+        let shader = crate::shader_module::create(
+            device,
+            "relic-atmosphere-sky-shader",
+            &src,
+            hook.map(|hook| hook.shader(0)),
+            patch,
+        );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-atmosphere-sky-bgl"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
@@ -205,9 +212,10 @@ impl AtmosphereSkyPass {
         device: &wgpu::Device,
         formats: TargetFormats,
         multiview_mask: Option<NonZeroU32>,
+        hook: Option<&ColorHookBinding>,
     ) {
         if self.formats != formats || self.multiview_mask != multiview_mask {
-            *self = Self::new(device, formats, multiview_mask);
+            *self = Self::new(device, formats, multiview_mask, hook);
         }
     }
 
@@ -242,8 +250,9 @@ pub(crate) fn compile_sky_shader(
     device: &wgpu::Device,
     formats: TargetFormats,
     multiview_mask: Option<NonZeroU32>,
+    hook: Option<&ColorHookBinding>,
 ) {
-    AtmosphereSkyPass::new(device, formats, multiview_mask);
+    AtmosphereSkyPass::new(device, formats, multiview_mask, hook);
 }
 
 #[cfg(feature = "atmosphere")]
@@ -265,6 +274,7 @@ impl AtmosphereIblBaker {
             device,
             "relic-atmosphere-equirect-shader",
             &equirect_src,
+            None, // Baked light keeps its colour.
             None,
         );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -376,10 +386,16 @@ impl AtmosphereState {
         device: &wgpu::Device,
         formats: TargetFormats,
         multiview_mask: Option<NonZeroU32>,
+        hook: Option<&ColorHookBinding>,
     ) {
         if let Some(sky) = &mut self.sky_pass {
-            sky.ensure_formats(device, formats, multiview_mask);
+            sky.ensure_formats(device, formats, multiview_mask, hook);
         }
+    }
+
+    /// Drops the sky made for another colour hook. Baked light has no hook and stays.
+    pub(super) fn drop_sky(&mut self) {
+        self.sky_pass = None;
     }
 
     pub(super) fn is_sky_warm(
@@ -396,8 +412,9 @@ impl AtmosphereState {
         device: &wgpu::Device,
         formats: TargetFormats,
         multiview_mask: Option<NonZeroU32>,
+        hook: Option<&ColorHookBinding>,
     ) -> AtmosphereSkyPass {
-        AtmosphereSkyPass::new(device, formats, multiview_mask)
+        AtmosphereSkyPass::new(device, formats, multiview_mask, hook)
     }
 
     pub(super) fn install_sky(&mut self, pass: AtmosphereSkyPass) {
@@ -439,11 +456,12 @@ impl AtmosphereState {
         config: &AtmosphereConfig,
         sun_dir: Vec3,
         hdr_output: bool,
+        hook: Option<&ColorHookBinding>,
     ) {
         let pass = self
             .sky_pass
-            .get_or_insert_with(|| AtmosphereSkyPass::new(device, formats, multiview_mask));
-        pass.ensure_formats(device, formats, multiview_mask);
+            .get_or_insert_with(|| AtmosphereSkyPass::new(device, formats, multiview_mask, hook));
+        pass.ensure_formats(device, formats, multiview_mask, hook);
         pass.prepare_with(uploader, camera, right_camera, config, sun_dir, hdr_output);
     }
 
@@ -607,8 +625,11 @@ impl AtmosphereState {
         _device: &wgpu::Device,
         _formats: TargetFormats,
         _multiview_mask: Option<NonZeroU32>,
+        _hook: Option<&ColorHookBinding>,
     ) {
     }
+
+    pub(super) fn drop_sky(&mut self) {}
 
     pub(super) fn evict_stale(&mut self, _frame: u64, _max_idle_frames: u64) {}
 
@@ -629,6 +650,7 @@ pub(super) struct BackdropView<'a> {
     pub(super) right_camera: Option<&'a Camera>,
     pub(super) hdr_output: bool,
     pub(super) frame: u64,
+    pub(super) color_hook: Option<&'a ColorHookBinding>,
 }
 
 #[expect(
@@ -653,6 +675,7 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
         right_camera,
         hdr_output,
         frame,
+        color_hook,
     } = view;
     if let Some(cfg) = scene.environment() {
         let _ = ibl_cache.get_or_init(|| IblCache::new(device));
@@ -682,7 +705,7 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
         };
         let backdrop = if cfg.render_skybox {
             let pass = skybox.get_or_insert_with(|| {
-                SkyboxPass::new_with_multiview(device, formats, multiview_mask)
+                SkyboxPass::new_with_multiview(device, formats, multiview_mask, color_hook)
             });
             pass.ensure_formats_with_multiview(device, formats, multiview_mask);
             let mut uploader = crate::upload::BufferUploader::new(belt, encoder, queue);
@@ -713,6 +736,7 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
                     atmo,
                     scene.directional_light.direction,
                     hdr_output,
+                    color_hook,
                 );
                 ActiveBackdrop::Atmosphere
             } else {
@@ -746,6 +770,7 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
                     atmo,
                     sun_dir,
                     hdr_output,
+                    color_hook,
                 );
             }
             let env =

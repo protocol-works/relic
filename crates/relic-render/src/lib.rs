@@ -58,6 +58,7 @@ pub mod atmosphere_lut;
 #[cfg(feature = "audio-reactive")]
 pub mod audio_spectrum;
 pub mod blit;
+pub mod color_hook;
 #[cfg(feature = "compute")]
 pub mod compute;
 pub mod context;
@@ -101,6 +102,7 @@ mod upload;
 pub mod vat;
 #[cfg(feature = "water")]
 mod water;
+mod wgsl_tokens;
 #[cfg(feature = "wide-lines")]
 pub mod wide_lines;
 #[cfg(feature = "xr")]
@@ -111,6 +113,7 @@ pub use atmosphere_lut::AerialPerspectiveSources;
 #[cfg(feature = "audio-reactive")]
 pub use audio_spectrum::{GpuAudioSpectrum, RelicAudioUniform, SHADER_AUDIO_WGSL};
 pub use blit::{BlitPass, BlitSource};
+pub use color_hook::{ColorHook, ColorHookBinding, ColorHookError};
 #[cfg(feature = "compute")]
 pub use compute::{
     ClothParams, ClothPins, GpuClothVertex, GpuColliderBody, GpuColliderShape, GpuCullReadback,

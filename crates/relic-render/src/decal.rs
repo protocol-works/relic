@@ -8,6 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use relic_core::{Camera, DecalEntry, DecalMode, Scene};
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::TargetFormats;
 
 mod wgsl;
@@ -268,8 +269,21 @@ pub struct DecalPass {
 impl DecalPass {
     /// Compiles the projected decal pipelines targeting `formats`.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
-        let shader =
-            crate::shader_module::create(device, "relic-decal-shader", wgsl::DECAL_WGSL, None);
+        Self::with_hook(device, formats, None)
+    }
+
+    pub(crate) fn with_hook(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        hook: Option<&ColorHookBinding>,
+    ) -> Self {
+        let shader = crate::shader_module::create(
+            device,
+            "relic-decal-shader",
+            wgsl::DECAL_WGSL,
+            hook.map(|hook| hook.shader(0)),
+            None,
+        );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-decal-bgl"),
             entries: &[

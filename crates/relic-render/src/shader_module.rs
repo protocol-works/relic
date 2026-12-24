@@ -15,6 +15,8 @@
 
 use std::borrow::Cow;
 
+use crate::color_hook::HookShader;
+
 /// Marks a line that only the version with a hook has.
 const HOOK_PREFIX: &str = "//@hook:";
 /// Marks a line that only the version without a hook has.
@@ -50,25 +52,36 @@ pub(crate) fn weave(src: &str, hooked: bool) -> Cow<'_, str> {
     Cow::Owned(woven)
 }
 
-/// The text [`create`] compiles: `src` woven, then rewritten by `patch`.
-pub(crate) fn source<'a>(src: &'a str, patch: Option<Patch<'_>>) -> Cow<'a, str> {
-    let woven = weave(src, false);
-    match patch {
+/// The text [`create`] compiles: `src` woven, then rewritten by `patch`, then with a hook followed
+/// by its uniform block, the `_relic_hook*` functions and the project's code.
+pub(crate) fn source<'a>(
+    src: &'a str,
+    hook: Option<HookShader<'_>>,
+    patch: Option<Patch<'_>>,
+) -> Cow<'a, str> {
+    let woven = weave(src, hook.is_some());
+    let mut text = match patch {
         Some(patch) => Cow::Owned(patch(&woven)),
         None => woven,
+    };
+    if let Some(hook) = hook {
+        hook.append_to(text.to_mut());
     }
+    text
 }
 
-/// Compiles `src`, whose builder has already filled its slots, after [`source`].
+/// Compiles `src`, whose builder has already filled its slots, after [`source`]. A pass gets `hook`
+/// from [`crate::ColorHookBinding::shader`], with the bind group that holds the block there.
 pub(crate) fn create(
     device: &wgpu::Device,
     label: &str,
     src: &str,
+    hook: Option<HookShader<'_>>,
     patch: Option<Patch<'_>>,
 ) -> wgpu::ShaderModule {
-    let source = source(src, patch);
+    let source = source(src, hook, patch);
     #[cfg(test)]
-    tests::inspect(label, &source);
+    tests::inspect(label, &source, hook.is_some());
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source),
@@ -79,11 +92,15 @@ pub(crate) fn create(
 mod tests {
     use super::*;
 
-    /// Checks that no marker is left in a module and, if `RELIC_SHADER_DUMP` names a directory,
-    /// writes the module there under its label and a hash of its text.
-    pub(super) fn inspect(label: &str, source: &str) {
+    /// Checks that no marker is left in a module and that one without a hook knows of none. If
+    /// `RELIC_SHADER_DUMP` names a directory, writes a module without a hook there under its label
+    /// and a hash of its text.
+    pub(super) fn inspect(label: &str, source: &str, hooked: bool) {
         assert!(!source.contains("//@"), "{label} has a marker left");
-        let Some(dir) = std::env::var_os("RELIC_SHADER_DUMP") else {
+        for trace in ["color_hook", "_relic_hook", "@binding(15)"] {
+            assert!(hooked || !source.contains(trace), "{label} has {trace}");
+        }
+        let Some(dir) = std::env::var_os("RELIC_SHADER_DUMP").filter(|_| !hooked) else {
             return;
         };
         let hash = source
@@ -114,6 +131,6 @@ mod tests {
     #[test]
     fn a_patch_sees_woven_text() {
         let patch = |text: &str| text.replace("a\n    c();", "patched");
-        assert_eq!(source(MARKED, Some(&patch)), "patched\nd\nf");
+        assert_eq!(source(MARKED, None, Some(&patch)), "patched\nd\nf");
     }
 }

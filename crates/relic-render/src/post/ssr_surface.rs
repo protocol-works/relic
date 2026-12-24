@@ -11,6 +11,7 @@ use relic_core::Camera;
 
 use super::ssr_surface_wgsl::build_ssr_surface_wgsl;
 use super::stage::{buffer_entry, uniform_buffer};
+use crate::color_hook::ColorHookBinding;
 use crate::context::{DEPTH_FORMAT, uniform_entry};
 use crate::mesh::{GpuVertex, INSTANCE_ATTRS, InstanceData, InstancedMeshPass, VERTEX_ATTRS};
 use crate::texture::{DefaultTextures, create_surface_detail_layout};
@@ -51,6 +52,7 @@ pub(crate) struct ActiveSurfaceDrawState {
 /// detail/parallax/hex-tiling) and specular color + receiver mask.
 #[derive(Debug)]
 pub struct SsrSurfacePipeline {
+    hook: Option<ColorHookBinding>,
     device: wgpu::Device,
     cam_bgl: wgpu::BindGroupLayout,
     /// `[cull_back, double_sided]` base pipelines.
@@ -65,12 +67,16 @@ pub struct SsrSurfacePipeline {
 impl SsrSurfacePipeline {
     /// Compiles the instanced surface prepass pipeline.
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::with_hook(device, None)
+    }
+
+    pub(crate) fn with_hook(device: &wgpu::Device, hook: Option<&ColorHookBinding>) -> Self {
         let cam_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-ssr-surface-cam-bgl"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
         });
         let defaults = DefaultTextures::from_device(device);
-        let pipelines = Self::compile_pair(device, &cam_bgl, &defaults.layout, None);
+        let pipelines = Self::compile_pair(device, &cam_bgl, &defaults.layout, None, hook);
         let camera_buf =
             uniform_buffer::<SurfaceCameraUniforms>(device, "relic-ssr-surface-cam-ub");
         let camera_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -79,6 +85,7 @@ impl SsrSurfacePipeline {
             entries: &[buffer_entry(0, &camera_buf)],
         });
         Self {
+            hook: hook.cloned(),
             device: device.clone(),
             cam_bgl,
             pipelines,
@@ -94,6 +101,7 @@ impl SsrSurfacePipeline {
         cam_bgl: &wgpu::BindGroupLayout,
         mat_bgl: &wgpu::BindGroupLayout,
         detail_bgl: Option<&wgpu::BindGroupLayout>,
+        hook: Option<&ColorHookBinding>,
     ) -> [wgpu::RenderPipeline; 2] {
         let with_detail = detail_bgl.is_some();
         let wgsl = build_ssr_surface_wgsl(with_detail);
@@ -102,7 +110,13 @@ impl SsrSurfacePipeline {
         } else {
             "relic-ssr-surface-shader"
         };
-        let shader = crate::shader_module::create(device, label, &wgsl, None);
+        let shader = crate::shader_module::create(
+            device,
+            label,
+            &wgsl,
+            hook.map(|hook| hook.shader(0)),
+            None,
+        );
         let layout = if let Some(detail) = detail_bgl {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("relic-ssr-surface-detail-pl"),
@@ -189,6 +203,7 @@ impl SsrSurfacePipeline {
                     &self.cam_bgl,
                     &self.defaults.layout,
                     Some(&detail_bgl),
+                    self.hook.as_ref(),
                 )
             });
             &pair[idx]

@@ -8,6 +8,7 @@ use relic_core::{Camera, Scene};
 use super::EmbeddedViewport;
 #[cfg(doc)]
 use crate::blit::BlitPass;
+use crate::color_hook::ColorHook;
 use crate::context::TargetFormats;
 use crate::post::{EffectComposer, PostProcessConfig, sanitize_render_scale, scaled_extent};
 use crate::renderer::{RenderStats, Renderer, TextureBudget, WarmBudget, WarmProgress};
@@ -36,6 +37,7 @@ pub struct ViewportPool {
     slots: HashMap<u32, ViewportSlotEntry>,
     texture_budget: TextureBudget,
     render_scale: f32,
+    color_hook: Option<ColorHook>,
     frame: u64,
 }
 
@@ -62,6 +64,7 @@ impl ViewportPool {
             slots: HashMap::new(),
             texture_budget: TextureBudget::unlimited(),
             render_scale: 1.0,
+            color_hook: None,
             frame: 0,
         }
     }
@@ -226,11 +229,13 @@ impl ViewportPool {
         let formats = self.formats;
         let effective_post = self.slot_post_processing(slot);
         let texture_budget = self.texture_budget;
+        let color_hook = &self.color_hook;
         let frame = self.frame;
         let entry = self.slots.entry(slot).or_insert_with(|| {
             let mut viewport =
                 EmbeddedViewport::with_formats_and_post(device, formats, effective_post);
             viewport.set_texture_budget(texture_budget);
+            viewport.renderer_mut().set_color_hook(color_hook.clone());
             ViewportSlotEntry {
                 viewport,
                 last_used_frame: frame,
@@ -257,6 +262,16 @@ impl ViewportPool {
         for entry in self.slots.values_mut() {
             entry.viewport.set_texture_budget(normalized);
         }
+    }
+
+    /// Installs, replaces or removes the colour hook of every existing and future slot, also after
+    /// [`Self::set_samples`] and [`Self::release_gpu`]. Rebuilds shaders: see
+    /// [`Renderer::set_color_hook`]. Does nothing to a scene without [`Scene::color_hook`].
+    pub fn set_color_hook(&mut self, hook: Option<ColorHook>) {
+        for entry in self.slots.values_mut() {
+            entry.viewport.renderer_mut().set_color_hook(hook.clone());
+        }
+        self.color_hook = hook;
     }
 
     /// Incrementally pre-warms textures, geometry batches, and pipelines for `scene` on `slot`'s

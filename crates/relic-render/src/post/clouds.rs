@@ -14,9 +14,11 @@ use super::clouds_wgsl::{
 };
 use super::stage::{
     Attachment, StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline,
-    fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer, view_entry,
+    fullscreen_shader, hooked_fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer,
+    view_entry,
 };
 use super::taa::is_camera_cut;
+use crate::color_hook::ColorHookBinding;
 use crate::context::uniform_entry;
 use crate::texture::sampled_texture_entry;
 
@@ -213,7 +215,12 @@ impl CloudStage {
             .as_ref()
             .is_none_or(|p| p.msaa != cx.msaa || p.hdr_format != cx.hdr_format)
         {
-            self.pipelines = Some(Self::build_pipelines(cx.device, cx.msaa, cx.hdr_format));
+            self.pipelines = Some(Self::build_pipelines(
+                cx.device,
+                cx.msaa,
+                cx.hdr_format,
+                cx.hook_binding(),
+            ));
             self.bind_groups = None;
         }
         let (hw, hh) = (cx.width.div_ceil(2), cx.height.div_ceil(2));
@@ -465,6 +472,7 @@ impl CloudStage {
         device: &wgpu::Device,
         msaa: bool,
         hdr_format: wgpu::TextureFormat,
+        hook: Option<&ColorHookBinding>,
     ) -> CloudPipelines {
         let ubo = uniform_entry(0, wgpu::ShaderStages::FRAGMENT);
         let depth = depth_entry(1, msaa);
@@ -495,7 +503,13 @@ impl CloudStage {
         let march_src = format!("{CLOUDS_COMMON_WGSL}\n{CLOUDS_MARCH_WGSL}");
         let reproj_src = format!("{CLOUDS_COMMON_WGSL}\n{CLOUDS_REPROJECT_WGSL}");
         let comp_src = format!("{CLOUDS_COMMON_WGSL}\n{CLOUDS_COMPOSITE_WGSL}");
-        let march_shader = fullscreen_shader(device, "relic-clouds-march", Some(msaa), &march_src);
+        let march_shader = hooked_fullscreen_shader(
+            device,
+            "relic-clouds-march",
+            Some(msaa),
+            &march_src,
+            hook.map(|hook| hook.shader(0)),
+        );
         let reproj_shader = fullscreen_shader(device, "relic-clouds-reproject", None, &reproj_src);
         let comp_shader =
             fullscreen_shader(device, "relic-clouds-composite", Some(msaa), &comp_src);

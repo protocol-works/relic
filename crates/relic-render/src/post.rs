@@ -35,6 +35,7 @@ mod cinematic;
 mod clouds;
 #[cfg(feature = "volumetric-clouds")]
 mod clouds_wgsl;
+mod color_hook;
 mod composite;
 mod config;
 mod contact;

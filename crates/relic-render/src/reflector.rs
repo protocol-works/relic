@@ -11,6 +11,7 @@ use glam::{Mat4, Vec3};
 use relic_core::{Camera, Fog, ReflectorEntry};
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::irradiance_volume::{IrradianceVolumeBinding, ProbeLightGroup, probe_light_wgsl};
 
@@ -215,10 +216,19 @@ pub struct ReflectorPass {
 impl ReflectorPass {
     /// Compiles the mirror pipeline for `formats`.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
+        Self::with_hook(device, formats, None)
+    }
+
+    pub(crate) fn with_hook(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        hook: Option<&ColorHookBinding>,
+    ) -> Self {
         let shader = crate::shader_module::create(
             device,
             "relic-reflector-shader",
             &format!("{REFLECTOR_WGSL}\n{}", probe_light_wgsl(PROBE_GROUP)),
+            hook.map(|hook| hook.shader(0)),
             None,
         );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

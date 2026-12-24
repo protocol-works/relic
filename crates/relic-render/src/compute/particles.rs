@@ -949,6 +949,7 @@ impl GpuParticleSystem {
                 "relic-compute-particle-render-shader",
                 &source,
                 None,
+                None,
             )
         });
         let render_pls = [None, Some(probe_light.layout())].map(|probe_bgl| {

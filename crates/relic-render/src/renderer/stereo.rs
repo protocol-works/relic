@@ -9,9 +9,11 @@
 use relic_core::{Camera, Projection, Scene, XrEye, XrStereoViews};
 
 use super::atmosphere::{BackdropView, prepare_backdrop_and_ibl};
+use super::color_hook::clear_color;
 use super::postfx::contact_shadow_light;
 use super::shadow_cache::PrepareEyeMode;
 use super::{EmbeddedViewport, RenderStats, Renderer, SortedDraw, TransmissiveDraw, stats, water};
+use crate::color_hook::ColorHookData;
 use crate::context::SceneUniforms;
 use crate::ibl::TransmissionGrabChain;
 use crate::irradiance_volume::LitFrameBindings;
@@ -557,6 +559,8 @@ impl Renderer {
         let center_cam = stereo_views.center_camera();
 
         self.begin_timed_frame(encoder, Some(&mut composers.left));
+        self.feed_color_hook(&mut composers.left, scene);
+        self.feed_color_hook(&mut composers.right, scene);
         composers
             .left
             .ensure_output_size(device, targets.left.width(), targets.left.height());
@@ -859,11 +863,16 @@ impl Renderer {
         let formats = self.formats;
         let hdr_output = self.hdr_output;
         let bg = scene.background;
+        let hook_values = self.active_hook_values(scene);
         {
             let mut uploader =
                 crate::upload::BufferUploader::new(&mut self.staging_belt, Some(encoder), queue);
             self.camera_binding
                 .write_with(&mut uploader, &SceneUniforms::new(camera, bg, scene.time));
+            if let Some(hook) = &self.color_hook {
+                let block = ColorHookData::new(camera, None, self.viewport, hook_values);
+                hook.write_with(&mut uploader, &block);
+            }
         }
 
         let lit = self.rebind_shared_lighting_for_right_eye(
@@ -886,6 +895,7 @@ impl Renderer {
                 right_camera: None,
                 hdr_output,
                 frame,
+                color_hook: self.color_hook.as_ref(),
             },
             scene,
             camera,
@@ -1036,12 +1046,7 @@ impl Renderer {
         precomputed_prepass: Option<bool>,
         custom_draws: &mut impl FnMut(&mut Self, XrEye, &Camera, &mut wgpu::RenderPass<'_>),
     ) {
-        let clear = wgpu::Color {
-            r: f64::from(scene.background[0]),
-            g: f64::from(scene.background[1]),
-            b: f64::from(scene.background[2]),
-            a: 1.0,
-        };
+        let clear = clear_color(scene);
         let prepass_ran = precomputed_prepass
             .unwrap_or_else(|| self.encode_depth_prepass_eye(encoder, target, viewport));
         if (self.scene_capture.any() || self.decals.has_draws())

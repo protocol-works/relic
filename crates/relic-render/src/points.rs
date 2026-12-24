@@ -14,6 +14,7 @@ use glam::Vec3;
 use relic_core::{Camera, Fog};
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::irradiance_volume::{
     IrradianceVolumeBinding, ProbeLightGroup, ProbeShader, probe_variant_wgsl,
@@ -297,6 +298,7 @@ pub(crate) struct PointsPipelineKey {
 /// texture by each point's linear RGBA color.
 #[derive(Debug)]
 pub struct PointsPass {
+    hook: Option<ColorHookBinding>,
     device: wgpu::Device,
     formats: TargetFormats,
     multiview_mask: Option<NonZeroU32>,
@@ -357,7 +359,7 @@ fn patch_points_wgsl_for_multiview(src: &str) -> String {
 impl PointsPass {
     /// Builds a particle/point-cloud pass for `formats` with initial room for `capacity` points.
     pub fn new(device: &wgpu::Device, formats: TargetFormats, capacity: usize) -> Self {
-        Self::new_with_multiview(device, formats, capacity, None)
+        Self::new_with_multiview(device, formats, capacity, None, None)
     }
 
     /// Builds a particle/point-cloud pass for `formats` and an optional multiview mask.
@@ -366,6 +368,7 @@ impl PointsPass {
         formats: TargetFormats,
         capacity: usize,
         multiview_mask: Option<NonZeroU32>,
+        hook: Option<&ColorHookBinding>,
     ) -> Self {
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-points-uniform-bgl"),
@@ -465,6 +468,7 @@ impl PointsPass {
         let white_bg = create_texture_bg(device, &texture_bgl, &white_view, &default_sampler);
 
         Self {
+            hook: hook.cloned(),
             device: device.clone(),
             formats,
             multiview_mask,
@@ -490,10 +494,11 @@ impl PointsPass {
     fn shader(&self, probe: bool) -> &wgpu::ShaderModule {
         self.shaders[usize::from(probe)].get_or_init(|| {
             let base = probe_variant_wgsl(POINTS_WGSL, probe, PROBE_SHADER);
+            let hook = self.hook.as_ref().map(|hook| hook.shader(0));
             let patch: Option<Patch<'_>> = self
                 .multiview_mask
                 .map(|_| &patch_points_wgsl_for_multiview as _);
-            crate::shader_module::create(&self.device, "relic-points-shader", &base, patch)
+            crate::shader_module::create(&self.device, "relic-points-shader", &base, hook, patch)
         })
     }
 
@@ -1085,6 +1090,7 @@ mod tests {
                 TargetFormats::single_sample(),
                 16,
                 NonZeroU32::new(0b11),
+                None,
             );
         }
     }

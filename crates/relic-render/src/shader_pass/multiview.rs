@@ -17,6 +17,7 @@ use bytemuck::{Pod, Zeroable};
 
 use super::RelicScene;
 use crate::mesh::GpuBlendMode;
+use crate::wgsl_tokens::{Token, next_token};
 
 /// Dual-eye scene uniform block uploaded to `@group(0) @binding(0)` by [`super::ShaderPass`].
 ///
@@ -277,12 +278,6 @@ pub(crate) fn transform_custom_wgsl(
     out
 }
 
-#[derive(Clone, Debug)]
-struct Token<'a> {
-    span: Range<usize>,
-    text: &'a str,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct EntryFnSpan {
     attr_start: usize,
@@ -290,77 +285,6 @@ struct EntryFnSpan {
     params_close: usize,
     arrow_end: Option<usize>,
     body_open: usize,
-}
-
-fn is_ident_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
-    let len = bytes.len();
-    while pos < len {
-        if bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-            continue;
-        }
-        if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
-            pos += 2;
-            while pos < len && bytes[pos] != b'\n' {
-                pos += 1;
-            }
-            continue;
-        }
-        if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
-            pos += 2;
-            let mut depth = 1_u32;
-            while pos < len && depth > 0 {
-                if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
-                    depth += 1;
-                    pos += 2;
-                } else if pos + 1 < len && bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
-                    depth -= 1;
-                    pos += 2;
-                } else {
-                    pos += 1;
-                }
-            }
-            continue;
-        }
-        break;
-    }
-    pos
-}
-
-fn next_token(src: &str, from: usize) -> Option<Token<'_>> {
-    let bytes = src.as_bytes();
-    let start = skip_ws_and_comments(bytes, from);
-    if start >= bytes.len() {
-        return None;
-    }
-    if start + 1 < bytes.len() && bytes[start] == b'-' && bytes[start + 1] == b'>' {
-        let span = start..start + 2;
-        return Some(Token {
-            text: &src[span.clone()],
-            span,
-        });
-    }
-    if is_ident_continue(bytes[start]) {
-        let mut end = start + 1;
-        while end < bytes.len() && is_ident_continue(bytes[end]) {
-            end += 1;
-        }
-        return Some(Token {
-            span: start..end,
-            text: &src[start..end],
-        });
-    }
-    // Advance one UTF-8 character safely for punctuation or non-ASCII characters.
-    let ch_len = src[start..].chars().next().map_or(1, char::len_utf8);
-    let end = start + ch_len;
-    Some(Token {
-        span: start..end,
-        text: &src[start..end],
-    })
 }
 
 fn is_zero_literal(tok: &str) -> bool {

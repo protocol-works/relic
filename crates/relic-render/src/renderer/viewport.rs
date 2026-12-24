@@ -240,6 +240,7 @@ impl EmbeddedViewport {
                 c.release_targets();
                 c
             });
+            self.renderer.feed_color_hook(composer, scene);
             let (compiled, remaining) = composer.warm_pipelines_with_remaining(
                 device,
                 self.formats.color,

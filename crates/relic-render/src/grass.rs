@@ -15,6 +15,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use relic_core::{Camera, GrassFieldConfig, MAX_GRASS_INTERACTORS, Scene};
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::TargetFormats;
 use crate::shadow::{GpuShadowSlot, ShadowAtlas};
 
@@ -107,6 +108,7 @@ impl GrassShadowInfo {
 /// GPU instanced analytical Cubic-Bezier grass blades pass.
 #[derive(Debug)]
 pub struct GrassPass {
+    hook: Option<ColorHookBinding>,
     formats: TargetFormats,
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
@@ -120,9 +122,15 @@ fn create_pipeline(
     device: &wgpu::Device,
     bind_group_layout: &wgpu::BindGroupLayout,
     formats: TargetFormats,
+    hook: Option<&ColorHookBinding>,
 ) -> wgpu::RenderPipeline {
-    let shader =
-        crate::shader_module::create(device, "relic-grass-blades-shader", wgsl::GRASS_WGSL, None);
+    let shader = crate::shader_module::create(
+        device,
+        "relic-grass-blades-shader",
+        wgsl::GRASS_WGSL,
+        hook.map(|hook| hook.shader(0)),
+        None,
+    );
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("relic-grass-blades-layout"),
         bind_group_layouts: &[Some(bind_group_layout)],
@@ -176,6 +184,14 @@ fn create_pipeline(
 impl GrassPass {
     /// Creates a new analytical Cubic-Bezier grass pass targeting `formats`.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
+        Self::with_hook(device, formats, None)
+    }
+
+    pub(crate) fn with_hook(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        hook: Option<&ColorHookBinding>,
+    ) -> Self {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-grass-blades-bgl"),
             entries: &[
@@ -210,7 +226,7 @@ impl GrassPass {
             ],
         });
 
-        let pipeline = create_pipeline(device, &bind_group_layout, formats);
+        let pipeline = create_pipeline(device, &bind_group_layout, formats, hook);
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-grass-blades-uniforms"),
             size: std::mem::size_of::<GrassUniforms>() as u64,
@@ -219,6 +235,7 @@ impl GrassPass {
         });
 
         Self {
+            hook: hook.cloned(),
             formats,
             bind_group_layout,
             pipeline,
@@ -233,7 +250,8 @@ impl GrassPass {
     pub fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
         if self.formats != formats {
             self.formats = formats;
-            self.pipeline = create_pipeline(device, &self.bind_group_layout, formats);
+            self.pipeline =
+                create_pipeline(device, &self.bind_group_layout, formats, self.hook.as_ref());
         }
     }
 

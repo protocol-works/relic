@@ -15,6 +15,7 @@ use super::bokeh::BokehStage;
 use super::cinematic::{CinematicEncodeArgs, CinematicStage};
 #[cfg(feature = "volumetric-clouds")]
 use super::clouds::{CloudStage, VolumetricCloudSources};
+use super::color_hook::FedHook;
 use super::contact::{OcclusionIblSources, OcclusionStage};
 use super::froxel::FroxelFogSources;
 #[cfg(feature = "compute")]
@@ -92,6 +93,8 @@ pub(super) struct LazyStages {
     pub(super) rain: Option<Box<RainStage>>,
     pub(super) taa: Option<Box<TaaStage>>,
     pub(super) upscale: Option<Box<SpatialUpscaleStage>>,
+    /// The renderer's colour hook.
+    pub(super) color_hook: Option<FedHook>,
     /// World-space unit direction toward the key light for contact shadows.
     light_dir: Option<Vec3>,
     /// Active scene IBL cubemaps and ambient terms for GTSO + bent-normal IBL steering.
@@ -367,9 +370,10 @@ impl EffectComposer {
                 return false;
             }
             let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
+            let hook = self.lazy.hook_binding().cloned();
             self.lazy
                 .ssr
-                .get_or_insert_with(|| Box::new(SsrStage::new(device)))
+                .get_or_insert_with(|| Box::new(SsrStage::new(device, hook.as_ref())))
                 .prepare_surface(device, w, h);
             self.lazy.ssr_surface_stamped = true;
             true
@@ -858,6 +862,7 @@ impl EffectComposer {
         let rebuild =
             self.lazy.dirty || self.attachments.composite_bg_dirty || mask != self.lazy.mask;
         let sampler = self.linear_sampler.clone();
+        let color_hook = self.lazy.color_hook.clone();
         let cx = StageCx {
             device,
             queue,
@@ -870,6 +875,7 @@ impl EffectComposer {
             depth: &depth,
             sampler: &sampler,
             rebuild,
+            color_hook: color_hook.as_ref().map(FedHook::stage),
             timer: None,
         };
         let mut color = self.hdr_target.resolve_view().clone();
@@ -1038,6 +1044,7 @@ impl EffectComposer {
             depth,
             sampler: &self.linear_sampler,
             rebuild: false,
+            color_hook: self.lazy.color_hook.as_ref().map(FedHook::stage),
             timer: self.pass_timer.as_ref(),
         };
         if mask & OCCLUSION_BIT != 0

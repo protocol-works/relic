@@ -6,6 +6,7 @@ use glam::Vec3;
 use relic_core::{Camera, Scene, XrEye, XrStereoViews};
 
 #[cfg(feature = "compute")]
+use super::color_hook::clear_color;
 use super::opaque::GpuIndirectKind;
 use super::shadow_cache::PrepareEyeMode;
 use super::{GeoBatch, Renderer};
@@ -549,12 +550,7 @@ impl Renderer {
         #[cfg(not(feature = "compute"))]
         let prepass_ran = false;
 
-        let clear = wgpu::Color {
-            r: f64::from(scene.background[0]),
-            g: f64::from(scene.background[1]),
-            b: f64::from(scene.background[2]),
-            a: 1.0,
-        };
+        let clear = clear_color(scene);
         {
             let ts = self.pass_timestamps("scene multiview");
             #[cfg(feature = "compute")]

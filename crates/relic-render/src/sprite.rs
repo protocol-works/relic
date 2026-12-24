@@ -11,6 +11,7 @@ use glam::{Vec2, Vec3};
 use relic_core::{Camera, Fog};
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::irradiance_volume::{
     IrradianceVolumeBinding, ProbeLightGroup, ProbeShader, probe_variant_wgsl,
@@ -314,9 +315,19 @@ impl SpritePass {
     /// Builds a camera-facing billboard pass for `formats` with initial room for `capacity`
     /// instances.
     pub fn new(device: &wgpu::Device, formats: TargetFormats, capacity: usize) -> Self {
+        Self::with_hook(device, formats, capacity, None)
+    }
+
+    pub(crate) fn with_hook(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        capacity: usize,
+        hook: Option<&ColorHookBinding>,
+    ) -> Self {
         let shaders = [false, true].map(|probe| {
             let source = probe_variant_wgsl(SPRITE_WGSL, probe, PROBE_SHADER);
-            crate::shader_module::create(device, "relic-sprite-shader", &source, None)
+            let hook = hook.map(|hook| hook.shader(0));
+            crate::shader_module::create(device, "relic-sprite-shader", &source, hook, None)
         });
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-sprite-uniform-bgl"),

@@ -16,6 +16,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use relic_core::{Camera, DustMotesConfig, Scene};
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::TargetFormats;
 use crate::depth_copy::SceneDepthCopy;
 use crate::mesh::{GpuLight, SceneLighting};
@@ -141,6 +142,7 @@ impl DustMotesLightInfo {
 /// GPU-instanced illuminated volumetric dust motes pass.
 #[derive(Debug)]
 pub struct DustMotesPass {
+    hook: Option<ColorHookBinding>,
     formats: TargetFormats,
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
@@ -156,11 +158,13 @@ fn create_pipeline(
     device: &wgpu::Device,
     bind_group_layout: &wgpu::BindGroupLayout,
     formats: TargetFormats,
+    hook: Option<&ColorHookBinding>,
 ) -> wgpu::RenderPipeline {
     let shader = crate::shader_module::create(
         device,
         "relic-dust-motes-shader",
         wgsl::DUST_MOTES_WGSL,
+        hook.map(|hook| hook.shader(0)),
         None,
     );
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -229,6 +233,14 @@ fn create_pipeline(
 impl DustMotesPass {
     /// Creates a new illuminated volumetric dust motes pass targeting `formats`.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
+        Self::with_hook(device, formats, None)
+    }
+
+    pub(crate) fn with_hook(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        hook: Option<&ColorHookBinding>,
+    ) -> Self {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-dust-motes-bgl"),
             entries: &[
@@ -273,7 +285,7 @@ impl DustMotesPass {
             ],
         });
 
-        let pipeline = create_pipeline(device, &bind_group_layout, formats);
+        let pipeline = create_pipeline(device, &bind_group_layout, formats, hook);
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-dust-motes-uniforms"),
             size: std::mem::size_of::<DustMotesUniforms>() as u64,
@@ -283,6 +295,7 @@ impl DustMotesPass {
         let depth_copy = SceneDepthCopy::new(device, formats.samples);
 
         Self {
+            hook: hook.cloned(),
             formats,
             bind_group_layout,
             pipeline,
@@ -299,7 +312,8 @@ impl DustMotesPass {
     pub fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
         if self.formats != formats {
             self.formats = formats;
-            self.pipeline = create_pipeline(device, &self.bind_group_layout, formats);
+            self.pipeline =
+                create_pipeline(device, &self.bind_group_layout, formats, self.hook.as_ref());
             if !self.depth_copy.reads(formats.samples) {
                 self.depth_copy = SceneDepthCopy::new(device, formats.samples);
                 self.depth_size = (0, 0);

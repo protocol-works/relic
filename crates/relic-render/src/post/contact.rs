@@ -15,6 +15,7 @@ use super::stage::{
     Attachment, StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline,
     sampler_bind, sampler_entry, uniform_buffer, view_entry,
 };
+use crate::color_hook::ColorHookBinding;
 use crate::context::uniform_entry;
 use crate::ibl::sampled_cube_entry;
 use crate::texture::sampled_texture_entry;
@@ -165,7 +166,8 @@ struct OcclusionPipeline {
     msaa: bool,
     hdr_format: wgpu::TextureFormat,
     bgl: wgpu::BindGroupLayout,
-    variants: HashMap<OcclusionKey, wgpu::RenderPipeline>,
+    /// Per key, and per whether the hook recolours the picture.
+    variants: HashMap<(OcclusionKey, bool), wgpu::RenderPipeline>,
 }
 
 impl OcclusionPipeline {
@@ -191,16 +193,27 @@ impl OcclusionPipeline {
         }
     }
 
-    fn shader(&self, device: &wgpu::Device, key: OcclusionKey) -> wgpu::ShaderModule {
+    fn shader(
+        &self,
+        device: &wgpu::Device,
+        key: OcclusionKey,
+        hook: Option<&ColorHookBinding>,
+    ) -> wgpu::ShaderModule {
+        let hook = hook.map(|hook| hook.shader(0));
         let wgsl = build_occlusion_wgsl(key, self.msaa);
-        crate::shader_module::create(device, "relic-occlusion-shader", &wgsl, None)
+        crate::shader_module::create(device, "relic-occlusion-shader", &wgsl, hook, None)
     }
 
-    fn ensure_variant(&mut self, device: &wgpu::Device, key: OcclusionKey) {
-        if self.variants.contains_key(&key) {
+    fn ensure_variant(
+        &mut self,
+        device: &wgpu::Device,
+        key: OcclusionKey,
+        hook: Option<&ColorHookBinding>,
+    ) {
+        if self.variants.contains_key(&(key, hook.is_some())) {
             return;
         }
-        let shader = self.shader(device, key);
+        let shader = self.shader(device, key, hook);
         let pipeline = fullscreen_pipeline(
             device,
             "relic-occlusion-pipeline",
@@ -209,20 +222,24 @@ impl OcclusionPipeline {
             "fs_occlusion",
             self.hdr_format,
         );
-        self.variants.insert(key, pipeline);
+        self.variants.insert((key, hook.is_some()), pipeline);
     }
 }
 
 /// Compiles the occlusion variants with contact shadows, which are the longest, and creates the
 /// shaders of the others.
 #[cfg(test)]
-pub(crate) fn compile_every_occlusion_shader(device: &wgpu::Device, msaa: bool) {
+pub(crate) fn compile_every_occlusion_shader(
+    device: &wgpu::Device,
+    msaa: bool,
+    hook: Option<&ColorHookBinding>,
+) {
     let mut pipeline = OcclusionPipeline::new(device, msaa, wgpu::TextureFormat::Rgba16Float);
     for key in OcclusionKey::every() {
         if key.contact {
-            pipeline.ensure_variant(device, key);
+            pipeline.ensure_variant(device, key, hook);
         } else {
-            pipeline.shader(device, key);
+            pipeline.shader(device, key, hook);
         }
     }
 }
@@ -295,9 +312,14 @@ impl OcclusionStage {
             self.bind_group = None;
         }
         if let Some(pipe) = &mut self.pipeline {
-            pipe.ensure_variant(cx.device, OcclusionKey::new(contact, ao_enabled, ssao));
+            let hook = cx.active_hook_binding();
+            pipe.ensure_variant(
+                cx.device,
+                OcclusionKey::new(contact, ao_enabled, ssao),
+                hook,
+            );
             if contact {
-                pipe.ensure_variant(cx.device, OcclusionKey::new(false, ao_enabled, ssao));
+                pipe.ensure_variant(cx.device, OcclusionKey::new(false, ao_enabled, ssao), hook);
             }
         }
         let irr_opt = ibl.and_then(|s| s.irradiance_view.clone());
@@ -373,7 +395,10 @@ impl OcclusionStage {
         let ao_w = cx.width.div_ceil(res_div).max(1) as f32;
         let ao_h = cx.height.div_ceil(res_div).max(1) as f32;
         let key = OcclusionKey::new(light_view.is_some(), ao_enabled, ssao);
-        let Some(variant_pipeline) = pipe.variants.get(&key) else {
+        let Some(variant_pipeline) = pipe
+            .variants
+            .get(&(key, cx.active_hook_binding().is_some()))
+        else {
             return;
         };
         let gtso_strength = if ssao.specular_occlusion.is_finite() {

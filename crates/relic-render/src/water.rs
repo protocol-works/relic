@@ -26,6 +26,7 @@ use glam::{Mat4, Vec3};
 use relic_core::{Camera, Scene, WaterEntry};
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
 use crate::ibl::create_trilinear_clamp_sampler;
 use crate::shader_module::Patch;
@@ -347,7 +348,7 @@ impl WaterPass {
     /// Compiles the water pipeline for `formats`.
     #[cfg(test)]
     pub(crate) fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
-        Self::new_with_multiview(device, formats, None)
+        Self::new_with_multiview(device, formats, None, None)
     }
 
     /// Compiles the water pipeline for `formats` and an optional multiview mask.
@@ -355,6 +356,7 @@ impl WaterPass {
         device: &wgpu::Device,
         formats: TargetFormats,
         multiview_mask: Option<NonZeroU32>,
+        hook: Option<&ColorHookBinding>,
     ) -> Self {
         #[cfg(not(feature = "water-ripples"))]
         let base_source: std::borrow::Cow<'_, str> = WATER_WGSL.into();
@@ -363,7 +365,13 @@ impl WaterPass {
             ripples::inject_ripples_wgsl(WATER_WGSL).into();
         let source = format!("{}\n{base_source}", crate::post::TONEMAP_AGX_WGSL);
         let patch: Option<Patch<'_>> = multiview_mask.map(|_| &patch_water_wgsl_for_multiview as _);
-        let shader = crate::shader_module::create(device, "relic-water-shader", &source, patch);
+        let shader = crate::shader_module::create(
+            device,
+            "relic-water-shader",
+            &source,
+            hook.map(|hook| hook.shader(0)),
+            patch,
+        );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-water-bgl"),
             entries: &[
@@ -758,6 +766,7 @@ mod tests {
                 &gpu.device,
                 TargetFormats::single_sample(),
                 crate::xr::STEREO_MULTIVIEW_MASK,
+                None,
             );
         }
     }

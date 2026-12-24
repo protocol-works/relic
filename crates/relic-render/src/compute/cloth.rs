@@ -656,6 +656,7 @@ impl GpuSpringCloth {
             "relic-compute-cloth-render-shader",
             CLOTH_RENDER_WGSL,
             None,
+            None,
         );
         let render_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-compute-cloth-render-pl"),

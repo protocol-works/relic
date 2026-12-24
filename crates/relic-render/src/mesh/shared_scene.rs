@@ -290,6 +290,12 @@ impl SharedLitScene {
         }
     }
 
+    /// Drops the bind group, whose layout belongs to shared resources that were replaced.
+    pub(crate) fn drop_bind_group(&mut self) {
+        self.cached_bg = None;
+        self.bg_generation = self.bg_generation.wrapping_add(1);
+    }
+
     #[inline]
     pub(crate) fn bind_group(&self) -> Option<&wgpu::BindGroup> {
         self.cached_bg.as_ref().map(|(_, bg)| bg)

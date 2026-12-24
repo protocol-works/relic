@@ -467,6 +467,8 @@ impl EffectComposer {
         let fxaa_pl = &self.fxaa_pl;
         let fxaa_shader = &self.fxaa_shader;
         let bloom_bgl = &self.bloom_bgl;
+        #[cfg(feature = "postfx-extended")]
+        let color_hook = self.lazy.hook_binding();
 
         let compile_task = |task: PostWarmTask| -> PostWarmResult {
             match task {
@@ -548,7 +550,9 @@ impl EffectComposer {
                     PostWarmResult::RadianceCascades(stage)
                 }
                 #[cfg(feature = "postfx-extended")]
-                PostWarmTask::Ssr => PostWarmResult::Ssr(Box::new(SsrStage::new(device))),
+                PostWarmTask::Ssr => {
+                    PostWarmResult::Ssr(Box::new(SsrStage::new(device, color_hook)))
+                }
                 #[cfg(feature = "postfx-extended")]
                 PostWarmTask::Shafts => PostWarmResult::Shafts(Box::new(ShaftStage::new(device))),
                 #[cfg(feature = "compute")]

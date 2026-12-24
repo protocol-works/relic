@@ -674,6 +674,7 @@ impl Renderer {
                             renderer.offscreen.depth = depth;
                             renderer
                         });
+                        nested.set_color_hook(self.color_hook().cloned());
                         nested.set_hdr_output(self.hdr_output);
                         nested.set_depth_prepass(self.depth_prepass);
                         nested.set_shadow_quality(self.shadow_quality);
@@ -854,11 +855,10 @@ impl Renderer {
         let [view_w, view_h] = self.viewport;
         let frustum = Frustum::from_camera(camera);
         // The pass is taken out while the reflections render, so no view draws a mirror.
-        let mirror_pass = self
-            .offscreen
-            .mirror_pass
-            .take()
-            .unwrap_or_else(|| ReflectorPass::new(device, formats));
+        let mirror_pass =
+            self.offscreen.mirror_pass.take().unwrap_or_else(|| {
+                ReflectorPass::with_hook(device, formats, self.color_hook.as_ref())
+            });
 
         let visible_nodes = scene.graph().world_visibility_slice();
         let worlds = scene.graph().world_matrices_slice();

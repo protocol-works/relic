@@ -24,6 +24,7 @@ use bytemuck::{Pod, Zeroable};
 use relic_core::Camera;
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::shader_module::Patch;
 use crate::texture::sampled_texture_entry;
@@ -1016,6 +1017,7 @@ impl SkyboxParams {
 /// environment skybox pass sampling [`IblEnvironment::prefiltered_view`].
 #[derive(Debug)]
 pub struct SkyboxPass {
+    hook: Option<ColorHookBinding>,
     formats: TargetFormats,
     multiview_mask: Option<std::num::NonZeroU32>,
     bgl: wgpu::BindGroupLayout,
@@ -1044,18 +1046,25 @@ fn patch_skybox_wgsl_for_multiview(src: &str) -> String {
 impl SkyboxPass {
     /// Compiles the fullscreen skybox pipeline for `formats`.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
-        Self::new_with_multiview(device, formats, None)
+        Self::new_with_multiview(device, formats, None, None)
     }
 
     pub(crate) fn new_with_multiview(
         device: &wgpu::Device,
         formats: TargetFormats,
         multiview_mask: Option<std::num::NonZeroU32>,
+        hook: Option<&ColorHookBinding>,
     ) -> Self {
         let src = format!("{}\n{SKYBOX_WGSL}", crate::post::TONEMAP_AGX_WGSL);
         let patch: Option<Patch<'_>> =
             multiview_mask.map(|_| &patch_skybox_wgsl_for_multiview as _);
-        let shader = crate::shader_module::create(device, "relic-skybox-shader", &src, patch);
+        let shader = crate::shader_module::create(
+            device,
+            "relic-skybox-shader",
+            &src,
+            hook.map(|hook| hook.shader(0)),
+            patch,
+        );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-skybox-bgl"),
             entries: &[
@@ -1106,6 +1115,7 @@ impl SkyboxPass {
         });
 
         Self {
+            hook: hook.cloned(),
             formats,
             multiview_mask,
             bgl,
@@ -1142,7 +1152,8 @@ impl SkyboxPass {
         multiview_mask: Option<std::num::NonZeroU32>,
     ) {
         if self.formats != formats || self.multiview_mask != multiview_mask {
-            *self = Self::new_with_multiview(device, formats, multiview_mask);
+            let hook = self.hook.take();
+            *self = Self::new_with_multiview(device, formats, multiview_mask, hook.as_ref());
         }
     }
 

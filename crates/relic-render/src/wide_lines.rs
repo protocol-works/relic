@@ -18,6 +18,7 @@ use glam::{Mat4, Vec3};
 use relic_core::{Camera, Fog};
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::line::LineBlend;
 
@@ -356,8 +357,22 @@ pub struct WideLinePass {
 impl WideLinePass {
     /// Creates a wide-line pass targeting `formats` with initial room for `capacity` segments.
     pub fn new(device: &wgpu::Device, formats: TargetFormats, capacity: usize) -> Self {
-        let shader =
-            crate::shader_module::create(device, "relic-wide-line-shader", WIDE_LINE_WGSL, None);
+        Self::with_hook(device, formats, capacity, None)
+    }
+
+    pub(crate) fn with_hook(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        capacity: usize,
+        hook: Option<&ColorHookBinding>,
+    ) -> Self {
+        let shader = crate::shader_module::create(
+            device,
+            "relic-wide-line-shader",
+            WIDE_LINE_WGSL,
+            hook.map(|hook| hook.shader(0)),
+            None,
+        );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-wide-line-bgl"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
@@ -620,12 +635,13 @@ impl WideLinesState {
         viewport: (u32, u32),
         formats: TargetFormats,
         fog: Option<Fog>,
+        hook: Option<&ColorHookBinding>,
     ) {
         if !self.segments.is_empty() {
             let uniforms = WideLineUniforms::new(camera, viewport.0, viewport.1, fog);
             let pass = self
                 .pass
-                .get_or_insert_with(|| WideLinePass::new(device, formats, 512));
+                .get_or_insert_with(|| WideLinePass::with_hook(device, formats, 512, hook));
             pass.prepare_with(device, uploader, &uniforms, &self.segments);
         } else if let Some(pass) = &mut self.pass {
             let uniforms = WideLineUniforms::new(camera, viewport.0, viewport.1, fog);

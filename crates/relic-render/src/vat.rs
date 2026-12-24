@@ -432,7 +432,13 @@ impl VatMeshPass {
         let idx = usize::from(coverage) + eval_mode.index() * 2;
         self.pbr_shaders[idx].get_or_init(|| {
             let pbr_wgsl = wgsl::build_vat_pbr_wgsl(coverage, bilinear);
-            crate::shader_module::create(&self.device, label, &pbr_wgsl, None)
+            crate::shader_module::create(
+                &self.device,
+                label,
+                &pbr_wgsl,
+                self.shared.hook_shader(),
+                None,
+            )
         })
     }
 

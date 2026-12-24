@@ -18,6 +18,8 @@ use super::offscreen::ViewPass;
 use super::reflector_cache::{ReflectionCachePolicy, ReflectionCacheState, ReflectionKey};
 use super::texture_cache::TextureCache;
 #[cfg(feature = "water")]
+use crate::color_hook::ColorHookBinding;
+#[cfg(feature = "water")]
 use crate::context::TargetFormats;
 #[cfg(feature = "water")]
 use crate::depth_copy::SceneDepthCopy;
@@ -217,8 +219,14 @@ impl WaterState {
         device: &wgpu::Device,
         formats: TargetFormats,
         multiview_mask: Option<std::num::NonZeroU32>,
+        hook: Option<&ColorHookBinding>,
     ) -> WaterPass {
-        WaterPass::new_with_multiview(device, formats, multiview_mask)
+        WaterPass::new_with_multiview(device, formats, multiview_mask, hook)
+    }
+
+    /// Drops the pipeline made for another colour hook, which [`Self::release_views`] keeps.
+    pub(super) fn drop_pass(&mut self) {
+        self.pass = None;
     }
 
     pub(super) fn install_pass(&mut self, pass: WaterPass) {
@@ -475,6 +483,8 @@ impl WaterState {
 
     pub(super) fn release_views(&mut self) {}
 
+    pub(super) fn drop_pass(&mut self) {}
+
     pub(super) fn upload(
         &mut self,
         _device: &wgpu::Device,
@@ -655,6 +665,7 @@ impl Renderer {
                 device,
                 formats,
                 self.multiview_mask,
+                self.color_hook.as_ref(),
             ));
         }
         if water.ripples.is_none() {

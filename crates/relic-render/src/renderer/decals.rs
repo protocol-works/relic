@@ -14,6 +14,7 @@ use relic_core::{Camera, Scene};
 
 use super::Renderer;
 use super::texture_cache::TextureCache;
+use crate::color_hook::ColorHookBinding;
 use crate::context::TargetFormats;
 #[cfg(feature = "decals")]
 use crate::decal::{DecalGpu, DecalPass, DecalUniforms};
@@ -55,9 +56,14 @@ impl DecalState {
 
     /// Rebuilds the decal pipeline only if it has already been lazily initialized and `formats`
     /// changed.
-    pub(super) fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
+    pub(super) fn ensure_formats(
+        &mut self,
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        hook: Option<&ColorHookBinding>,
+    ) {
         if self.pass.as_ref().is_some_and(|p| p.formats() != formats) {
-            self.pass = Some(DecalPass::new(device, formats));
+            self.pass = Some(DecalPass::with_hook(device, formats, hook));
         }
         if self
             .depth
@@ -66,6 +72,12 @@ impl DecalState {
         {
             self.depth = Some(SceneDepthCopy::new(device, formats.samples));
         }
+    }
+
+    /// Drops the pipelines and the bind groups made for another colour hook.
+    pub(super) fn drop_hooked(&mut self) {
+        self.pass = None;
+        self.slots.clear();
     }
 
     /// Evicts per-decal GPU buffers and the depth-copy texture after the idle frame horizon.
@@ -171,7 +183,15 @@ impl DecalState {
         false
     }
 
-    pub(super) fn ensure_formats(&mut self, _device: &wgpu::Device, _formats: TargetFormats) {}
+    pub(super) fn ensure_formats(
+        &mut self,
+        _device: &wgpu::Device,
+        _formats: TargetFormats,
+        _hook: Option<&ColorHookBinding>,
+    ) {
+    }
+
+    pub(super) fn drop_hooked(&mut self) {}
 
     pub(super) fn evict(&mut self, _fresh: impl Fn(u64) -> bool) {}
 
@@ -268,7 +288,8 @@ impl Renderer {
             .as_ref()
             .is_none_or(|p| p.formats() != formats)
         {
-            self.decals.pass = Some(DecalPass::new(device, formats));
+            let hook = self.color_hook.as_ref();
+            self.decals.pass = Some(DecalPass::with_hook(device, formats, hook));
         }
         let depth = match self.decals.depth.take() {
             Some(existing) if existing.reads(formats.samples) => existing,

@@ -7,6 +7,9 @@ use wgpu::util::DeviceExt;
 
 use super::shaders::{FULLSCREEN_VS_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL};
 use super::{create_2d_attachment, create_fullscreen_pipeline};
+use crate::color_hook::ColorHookBinding;
+#[cfg(any(feature = "aerial-perspective", feature = "volumetric-clouds"))]
+use crate::color_hook::HookShader;
 #[cfg(feature = "compute")]
 use crate::timing::sub_compute_pass_writes;
 use crate::timing::{PassTimer, pass_writes, sub_pass_writes};
@@ -31,11 +34,34 @@ pub(crate) struct StageCx<'a> {
     pub(crate) sampler: &'a wgpu::Sampler,
     /// `true` when an upstream view changed identity and cached bind groups must be rebuilt.
     pub(crate) rebuild: bool,
+    /// The renderer's colour hook, for stages that shade surfaces or skies.
+    pub(crate) color_hook: Option<StageHook<'a>>,
     /// GPU timer of the frame being drawn, or `None` while timings are off.
     pub(crate) timer: Option<&'a PassTimer>,
 }
 
+/// The colour hook as a stage sees it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StageHook<'a> {
+    pub(crate) binding: &'a ColorHookBinding,
+    /// Whether the scene has values, so that the hook changes this picture.
+    pub(crate) active: bool,
+}
+
 impl StageCx<'_> {
+    /// The hook that this frame's shaders are woven with, whether or not it is active.
+    #[cfg(any(feature = "aerial-perspective", feature = "volumetric-clouds"))]
+    pub(crate) fn hook_binding(&self) -> Option<&ColorHookBinding> {
+        self.color_hook.map(|hook| hook.binding)
+    }
+
+    /// The hook if it changes this picture, for a stage that has a second variant without it.
+    pub(crate) fn active_hook_binding(&self) -> Option<&ColorHookBinding> {
+        self.color_hook
+            .filter(|hook| hook.active)
+            .map(|hook| hook.binding)
+    }
+
     /// `[width, height, 1 / width, 1 / height]` of the full-resolution HDR scene target.
     pub(crate) fn viewport(&self) -> [f32; 4] {
         let (w, h) = (self.width.max(1) as f32, self.height.max(1) as f32);
@@ -190,6 +216,19 @@ pub(crate) fn fullscreen_shader(
     fullscreen_shader_maybe_f16(device, label, depth_msaa, false, body)
 }
 
+/// Like [`fullscreen_shader`], woven with `hook`.
+#[cfg(any(feature = "aerial-perspective", feature = "volumetric-clouds"))]
+pub(crate) fn hooked_fullscreen_shader(
+    device: &wgpu::Device,
+    label: &str,
+    depth_msaa: Option<bool>,
+    body: &str,
+    hook: Option<HookShader<'_>>,
+) -> wgpu::ShaderModule {
+    let source = fullscreen_source(depth_msaa, false, body);
+    crate::shader_module::create(device, label, &source, hook, None)
+}
+
 /// Compiles `body` behind the shared fullscreen vertex stage, prepending `enable f16;` at the
 /// top of the WGSL translation unit when `f16_enabled` is `true`.
 pub(crate) fn fullscreen_shader_maybe_f16(
@@ -199,14 +238,18 @@ pub(crate) fn fullscreen_shader_maybe_f16(
     f16_enabled: bool,
     body: &str,
 ) -> wgpu::ShaderModule {
+    let source = fullscreen_source(depth_msaa, f16_enabled, body);
+    crate::shader_module::create(device, label, &source, None, None)
+}
+
+fn fullscreen_source(depth_msaa: Option<bool>, f16_enabled: bool, body: &str) -> String {
     let prefix = if f16_enabled { "enable f16;\n" } else { "" };
     let depth_decl = match depth_msaa {
         Some(true) => SSAO_DEPTH_MSAA_DECL,
         Some(false) => SSAO_DEPTH_1X_DECL,
         None => "",
     };
-    let source = format!("{prefix}{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{body}");
-    crate::shader_module::create(device, label, &source, None)
+    format!("{prefix}{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{body}")
 }
 
 /// Bind-group layout plus a fullscreen pipeline writing one color target.

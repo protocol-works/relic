@@ -21,6 +21,7 @@ use glam::{Vec2, Vec3};
 use relic_core::{Camera, HeightField, MAX_TERRAIN_RING_COUNT, Scene, TerrainConfig};
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::TargetFormats;
 use crate::shadow::{GpuShadowSlot, ShadowAtlas};
 
@@ -175,6 +176,7 @@ struct TerrainHeightGpu {
 /// GPU Geometry Clipmaps / CDLOD terrain render pass.
 #[derive(Debug)]
 pub struct TerrainPass {
+    hook: Option<ColorHookBinding>,
     formats: TargetFormats,
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
@@ -344,11 +346,13 @@ fn create_pipeline(
     device: &wgpu::Device,
     bind_group_layout: &wgpu::BindGroupLayout,
     formats: TargetFormats,
+    hook: Option<&ColorHookBinding>,
 ) -> wgpu::RenderPipeline {
     let shader = crate::shader_module::create(
         device,
         "relic-terrain-clipmap-shader",
         wgsl::TERRAIN_WGSL,
+        hook.map(|hook| hook.shader(0)),
         None,
     );
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -407,6 +411,14 @@ fn create_pipeline(
 impl TerrainPass {
     /// Creates a new GPU clipmap terrain pass targeting `formats`.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
+        Self::with_hook(device, formats, None)
+    }
+
+    pub(crate) fn with_hook(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        hook: Option<&ColorHookBinding>,
+    ) -> Self {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-terrain-clipmap-bgl"),
             entries: &[
@@ -457,7 +469,7 @@ impl TerrainPass {
             ],
         });
 
-        let pipeline = create_pipeline(device, &bind_group_layout, formats);
+        let pipeline = create_pipeline(device, &bind_group_layout, formats, hook);
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-terrain-uniforms"),
             size: std::mem::size_of::<TerrainUniforms>() as u64,
@@ -484,6 +496,7 @@ impl TerrainPass {
         let mesh = build_clipmap_mesh(device, 64);
 
         Self {
+            hook: hook.cloned(),
             formats,
             bind_group_layout,
             pipeline,
@@ -504,7 +517,8 @@ impl TerrainPass {
     pub fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
         if self.formats != formats {
             self.formats = formats;
-            self.pipeline = create_pipeline(device, &self.bind_group_layout, formats);
+            self.pipeline =
+                create_pipeline(device, &self.bind_group_layout, formats, self.hook.as_ref());
         }
     }
 
