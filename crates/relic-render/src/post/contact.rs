@@ -163,6 +163,7 @@ pub(super) struct OcclusionUniforms {
 #[derive(Debug)]
 struct OcclusionPipeline {
     msaa: bool,
+    use_f16: bool,
     hdr_format: wgpu::TextureFormat,
     bgl: wgpu::BindGroupLayout,
     variants: HashMap<OcclusionKey, wgpu::RenderPipeline>,
@@ -170,6 +171,7 @@ struct OcclusionPipeline {
 
 impl OcclusionPipeline {
     fn new(device: &wgpu::Device, msaa: bool, hdr_format: wgpu::TextureFormat) -> Self {
+        let use_f16 = crate::context::supports_shader_f16(device);
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-occlusion-bgl"),
             entries: &[
@@ -185,6 +187,7 @@ impl OcclusionPipeline {
         });
         Self {
             msaa,
+            use_f16,
             hdr_format,
             bgl,
             variants: HashMap::new(),
@@ -195,7 +198,7 @@ impl OcclusionPipeline {
         if self.variants.contains_key(&key) {
             return;
         }
-        let wgsl = build_occlusion_wgsl(key, self.msaa);
+        let wgsl = build_occlusion_wgsl(key, self.msaa, self.use_f16);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-occlusion-shader"),
             source: wgpu::ShaderSource::Wgsl(wgsl.into()),

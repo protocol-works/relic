@@ -253,16 +253,19 @@ const BILATERAL_SSAO_OCC_WGSL: &str = r#"
 const LOG2_E_OCC: f32 = 1.44269504;
 
 fn unpack_ao_depth_occ(texel: vec4<f32>) -> f32 {
-    let channels = floor(texel.gba * 255.0 + vec3<f32>(0.5));
-    return dot(channels, vec3<f32>(1.0 / 256.0, 1.0 / 65536.0, 1.0 / 16777216.0));
+    return dot(
+        texel.gba,
+        vec3<f32>(255.0 / 256.0, 255.0 / 65536.0, 255.0 / 16777216.0),
+    );
 }
 
 fn bilateral_upsample_ao_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32) -> f32 {
     let ao_dims_f = max(u.params3.zw, vec2<f32>(1.0));
     let max_ao = max(vec2<i32>(ao_dims_f) - vec2<i32>(1), vec2<i32>(0));
     let f = uv * ao_dims_f - vec2<f32>(0.5);
-    let base = vec2<i32>(floor(f));
-    let frac = clamp(f - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
+    let base_f = floor(f);
+    let base = vec2<i32>(base_f);
+    let frac = clamp(f - base_f, vec2<f32>(0.0), vec2<f32>(1.0));
 
     let p00 = clamp(base, vec2<i32>(0), max_ao);
     let p10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_ao);
@@ -309,43 +312,21 @@ fn bilateral_upsample_ao_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32) -> f32 {
     let dz_log2 = max(-abs(z4 - vec4<f32>(z_full)) * (inv_sigma * LOG2_E_OCC), vec4<f32>(-24.0));
     let w4 = select(vec4<f32>(0.0), bilin4 * exp2(dz_log2), d4 < vec4<f32>(0.99999));
     let sum_w = dot(w4, vec4<f32>(1.0));
-    if sum_w > 1e-5 {
-        return dot(ao4, w4) / sum_w;
-    }
-    return textureSampleLevel(ao_tex, lin_sampler, uv, 0.0).r;
+    return select(dot(ao4, bilin4), dot(ao4, w4) / max(sum_w, 1e-5), sum_w > 1e-5);
 }
 "#;
 
 const BILATERAL_VBGI_OCC_WGSL: &str = r#"
 const LOG2_E_OCC: f32 = 1.44269504;
 
-fn bilateral_vbgi_tap_weight(
-    nd: vec4<f32>,
-    z_full: f32,
-    neg_inv_sigma_log2: f32,
-    n_ref: vec3<f32>,
-    has_ref: bool,
-    bilin_w: f32,
-) -> f32 {
-    if nd.w >= -1e-4 {
-        return 0.0;
-    }
-    var w_norm = 1.0;
-    if has_ref {
-        let d_n = clamp(dot(nd.xyz, n_ref), 0.0, 1.0);
-        let d_n2 = d_n * d_n;
-        w_norm = d_n2 * d_n2;
-    }
-    return bilin_w * exp2(max(abs(nd.w - z_full) * neg_inv_sigma_log2, -24.0)) * w_norm;
-}
-
 fn bilateral_upsample_vbgi_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32) -> vec4<f32> {
     let z_full = view_z_occ(px, d_full);
     let ao_dims_f = max(u.params3.zw, vec2<f32>(1.0));
     let max_ao = max(vec2<i32>(ao_dims_f) - vec2<i32>(1), vec2<i32>(0));
     let f = uv * ao_dims_f - vec2<f32>(0.5);
-    let base = vec2<i32>(floor(f));
-    let frac = clamp(f - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
+    let base_f = floor(f);
+    let base = vec2<i32>(base_f);
+    let frac = clamp(f - base_f, vec2<f32>(0.0), vec2<f32>(1.0));
     let neg_inv_sigma_log2 = -min(u.params3.y, 1.0 / max(0.025 * abs(z_full), 1e-4)) * LOG2_E_OCC;
 
     let p00 = clamp(base, vec2<i32>(0), max_ao);
@@ -358,60 +339,151 @@ fn bilateral_upsample_vbgi_occ(uv: vec2<f32>, px: vec2<i32>, d_full: f32) -> vec
     let nd01 = textureLoad(ao_norm_tex, p01, 0);
     let nd11 = textureLoad(ao_norm_tex, p11, 0);
 
-    var best_dz = 1e9;
-    var n_ref = vec3<f32>(0.0, 0.0, 1.0);
-    var has_ref = false;
-    if nd00.w < -1e-4 {
-        best_dz = abs(nd00.w - z_full);
-        n_ref = nd00.xyz;
-        has_ref = true;
+    let valid = vec4<bool>(
+        nd00.w < -1e-4,
+        nd10.w < -1e-4,
+        nd01.w < -1e-4,
+        nd11.w < -1e-4,
+    );
+    let dz4 = abs(vec4<f32>(nd00.w, nd10.w, nd01.w, nd11.w) - vec4<f32>(z_full));
+    let masked_dz = select(vec4<f32>(1e9), dz4, valid);
+
+    var best_dz = masked_dz.x;
+    var n_ref = nd00.xyz;
+    if masked_dz.y < best_dz {
+        best_dz = masked_dz.y;
+        n_ref = nd10.xyz;
     }
-    if nd10.w < -1e-4 {
-        let dz = abs(nd10.w - z_full);
-        if dz < best_dz {
-            best_dz = dz;
-            n_ref = nd10.xyz;
-            has_ref = true;
-        }
+    if masked_dz.z < best_dz {
+        best_dz = masked_dz.z;
+        n_ref = nd01.xyz;
     }
-    if nd01.w < -1e-4 {
-        let dz = abs(nd01.w - z_full);
-        if dz < best_dz {
-            best_dz = dz;
-            n_ref = nd01.xyz;
-            has_ref = true;
-        }
+    if masked_dz.w < best_dz {
+        best_dz = masked_dz.w;
+        n_ref = nd11.xyz;
     }
-    if nd11.w < -1e-4 {
-        let dz = abs(nd11.w - z_full);
-        if dz < best_dz {
-            n_ref = nd11.xyz;
-            has_ref = true;
-        }
-    }
+    let has_ref = best_dz < 1e8;
+
+    let dn4 = clamp(
+        vec4<f32>(
+            dot(nd00.xyz, n_ref),
+            dot(nd10.xyz, n_ref),
+            dot(nd01.xyz, n_ref),
+            dot(nd11.xyz, n_ref),
+        ),
+        vec4<f32>(0.0),
+        vec4<f32>(1.0),
+    );
+    let dn2 = dn4 * dn4;
+    let w_norm = select(vec4<f32>(1.0), dn2 * dn2, has_ref);
 
     let wx0 = 1.0 - frac.x;
     let wy0 = 1.0 - frac.y;
-    let w00 = bilateral_vbgi_tap_weight(nd00, z_full, neg_inv_sigma_log2, n_ref, has_ref, wx0 * wy0);
-    let w10 = bilateral_vbgi_tap_weight(nd10, z_full, neg_inv_sigma_log2, n_ref, has_ref, frac.x * wy0);
-    let w01 = bilateral_vbgi_tap_weight(nd01, z_full, neg_inv_sigma_log2, n_ref, has_ref, wx0 * frac.y);
-    let w11 = bilateral_vbgi_tap_weight(nd11, z_full, neg_inv_sigma_log2, n_ref, has_ref, frac.x * frac.y);
+    let bilin4 = vec4<f32>(wx0 * wy0, frac.x * wy0, wx0 * frac.y, frac.x * frac.y);
+    let w_depth = exp2(max(dz4 * neg_inv_sigma_log2, vec4<f32>(-24.0)));
+    let w4 = select(vec4<f32>(0.0), bilin4 * w_depth * w_norm, valid);
 
-    var sum_val = vec4<f32>(0.0);
-    if w00 > 0.0 { sum_val += textureLoad(ao_tex, p00, 0) * w00; }
-    if w10 > 0.0 { sum_val += textureLoad(ao_tex, p10, 0) * w10; }
-    if w01 > 0.0 { sum_val += textureLoad(ao_tex, p01, 0) * w01; }
-    if w11 > 0.0 { sum_val += textureLoad(ao_tex, p11, 0) * w11; }
-    let sum_w = w00 + w10 + w01 + w11;
-    if sum_w > 1e-5 {
-        return sum_val / sum_w;
-    }
-    return textureSampleLevel(ao_tex, lin_sampler, uv, 0.0);
+    let v00 = textureLoad(ao_tex, p00, 0);
+    let v10 = textureLoad(ao_tex, p10, 0);
+    let v01 = textureLoad(ao_tex, p01, 0);
+    let v11 = textureLoad(ao_tex, p11, 0);
+
+    let sum_val = v00 * w4.x + v10 * w4.y + v01 * w4.z + v11 * w4.w;
+    let plain_val = v00 * bilin4.x + v10 * bilin4.y + v01 * bilin4.z + v11 * bilin4.w;
+    let sum_w = dot(w4, vec4<f32>(1.0));
+    return select(plain_val, sum_val / max(sum_w, 1e-5), sum_w > 1e-5);
 }
 "#;
 
-pub(super) fn build_occlusion_wgsl(key: OcclusionKey, msaa: bool) -> String {
-    let mut src = String::with_capacity(3072);
+const BILATERAL_VBGI_OCC_F16_WGSL: &str = r#"
+const LOG2_E_OCC: f32 = 1.44269504;
+
+fn bilateral_upsample_vbgi_occ_h(uv: vec2<f32>, px: vec2<i32>, d_full: f32) -> vec4<f16> {
+    let z_full = view_z_occ(px, d_full);
+    let ao_dims_f = max(u.params3.zw, vec2<f32>(1.0));
+    let max_ao = max(vec2<i32>(ao_dims_f) - vec2<i32>(1), vec2<i32>(0));
+    let f = uv * ao_dims_f - vec2<f32>(0.5);
+    let base_f = floor(f);
+    let base = vec2<i32>(base_f);
+    let frac = vec2<f16>(clamp(f - base_f, vec2<f32>(0.0), vec2<f32>(1.0)));
+    let neg_inv_sigma_log2 = -min(u.params3.y, 1.0 / max(0.025 * abs(z_full), 1e-4)) * LOG2_E_OCC;
+
+    let p00 = clamp(base, vec2<i32>(0), max_ao);
+    let p10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_ao);
+    let p01 = clamp(base + vec2<i32>(0, 1), vec2<i32>(0), max_ao);
+    let p11 = clamp(base + vec2<i32>(1, 1), vec2<i32>(0), max_ao);
+
+    let nd00 = textureLoad(ao_norm_tex, p00, 0);
+    let nd10 = textureLoad(ao_norm_tex, p10, 0);
+    let nd01 = textureLoad(ao_norm_tex, p01, 0);
+    let nd11 = textureLoad(ao_norm_tex, p11, 0);
+    let n00 = vec3<f16>(nd00.xyz);
+    let n10 = vec3<f16>(nd10.xyz);
+    let n01 = vec3<f16>(nd01.xyz);
+    let n11 = vec3<f16>(nd11.xyz);
+
+    let valid = vec4<bool>(
+        nd00.w < -1e-4,
+        nd10.w < -1e-4,
+        nd01.w < -1e-4,
+        nd11.w < -1e-4,
+    );
+    let dz4 = abs(vec4<f32>(nd00.w, nd10.w, nd01.w, nd11.w) - vec4<f32>(z_full));
+    let masked_dz = select(vec4<f32>(1e9), dz4, valid);
+
+    var best_dz = masked_dz.x;
+    var n_ref = n00;
+    if masked_dz.y < best_dz {
+        best_dz = masked_dz.y;
+        n_ref = n10;
+    }
+    if masked_dz.z < best_dz {
+        best_dz = masked_dz.z;
+        n_ref = n01;
+    }
+    if masked_dz.w < best_dz {
+        best_dz = masked_dz.w;
+        n_ref = n11;
+    }
+    let has_ref = best_dz < 1e8;
+
+    let dn4 = clamp(
+        vec4<f16>(
+            dot(n00, n_ref),
+            dot(n10, n_ref),
+            dot(n01, n_ref),
+            dot(n11, n_ref),
+        ),
+        vec4<f16>(0.0h),
+        vec4<f16>(1.0h),
+    );
+    let dn2 = dn4 * dn4;
+    let w_norm = select(vec4<f16>(1.0h), dn2 * dn2, has_ref);
+
+    let wx0 = 1.0h - frac.x;
+    let wy0 = 1.0h - frac.y;
+    let bilin4 = vec4<f16>(wx0 * wy0, frac.x * wy0, wx0 * frac.y, frac.x * frac.y);
+    let w_depth = vec4<f16>(exp2(max(dz4 * neg_inv_sigma_log2, vec4<f32>(-24.0))));
+    let w4 = select(vec4<f16>(0.0h), bilin4 * w_depth * w_norm, valid);
+
+    let v00 = vec4<f16>(textureLoad(ao_tex, p00, 0));
+    let v10 = vec4<f16>(textureLoad(ao_tex, p10, 0));
+    let v01 = vec4<f16>(textureLoad(ao_tex, p01, 0));
+    let v11 = vec4<f16>(textureLoad(ao_tex, p11, 0));
+
+    let sum_val = v00 * w4.x + v10 * w4.y + v01 * w4.z + v11 * w4.w;
+    let plain_val = v00 * bilin4.x + v10 * bilin4.y + v01 * bilin4.z + v11 * bilin4.w;
+    let sum_w = dot(w4, vec4<f16>(1.0h));
+    return select(plain_val, sum_val / max(sum_w, 1e-4h), sum_w > 1e-4h);
+}
+"#;
+
+pub(super) fn build_occlusion_wgsl(key: OcclusionKey, msaa: bool, use_f16: bool) -> String {
+    let f16_active = use_f16 && !key.needs_bent_gtso();
+    let mut src = String::with_capacity(3584);
+    if f16_active {
+        src.push_str("enable f16;\n\n");
+    }
     src.push_str(FULLSCREEN_VS_WGSL);
     src.push('\n');
     if key.needs_depth() {
@@ -429,10 +501,12 @@ pub(super) fn build_occlusion_wgsl(key: OcclusionKey, msaa: bool) -> String {
     }
     if matches!(
         key.ao_mode,
-        OcclusionAoMode::BilateralSsao { .. }
-            | OcclusionAoMode::FullBentSsao { .. }
+        OcclusionAoMode::FullBentSsao { .. }
             | OcclusionAoMode::BilateralBentSsao { .. }
-            | OcclusionAoMode::Vbgi { .. }
+            | OcclusionAoMode::Vbgi {
+                bilateral: false,
+                ..
+            }
     ) {
         src.push_str("@group(0) @binding(4) var lin_sampler: sampler;\n");
     }
@@ -485,7 +559,11 @@ pub(super) fn build_occlusion_wgsl(key: OcclusionKey, msaa: bool) -> String {
         OcclusionAoMode::Vbgi {
             bilateral: true, ..
         } => {
-            src.push_str(BILATERAL_VBGI_OCC_WGSL);
+            src.push_str(if f16_active {
+                BILATERAL_VBGI_OCC_F16_WGSL
+            } else {
+                BILATERAL_VBGI_OCC_WGSL
+            });
             src.push('\n');
         }
         _ => {}
@@ -545,6 +623,86 @@ pub(super) fn build_occlusion_wgsl(key: OcclusionKey, msaa: bool) -> String {
         return src;
     }
 
+    if f16_active {
+        src.push_str(
+            "@fragment\nfn fs_occlusion(in: FsOut) -> @location(0) vec4<f32> {\n    \
+             let px = clamp_px(vec2<i32>(in.position.xy));\n    \
+             let color = vec4<f16>(textureLoad(color_tex, px, 0));\n    \
+             let rgb = max(color.rgb, vec3<f16>(0.0h));\n    \
+             var visibility = vec3<f16>(1.0h);\n",
+        );
+        if key.needs_vbgi_receiver() {
+            src.push_str("    var gi_bounce = vec3<f16>(0.0h);\n");
+        }
+        if key.needs_depth() {
+            src.push_str(
+                "    let d_c = load_depth(px);\n    \
+                 if d_c >= 0.99999 { return vec4<f32>(vec3<f32>(rgb), f32(color.a)); }\n",
+            );
+            match key.ao_mode {
+                OcclusionAoMode::Off
+                | OcclusionAoMode::FullBentSsao { .. }
+                | OcclusionAoMode::BilateralBentSsao { .. } => {}
+                OcclusionAoMode::FullSsao { multi_bounce } => {
+                    src.push_str("    let ao = textureLoad(ao_tex, px, 0).r;\n");
+                    src.push_str(if multi_bounce {
+                        "    visibility = vec3<f16>(multi_bounce_ao(ao, estimate_hdr_albedo(vec3<f32>(rgb))));\n"
+                    } else {
+                        "    visibility = vec3<f16>(f16(ao));\n"
+                    });
+                }
+                OcclusionAoMode::BilateralSsao { multi_bounce } => {
+                    src.push_str("    let ao = bilateral_upsample_ao_occ(in.uv, px, d_c);\n");
+                    src.push_str(if multi_bounce {
+                        "    visibility = vec3<f16>(multi_bounce_ao(ao, estimate_hdr_albedo(vec3<f32>(rgb))));\n"
+                    } else {
+                        "    visibility = vec3<f16>(f16(ao));\n"
+                    });
+                }
+                OcclusionAoMode::Vbgi {
+                    bilateral,
+                    multi_bounce,
+                } => {
+                    src.push_str(if bilateral {
+                        "    let vbgi_val = bilateral_upsample_vbgi_occ_h(in.uv, px, d_c);\n"
+                    } else {
+                        "    let vbgi_val = vec4<f16>(textureSampleLevel(ao_tex, lin_sampler, in.uv, 0.0));\n"
+                    });
+                    src.push_str(
+                        "    let ao_val = clamp(vbgi_val.a, 0.0h, 1.0h);\n    \
+                         let gi_rgb = max(vbgi_val.rgb, vec3<f16>(0.0h));\n",
+                    );
+                    src.push_str(if multi_bounce {
+                        "    visibility = vec3<f16>(multi_bounce_ao(f32(ao_val), estimate_hdr_albedo(vec3<f32>(rgb))));\n"
+                    } else {
+                        "    visibility = vec3<f16>(ao_val);\n"
+                    });
+                    src.push_str("    gi_bounce = vec3<f16>(vbgi_receiver_albedo(vec3<f32>(rgb))) * gi_rgb * f16(max(u.params2.w, 0.0));\n");
+                }
+            }
+            if key.contact {
+                src.push_str("    visibility = visibility * f16(1.0 - u.params.z * contact_shadow(px, d_c));\n");
+            }
+        } else if let OcclusionAoMode::FullSsao { multi_bounce } = key.ao_mode {
+            src.push_str("    let ao = textureLoad(ao_tex, px, 0).r;\n");
+            src.push_str(if multi_bounce {
+                "    visibility = vec3<f16>(multi_bounce_ao(ao, estimate_hdr_albedo(vec3<f32>(rgb))));\n"
+            } else {
+                "    visibility = vec3<f16>(f16(ao));\n"
+            });
+        }
+        src.push_str(
+            "    let lum = dot(rgb, vec3<f16>(0.2126h, 0.7152h, 0.0722h));\n    \
+             let shield = clamp((lum - 1.0h) * 0.5h, 0.0h, 1.0h);\n",
+        );
+        src.push_str(if key.needs_vbgi_receiver() {
+            "    return vec4<f32>(vec3<f32>(rgb * mix(visibility, vec3<f16>(1.0h), shield) + gi_bounce), f32(color.a));\n}\n"
+        } else {
+            "    return vec4<f32>(vec3<f32>(rgb * mix(visibility, vec3<f16>(1.0h), shield)), f32(color.a));\n}\n"
+        });
+        return src;
+    }
+
     src.push_str(
         "@fragment\nfn fs_occlusion(in: FsOut) -> @location(0) vec4<f32> {\n    \
          let px = clamp_px(vec2<i32>(in.position.xy));\n    \
@@ -557,7 +715,12 @@ pub(super) fn build_occlusion_wgsl(key: OcclusionKey, msaa: bool) -> String {
     }
 
     if key.needs_depth() {
-        src.push_str("    let d_c = load_depth(px);\n    if d_c < 0.99999 {\n");
+        src.push_str(
+            "    let d_c = load_depth(px);\n    \
+             if d_c >= 0.99999 {\n        \
+                 return vec4<f32>(rgb, color.a);\n    \
+             }\n    {\n",
+        );
         match key.ao_mode {
             OcclusionAoMode::Off
             | OcclusionAoMode::FullBentSsao { .. }
@@ -688,16 +851,26 @@ mod tests {
                 multi_bounce: true,
             },
         ];
-        for msaa in [false, true] {
-            for contact in [false, true] {
-                for ao_mode in ao_modes {
-                    let key = OcclusionKey { contact, ao_mode };
-                    let src = build_occlusion_wgsl(key, msaa);
-                    let module = wgsl::parse_str(&src)
-                        .unwrap_or_else(|e| panic!("{key:?} msaa={msaa} parse error: {e}"));
-                    Validator::new(ValidationFlags::all(), Capabilities::empty())
-                        .validate(&module)
-                        .unwrap_or_else(|e| panic!("{key:?} msaa={msaa} validation error: {e:?}"));
+        for use_f16 in [false, true] {
+            let caps = if use_f16 {
+                Capabilities::SHADER_FLOAT16
+            } else {
+                Capabilities::empty()
+            };
+            for msaa in [false, true] {
+                for contact in [false, true] {
+                    for ao_mode in ao_modes {
+                        let key = OcclusionKey { contact, ao_mode };
+                        let src = build_occlusion_wgsl(key, msaa, use_f16);
+                        let module = wgsl::parse_str(&src).unwrap_or_else(|e| {
+                            panic!("{key:?} msaa={msaa} f16={use_f16} parse error: {e}")
+                        });
+                        Validator::new(ValidationFlags::all(), caps)
+                            .validate(&module)
+                            .unwrap_or_else(|e| {
+                                panic!("{key:?} msaa={msaa} f16={use_f16} validation error: {e:?}")
+                            });
+                    }
                 }
             }
         }

@@ -5,6 +5,7 @@ use glam::Vec2;
 use relic_core::{Camera, Scene};
 
 use super::super::EffectComposer;
+use super::super::outline::OutlineScissorState;
 use super::super::taa::taa_jitter_ndc;
 use super::super::taa_velocity::TaaVelocityPipeline;
 use super::TaaStage;
@@ -139,10 +140,15 @@ impl EffectComposer {
         true
     }
 
-    /// Compares `scene`'s scene-wide state with the last frame (see `SceneWatch`) and notes
-    /// whether it holds skinned or VAT meshes; TAA then treats a difference as a content change
-    /// and clips its history as under motion while such meshes are present.
+    /// Compares `scene`'s scene-wide state with the last frame (see `SceneWatch`), notes
+    /// whether it holds skinned or VAT meshes, and captures the world-space bounds of any
+    /// outlined geometry so the outline span and overlay passes scissor tightly around it.
     pub(crate) fn note_taa_scene(&mut self, scene: &Scene) {
+        if self.config.outline.enabled && self.config.outline.thickness_px > 0.0 {
+            self.outline_scissor = OutlineScissorState::from_scene(scene);
+        } else {
+            self.outline_scissor = OutlineScissorState::Empty;
+        }
         let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) else {
             return;
         };

@@ -2,8 +2,10 @@
 //! instanced and skinned meshes into [`EffectComposer::begin_outline_mask`].
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use bytemuck::{Pod, Zeroable};
+use glam::Mat4;
 use relic_core::Camera;
 use wgpu::util::DeviceExt;
 
@@ -43,6 +45,8 @@ pub struct OutlineMaskPipeline {
     skin_bgl: wgpu::BindGroupLayout,
     camera_buf: wgpu::Buffer,
     camera_bg: wgpu::BindGroup,
+    last_view_proj: [AtomicU32; 16],
+    has_view_proj: AtomicBool,
 }
 
 impl OutlineMaskPipeline {
@@ -184,6 +188,8 @@ impl OutlineMaskPipeline {
             skin_bgl,
             camera_buf,
             camera_bg,
+            last_view_proj: std::array::from_fn(|_| AtomicU32::new(0)),
+            has_view_proj: AtomicBool::new(false),
         }
     }
 
@@ -199,10 +205,26 @@ impl OutlineMaskPipeline {
         uploader: &mut crate::upload::BufferUploader<'_>,
         camera: &Camera,
     ) {
+        let vp = camera.view_proj();
+        let flat = vp.to_cols_array();
+        for (dst, val) in self.last_view_proj.iter().zip(flat) {
+            dst.store(val.to_bits(), Ordering::Relaxed);
+        }
+        self.has_view_proj.store(true, Ordering::Release);
         let u = OutlineCameraUniforms {
-            view_proj: camera.view_proj().to_cols_array_2d(),
+            view_proj: vp.to_cols_array_2d(),
         };
         uploader.write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&u));
+    }
+
+    /// Last `view_proj` matrix uploaded for the active outline mask pass, if any.
+    pub(super) fn last_view_proj(&self) -> Option<Mat4> {
+        if !self.has_view_proj.load(Ordering::Acquire) {
+            return None;
+        }
+        let cols: [f32; 16] =
+            std::array::from_fn(|i| f32::from_bits(self.last_view_proj[i].load(Ordering::Relaxed)));
+        Some(Mat4::from_cols_array(&cols))
     }
 
     /// `@group(1)` [`crate::SkinnedDrawUniforms`] bind-group layout for skinned mask draws.

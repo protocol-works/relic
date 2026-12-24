@@ -123,9 +123,13 @@ struct CompositeUniforms {
 "#;
 
 const BILATERAL_SSAO_HELPER_WGSL: &str = r#"
+const LOG2_E_COMP: f32 = 1.44269504;
+
 fn unpack_ao_depth(texel: vec4<f32>) -> f32 {
-    let channels = vec3<u32>(texel.gba * 255.0 + vec3<f32>(0.5));
-    return f32((channels.x << 16u) | (channels.y << 8u) | channels.z) / 16777216.0;
+    return dot(
+        texel.gba,
+        vec3<f32>(255.0 / 256.0, 255.0 / 65536.0, 255.0 / 16777216.0),
+    );
 }
 
 fn composite_view_z(depth: f32) -> f32 {
@@ -139,58 +143,50 @@ fn bilateral_upsample_ao(uv: vec2<f32>, d_full: f32) -> f32 {
     let ao_dims = max(vec2<i32>(textureDimensions(ao_tex)), vec2<i32>(1));
     let max_ao = ao_dims - vec2<i32>(1);
     let f = uv * vec2<f32>(ao_dims) - vec2<f32>(0.5);
-    let base = vec2<i32>(floor(f));
-    let frac = clamp(f - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
-    let inv_sigma = min(u.mode.w, 1.0 / max(0.025 * abs(z_full), 1e-4));
+    let base_f = floor(f);
+    let base = vec2<i32>(base_f);
+    let frac = clamp(f - base_f, vec2<f32>(0.0), vec2<f32>(1.0));
+    let neg_inv_sigma_log2 = -min(u.mode.w, 1.0 / max(0.025 * abs(z_full), 1e-4)) * LOG2_E_COMP;
 
-    var sum_ao = 0.0;
-    var sum_w = 0.0;
-    for (var oy: i32 = 0; oy <= 1; oy = oy + 1) {
-        let wy = select(1.0 - frac.y, frac.y, oy == 1);
-        for (var ox: i32 = 0; ox <= 1; ox = ox + 1) {
-            let wx = select(1.0 - frac.x, frac.x, ox == 1);
-            let p = clamp(base + vec2<i32>(ox, oy), vec2<i32>(0), max_ao);
-            let d_ao = unpack_ao_depth(textureLoad(ao_depth_tex, p, 0));
-            if d_ao < 0.99999 {
-                let z_ao = composite_view_z(d_ao);
-                let w = wx * wy * exp(-abs(z_ao - z_full) * inv_sigma);
-                sum_ao += textureLoad(ao_tex, p, 0).r * w;
-                sum_w += w;
-            }
-        }
-    }
-    if sum_w > 1e-5 {
-        return sum_ao / sum_w;
-    }
-    return textureSampleLevel(ao_tex, lin_sampler, uv, 0.0).r;
+    let p00 = clamp(base, vec2<i32>(0), max_ao);
+    let p10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_ao);
+    let p01 = clamp(base + vec2<i32>(0, 1), vec2<i32>(0), max_ao);
+    let p11 = clamp(base + vec2<i32>(1, 1), vec2<i32>(0), max_ao);
+
+    let d4 = vec4<f32>(
+        unpack_ao_depth(textureLoad(ao_depth_tex, p00, 0)),
+        unpack_ao_depth(textureLoad(ao_depth_tex, p10, 0)),
+        unpack_ao_depth(textureLoad(ao_depth_tex, p01, 0)),
+        unpack_ao_depth(textureLoad(ao_depth_tex, p11, 0)),
+    );
+    let ao4 = vec4<f32>(
+        textureLoad(ao_tex, p00, 0).r,
+        textureLoad(ao_tex, p10, 0).r,
+        textureLoad(ao_tex, p01, 0).r,
+        textureLoad(ao_tex, p11, 0).r,
+    );
+    let z4 = (d4 * u.depth_proj.x + vec4<f32>(u.depth_proj.y))
+        / max(d4 * u.depth_proj.z + vec4<f32>(u.depth_proj.w), vec4<f32>(1e-6));
+    let wx0 = 1.0 - frac.x;
+    let wy0 = 1.0 - frac.y;
+    let bilin4 = vec4<f32>(wx0 * wy0, frac.x * wy0, wx0 * frac.y, frac.x * frac.y);
+    let w4 = select(
+        vec4<f32>(0.0),
+        bilin4 * exp2(max(abs(z4 - vec4<f32>(z_full)) * neg_inv_sigma_log2, vec4<f32>(-24.0))),
+        d4 < vec4<f32>(0.99999),
+    );
+    let sum_w = dot(w4, vec4<f32>(1.0));
+    return select(dot(ao4, bilin4), dot(ao4, w4) / max(sum_w, 1e-5), sum_w > 1e-5);
 }
 "#;
 
 const BILATERAL_VBGI_HELPER_WGSL: &str = r#"
+const LOG2_E_COMP: f32 = 1.44269504;
+
 fn composite_view_z(depth: f32) -> f32 {
     let vz = depth * u.depth_proj.x + u.depth_proj.y;
     let vw = depth * u.depth_proj.z + u.depth_proj.w;
     return vz / max(vw, 1e-6);
-}
-
-fn bilateral_vbgi_tap_w(
-    nd: vec4<f32>,
-    z_full: f32,
-    inv_sigma: f32,
-    n_ref: vec3<f32>,
-    has_ref: bool,
-    bilin_w: f32,
-) -> f32 {
-    if nd.w >= -1e-4 {
-        return 0.0;
-    }
-    var w_norm = 1.0;
-    if has_ref {
-        let d_n = clamp(dot(nd.xyz, n_ref), 0.0, 1.0);
-        let d_n2 = d_n * d_n;
-        w_norm = d_n2 * d_n2;
-    }
-    return bilin_w * exp(-abs(nd.w - z_full) * inv_sigma) * w_norm;
 }
 
 fn bilateral_upsample_vbgi(uv: vec2<f32>, d_full: f32) -> vec4<f32> {
@@ -198,9 +194,10 @@ fn bilateral_upsample_vbgi(uv: vec2<f32>, d_full: f32) -> vec4<f32> {
     let ao_dims = max(vec2<i32>(textureDimensions(ao_tex)), vec2<i32>(1));
     let max_ao = ao_dims - vec2<i32>(1);
     let f = uv * vec2<f32>(ao_dims) - vec2<f32>(0.5);
-    let base = vec2<i32>(floor(f));
-    let frac = clamp(f - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
-    let inv_sigma = min(u.mode.w, 1.0 / max(0.025 * abs(z_full), 1e-4));
+    let base_f = floor(f);
+    let base = vec2<i32>(base_f);
+    let frac = clamp(f - base_f, vec2<f32>(0.0), vec2<f32>(1.0));
+    let neg_inv_sigma_log2 = -min(u.mode.w, 1.0 / max(0.025 * abs(z_full), 1e-4)) * LOG2_E_COMP;
 
     let p00 = clamp(base, vec2<i32>(0), max_ao);
     let p10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_ao);
@@ -212,55 +209,59 @@ fn bilateral_upsample_vbgi(uv: vec2<f32>, d_full: f32) -> vec4<f32> {
     let nd01 = textureLoad(ao_depth_tex, p01, 0);
     let nd11 = textureLoad(ao_depth_tex, p11, 0);
 
-    var best_dz = 1e9;
-    var n_ref = vec3<f32>(0.0, 0.0, 1.0);
-    var has_ref = false;
-    if nd00.w < -1e-4 {
-        best_dz = abs(nd00.w - z_full);
-        n_ref = nd00.xyz;
-        has_ref = true;
+    let valid = vec4<bool>(
+        nd00.w < -1e-4,
+        nd10.w < -1e-4,
+        nd01.w < -1e-4,
+        nd11.w < -1e-4,
+    );
+    let dz4 = abs(vec4<f32>(nd00.w, nd10.w, nd01.w, nd11.w) - vec4<f32>(z_full));
+    let masked_dz = select(vec4<f32>(1e9), dz4, valid);
+
+    var best_dz = masked_dz.x;
+    var n_ref = nd00.xyz;
+    if masked_dz.y < best_dz {
+        best_dz = masked_dz.y;
+        n_ref = nd10.xyz;
     }
-    if nd10.w < -1e-4 {
-        let dz = abs(nd10.w - z_full);
-        if dz < best_dz {
-            best_dz = dz;
-            n_ref = nd10.xyz;
-            has_ref = true;
-        }
+    if masked_dz.z < best_dz {
+        best_dz = masked_dz.z;
+        n_ref = nd01.xyz;
     }
-    if nd01.w < -1e-4 {
-        let dz = abs(nd01.w - z_full);
-        if dz < best_dz {
-            best_dz = dz;
-            n_ref = nd01.xyz;
-            has_ref = true;
-        }
+    if masked_dz.w < best_dz {
+        best_dz = masked_dz.w;
+        n_ref = nd11.xyz;
     }
-    if nd11.w < -1e-4 {
-        let dz = abs(nd11.w - z_full);
-        if dz < best_dz {
-            n_ref = nd11.xyz;
-            has_ref = true;
-        }
-    }
+    let has_ref = best_dz < 1e8;
+
+    let dn4 = clamp(
+        vec4<f32>(
+            dot(nd00.xyz, n_ref),
+            dot(nd10.xyz, n_ref),
+            dot(nd01.xyz, n_ref),
+            dot(nd11.xyz, n_ref),
+        ),
+        vec4<f32>(0.0),
+        vec4<f32>(1.0),
+    );
+    let dn2 = dn4 * dn4;
+    let w_norm = select(vec4<f32>(1.0), dn2 * dn2, has_ref);
 
     let wx0 = 1.0 - frac.x;
     let wy0 = 1.0 - frac.y;
-    let w00 = bilateral_vbgi_tap_w(nd00, z_full, inv_sigma, n_ref, has_ref, wx0 * wy0);
-    let w10 = bilateral_vbgi_tap_w(nd10, z_full, inv_sigma, n_ref, has_ref, frac.x * wy0);
-    let w01 = bilateral_vbgi_tap_w(nd01, z_full, inv_sigma, n_ref, has_ref, wx0 * frac.y);
-    let w11 = bilateral_vbgi_tap_w(nd11, z_full, inv_sigma, n_ref, has_ref, frac.x * frac.y);
+    let bilin4 = vec4<f32>(wx0 * wy0, frac.x * wy0, wx0 * frac.y, frac.x * frac.y);
+    let w_depth = exp2(max(dz4 * neg_inv_sigma_log2, vec4<f32>(-24.0)));
+    let w4 = select(vec4<f32>(0.0), bilin4 * w_depth * w_norm, valid);
 
-    var sum_val = vec4<f32>(0.0);
-    if w00 > 0.0 { sum_val += textureLoad(ao_tex, p00, 0) * w00; }
-    if w10 > 0.0 { sum_val += textureLoad(ao_tex, p10, 0) * w10; }
-    if w01 > 0.0 { sum_val += textureLoad(ao_tex, p01, 0) * w01; }
-    if w11 > 0.0 { sum_val += textureLoad(ao_tex, p11, 0) * w11; }
-    let sum_w = w00 + w10 + w01 + w11;
-    if sum_w > 1e-5 {
-        return sum_val / sum_w;
-    }
-    return textureSampleLevel(ao_tex, lin_sampler, uv, 0.0);
+    let v00 = textureLoad(ao_tex, p00, 0);
+    let v10 = textureLoad(ao_tex, p10, 0);
+    let v01 = textureLoad(ao_tex, p01, 0);
+    let v11 = textureLoad(ao_tex, p11, 0);
+
+    let sum_val = v00 * w4.x + v10 * w4.y + v01 * w4.z + v11 * w4.w;
+    let plain_val = v00 * bilin4.x + v10 * bilin4.y + v01 * bilin4.z + v11 * bilin4.w;
+    let sum_w = dot(w4, vec4<f32>(1.0));
+    return select(plain_val, sum_val / max(sum_w, 1e-5), sum_w > 1e-5);
 }
 "#;
 

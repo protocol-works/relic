@@ -101,6 +101,25 @@ fn reconstruct_view_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     return v.xyz / max(v.w, 1e-6);
 }
 
+fn reconstruct_view_pos_fast(
+    px: vec2<i32>,
+    depth: f32,
+    oblique: bool,
+    px_scale: vec2<f32>,
+    px_bias: vec2<f32>,
+    p2_xy: vec2<f32>,
+    p3_xy: vec2<f32>,
+) -> vec3<f32> {
+    if !oblique {
+        let z = (depth * u.inv_proj[2].z + u.inv_proj[3].z)
+            / max(depth * u.inv_proj[2].w + u.inv_proj[3].w, 1e-6);
+        let cw = z * u.proj[2].w + u.proj[3].w;
+        let xy = (vec2<f32>(px) * px_scale + px_bias) * cw - z * p2_xy - p3_xy;
+        return vec3<f32>(xy, z);
+    }
+    return reconstruct_view_pos(px_to_uv(px), depth);
+}
+
 @fragment
 fn fs_vbgi_normals(in: FsOut) -> NormalsOut {
     let ao_px = vec2<i32>(in.position.xy);
@@ -114,7 +133,15 @@ fn fs_vbgi_normals(in: FsOut) -> NormalsOut {
         return out;
     }
 
-    let p_c = reconstruct_view_pos(px_to_uv(px), d_c);
+    let inv_p00 = 1.0 / u.proj[0].x;
+    let inv_p11 = 1.0 / u.proj[1].y;
+    let px_scale = vec2<f32>(2.0 * u.viewport.z * inv_p00, -2.0 * u.viewport.w * inv_p11);
+    let px_bias = vec2<f32>((u.viewport.z - 1.0) * inv_p00, (1.0 - u.viewport.w) * inv_p11);
+    let p2_xy = vec2<f32>(u.proj[2].x * inv_p00, u.proj[2].y * inv_p11);
+    let p3_xy = vec2<f32>(u.proj[3].x * inv_p00, u.proj[3].y * inv_p11);
+    let oblique = (abs(u.inv_proj[0].z) + abs(u.inv_proj[1].z) + abs(u.inv_proj[0].w) + abs(u.inv_proj[1].w)) > 1e-7;
+
+    let p_c = reconstruct_view_pos_fast(px, d_c, oblique, px_scale, px_bias, p2_xy, p3_xy);
     let vz = min(p_c.z, -1e-3);
     out.view_z = vec4<f32>(vz, 0.0, 0.0, 1.0);
 
@@ -130,8 +157,24 @@ fn fs_vbgi_normals(in: FsOut) -> NormalsOut {
 
     let use_r = abs(d_r - d_c) < abs(d_c - d_l);
     let use_u = abs(d_u - d_c) < abs(d_c - d_d);
-    let p_x = reconstruct_view_pos(px_to_uv(select(px_l, px_r, use_r)), select(d_l, d_r, use_r));
-    let p_y = reconstruct_view_pos(px_to_uv(select(px_d, px_u, use_u)), select(d_d, d_u, use_u));
+    let p_x = reconstruct_view_pos_fast(
+        select(px_l, px_r, use_r),
+        select(d_l, d_r, use_r),
+        oblique,
+        px_scale,
+        px_bias,
+        p2_xy,
+        p3_xy,
+    );
+    let p_y = reconstruct_view_pos_fast(
+        select(px_d, px_u, use_u),
+        select(d_d, d_u, use_u),
+        oblique,
+        px_scale,
+        px_bias,
+        p2_xy,
+        p3_xy,
+    );
 
     let dp_dx = select(p_c - p_x, p_x - p_c, use_r);
     let dp_dy = select(p_c - p_y, p_y - p_c, use_u);

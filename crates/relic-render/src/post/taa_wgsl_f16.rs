@@ -116,7 +116,16 @@ fn check_stamped_depth(
     }
 }
 
-fn resolve_motion(x0: i32, x1: i32, x2: i32, y0: i32, y1: i32, y2: i32) -> vec2<f32> {
+fn resolve_motion(
+    bx: i32,
+    by: i32,
+    x0: i32,
+    x1: i32,
+    x2: i32,
+    y0: i32,
+    y1: i32,
+    y2: i32,
+) -> vec2<f32> {
     let cam_reprojects = u.flags.w > 0.5;
     let has_stamped = u.params.z > 0.5;
     if !cam_reprojects && !has_stamped {
@@ -134,21 +143,25 @@ fn resolve_motion(x0: i32, x1: i32, x2: i32, y0: i32, y1: i32, y2: i32) -> vec2<
     let p22 = vec2<i32>(x2, y2);
 
     if !cam_reprojects {
-        let m00 = textureLoad(motion_depth_tex, p00, 0);
-        let m10 = textureLoad(motion_depth_tex, p10, 0);
-        let m20 = textureLoad(motion_depth_tex, p20, 0);
-        let m01 = textureLoad(motion_depth_tex, p01, 0);
-        let m11 = textureLoad(motion_depth_tex, p11, 0);
-        let m21 = textureLoad(motion_depth_tex, p21, 0);
-        let m02 = textureLoad(motion_depth_tex, p02, 0);
-        let m12 = textureLoad(motion_depth_tex, p12, 0);
-        let m22 = textureLoad(motion_depth_tex, p22, 0);
-        let min_top = min(m00, min(m10, m20));
-        let min_mid = min(m01, min(m11, m21));
-        let min_bot = min(m02, min(m12, m22));
-        if min(min_top, min(min_mid, min_bot)) >= 1.0 {
+        let uv_tl = vec2<f32>(f32(bx), f32(by)) * u.viewport.zw;
+        let uv_br = vec2<f32>(f32(bx + 1), f32(by + 1)) * u.viewport.zw;
+        let g_tl = textureGather(motion_depth_tex, lin_sampler, uv_tl);
+        let g_tr = textureGather(motion_depth_tex, lin_sampler, vec2<f32>(uv_br.x, uv_tl.y));
+        let g_bl = textureGather(motion_depth_tex, lin_sampler, vec2<f32>(uv_tl.x, uv_br.y));
+        let g_br = textureGather(motion_depth_tex, lin_sampler, uv_br);
+        let min4 = min(min(g_tl, g_tr), min(g_bl, g_br));
+        if min(min(min4.x, min4.y), min(min4.z, min4.w)) >= 1.0 {
             return vec2<f32>(0.0);
         }
+        let m00 = g_tl.w;
+        let m10 = g_tl.z;
+        let m20 = g_tr.z;
+        let m01 = g_tl.x;
+        let m11 = g_tl.y;
+        let m21 = g_tr.y;
+        let m02 = g_bl.x;
+        let m12 = g_bl.y;
+        let m22 = g_br.y;
         var closest_depth = load_depth(p11);
         var closest_px = p11;
         var closest_md = m11;
@@ -241,7 +254,7 @@ fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
     let y1 = clamp(px.y, 0, max_px.y);
     let y2 = min(px.y + 1, max_px.y);
 
-    let motion = resolve_motion(x0, x1, x2, y0, y1, y2);
+    let motion = resolve_motion(px.x, px.y, x0, x1, x2, y0, y1, y2);
     let uv = (vec2<f32>(px) + vec2<f32>(0.5)) * u.viewport.zw;
     let history_uv = uv - motion;
     let off_screen = any(history_uv < vec2<f32>(0.0)) || any(history_uv > vec2<f32>(1.0));
@@ -387,7 +400,7 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     accum_upscale_neighbor_h(vec2<i32>(x1, y2), dx1 + dy2, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
     accum_upscale_neighbor_h(vec2<i32>(x2, y2), dx2 + dy2, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
 
-    let motion = resolve_motion(x0, x1, x2, y0, y1, y2);
+    let motion = resolve_motion(base.x, base.y, x0, x1, x2, y0, y1, y2);
     let history_uv = uv - motion;
     let off_screen = any(history_uv < vec2<f32>(0.0)) || any(history_uv > vec2<f32>(1.0));
     let fresh = off_screen || u.params.w > 0.5;

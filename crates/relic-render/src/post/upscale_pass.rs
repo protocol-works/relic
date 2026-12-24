@@ -7,6 +7,9 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 
 use super::FXAA_INTERMEDIATE_FORMAT;
+use super::sgsr_f16_wgsl::{
+    SGSR_RCAS_2D_BODY_F16_WGSL, SGSR_RCAS_ARRAY_HELPER_F16_WGSL, SGSR_RCAS_COMMON_F16_WGSL,
+};
 #[cfg(feature = "xr")]
 use super::sgsr_wgsl::SGSR_RCAS_MULTIVIEW_ENTRY_WGSL;
 use super::sgsr_wgsl::{
@@ -14,7 +17,7 @@ use super::sgsr_wgsl::{
     SGSR_RCAS_COMMON_WGSL,
 };
 use super::stage::{
-    Attachment, buffer_entry, fullscreen_pass, fullscreen_pipeline, fullscreen_shader,
+    Attachment, buffer_entry, fullscreen_pass, fullscreen_pipeline, fullscreen_shader_maybe_f16,
     uniform_buffer, view_entry,
 };
 use super::upscale::UpscaleConfig;
@@ -96,8 +99,19 @@ pub struct SpatialUpscalePass {
 impl SpatialUpscalePass {
     /// Creates a [`SpatialUpscalePass`] and pre-compiles the default `2D` output format pipeline.
     pub fn new(device: &wgpu::Device) -> Self {
-        let body_2d = format!("{SGSR_RCAS_COMMON_WGSL}\n{SGSR_RCAS_2D_BODY_WGSL}");
-        let shader_2d = fullscreen_shader(device, "relic-sgsr-rcas-2d-shader", None, &body_2d);
+        let use_f16 = crate::context::supports_shader_f16(device);
+        let body_2d = if use_f16 {
+            format!("{SGSR_RCAS_COMMON_F16_WGSL}\n{SGSR_RCAS_2D_BODY_F16_WGSL}")
+        } else {
+            format!("{SGSR_RCAS_COMMON_WGSL}\n{SGSR_RCAS_2D_BODY_WGSL}")
+        };
+        let shader_2d = fullscreen_shader_maybe_f16(
+            device,
+            "relic-sgsr-rcas-2d-shader",
+            None,
+            use_f16,
+            &body_2d,
+        );
         let bgl_2d = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-sgsr-rcas-2d-bgl"),
             entries: &[
@@ -289,17 +303,30 @@ impl SpatialUpscalePass {
                     },
                 ],
             });
-            let slice_body = format!(
-                "{SGSR_RCAS_COMMON_WGSL}\n{SGSR_RCAS_ARRAY_HELPER_WGSL}\n{SGSR_RCAS_ARRAY_SLICE_ENTRY_WGSL}"
+            let use_f16 = crate::context::supports_shader_f16(device);
+            let (common, arr_helper) = if use_f16 {
+                (SGSR_RCAS_COMMON_F16_WGSL, SGSR_RCAS_ARRAY_HELPER_F16_WGSL)
+            } else {
+                (SGSR_RCAS_COMMON_WGSL, SGSR_RCAS_ARRAY_HELPER_WGSL)
+            };
+            let slice_body = format!("{common}\n{arr_helper}\n{SGSR_RCAS_ARRAY_SLICE_ENTRY_WGSL}");
+            let slice_shader = fullscreen_shader_maybe_f16(
+                device,
+                "relic-sgsr-rcas-slice-shader",
+                None,
+                use_f16,
+                &slice_body,
             );
-            let slice_shader =
-                fullscreen_shader(device, "relic-sgsr-rcas-slice-shader", None, &slice_body);
             #[cfg(feature = "xr")]
             let multiview_shader = crate::supports_multiview(device).then(|| {
-                let mv_body = format!(
-                    "{SGSR_RCAS_COMMON_WGSL}\n{SGSR_RCAS_ARRAY_HELPER_WGSL}\n{SGSR_RCAS_MULTIVIEW_ENTRY_WGSL}"
-                );
-                fullscreen_shader(device, "relic-sgsr-rcas-mv-shader", None, &mv_body)
+                let mv_body = format!("{common}\n{arr_helper}\n{SGSR_RCAS_MULTIVIEW_ENTRY_WGSL}");
+                fullscreen_shader_maybe_f16(
+                    device,
+                    "relic-sgsr-rcas-mv-shader",
+                    None,
+                    use_f16,
+                    &mv_body,
+                )
             });
             StereoArrayPipelines {
                 bgl,

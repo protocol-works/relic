@@ -62,10 +62,6 @@ fn view_distance(depth: f32) -> f32 {
     return abs(z);
 }
 
-fn half_distance(half_px: vec2<i32>) -> f32 {
-    return view_distance(load_depth(full_px(clamp_half(half_px))));
-}
-
 // Weight of a neighbor whose surface lies `other` away when the center lies `center` away.
 fn depth_weight(center: f32, other: f32) -> f32 {
     return max(0.0, 1.0 - abs(other - center) / (0.08 * center + 0.02));
@@ -156,33 +152,41 @@ fn sample_shaft_gobo(slot_idx: u32, p: vec3<f32>) -> vec3<f32> {
     return max(texel.rgb, vec3<f32>(0.0)) * clamp(texel.a, 0.0, 1.0);
 }
 
+fn slot_light_uvz(
+    uvz: vec3<f32>,
+    rect_bias: vec4<f32>,
+    lo: f32,
+    hi: f32,
+    half_texel: vec2<f32>,
+) -> vec2<f32> {
+    let tile_size = rect_bias.z;
+    if tile_size <= 0.0 || uvz.x < lo || uvz.x > hi || uvz.y < lo || uvz.y > hi || uvz.z < lo {
+        return vec2<f32>(1.0, 0.0);
+    }
+    let tile_min = rect_bias.xy;
+    let uv = clamp(
+        tile_min + uvz.xy * tile_size,
+        tile_min + half_texel,
+        tile_min + vec2<f32>(tile_size) - half_texel,
+    );
+    let ref_depth = clamp(uvz.z - rect_bias.w, 0.0, 1.0);
+    let lit = textureSampleCompareLevel(shadow_atlas, shadow_sampler, uv, ref_depth);
+    return vec2<f32>(lit, select(1.0, 0.5, uvz.z > hi));
+}
+
 fn slot_light_clip(
     clip: vec4<f32>,
     rect_bias: vec4<f32>,
     margin: f32,
     half_texel: vec2<f32>,
 ) -> vec2<f32> {
-    let tile_size = rect_bias.z;
-    if tile_size <= 0.0 || clip.w <= 1e-6 {
+    if rect_bias.z <= 0.0 || clip.w <= 1e-6 {
         return vec2<f32>(1.0, 0.0);
     }
     let inv_w = 1.0 / clip.w;
     let ndc = clip.xyz * inv_w;
-    let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let lo = margin;
-    let hi = 1.0 - margin;
-    if local_uv.x < lo || local_uv.x > hi || local_uv.y < lo || local_uv.y > hi || ndc.z < lo {
-        return vec2<f32>(1.0, 0.0);
-    }
-    let tile_min = rect_bias.xy;
-    let uv = clamp(
-        tile_min + local_uv * tile_size,
-        tile_min + half_texel,
-        tile_min + vec2<f32>(tile_size) - half_texel,
-    );
-    let ref_depth = clamp(ndc.z - rect_bias.w, 0.0, 1.0);
-    let lit = textureSampleCompareLevel(shadow_atlas, shadow_sampler, uv, ref_depth);
-    return vec2<f32>(lit, select(1.0, 0.5, ndc.z > hi));
+    let uvz = vec3<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z);
+    return slot_light_uvz(uvz, rect_bias, margin, 1.0 - margin, half_texel);
 }
 
 fn slot_light(idx: u32, p: vec3<f32>, margin: f32, half_texel: vec2<f32>) -> vec2<f32> {
@@ -289,7 +293,7 @@ fn fs_march(in: FsOut) -> @location(0) vec4<f32> {
     let half_px = clamp_half(vec2<i32>(in.position.xy));
     let px = full_px(half_px);
     let depth = load_depth(px);
-    let out_alpha = select(1.0, min(view_distance(depth), 65500.0), u.params2.w > 0.5);
+    let out_alpha = min(view_distance(depth), 65500.0);
     // Optional sky masking: suppress volumetric scatter on unoccluded sky / far-plane pixels.
     if u.params2.z > 0.5 && depth >= 0.99999 {
         return vec4<f32>(0.0, 0.0, 0.0, out_alpha);
@@ -350,8 +354,75 @@ fn fs_march(in: FsOut) -> @location(0) vec4<f32> {
         let dclip1 = s1.light_view_proj * vec4<f32>(dp, 0.0);
         let dclip2 = s2.light_view_proj * vec4<f32>(dp, 0.0);
         let dclip3 = s3.light_view_proj * vec4<f32>(dp, 0.0);
+        let lo = margin;
+        let hi = 1.0 - margin;
+        let ortho = abs(clip0.w - 1.0) < 1e-4 && abs(dclip0.w) < 1e-4
+            && (cascades <= 1u || (abs(clip1.w - 1.0) < 1e-4 && abs(dclip1.w) < 1e-4))
+            && (cascades <= 2u || (abs(clip2.w - 1.0) < 1e-4 && abs(dclip2.w) < 1e-4))
+            && (cascades <= 3u || (abs(clip3.w - 1.0) < 1e-4 && abs(dclip3.w) < 1e-4));
 
         var vis_accum = 0.0;
+        if ortho {
+            var uvz0 = vec3<f32>(clip0.x * 0.5 + 0.5, 0.5 - clip0.y * 0.5, clip0.z);
+            var uvz1 = vec3<f32>(clip1.x * 0.5 + 0.5, 0.5 - clip1.y * 0.5, clip1.z);
+            var uvz2 = vec3<f32>(clip2.x * 0.5 + 0.5, 0.5 - clip2.y * 0.5, clip2.z);
+            var uvz3 = vec3<f32>(clip3.x * 0.5 + 0.5, 0.5 - clip3.y * 0.5, clip3.z);
+            let duvz0 = vec3<f32>(dclip0.x * 0.5, -dclip0.y * 0.5, dclip0.z);
+            let duvz1 = vec3<f32>(dclip1.x * 0.5, -dclip1.y * 0.5, dclip1.z);
+            let duvz2 = vec3<f32>(dclip2.x * 0.5, -dclip2.y * 0.5, dclip2.z);
+            let duvz3 = vec3<f32>(dclip3.x * 0.5, -dclip3.y * 0.5, dclip3.z);
+            for (var i: u32 = 0u; i < steps; i = i + 1u) {
+                var vis = 1.0;
+                var decided = false;
+                var past_far = vec2<f32>(1.0, 0.0);
+
+                let l0 = slot_light_uvz(uvz0, s0.atlas_rect_bias, lo, hi, half_texel);
+                if l0.y > 0.75 {
+                    vis = l0.x;
+                    decided = true;
+                } else if l0.y > 0.25 {
+                    past_far = l0;
+                }
+                if !decided && cascades > 1u {
+                    let l1 = slot_light_uvz(uvz1, s1.atlas_rect_bias, lo, hi, half_texel);
+                    if l1.y > 0.75 {
+                        vis = l1.x;
+                        decided = true;
+                    } else if l1.y > 0.25 && past_far.y < 0.25 {
+                        past_far = l1;
+                    }
+                }
+                if !decided && cascades > 2u {
+                    let l2 = slot_light_uvz(uvz2, s2.atlas_rect_bias, lo, hi, half_texel);
+                    if l2.y > 0.75 {
+                        vis = l2.x;
+                        decided = true;
+                    } else if l2.y > 0.25 && past_far.y < 0.25 {
+                        past_far = l2;
+                    }
+                }
+                if !decided && cascades > 3u {
+                    let l3 = slot_light_uvz(uvz3, s3.atlas_rect_bias, lo, hi, half_texel);
+                    if l3.y > 0.75 {
+                        vis = l3.x;
+                        decided = true;
+                    } else if l3.y > 0.25 && past_far.y < 0.25 {
+                        past_far = l3;
+                    }
+                }
+                if !decided {
+                    vis = past_far.x;
+                }
+                vis_accum += vis * atten;
+                uvz0 += duvz0;
+                if cascades > 1u { uvz1 += duvz1; }
+                if cascades > 2u { uvz2 += duvz2; }
+                if cascades > 3u { uvz3 += duvz3; }
+                atten *= atten_step;
+            }
+            return vec4<f32>(rad_phase * (vis_accum * scale), out_alpha);
+        }
+
         for (var i: u32 = 0u; i < steps; i = i + 1u) {
             var vis = 1.0;
             var decided = false;
@@ -449,29 +520,43 @@ fn fs_march(in: FsOut) -> @location(0) vec4<f32> {
 "#;
 
 /// Depth-aware separable bilateral blur smoothing the half-resolution IGN-jittered march.
+/// Reads linear view distance directly from `.a` of the `Rgba16Float` source texture with zero
+/// full-resolution MSAA depth texture reads.
 pub(super) const SHAFT_BLUR_WGSL: &str = r#"
 @group(0) @binding(2) var src_tex: texture_2d<f32>;
 
-const SHAFT_BLUR_FALLOFF: array<f32, 3> = array<f32, 3>(0.8025188, 0.4147829, 0.1380692);
+const SHAFT_BLUR_FALLOFF_4: vec4<f32> = vec4<f32>(0.8025188, 0.8025188, 0.4147829, 0.4147829);
+const SHAFT_BLUR_FALLOFF_2: vec2<f32> = vec2<f32>(0.1380692, 0.1380692);
 
 fn blur(center_px: vec2<i32>, axis: vec2<i32>) -> vec4<f32> {
-    let has_alpha_dist = u.params2.w > 0.5;
-    let center_texel = textureLoad(src_tex, center_px, 0);
-    let center = select(half_distance(center_px), center_texel.a, has_alpha_dist);
-    var sum = center_texel.rgb;
-    var weight = 1.0;
-    for (var i: i32 = 1; i <= 3; i = i + 1) {
-        let falloff = SHAFT_BLUR_FALLOFF[i - 1];
-        for (var side: i32 = -1; side <= 1; side = side + 2) {
-            let tap = clamp_half(center_px + axis * (i * side));
-            let tap_texel = textureLoad(src_tex, tap, 0);
-            let tap_dist = select(half_distance(tap), tap_texel.a, has_alpha_dist);
-            let w = falloff * depth_weight(center, tap_dist);
-            sum += tap_texel.rgb * w;
-            weight += w;
-        }
-    }
-    return vec4<f32>(sum / weight, select(1.0, center, has_alpha_dist));
+    let c0 = textureLoad(src_tex, center_px, 0);
+    let center = c0.a;
+    let inv_tol = 1.0 / (0.08 * center + 0.02);
+
+    let t_m1 = textureLoad(src_tex, clamp_half(center_px - axis), 0);
+    let t_p1 = textureLoad(src_tex, clamp_half(center_px + axis), 0);
+    let t_m2 = textureLoad(src_tex, clamp_half(center_px - axis * 2), 0);
+    let t_p2 = textureLoad(src_tex, clamp_half(center_px + axis * 2), 0);
+    let t_m3 = textureLoad(src_tex, clamp_half(center_px - axis * 3), 0);
+    let t_p3 = textureLoad(src_tex, clamp_half(center_px + axis * 3), 0);
+
+    let dw4 = max(
+        vec4<f32>(0.0),
+        vec4<f32>(1.0) - abs(vec4<f32>(t_m1.a, t_p1.a, t_m2.a, t_p2.a) - vec4<f32>(center)) * inv_tol,
+    );
+    let dw2 = max(
+        vec2<f32>(0.0),
+        vec2<f32>(1.0) - abs(vec2<f32>(t_m3.a, t_p3.a) - vec2<f32>(center)) * inv_tol,
+    );
+    let w4 = SHAFT_BLUR_FALLOFF_4 * dw4;
+    let w2 = SHAFT_BLUR_FALLOFF_2 * dw2;
+
+    let sum = c0.rgb
+        + t_m1.rgb * w4.x + t_p1.rgb * w4.y
+        + t_m2.rgb * w4.z + t_p2.rgb * w4.w
+        + t_m3.rgb * w2.x + t_p3.rgb * w2.y;
+    let weight = 1.0 + dot(w4, vec4<f32>(1.0)) + w2.x + w2.y;
+    return vec4<f32>(sum / weight, center);
 }
 
 @fragment
@@ -491,31 +576,42 @@ pub(super) const SHAFT_BLUR_TEMPORAL_WGSL: &str = r#"
 @group(0) @binding(3) var history_tex: texture_2d<f32>;
 @group(0) @binding(4) var history_sampler: sampler;
 
-const SHAFT_BLUR_FALLOFF_T: array<f32, 3> = array<f32, 3>(0.8025188, 0.4147829, 0.1380692);
+const SHAFT_BLUR_FALLOFF_T4: vec4<f32> = vec4<f32>(0.8025188, 0.8025188, 0.4147829, 0.4147829);
+const SHAFT_BLUR_FALLOFF_T2: vec2<f32> = vec2<f32>(0.1380692, 0.1380692);
 
 @fragment
 fn fs_blur_v_temporal(in: FsOut) -> @location(0) vec4<f32> {
     let half_px = clamp_half(vec2<i32>(in.position.xy));
-    let has_alpha_dist = u.params2.w > 0.5;
-    let center_texel = textureLoad(src_tex, half_px, 0);
-    let center_dist = select(half_distance(half_px), center_texel.a, has_alpha_dist);
-    let out_alpha = select(1.0, center_dist, has_alpha_dist);
-    var sum = center_texel.rgb;
-    var weight = 1.0;
-    for (var i: i32 = 1; i <= 3; i = i + 1) {
-        let falloff = SHAFT_BLUR_FALLOFF_T[i - 1];
-        for (var side: i32 = -1; side <= 1; side = side + 2) {
-            let tap = clamp_half(half_px + vec2<i32>(0, i * side));
-            let tap_texel = textureLoad(src_tex, tap, 0);
-            let tap_dist = select(half_distance(tap), tap_texel.a, has_alpha_dist);
-            let w = falloff * depth_weight(center_dist, tap_dist);
-            sum += tap_texel.rgb * w;
-            weight += w;
-        }
-    }
+    let c0 = textureLoad(src_tex, half_px, 0);
+    let center_dist = c0.a;
+    let inv_tol = 1.0 / (0.08 * center_dist + 0.02);
+
+    let t_m1 = textureLoad(src_tex, clamp_half(half_px + vec2<i32>(0, -1)), 0);
+    let t_p1 = textureLoad(src_tex, clamp_half(half_px + vec2<i32>(0,  1)), 0);
+    let t_m2 = textureLoad(src_tex, clamp_half(half_px + vec2<i32>(0, -2)), 0);
+    let t_p2 = textureLoad(src_tex, clamp_half(half_px + vec2<i32>(0,  2)), 0);
+    let t_m3 = textureLoad(src_tex, clamp_half(half_px + vec2<i32>(0, -3)), 0);
+    let t_p3 = textureLoad(src_tex, clamp_half(half_px + vec2<i32>(0,  3)), 0);
+
+    let dw4 = max(
+        vec4<f32>(0.0),
+        vec4<f32>(1.0) - abs(vec4<f32>(t_m1.a, t_p1.a, t_m2.a, t_p2.a) - vec4<f32>(center_dist)) * inv_tol,
+    );
+    let dw2 = max(
+        vec2<f32>(0.0),
+        vec2<f32>(1.0) - abs(vec2<f32>(t_m3.a, t_p3.a) - vec2<f32>(center_dist)) * inv_tol,
+    );
+    let w4 = SHAFT_BLUR_FALLOFF_T4 * dw4;
+    let w2 = SHAFT_BLUR_FALLOFF_T2 * dw2;
+
+    let sum = c0.rgb
+        + t_m1.rgb * w4.x + t_p1.rgb * w4.y
+        + t_m2.rgb * w4.z + t_p2.rgb * w4.w
+        + t_m3.rgb * w2.x + t_p3.rgb * w2.y;
+    let weight = 1.0 + dot(w4, vec4<f32>(1.0)) + w2.x + w2.y;
     let current = sum / weight;
     if u.temporal.z < 0.5 || u.temporal.y <= 0.0 {
-        return vec4<f32>(current, out_alpha);
+        return vec4<f32>(current, center_dist);
     }
 
     let full = full_px(half_px);
@@ -524,23 +620,23 @@ fn fs_blur_v_temporal(in: FsOut) -> @location(0) vec4<f32> {
     let world_pos = world_at(uv, depth);
     let prev_clip = u.prev_view_proj * vec4<f32>(world_pos, 1.0);
     if prev_clip.w <= 1e-6 {
-        return vec4<f32>(current, out_alpha);
+        return vec4<f32>(current, center_dist);
     }
     let prev_ndc = prev_clip.xy / prev_clip.w;
     let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
     if prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0 {
-        return vec4<f32>(current, out_alpha);
+        return vec4<f32>(current, center_dist);
     }
 
-    var m1 = vec3<f32>(0.0);
-    var m2 = vec3<f32>(0.0);
-    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
-        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-            let s = textureLoad(src_tex, clamp_half(half_px + vec2<i32>(dx, dy)), 0).rgb;
-            m1 += s;
-            m2 += s * s;
-        }
-    }
+    let s_l = textureLoad(src_tex, clamp_half(half_px + vec2<i32>(-1,  0)), 0).rgb;
+    let s_r = textureLoad(src_tex, clamp_half(half_px + vec2<i32>( 1,  0)), 0).rgb;
+    let s_ul = textureLoad(src_tex, clamp_half(half_px + vec2<i32>(-1, -1)), 0).rgb;
+    let s_ur = textureLoad(src_tex, clamp_half(half_px + vec2<i32>( 1, -1)), 0).rgb;
+    let s_dl = textureLoad(src_tex, clamp_half(half_px + vec2<i32>(-1,  1)), 0).rgb;
+    let s_dr = textureLoad(src_tex, clamp_half(half_px + vec2<i32>( 1,  1)), 0).rgb;
+    let m1 = c0.rgb + t_m1.rgb + t_p1.rgb + s_l + s_r + s_ul + s_ur + s_dl + s_dr;
+    let m2 = c0.rgb * c0.rgb + t_m1.rgb * t_m1.rgb + t_p1.rgb * t_p1.rgb
+        + s_l * s_l + s_r * s_r + s_ul * s_ul + s_ur * s_ur + s_dl * s_dl + s_dr * s_dr;
     let mean = m1 * (1.0 / 9.0);
     let stddev = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, vec3<f32>(0.0)));
     let nb_min = max(min(current, mean - stddev * 1.5), vec3<f32>(0.0));
@@ -551,46 +647,47 @@ fn fs_blur_v_temporal(in: FsOut) -> @location(0) vec4<f32> {
         nb_max,
     );
     let blended = mix(current, hist, u.temporal.y);
-    return vec4<f32>(blended, out_alpha);
+    return vec4<f32>(blended, center_dist);
 }
 "#;
 
-/// Depth-aware bilinear upsample adding the blurred light shafts onto the HDR scene color.
+/// Depth-aware bilinear upsample additively blended onto the upstream HDR scene color.
 pub(super) const SHAFT_COMPOSITE_WGSL: &str = r#"
 @group(0) @binding(2) var shaft_tex: texture_2d<f32>;
-@group(0) @binding(3) var color_tex: texture_2d<f32>;
 
 @fragment
 fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.position.xy);
-    let color = textureLoad(color_tex, px, 0);
     let depth = load_depth(px);
     if u.params2.z > 0.5 && depth >= 0.99999 {
-        return vec4<f32>(max(color.rgb, vec3<f32>(0.0)), color.a);
+        return vec4<f32>(0.0);
     }
     let center = view_distance(depth);
 
-    let has_alpha_dist = u.params2.w > 0.5;
     let pos = (vec2<f32>(px) + vec2<f32>(0.5)) * 0.5 - vec2<f32>(0.5);
-    let base = vec2<i32>(floor(pos));
-    let f = pos - floor(pos);
-    var sum = vec3<f32>(0.0);
-    var weight = 0.0;
-    var plain = vec3<f32>(0.0);
-    for (var j: i32 = 0; j <= 1; j = j + 1) {
-        for (var i: i32 = 0; i <= 1; i = i + 1) {
-            let tap = clamp_half(base + vec2<i32>(i, j));
-            let bilinear = select(1.0 - f.x, f.x, i == 1) * select(1.0 - f.y, f.y, j == 1);
-            let shaft_texel = textureLoad(shaft_tex, tap, 0);
-            let tap_dist = select(half_distance(tap), shaft_texel.a, has_alpha_dist);
-            let w = bilinear * depth_weight(center, tap_dist);
-            sum += shaft_texel.rgb * w;
-            weight += w;
-            plain += shaft_texel.rgb * bilinear;
-        }
-    }
+    let base_f = floor(pos);
+    let base = vec2<i32>(base_f);
+    let f = pos - base_f;
+
+    let s00 = textureLoad(shaft_tex, clamp_half(base), 0);
+    let s10 = textureLoad(shaft_tex, clamp_half(base + vec2<i32>(1, 0)), 0);
+    let s01 = textureLoad(shaft_tex, clamp_half(base + vec2<i32>(0, 1)), 0);
+    let s11 = textureLoad(shaft_tex, clamp_half(base + vec2<i32>(1, 1)), 0);
+
+    let wx0 = 1.0 - f.x;
+    let wy0 = 1.0 - f.y;
+    let b = vec4<f32>(wx0 * wy0, f.x * wy0, wx0 * f.y, f.x * f.y);
+    let inv_tol = 1.0 / (0.08 * center + 0.02);
+    let dw = max(
+        vec4<f32>(0.0),
+        vec4<f32>(1.0) - abs(vec4<f32>(s00.a, s10.a, s01.a, s11.a) - vec4<f32>(center)) * inv_tol,
+    );
+    let w = b * dw;
+    let weight = dot(w, vec4<f32>(1.0));
+    let sum = s00.rgb * w.x + s10.rgb * w.y + s01.rgb * w.z + s11.rgb * w.w;
+    let plain = s00.rgb * b.x + s10.rgb * b.y + s01.rgb * b.z + s11.rgb * b.w;
     let shafts = select(plain, sum / max(weight, 1e-5), weight > 1e-3);
-    return vec4<f32>(max(color.rgb, vec3<f32>(0.0)) + shafts, color.a);
+    return vec4<f32>(max(shafts, vec3<f32>(0.0)), 0.0);
 }
 "#;
 
@@ -607,14 +704,17 @@ mod tests {
         for (depth_label, depth_decl) in
             [("1x", SSAO_DEPTH_1X_DECL), ("msaa", SSAO_DEPTH_MSAA_DECL)]
         {
-            for (pass_label, body) in [
-                ("march", SHAFT_MARCH_WGSL),
-                ("blur", SHAFT_BLUR_WGSL),
-                ("blur_temporal", SHAFT_BLUR_TEMPORAL_WGSL),
-                ("composite", SHAFT_COMPOSITE_WGSL),
+            for (pass_label, body, needs_depth) in [
+                ("march", SHAFT_MARCH_WGSL, true),
+                ("blur", SHAFT_BLUR_WGSL, false),
+                ("blur_temporal", SHAFT_BLUR_TEMPORAL_WGSL, true),
+                ("composite", SHAFT_COMPOSITE_WGSL, true),
             ] {
-                let src =
-                    format!("{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{SHAFT_COMMON_WGSL}\n{body}");
+                let src = if needs_depth {
+                    format!("{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{SHAFT_COMMON_WGSL}\n{body}")
+                } else {
+                    format!("{FULLSCREEN_VS_WGSL}\n{SHAFT_COMMON_WGSL}\n{body}")
+                };
                 let module = wgsl::parse_str(&src).unwrap_or_else(|e| {
                     panic!("shafts {pass_label} ({depth_label}) parse error: {e}")
                 });

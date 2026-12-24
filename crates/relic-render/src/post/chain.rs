@@ -980,12 +980,13 @@ impl EffectComposer {
         }
         if taa {
             // Last in the chain: everything that writes HDR color is accumulated, and bloom and
-            // tone mapping see the stable result.
+            // tone mapping see the active ping-pong output slot.
+            let taa_area = self.taa_input_area();
             color = self
                 .lazy
                 .taa
                 .get_or_insert_with(|| Box::new(TaaStage::new(device)))
-                .prepare(&cx, &color);
+                .prepare(&cx, &color, &cfg, taa_area);
         }
 
         if rebuild {
@@ -993,6 +994,8 @@ impl EffectComposer {
             self.lazy.tail = Some(color);
             self.attachments.bloom = None;
             self.attachments.composite_bg_dirty = true;
+        } else if self.lazy.tail.as_ref() != Some(&color) {
+            self.lazy.tail = Some(color);
         }
         self.lazy.mask = mask;
         self.lazy.dirty = false;
@@ -1009,7 +1012,6 @@ impl EffectComposer {
         camera: &Camera,
     ) {
         let mask = self.lazy.mask;
-        let taa_area = self.taa_input_area();
         // The sources belong to this frame only: dropping them here keeps a composer that is no
         // longer fed from holding the shadow atlas or marching another frame's lights.
         let shaft_sources = self.lazy.shaft_sources.take();
@@ -1138,7 +1140,7 @@ impl EffectComposer {
         if mask & TAA_BIT != 0
             && let Some(stage) = &mut self.lazy.taa
         {
-            stage.encode(&cx, encoder, belt, &self.config, taa_area);
+            stage.encode(&cx, encoder, belt);
         }
     }
 

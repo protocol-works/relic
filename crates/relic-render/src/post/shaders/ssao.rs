@@ -55,6 +55,11 @@ fn px_to_uv(px: vec2<i32>) -> vec2<f32> {
 }
 
 fn reconstruct_view_z_uv(uv: vec2<f32>, depth: f32) -> f32 {
+    if (abs(u.inv_proj[0].z) + abs(u.inv_proj[1].z) + abs(u.inv_proj[0].w) + abs(u.inv_proj[1].w)) <= 1e-7 {
+        let vz = depth * u.inv_proj[2].z + u.inv_proj[3].z;
+        let vw = depth * u.inv_proj[2].w + u.inv_proj[3].w;
+        return vz / max(vw, 1e-6);
+    }
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
     let vz = dot(vec4<f32>(u.inv_proj[0].z, u.inv_proj[1].z, u.inv_proj[2].z, u.inv_proj[3].z), ndc);
     let vw = dot(vec4<f32>(u.inv_proj[0].w, u.inv_proj[1].w, u.inv_proj[2].w, u.inv_proj[3].w), ndc);
@@ -125,8 +130,10 @@ fn ao_with_depth(ao: f32, depth: f32) -> vec4<f32> {
 
 // The depth packed beside the occlusion by the SSAO pass.
 fn unpack_depth(texel: vec4<f32>) -> f32 {
-    let channels = floor(texel.gba * 255.0 + vec3<f32>(0.5));
-    return dot(channels, vec3<f32>(1.0 / 256.0, 1.0 / 65536.0, 1.0 / 16777216.0));
+    return dot(
+        texel.gba,
+        vec3<f32>(255.0 / 256.0, 255.0 / 65536.0, 255.0 / 16777216.0),
+    );
 }
 "#
     };
@@ -180,6 +187,11 @@ fn reconstruct_view_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
 }
 
 fn reconstruct_view_z_uv(uv: vec2<f32>, depth: f32) -> f32 {
+    if (abs(u.inv_proj[0].z) + abs(u.inv_proj[1].z) + abs(u.inv_proj[0].w) + abs(u.inv_proj[1].w)) <= 1e-7 {
+        let vz = depth * u.inv_proj[2].z + u.inv_proj[3].z;
+        let vw = depth * u.inv_proj[2].w + u.inv_proj[3].w;
+        return vz / max(vw, 1e-6);
+    }
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
     let vz = dot(vec4<f32>(u.inv_proj[0].z, u.inv_proj[1].z, u.inv_proj[2].z, u.inv_proj[3].z), ndc);
     let vw = dot(vec4<f32>(u.inv_proj[0].w, u.inv_proj[1].w, u.inv_proj[2].w, u.inv_proj[3].w), ndc);

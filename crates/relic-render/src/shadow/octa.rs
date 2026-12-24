@@ -82,7 +82,7 @@ struct VertIn {
 
 struct OctaVertOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) rel_pos: vec3<f32>,
+    @location(0) scaled_rel: vec3<f32>,
 };
 
 fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
@@ -96,21 +96,22 @@ fn vs_octa(v: VertIn) -> OctaVertOut {
     let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);
     let rel = world_pos - light.light_pos_inv_far.xyz;
     let hemi = light.hemi_params.x;
+    let inv_far = light.light_pos_inv_far.w;
     let h = vec3<f32>(rel.x * hemi, rel.y, rel.z * hemi);
     let w = abs(h.x) + abs(h.y) + h.z;
     var out: OctaVertOut;
     out.clip_pos = vec4<f32>(h.x + h.y, h.x - h.y, 0.5 * w, w);
-    out.rel_pos = rel;
+    out.scaled_rel = h * inv_far;
     return out;
 }
 
 @fragment
 fn fs_octa(in: OctaVertOut) -> @builtin(frag_depth) f32 {
-    let dist = length(in.rel_pos);
-    if in.rel_pos.z * light.hemi_params.x < -0.35 * dist {
+    let d2 = dot(in.scaled_rel, in.scaled_rel);
+    if in.scaled_rel.z < 0.0 && in.scaled_rel.z * in.scaled_rel.z > 0.1225 * d2 {
         discard;
     }
-    return clamp(dist * light.light_pos_inv_far.w, 0.0, 1.0);
+    return min(sqrt(d2), 1.0);
 }
 "#;
 
@@ -139,8 +140,8 @@ struct CutoutVertIn {
 struct OctaCutoutVertOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) @interpolate(flat) opacity_cutoff: vec2<f32>,
-    @location(2) rel_pos: vec3<f32>,
+    @location(1) @interpolate(flat) cutout_params: vec3<f32>,
+    @location(2) scaled_rel: vec3<f32>,
 };
 
 fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
@@ -163,13 +164,15 @@ fn vs_octa_cutout(v: CutoutVertIn) -> OctaCutoutVertOut {
     let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);
     let rel = world_pos - light.light_pos_inv_far.xyz;
     let hemi = light.hemi_params.x;
+    let inv_far = light.light_pos_inv_far.w;
     let h = vec3<f32>(rel.x * hemi, rel.y, rel.z * hemi);
     let w = abs(h.x) + abs(h.y) + h.z;
+    let cp = unpack_alpha_cutoff(v.inst_shadow_flags.z);
     var out: OctaCutoutVertOut;
     out.clip_pos = vec4<f32>(h.x + h.y, h.x - h.y, 0.5 * w, w);
     out.uv = v.uv * v.inst_uv_transform.xy + v.inst_uv_transform.zw;
-    out.opacity_cutoff = vec2<f32>(v.inst_material.z, v.inst_shadow_flags.z);
-    out.rel_pos = rel;
+    out.cutout_params = vec3<f32>(clamp(v.inst_material.z, 0.0, 1.0), cp.x, cp.y);
+    out.scaled_rel = h * inv_far;
     return out;
 }
 
@@ -177,17 +180,24 @@ fn vs_octa_cutout(v: CutoutVertIn) -> OctaCutoutVertOut {
 fn fs_octa_cutout(in: OctaCutoutVertOut) -> @builtin(frag_depth) f32 {
     let duv1 = dpdx(in.uv);
     let duv2 = dpdy(in.uv);
-    let a = textureSample(albedo_tex, mat_sampler, in.uv).a * clamp(in.opacity_cutoff.x, 0.0, 1.0);
-    let cp = unpack_alpha_cutoff(in.opacity_cutoff.y);
-    let size = vec2<f32>(textureDimensions(albedo_tex, 0));
-    let texels = max(dot(duv1 * size, duv1 * size), dot(duv2 * size, duv2 * size));
-    let mip = max(0.5 * log2(max(texels, 1e-8)), 0.0);
-    let kept = a * (1.0 + cp.y * mip);
-    let dist = length(in.rel_pos);
-    if in.rel_pos.z * light.hemi_params.x < -0.35 * dist || (cp.x > 0.0 && kept < cp.x) {
+    let sample_a = textureSample(albedo_tex, mat_sampler, in.uv).a;
+    let d2 = dot(in.scaled_rel, in.scaled_rel);
+    if in.scaled_rel.z < 0.0 && in.scaled_rel.z * in.scaled_rel.z > 0.1225 * d2 {
         discard;
     }
-    return clamp(dist * light.light_pos_inv_far.w, 0.0, 1.0);
+    if in.cutout_params.y > 0.0 {
+        var kept = sample_a * in.cutout_params.x;
+        if in.cutout_params.z > 0.0 {
+            let size = vec2<f32>(textureDimensions(albedo_tex, 0));
+            let texels = max(dot(duv1 * size, duv1 * size), dot(duv2 * size, duv2 * size));
+            let mip = max(0.5 * log2(max(texels, 1e-8)), 0.0);
+            kept *= 1.0 + in.cutout_params.z * mip;
+        }
+        if kept < in.cutout_params.y {
+            discard;
+        }
+    }
+    return min(sqrt(d2), 1.0);
 }
 "#;
 
@@ -215,7 +225,7 @@ pub(crate) fn create_octa_shadow_resources(
     });
     let octa_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("relic-shadow-octa-bgl"),
-        entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+        entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
     });
     let octa_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("relic-shadow-octa-pl"),

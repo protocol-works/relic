@@ -53,6 +53,7 @@ mod radiance_cascades;
 mod rain;
 #[cfg(feature = "weather-rain")]
 mod rain_wgsl;
+mod sgsr_f16_wgsl;
 pub(crate) mod sgsr_wgsl;
 mod shaders;
 mod shafts;
@@ -127,7 +128,9 @@ pub(crate) use upscale::{sanitize_render_scale, scaled_extent};
 
 use bloom::{BloomAttachments, BloomPassUniforms};
 use composite::{CompositePipelines, CompositeUniforms};
-use outline::{OutlineAttachments, OutlineOverlayPipelines, OutlineOverlayUniforms};
+use outline::{
+    OutlineAttachments, OutlineOverlayPipelines, OutlineOverlayUniforms, OutlineScissorState,
+};
 use shaders::{BLOOM_F16_WGSL, BLOOM_WGSL, CompositeKey, FXAA_WGSL};
 use ssao::{SsaoAttachments, SsaoPipelines, SsaoUniforms};
 use ssao_bent::SsaoBentPipelines;
@@ -174,7 +177,9 @@ struct PostAttachments {
     bloom: Option<BloomAttachments>,
     fxaa: Option<FxaaAttachments>,
     outline: Option<OutlineAttachments>,
+    composite_color_view: wgpu::TextureView,
     composite_bg: wgpu::BindGroup,
+    composite_bg_alt: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     composite_bg_dirty: bool,
 }
 
@@ -284,6 +289,7 @@ pub struct EffectComposer {
     outline_1x: Option<OutlineOverlayPipelines>,
     outline_msaa: Option<OutlineOverlayPipelines>,
     outline_uniform_buf: wgpu::Buffer,
+    outline_scissor: OutlineScissorState,
     attachments: PostAttachments,
     lazy: chain::LazyStages,
     pass_timer: Option<crate::timing::PassTimer>,
@@ -505,12 +511,13 @@ impl EffectComposer {
         let (dummy_bloom_tex, dummy_bloom_view) =
             create_2d_attachment(device, "relic-post-dummy-bloom", 1, 1, hdr_format);
         let hdr_depth = hdr_target.depth_view().unwrap_or_else(|| unreachable!());
+        let composite_color_view = hdr_target.resolve_view().clone();
         let composite_bg = Self::build_composite_bg(
             device,
             initial_composite_bgl,
             &composite_uniform_buf,
             &linear_sampler,
-            hdr_target.resolve_view(),
+            &composite_color_view,
             &dummy_ao_view,
             &dummy_bloom_view,
             &dummy_ao_view,
@@ -526,7 +533,9 @@ impl EffectComposer {
             bloom: None,
             fxaa: None,
             outline: None,
+            composite_color_view,
             composite_bg,
+            composite_bg_alt: None,
             composite_bg_dirty: false,
         };
 
@@ -564,6 +573,7 @@ impl EffectComposer {
             outline_1x: None,
             outline_msaa: None,
             outline_uniform_buf,
+            outline_scissor: OutlineScissorState::FullTarget,
             attachments,
             lazy: chain::LazyStages::default(),
             pass_timer: None,
@@ -668,8 +678,22 @@ impl EffectComposer {
     }
 
     fn ensure_composite_bg(&mut self, device: &wgpu::Device) {
-        if !self.attachments.composite_bg_dirty {
-            return;
+        let cur_color = self.scene_color_view().clone();
+        let dirty = self.attachments.composite_bg_dirty;
+        if !dirty {
+            if self.attachments.composite_color_view == cur_color {
+                return;
+            }
+            if let Some((alt_v, alt_bg)) = self.attachments.composite_bg_alt.take()
+                && alt_v == cur_color
+            {
+                let old_v = std::mem::replace(&mut self.attachments.composite_color_view, alt_v);
+                let old_bg = std::mem::replace(&mut self.attachments.composite_bg, alt_bg);
+                self.attachments.composite_bg_alt = Some((old_v, old_bg));
+                return;
+            }
+        } else {
+            self.attachments.composite_bg_alt = None;
         }
         let multisampled = self.hdr_target.samples() > 1;
         if multisampled && self.composite_msaa.is_none() {
@@ -710,18 +734,26 @@ impl EffectComposer {
             .hdr_target
             .depth_view()
             .unwrap_or_else(|| unreachable!());
-        self.attachments.composite_bg = Self::build_composite_bg(
+        let bg = Self::build_composite_bg(
             device,
             composite_bgl,
             &self.composite_uniform_buf,
             &self.linear_sampler,
-            self.scene_color_view(),
+            &cur_color,
             ao_view,
             bloom_view,
             ao_depth_view,
             hdr_depth,
         );
-        self.attachments.composite_bg_dirty = false;
+        if dirty {
+            self.attachments.composite_color_view = cur_color;
+            self.attachments.composite_bg = bg;
+            self.attachments.composite_bg_dirty = false;
+        } else {
+            let old_v = std::mem::replace(&mut self.attachments.composite_color_view, cur_color);
+            let old_bg = std::mem::replace(&mut self.attachments.composite_bg, bg);
+            self.attachments.composite_bg_alt = Some((old_v, old_bg));
+        }
     }
 
     /// HDR color read by bloom and the composite: the lazy HDR chain's output when a stage ran,
@@ -1425,8 +1457,11 @@ impl EffectComposer {
 
         // Stage 5: Optional anti-aliased multi-pixel ring/SDF selection outline composite.
         if run_outline {
-            self.encode_outline_overlay(device, queue, encoder, belt, dst_view, dst_format);
+            self.encode_outline_overlay(
+                device, queue, encoder, belt, dst_view, dst_format, width, height,
+            );
         }
+        self.outline_scissor = OutlineScissorState::FullTarget;
     }
 }
 

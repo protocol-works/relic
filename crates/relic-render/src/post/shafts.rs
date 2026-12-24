@@ -31,6 +31,8 @@ use super::stage::{
 #[cfg(feature = "postfx-extended")]
 use super::taa::is_camera_cut;
 #[cfg(feature = "postfx-extended")]
+use super::{HDR_COLOR_FORMAT, create_fullscreen_pipeline};
+#[cfg(feature = "postfx-extended")]
 use crate::context::uniform_entry;
 #[cfg(feature = "postfx-extended")]
 use crate::irradiance_volume::SpotGoboBinding;
@@ -93,19 +95,21 @@ struct ShaftPipelines {
 #[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 struct ShaftTargets {
-    /// Half-resolution march output, and the destination of the non-temporal vertical blur.
+    /// Half-resolution `Rgba16Float` march output (`.a` = linear view distance), and destination
+    /// of the non-temporal vertical blur.
     march: Attachment,
-    /// Half-resolution destination of the horizontal blur.
+    /// Half-resolution `Rgba16Float` destination of the horizontal blur.
     blur: Attachment,
-    /// Ping-pong half-resolution history buffers allocated only when `temporal` is enabled.
+    /// Ping-pong half-resolution `Rgba16Float` history buffers allocated only when `temporal` is
+    /// enabled.
     history: Option<[Attachment; 2]>,
-    /// Full-resolution HDR color with the shafts added.
-    out: Attachment,
 }
 
 #[cfg(feature = "postfx-extended")]
 #[derive(Debug)]
 struct ShaftBindGroups {
+    /// Upstream full-resolution HDR color view into which `shafts:composite` blends additively.
+    dst_color: wgpu::TextureView,
     /// The shadow atlas view the march bind group was built with.
     atlas: wgpu::TextureView,
     /// The spotlight gobo binding the march bind group was built with.
@@ -172,9 +176,8 @@ impl ShaftStage {
             self.bind_groups = None;
         }
         let (hw, hh) = (cx.width.div_ceil(2), cx.height.div_ceil(2));
-        let hdr_format = cx.hdr_format;
         let targets = self.targets.get_or_insert_with(|| {
-            let half = |label| Attachment::new(cx.device, label, hw, hh, hdr_format);
+            let half = |label| Attachment::new(cx.device, label, hw, hh, HDR_COLOR_FORMAT);
             ShaftTargets {
                 march: half("relic-shafts-march"),
                 blur: half("relic-shafts-blur"),
@@ -184,18 +187,11 @@ impl ShaftStage {
                         half("relic-shafts-history-1"),
                     ]
                 }),
-                out: Attachment::new(
-                    cx.device,
-                    "relic-shafts-color",
-                    cx.width,
-                    cx.height,
-                    hdr_format,
-                ),
             }
         });
         let mut history_changed = false;
         if temporal && targets.history.is_none() {
-            let half = |label| Attachment::new(cx.device, label, hw, hh, hdr_format);
+            let half = |label| Attachment::new(cx.device, label, hw, hh, HDR_COLOR_FORMAT);
             targets.history = Some([
                 half("relic-shafts-history-0"),
                 half("relic-shafts-history-1"),
@@ -210,10 +206,9 @@ impl ShaftStage {
         }
         if cx.rebuild
             || history_changed
-            || self
-                .bind_groups
-                .as_ref()
-                .is_some_and(|b| b.atlas != sources.atlas || b.gobo != sources.gobo)
+            || self.bind_groups.as_ref().is_some_and(|b| {
+                b.dst_color != *color || b.atlas != sources.atlas || b.gobo != sources.gobo
+            })
         {
             self.bind_groups = None;
         }
@@ -247,17 +242,13 @@ impl ShaftStage {
                     let comp_t = group(
                         "relic-shafts-composite-temporal-bg",
                         &pipes.composite_bgl,
-                        &[
-                            ubo.clone(),
-                            depth.clone(),
-                            view_entry(2, curr),
-                            view_entry(3, color),
-                        ],
+                        &[ubo.clone(), depth.clone(), view_entry(2, curr)],
                     );
                     (blur_v_t, comp_t)
                 })
             });
             self.bind_groups = Some(ShaftBindGroups {
+                dst_color: color.clone(),
                 atlas: sources.atlas.clone(),
                 gobo: sources.gobo.clone(),
                 march: group(
@@ -275,35 +266,22 @@ impl ShaftStage {
                 blur_h: group(
                     "relic-shafts-blur-h-bg",
                     &pipes.blur_bgl,
-                    &[
-                        ubo.clone(),
-                        depth.clone(),
-                        view_entry(2, &targets.march.view),
-                    ],
+                    &[ubo.clone(), view_entry(2, &targets.march.view)],
                 ),
                 blur_v: group(
                     "relic-shafts-blur-v-bg",
                     &pipes.blur_bgl,
-                    &[
-                        ubo.clone(),
-                        depth.clone(),
-                        view_entry(2, &targets.blur.view),
-                    ],
+                    &[ubo.clone(), view_entry(2, &targets.blur.view)],
                 ),
                 composite: group(
                     "relic-shafts-composite-bg",
                     &pipes.composite_bgl,
-                    &[
-                        ubo,
-                        depth,
-                        view_entry(2, &targets.march.view),
-                        view_entry(3, color),
-                    ],
+                    &[ubo, depth, view_entry(2, &targets.march.view)],
                 ),
                 temporal: temporal_bgs,
             });
         }
-        targets.out.view.clone()
+        color.clone()
     }
 
     /// Records the march, both blur directions (with fused temporal reprojection when enabled),
@@ -361,11 +339,7 @@ impl ShaftStage {
                 cfg.intensity.max(0.0),
                 count as f32,
                 if cfg.sky_mask { 1.0 } else { 0.0 },
-                if targets.march.format == super::HDR_COLOR_FORMAT {
-                    1.0
-                } else {
-                    0.0
-                },
+                1.0,
             ],
             temporal: [
                 frame_phase,
@@ -409,6 +383,27 @@ impl ShaftStage {
             &groups.blur_h,
             cx.sub_timestamps("light shafts", "shafts:blur-h"),
         );
+        let encode_composite = |encoder: &mut wgpu::CommandEncoder, bg: &wgpu::BindGroup| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("relic-shafts-composite-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &groups.dst_color,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: cx.sub_timestamps("light shafts", "shafts:composite"),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipes.composite);
+            pass.set_bind_group(0, bg, &[]);
+            pass.draw(0..3, 0..1);
+        };
         if use_temporal && let (Some(hist), Some(temp_bgs)) = (&targets.history, &groups.temporal) {
             let curr = self.history_idx & 1;
             let (blur_v_bg, comp_bg) = &temp_bgs[curr];
@@ -420,14 +415,7 @@ impl ShaftStage {
                 blur_v_bg,
                 cx.sub_timestamps("light shafts", "shafts:blur-v-temporal"),
             );
-            fullscreen_pass(
-                encoder,
-                "relic-shafts-composite-pass",
-                &targets.out.view,
-                &pipes.composite,
-                comp_bg,
-                cx.sub_timestamps("light shafts", "shafts:composite"),
-            );
+            encode_composite(encoder, comp_bg);
             self.history_idx = 1 - curr;
             self.frame_index = self.frame_index.wrapping_add(1);
             self.prev_camera = Some(*cx.camera);
@@ -443,14 +431,7 @@ impl ShaftStage {
                 &groups.blur_v,
                 cx.sub_timestamps("light shafts", "shafts:blur-v"),
             );
-            fullscreen_pass(
-                encoder,
-                "relic-shafts-composite-pass",
-                &targets.out.view,
-                &pipes.composite,
-                &groups.composite,
-                cx.sub_timestamps("light shafts", "shafts:composite"),
-            );
+            encode_composite(encoder, &groups.composite);
             self.history_valid = false;
         }
     }
@@ -482,7 +463,7 @@ impl ShaftStage {
                 .history
                 .as_ref()
                 .map_or(0, |h| h[0].bytes() + h[1].bytes());
-            t.march.bytes() + t.blur.bytes() + hist + t.out.bytes()
+            t.march.bytes() + t.blur.bytes() + hist
         })
     }
 
@@ -491,11 +472,15 @@ impl ShaftStage {
         msaa: bool,
         hdr_format: wgpu::TextureFormat,
     ) -> ShaftPipelines {
-        let shader = |label, body: &str| {
+        let depth_shader = |label, body: &str| {
             let source = format!("{SHAFT_COMMON_WGSL}\n{body}");
             fullscreen_shader(device, label, Some(msaa), &source)
         };
-        let layout = |label, extra: &[wgpu::BindGroupLayoutEntry]| {
+        let nodepth_shader = |label, body: &str| {
+            let source = format!("{SHAFT_COMMON_WGSL}\n{body}");
+            fullscreen_shader(device, label, None, &source)
+        };
+        let depth_layout = |label, extra: &[wgpu::BindGroupLayoutEntry]| {
             let mut entries = vec![
                 uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
                 depth_entry(1, msaa),
@@ -506,11 +491,11 @@ impl ShaftStage {
                 entries: &entries,
             })
         };
-        let pipeline = |label, bgl, module, entry| {
-            fullscreen_pipeline(device, label, bgl, module, entry, hdr_format)
+        let half_pipeline = |label, bgl, module, entry| {
+            fullscreen_pipeline(device, label, bgl, module, entry, HDR_COLOR_FORMAT)
         };
 
-        let march_bgl = layout(
+        let march_bgl = depth_layout(
             "relic-shafts-march-bgl",
             &[
                 depth_entry(2, false),
@@ -524,8 +509,14 @@ impl ShaftStage {
                 sampler_entry(5),
             ],
         );
-        let blur_bgl = layout("relic-shafts-blur-bgl", &[sampled_texture_entry(2)]);
-        let blur_v_temporal_bgl = layout(
+        let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-shafts-blur-bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                sampled_texture_entry(2),
+            ],
+        });
+        let blur_v_temporal_bgl = depth_layout(
             "relic-shafts-blur-v-temporal-bgl",
             &[
                 sampled_texture_entry(2),
@@ -533,50 +524,68 @@ impl ShaftStage {
                 sampler_entry(4),
             ],
         );
-        let composite_bgl = layout(
-            "relic-shafts-composite-bgl",
-            &[sampled_texture_entry(2), sampled_texture_entry(3)],
-        );
-        let march_shader = shader("relic-shafts-march-shader", SHAFT_MARCH_WGSL);
-        let blur_shader = shader("relic-shafts-blur-shader", SHAFT_BLUR_WGSL);
-        let blur_temporal_shader = shader(
+        let composite_bgl = depth_layout("relic-shafts-composite-bgl", &[sampled_texture_entry(2)]);
+        let march_shader = depth_shader("relic-shafts-march-shader", SHAFT_MARCH_WGSL);
+        let blur_shader = nodepth_shader("relic-shafts-blur-shader", SHAFT_BLUR_WGSL);
+        let blur_temporal_shader = depth_shader(
             "relic-shafts-blur-temporal-shader",
             SHAFT_BLUR_TEMPORAL_WGSL,
         );
-        let composite_shader = shader("relic-shafts-composite-shader", SHAFT_COMPOSITE_WGSL);
+        let composite_shader = depth_shader("relic-shafts-composite-shader", SHAFT_COMPOSITE_WGSL);
+        let composite_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-shafts-composite-pl"),
+            bind_group_layouts: &[Some(&composite_bgl)],
+            immediate_size: 0,
+        });
+        let additive_rgb = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let composite = create_fullscreen_pipeline(
+            device,
+            "relic-shafts-composite-pipeline",
+            &composite_pl,
+            &composite_shader,
+            "fs_composite",
+            hdr_format,
+            Some(additive_rgb),
+        );
         ShaftPipelines {
             msaa,
             hdr_format,
-            march: pipeline(
+            march: half_pipeline(
                 "relic-shafts-march-pipeline",
                 &march_bgl,
                 &march_shader,
                 "fs_march",
             ),
-            blur_h: pipeline(
+            blur_h: half_pipeline(
                 "relic-shafts-blur-h-pipeline",
                 &blur_bgl,
                 &blur_shader,
                 "fs_blur_h",
             ),
-            blur_v: pipeline(
+            blur_v: half_pipeline(
                 "relic-shafts-blur-v-pipeline",
                 &blur_bgl,
                 &blur_shader,
                 "fs_blur_v",
             ),
-            blur_v_temporal: pipeline(
+            blur_v_temporal: half_pipeline(
                 "relic-shafts-blur-v-temporal-pipeline",
                 &blur_v_temporal_bgl,
                 &blur_temporal_shader,
                 "fs_blur_v_temporal",
             ),
-            composite: pipeline(
-                "relic-shafts-composite-pipeline",
-                &composite_bgl,
-                &composite_shader,
-                "fs_composite",
-            ),
+            composite,
             march_bgl,
             blur_bgl,
             blur_v_temporal_bgl,
