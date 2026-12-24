@@ -160,6 +160,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Implemented volume-preserving GPU Dual-Quaternion Skinning in `relic-render` (`SkinnedMeshPass` + `SkinnedShadowPass` + `SkinnedDepthPass`), halving bone-palette storage bandwidth (`32 B` per joint vs `64 B` `Mat4`, `50%` reduction) with `-10.1%` median / `-27.4%` p90 frame time on a 24×64-bone Metal benchmark while preserving `wgpu::Features::empty()` and `Limits::downlevel_defaults()`.
 - **`character-rig` (`"Character Rig"`) Interactive Showcase (`examples/scenes/src/feature/character_rig/`, `examples/rune-embed`):**
   - Added a multi-material 24-bone stylized Astral Wayfarer patrolling a closed twilight courtyard loop (`Walk` across flagstones, `Climb` up a 3-step stone-and-brass staircase with grounded Two-Bone Foot IK & damped pelvis tracking, `Idle` on an upper overlook gazing at an orbiting golden astrolabe wisp, and `Run` down a sloped return ramp with a 5-bone spring-physics crimson velvet cloak) driven by `AnimStateMachine` with live Inspector state-machine & Foot IK readouts, `Patrol`/`Idle`/`Walk`/`Climb`/`Run` mode selector, `DQS` vs `LBS`, Foot IK, Motion Matching, Speed, Wind, and Animate controls.
+### Features — Textures Kept on the GPU Alone
+
+- Added `Renderer::keep_textures` and `Renderer::keep_texture`: once a scene's textures are uploaded
+  (`warm_scene`), the renderer keeps its copies for as long as the textures are in use and the
+  scene drops their pixels from main memory, so a host with little of it, such as a browser with
+  its 4 GiB for a 32-bit program, can load one scene after another. Kept textures are never evicted
+  and cannot be uploaded again: a renderer without them, such as the one after a lost device, draws
+  a magenta checkerboard and counts it in `RenderStats::missing_textures` and
+  `Renderer::missing_textures`. A texture kept as colour that is later read as data, or the
+  reverse, is copied on the GPU, and several renderers can each keep the copies they have.
+  `ViewportPool` hands them on when it replaces a renderer on the same
+  device; `Renderer::{take_kept_textures, adopt_kept_textures}` do the same by hand.
+- Added `Texture2D::{release_pixels, has_pixels, has_cpu_mipmaps, life}`, `TextureLife` and
+  `Scene::release_texture_pixels`, which the renderer builds on.
+- Added `SceneFootprint` and `FootprintLedger`: the bytes scenes hold in main memory by kind,
+  counting once what they share. The ledger borrows the scenes it has counted.
+
+### Changed
+
+- `InstancedMesh::set_geometry` takes over the given handle even when the geometry is equal, so
+  equal meshes can be shared afterwards. The version still changes only with the content.
 
 ### Performance — Wave 16: Instrumentation, SoA Culling & Bind Dedup, GPU Pass Tightening & Incremental Core/Physics (`relic-core`, `relic-physics`, `relic-render`)
 

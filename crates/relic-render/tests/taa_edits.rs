@@ -239,6 +239,20 @@ fn a_replaced_texture_is_noticed() {
     });
 }
 
+/// A released texture that no renderer kept is drawn as a checkerboard until it is given back, as the
+/// same revision.
+#[test]
+fn a_missing_texture_that_comes_back_is_noticed() {
+    let mut missing = studio();
+    let whole = missing.scene.textures()[missing.checker.index()].clone();
+    let mut released = whole.clone();
+    released.release_pixels();
+    missing.scene.replace_texture(missing.checker, released);
+    assert_noticed_in("texture given back", missing, |s| {
+        s.scene.replace_texture(s.checker, whole.clone());
+    });
+}
+
 #[test]
 fn a_swapped_albedo_map_is_noticed() {
     assert_noticed("albedo swap", |s| {

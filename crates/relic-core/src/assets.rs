@@ -1538,6 +1538,9 @@ pub(crate) fn decode_uncompressed_tga(bytes: &[u8]) -> Option<Texture2D> {
 }
 
 fn encode_raw_rgba8_image(tex: &Texture2D) -> Vec<u8> {
+    if !tex.has_pixels() {
+        return encode_raw_rgba8_image(&Texture2D::solid_rgba8([0; 4], tex.srgb()));
+    }
     let mut out = Vec::with_capacity(12 + tex.rgba().len());
     out.extend_from_slice(b"RGBA");
     out.extend_from_slice(&tex.width().to_le_bytes());

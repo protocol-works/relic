@@ -8,6 +8,7 @@ use relic_core::SkinnedMeshEntry;
 use relic_core::{Lightmap, LightmapFilter, Scene, StandardMaterial, TextureFilter};
 
 use super::batch_arena::BatchId;
+use super::texture_cache::STAND_IN;
 use super::{FastHashMap, FastHashSet, Renderer};
 use crate::mesh::InstanceData;
 #[cfg(feature = "skinned")]
@@ -124,7 +125,9 @@ impl MaterialBindCache {
 
     /// Stamps `last_used = frame` on a cached non-lightmapped, non-detail [`MatTexId`] slot and
     /// all of its referenced 2D textures in `textures`. Returns `false` if the bind group or any
-    /// underlying texture upload was evicted and must be re-resolved.
+    /// underlying texture upload was evicted and must be re-resolved, and always if the
+    /// checkerboard stands in for one of its textures: materials with different missing textures
+    /// share that slot, so each has to ask for its own.
     #[inline]
     pub(super) fn touch_id_and_textures(
         &mut self,
@@ -138,12 +141,15 @@ impl MaterialBindCache {
         let Some(Some(slot)) = self.slots.get_mut(idx) else {
             return false;
         };
+        if slot.key.has_stand_in() {
+            return false;
+        }
         if slot.last_used == frame {
             return true;
         }
         for &map_key in &slot.key.maps {
             if let Some(content_id) = map_key
-                && !textures.touch(content_id, frame)
+                && !textures.stamp(content_id, frame)
             {
                 return false;
             }
@@ -358,6 +364,12 @@ impl LightmapCache {
 }
 
 impl MatTexKey {
+    /// Whether the checkerboard is bound for a missing texture among the material's maps.
+    #[inline]
+    fn has_stand_in(&self) -> bool {
+        self.maps.contains(&Some(STAND_IN))
+    }
+
     /// Whether the bind group samples a lightmap texture, and so needs lightmap UVs.
     #[cfg(any(feature = "skinned", feature = "vat"))]
     pub(super) fn is_lightmapped(&self) -> bool {
