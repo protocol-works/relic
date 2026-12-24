@@ -13,6 +13,15 @@ mod taa_support;
 
 use taa_support::*;
 
+/// `stats` without its wall-clock times, which no two frames share.
+fn untimed(mut stats: RenderStats) -> RenderStats {
+    stats.cpu.prepare_us = 0;
+    stats.cpu.cull_us = 0;
+    stats.cpu.upload_us = 0;
+    stats.cpu.encode_us = 0;
+    stats
+}
+
 #[test]
 fn taa_off_allocates_nothing_and_leaves_frames_unchanged() {
     let Some(gpu) = gpu() else { return };
@@ -22,7 +31,6 @@ fn taa_off_allocates_nothing_and_leaves_frames_unchanged() {
 
     let mut fresh = Rig::new(&gpu, W, H, 4);
     let expected = fresh.render(&scene, &cam, config);
-    let expected_stats: RenderStats = fresh.renderer.stats();
     assert!(!fresh.composer.has_taa_attachments());
     assert!(
         !fresh.composer.has_lazy_stage_pipelines(),
@@ -47,7 +55,14 @@ fn taa_off_allocates_nothing_and_leaves_frames_unchanged() {
         toggled.composer.estimated_post_attachment_bytes(),
         fresh.composer.estimated_post_attachment_bytes()
     );
-    assert_eq!(toggled.renderer.stats(), expected_stats);
+    // Same work per frame, once `fresh` has drawn as many frames and replays its bundles too.
+    for _ in 0..3 {
+        fresh.render(&scene, &cam, config);
+    }
+    assert_eq!(
+        untimed(toggled.renderer.stats()),
+        untimed(fresh.renderer.stats())
+    );
     assert_eq!(
         after.max_error(&expected),
         0.0,

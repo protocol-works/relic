@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`Scene::clear_color`:** the linear colour a view is cleared to, where it differs from `Scene::background`.
 - New values restart TAA and redraw cached reflections, and `Renderer::warm_scene` also warms the passes that a hook changes.
 
+### Fixed — Glass in direct output
+
+- Transmissive meshes no longer expose and tone map the scene behind them a second time when a `Renderer` draws without an `EffectComposer`; clear glass washed colours out.
+
 ### Fixed — Custom shaders in direct output
 
 - A `ShaderMaterial` whose `fs_main` returns a struct now compiles with `Renderer::set_direct_exposure`; before, its module was invalid.

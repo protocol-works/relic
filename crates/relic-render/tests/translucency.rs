@@ -65,10 +65,22 @@ fn card(material: StandardMaterial) -> Mesh {
 struct Frame(Vec<u8>);
 
 impl Frame {
+    /// The frame as displayed: tone mapped by the direct output path.
     fn render(gpu: &GpuContext, scene: &Scene) -> Self {
+        Self::render_with(gpu, scene, false)
+    }
+
+    /// The frame's radiance, clipped to `[0, 1]`: the tint's ratios hold here, before the display
+    /// transform mixes the channels.
+    fn radiance(gpu: &GpuContext, scene: &Scene) -> Self {
+        Self::render_with(gpu, scene, true)
+    }
+
+    fn render_with(gpu: &GpuContext, scene: &Scene, linear: bool) -> Self {
         let formats = TargetFormats::default();
         let target = OffscreenTarget::new(&gpu.device, SIZE, SIZE, formats);
         let mut renderer = Renderer::new(&gpu.device, formats);
+        renderer.set_hdr_output(linear);
         renderer.render(&gpu.device, &gpu.queue, scene, &top_down(), &target);
         Self(
             target
@@ -92,7 +104,7 @@ fn a_card_lit_from_behind_shows_the_tinted_light_that_crosses_it() {
     let backlit = |material: StandardMaterial| {
         let mut scene = dark_scene().with_directional_light(sun_below());
         scene.add(card(material));
-        Frame::render(&gpu, &scene).at(0.0, 0.0)
+        Frame::radiance(&gpu, &scene).at(0.0, 0.0)
     };
 
     let opaque = backlit(white());
@@ -260,7 +272,7 @@ fn skinned_and_vertex_animated_cards_let_the_light_through_like_a_mesh() {
     let lit = |add: &dyn Fn(&mut Scene), light: DirectionalLight| {
         let mut scene = dark_scene().with_directional_light(light);
         add(&mut scene);
-        Frame::render(&gpu, &scene).at(0.0, 0.0)
+        Frame::radiance(&gpu, &scene).at(0.0, 0.0)
     };
     // Ambient light only, which reaches the card's far side as well as its near one.
     let ambient = |add: &dyn Fn(&mut Scene)| {
@@ -271,7 +283,7 @@ fn skinned_and_vertex_animated_cards_let_the_light_through_like_a_mesh() {
         scene.environment_intensity = 0.0;
         scene.studio_fill_intensity = 0.0;
         add(&mut scene);
-        Frame::render(&gpu, &scene).at(0.0, 0.0)
+        Frame::radiance(&gpu, &scene).at(0.0, 0.0)
     };
     let mesh_leaf = |scene: &mut Scene| {
         scene.add(card(leaf));

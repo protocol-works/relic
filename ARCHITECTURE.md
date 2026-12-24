@@ -232,7 +232,7 @@ Each instance carries its transform and material parameters. The fragment shader
   A material that opts in writes sharpened alpha as multisample coverage instead, so the resolve
   anti-aliases the edge.
 - **Shadows:** IGN-rotated 3×3 hardware PCF across every shadow slot, plus optional spot gobos.
-- **Output:** raw linear HDR when a composer follows, otherwise a built-in filmic rolloff, then
+- **Output:** raw linear HDR when a composer follows, otherwise built-in AgX tone mapping, then
   distance fog.
 
 ### Project hooks

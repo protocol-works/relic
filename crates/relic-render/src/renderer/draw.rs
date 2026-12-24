@@ -58,7 +58,7 @@ impl Renderer {
         self.shadow_quality
     }
 
-    /// Sets the linear exposure multiplier applied before the built-in LDR highlight rolloff when
+    /// Sets the linear exposure multiplier applied before the built-in AgX tone mapping when
     /// rendering directly without [`crate::EffectComposer`] (default `1.0`).
     ///
     /// Ignored when rendering through [`crate::EffectComposer`] (which applies its own HDR

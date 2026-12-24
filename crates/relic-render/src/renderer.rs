@@ -518,7 +518,8 @@ impl Renderer {
     }
 
     /// Controls whether PBR fragment shaders emit raw linear HDR radiance (`true`) for
-    /// [`crate::EffectComposer`] post-processing instead of built-in LDR highlight rolloff (`false`).
+    /// [`crate::EffectComposer`] post-processing instead of colours tone mapped with AgX for direct
+    /// display (`false`, the default).
     pub fn set_hdr_output(&mut self, hdr_output: bool) {
         self.hdr_output = hdr_output;
     }

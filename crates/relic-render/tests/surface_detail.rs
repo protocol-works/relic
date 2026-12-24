@@ -506,6 +506,8 @@ fn sampled_height(alpha: &[u8], u: f32) -> f32 {
 fn parallax_marches_and_refines_like_the_cpu_reference() {
     let Some(gpu) = gpu() else { return };
     let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    // The ramp is read back as a scale, so it must not go through the display transform.
+    renderer.set_hdr_output(true);
     let mut scene = scene();
     let degrees = 60.0_f32;
     let camera = tilted_camera(degrees);
