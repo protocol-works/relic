@@ -3,11 +3,13 @@
 //!
 //! Skips (passes) when no GPU adapter is available, e.g. on CI runners or in sandboxes.
 
+mod film_support;
 mod taa_support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use film_support::{Film, FilmPatch, Filmed, film_hook};
 use relic_core::glam::Vec3;
 use relic_core::{Camera, Geometry, Mesh, OrthographicCamera, Scene, StandardMaterial};
 use relic_render::{
@@ -17,13 +19,19 @@ use relic_render::{
 };
 use taa_support::{Frame, H, Rig, W, bare, gpu};
 
-/// What every sample pass has in common. A sample adds `fn apply`.
+/// What every sample pass has in common. A sample adds `fn apply`. Its uniforms look like those of
+/// a colour hook, so that the same code runs in either.
 const COMMON: &str = "
-struct Data { inv_view_proj: mat4x4<f32>, values: array<vec4<f32>, 2> }
+struct ColorHookData {
+    eye: vec4<f32>,
+    inv_viewport: vec4<f32>,
+    inv_view_proj: array<mat4x4<f32>, 2>,
+    values: array<vec4<f32>, 32>,
+}
 @group(0) @binding(0) var color: texture_2d<f32>;
 @group(0) @binding(1) var depth: DEPTH;
 @group(0) @binding(2) var linear_clamp: sampler;
-@group(1) @binding(0) var<uniform> data: Data;
+@group(1) @binding(0) var<uniform> color_hook_data: ColorHookData;
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(f32(i / 2u) * 4.0 - 1.0, f32(i % 2u) * 4.0 - 1.0, 0.0, 1.0);
 }
@@ -33,7 +41,7 @@ struct Data { inv_view_proj: mat4x4<f32>, values: array<vec4<f32>, 2> }
 }
 fn world(px: vec2<f32>, uv: vec2<f32>) -> vec3<f32> {
     let ndc = vec3<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, textureLoad(depth, vec2<i32>(px), 0));
-    let h = data.inv_view_proj * vec4<f32>(ndc, 1.0);
+    let h = color_hook_data.inv_view_proj[0] * vec4<f32>(ndc, 1.0);
     return h.xyz / h.w;
 }
 ";
@@ -41,7 +49,7 @@ fn world(px: vec2<f32>, uv: vec2<f32>) -> vec3<f32> {
 /// `rgb * values[0].x + values[0].y`.
 const SCALE_AND_ADD: &str = "
 fn apply(rgb: vec3<f32>, px: vec2<f32>, uv: vec2<f32>) -> vec3<f32> {
-    return rgb * data.values[0].x + data.values[0].y;
+    return rgb * color_hook_data.values[0].x + color_hook_data.values[0].y;
 }";
 const SQUARE: &str = "
 fn apply(rgb: vec3<f32>, px: vec2<f32>, uv: vec2<f32>) -> vec3<f32> { return rgb * rgb; }";
@@ -49,13 +57,13 @@ const FLIP: &str = "
 fn apply(rgb: vec3<f32>, px: vec2<f32>, uv: vec2<f32>) -> vec3<f32> {
     return textureSampleLevel(color, linear_clamp, vec2<f32>(uv.x, 1.0 - uv.y), 0.0).rgb;
 }";
-/// The luminance outside of a sphere (`values[0]`: centre and radius).
-const GREY_OUTSIDE: &str = "
-fn apply(rgb: vec3<f32>, px: vec2<f32>, uv: vec2<f32>) -> vec3<f32> {
-    let kept = data.values[0];
-    let grey = vec3<f32>(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)));
-    return select(grey, rgb, distance(world(px, uv), kept.xyz) < kept.w);
-}";
+/// The colour hook of `film_support`, which finds its data where the engine would put them.
+const FILM: &str = concat!(
+    "fn apply(rgb: vec3<f32>, px: vec2<f32>, uv: vec2<f32>) -> vec3<f32> {
+        return color_hook(rgb, color_hook_at(world(px, uv)));
+    }",
+    include_str!("film_support/film.wgsl")
+);
 
 /// What a pass was handed in one frame.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,7 +83,7 @@ struct Pipeline {
 /// A pass with one pipeline, one uniform buffer and three vertices.
 struct Sample {
     apply: &'static str,
-    values: [[f32; 4]; 2],
+    values: Vec<[f32; 4]>,
     active: Arc<AtomicBool>,
     reads_depth: bool,
     gpu: Option<Pipeline>,
@@ -88,7 +96,7 @@ impl Sample {
     fn new(apply: &'static str, first: [f32; 4]) -> Self {
         Self {
             apply,
-            values: [first, [0.0; 4]],
+            values: vec![first],
             active: Arc::new(AtomicBool::new(true)),
             reads_depth: true,
             gpu: None,
@@ -163,7 +171,7 @@ impl RenderPassHook for Sample {
         });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sample"),
-            size: 96,
+            size: 672,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -193,12 +201,12 @@ impl RenderPassHook for Sample {
         let Some(gpu) = &self.gpu else {
             panic!("encode before build");
         };
-        let mut data = frame
-            .camera()
-            .view_proj()
-            .inverse()
-            .to_cols_array()
-            .to_vec();
+        let camera = frame.camera();
+        let mut data = camera.eye.extend(1.0).to_array().to_vec();
+        data.extend([0.0; 4]);
+        for _ in 0..2 {
+            data.extend(camera.view_proj().inverse().to_cols_array());
+        }
         data.extend(self.values.as_flattened());
         let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
         frame.write_buffer(&gpu.uniforms, 0, &bytes);
@@ -630,7 +638,9 @@ fn a_pass_finds_the_place_of_every_pixel() {
     for samples in [1, 4] {
         let mut rig = Rig::new(&gpu, W, H, samples);
         let plain = rig.render(&scene, &camera, bare());
-        let pass = Sample::new(GREY_OUTSIDE, [0.0, 0.0, 0.0, 0.6]);
+        let mut pass = Sample::new(FILM, [0.0; 4]);
+        let film = Film::new().with_patch(FilmPatch::new(Vec3::ZERO, 0.6).with_softness(0.2));
+        pass.values = film.values().as_slice().to_vec();
         rig.composer
             .add_render_pass(RenderPassStage::BeforeTaa, pass);
         let split = rig.render(&scene, &camera, bare());
@@ -649,6 +659,18 @@ fn a_pass_finds_the_place_of_every_pixel() {
             let [r, g, b] = at(&split, place);
             let grey = r > 0.1 && (r - g).abs() < 0.01 && (r - b).abs() < 0.01;
             assert!(grey, "{samples}x, {place}: {r} {g} {b}");
+        }
+
+        // The same code as the renderer's colour hook, which knows the place without the depth.
+        let mut rig = Rig::new(&gpu, W, H, samples);
+        rig.renderer.set_color_hook(film_hook());
+        scene.set_film(Some(film));
+        let hooked = rig.render(&scene, &camera, bare());
+        scene.set_film(None);
+        for place in [outside, inside, above] {
+            for (a, b) in at(&hooked, place).into_iter().zip(at(&split, place)) {
+                assert!((a - b).abs() < 0.005, "{samples}x, {place}: {a} and {b}");
+            }
         }
     }
 }
