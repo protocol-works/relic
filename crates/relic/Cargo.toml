@@ -87,6 +87,9 @@ pbr-strand = ["relic-core/pbr-strand", "relic-render/pbr-strand"]
 # Opt-in character animation, spring inertialization, blend spaces, IK, spring bones, and motion
 # matching (`relic::anim` / `relic-anim`).
 anim = ["dep:relic-anim"]
+# Opt-in procedural SDF character & creature builder, Dual Surface Nets, Geodesic Voxel Binding,
+# and morphology-agnostic IK locomotion (`relic::character` / `relic-character`); implies `anim`.
+character = ["dep:relic-character", "anim"]
 # PNG / JPEG decoding into `Texture2D` (`relic::image`, re-exported in the prelude).
 image = ["dep:relic-image"]
 # KTX2 texture containers (`relic::image::decode_ktx2`); implies `image`.
@@ -96,6 +99,7 @@ webp = ["image", "relic-image/webp"]
 
 [dependencies]
 relic-anim = { workspace = true, optional = true }
+relic-character = { workspace = true, optional = true }
 relic-core.workspace = true
 relic-image = { workspace = true, optional = true }
 relic-physics = { workspace = true, optional = true }

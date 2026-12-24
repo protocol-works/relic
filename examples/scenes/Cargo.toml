@@ -26,11 +26,13 @@ dynamic-bounce = ["relic-core/dynamic-bounce"]
 dust-motes = ["relic-core/dust-motes"]
 pbr-strand = ["relic-core/pbr-strand"]
 anim = ["dep:relic-anim"]
+character = ["dep:relic-character", "anim"]
 
 [dependencies]
 relic-core = { path = "../../crates/relic-core" }
 relic-physics = { path = "../../crates/relic-physics" }
 relic-anim = { path = "../../crates/relic-anim", optional = true }
+relic-character = { path = "../../crates/relic-character", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

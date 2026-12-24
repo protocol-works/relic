@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/relic-anim",
+    "crates/relic-character",
     "crates/relic-core",
     "crates/relic-image",
     "crates/relic-render",
@@ -15,6 +16,7 @@ members = [
 ]
 default-members = [
     "crates/relic-anim",
+    "crates/relic-character",
     "crates/relic-core",
     "crates/relic-image",
     "crates/relic-render",
@@ -42,6 +44,7 @@ categories = ["graphics", "rendering", "game-development"]
 [workspace.dependencies]
 relic = { path = "crates/relic", version = "0.1.0-dev" }
 relic-anim = { path = "crates/relic-anim", version = "0.1.0-dev" }
+relic-character = { path = "crates/relic-character", version = "0.1.0-dev" }
 relic-core = { path = "crates/relic-core", version = "0.1.0-dev" }
 relic-image = { path = "crates/relic-image", version = "0.1.0-dev" }
 relic-physics = { path = "crates/relic-physics", version = "0.1.0-dev" }

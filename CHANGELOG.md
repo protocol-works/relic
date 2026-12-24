@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Features & Performance — Wave 15: `relic-character` Procedural SDF Character & Creature Builder, Geodesic Voxel Binding & `Character Lab`
+
+- **`crates/relic-character` — GPU- & UI-Free Procedural Character & Creature Synthesis Crate (opt-in `--features character` on `relic`, default OFF, `0 KB` default WASM bloat):**
+  - Added skeleton-driven implicit SDF sculpting (`SdfPrimitive::{Capsule, TaperedCapsule, Ellipsoid, HornArc}`, `SdfField`, scanline-culled `SdfGrid`) combining Bloomenthal & Shoemake polynomial smooth-min with Gourmel et al. (SIGGRAPH 2013) gradient-controlled blend attenuation so parallel inner thighs, armpits, and splayed multi-leg pairs never web across narrow air gaps, extracted into closed watertight outward-CCW `MeshData` (`<= 65,535` verts) via Dual Surface Nets with volume-preserving Taubin `(λ, μ)` smoothing, analytical SDF gradient normals, and Forsyth vertex-cache optimization in **sub-50 ms** (`--release`).
+  - Added automatic Geodesic Voxel Binding (`compute_geodesic_skin_weights`, `BoneSegment`, `GeodesicBindConfig`, `SkinBinding`; Baran & Popović *Pinocchio* 2007, Dionne & de Lasa 2013) propagating exact Top-4 Distinct-Source Geodesic Dijkstra distances strictly through interior (`sdf <= 0`) voxels for zero cross-gap weight bleed and `C^∞` logistic-softmax normalized 4-bone weights ready for `SkinningMode::DualQuaternion`.
+  - Added parametric realistic 24-bone humanoid synthesis (`HumanoidBodyParams`, `build_humanoid`) and feature-driven non-human creature synthesis (`CreatureBlueprint::{quadruped_hound, hexapod_stalker, horned_biped}`, `build_creature`, `1..=4` leg pairs) plus morphology-agnostic `CreatureAnimator` driving humanoids (via `HumanoidAnimator` + `GaitGenerator`) and multi-legged creatures (phase-oscillator footfalls, predictive parabolic swing arcs, Center-of-Mass support-polygon body leveling, analytical `solve_two_bone_ik`, `SpringBoneChain` tail physics, and `solve_look_at_chain` head tracking) over arbitrary `ground_height(x, z)` terrain.
+- **`character-lab` (`"Character Lab"`) Interactive Showcase (`examples/scenes/src/feature/character_lab/`, `examples/rune-embed`):**
+  - Registered `character-lab` in the `Systems` category of `rune-embed` over a sculpted golden-hour rolling stone courtyard with live re-synthesizing controls for `Archetype` (`Humanoid` | `Quadruped` | `Hexapod` | `Horned Biped`), `Musculature / Bulk`, `Height / Scale`, `Leg Splay / Ratio`, `Speed`, `Dual-Quaternion Skinning`, and `Animate`.
+
 ### Features & Performance — Wave 13: `relic-anim` Character Animation Stack & CPU/GPU Dual-Quaternion Skinning (`DQS`)
 
 - **`crates/relic-anim` — GPU- & UI-Free Character Animation Crate (opt-in `--features anim` on `relic`, default OFF, `0 KB` default WASM bloat):**

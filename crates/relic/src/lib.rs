@@ -284,6 +284,11 @@
 /// and motion matching (the `relic-anim` crate; requires the `anim` cargo feature).
 #[cfg(feature = "anim")]
 pub use relic_anim as anim;
+/// Procedural SDF character & creature synthesis, Dual Surface Nets, Geodesic Voxel Binding skin
+/// weights, and morphology-agnostic IK locomotion (the `relic-character` crate; requires the
+/// `character` cargo feature).
+#[cfg(feature = "character")]
+pub use relic_character as character;
 pub use relic_core as core;
 /// PNG / JPEG decoding into [`core::Texture2D`] (the `relic-image` crate; requires the `image`
 /// cargo feature).
@@ -317,6 +322,15 @@ pub mod prelude {
         apply_orientation_warp, apply_stride_warp, apply_twist_bone, apply_twist_chain, audit_clip,
         audit_clip_with_thresholds, search_best_frame, solve_fabrik, solve_look_at_chain,
         solve_two_bone_ik,
+    };
+    #[cfg(feature = "character")]
+    pub use relic_character::{
+        BoneSegment, CharacterSceneInstance, CreatureAnimator, CreatureBlueprint,
+        CreatureMaterialPreset, ExtractedSurface, GeneratedCharacter, GeodesicBindConfig,
+        HumanoidBodyParams, LimbChain, SdfBlendOp, SdfEntry, SdfField, SdfGrid, SdfPrimitive,
+        SkinBinding, SurfaceNetsConfig, build_creature, build_humanoid,
+        compute_geodesic_skin_weights, extract_surface_nets, smax_poly, smin_gradient_controlled,
+        smin_poly,
     };
     #[cfg(feature = "pbr-strand")]
     pub use relic_core::StrandParams;
