@@ -5,6 +5,7 @@ use bytemuck::Zeroable;
 use relic_core::Camera;
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::ibl::IblEnvironment;
 use crate::irradiance_volume::{IRRADIANCE_VOLUME_BINDING, LitFrameBindings};
 use crate::light_clusters::LIGHT_CLUSTER_BINDING;
@@ -130,56 +131,59 @@ impl SharedMeshResources {
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-mesh-lit-scene-bg"),
                 layout: &self.scene_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(shadow_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(shadow_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(ibl_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(irr_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(pref_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(lut_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(active_grab),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: LIGHT_CLUSTER_BINDING,
-                        resource: wgpu::BindingResource::TextureView(clusters_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: SPOT_GOBO_BINDING,
-                        resource: wgpu::BindingResource::TextureView(gobo_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: IRRADIANCE_VOLUME_BINDING,
-                        resource: wgpu::BindingResource::TextureView(volume_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: SPOT_GOBO_SAMPLER_BINDING,
-                        resource: wgpu::BindingResource::Sampler(gobo_sampler),
-                    },
-                ],
+                entries: &ColorHookBinding::with_entry(
+                    self.hook.as_ref(),
+                    &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(shadow_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(shadow_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(ibl_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(irr_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(pref_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::TextureView(lut_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(active_grab),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: LIGHT_CLUSTER_BINDING,
+                            resource: wgpu::BindingResource::TextureView(clusters_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: SPOT_GOBO_BINDING,
+                            resource: wgpu::BindingResource::TextureView(gobo_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: IRRADIANCE_VOLUME_BINDING,
+                            resource: wgpu::BindingResource::TextureView(volume_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: SPOT_GOBO_SAMPLER_BINDING,
+                            resource: wgpu::BindingResource::Sampler(gobo_sampler),
+                        },
+                    ],
+                ),
             });
             let key = SceneBindGroupKey {
                 shadow_view: shadow_view.clone(),

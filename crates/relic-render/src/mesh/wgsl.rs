@@ -539,6 +539,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
+//@hook:    var hook_here = vec4<f32>(0.0);
+//@hook:    var hook_seen = vec3<f32>(0.0);
     // Light left after every shadow that falls here; a shadow catcher draws its complement.
     var shadow_mask = 1.0;
 
@@ -992,6 +994,15 @@ const MESH_FRAGMENT_MID_WGSL: &str = r#"
             if max(sigma_a.x, max(sigma_a.y, sigma_a.z)) > 0.0 {
                 transmitted *= exp(-sigma_a * thickness);
             }
+//@hook:            if color_hook_data.eye.w != 0.0 {
+//@hook:                // The hook has recoloured the scene behind the surface where it stands, so only the
+//@hook:                // surface's filter is recoloured; the tail adds this to the surface's own light.
+//@hook:                hook_here = _relic_hook_at(in.world_pos);
+//@hook:                let through = albedo * transmission * (vec3<f32>(1.0) - f_env) * (1.0 - metallic)
+//@hook:                    * cc_atten * exp(-sigma_a * thickness);
+//@hook:                hook_seen = grab_rgb * _relic_hook_filter(through, hook_here);
+//@hook:                transmitted = vec3<f32>(0.0);
+//@hook:            }
         }
 
         var bevel = vec3<f32>(0.0);
@@ -1007,13 +1018,18 @@ const MESH_FRAGMENT_MID_WGSL: &str = r#"
 
 /// Fragment stage after the trailing unshadowed point-light loop.
 const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
-        let hdr = lo;
+//@hook:        hook_here = _relic_hook_at(in.world_pos);
+//@hook:        let hdr = _relic_hook_grade(lo, hook_here) + hook_seen;
+        let hdr = lo; //@nohook
         if u.fog_color.w >= 0.5 {
             shaded = hdr;
         } else {
             let exposed = hdr * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
             shaded = tonemap_agx(max(exposed, vec3<f32>(0.0)));
         }
+//@hook:    } else {
+//@hook:        hook_here = _relic_hook_at(in.world_pos);
+//@hook:        shaded = _relic_hook_grade(shaded, hook_here);
     }
 
     var rgb = shaded;
@@ -1024,12 +1040,16 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
         let dist = length(in.world_pos - u.camera_pos.xyz);
         fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
         if (fog > 0.0) {
-            rgb = mix(shaded, fog_color_at(in.world_pos), fog);
+//@hook:            let fog_rgb = _relic_hook_grade(fog_color_at(in.world_pos), hook_here);
+//@hook:            rgb = mix(shaded, fog_rgb, fog);
+            rgb = mix(shaded, fog_color_at(in.world_pos), fog); //@nohook
         }
     }
     if shadow_mode >= 1.5 {
         // Shadow catcher: its colour where light is blocked, fading out with the fog.
-        return vec4<f32>(in.color_metallic.rgb, (1.0 - shadow_mask) * alpha * (1.0 - fog));
+//@hook:        let catcher = _relic_hook_grade(in.color_metallic.rgb, hook_here);
+//@hook:        return vec4<f32>(catcher, (1.0 - shadow_mask) * alpha * (1.0 - fog));
+        return vec4<f32>(in.color_metallic.rgb, (1.0 - shadow_mask) * alpha * (1.0 - fog)); //@nohook
     }
     return vec4<f32>(rgb, alpha);
 }

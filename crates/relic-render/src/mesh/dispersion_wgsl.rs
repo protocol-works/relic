@@ -60,6 +60,18 @@ fn sample_dispersed_transmission(
     let uv_r = refracted_grab_uv(world_pos, v, n, max(1.0, ior_base - half_spread), thickness);
     let uv_g = refracted_grab_uv(world_pos, v, n, ior_base, thickness);
     let uv_b = refracted_grab_uv(world_pos, v, n, ior_base + half_spread, thickness);
+//@hook:    if color_hook_data.eye.w != 0.0 {
+//@hook:        // Each tap counts by what the hook makes of its channel, so that the fringes take the
+//@hook:        // hue that everything else has here.
+//@hook:        let at = _relic_hook_at(world_pos);
+//@hook:        let fr = _relic_hook_filter(vec3<f32>(1.0, 0.0, 0.0), at);
+//@hook:        let fg = _relic_hook_filter(vec3<f32>(0.0, 1.0, 0.0), at);
+//@hook:        let fb = _relic_hook_filter(vec3<f32>(0.0, 0.0, 1.0), at);
+//@hook:        let seen = textureSampleLevel(transmission_grab, ibl_sampler, uv_r, grab_mip).rgb * fr
+//@hook:            + textureSampleLevel(transmission_grab, ibl_sampler, uv_g, grab_mip).rgb * fg
+//@hook:            + textureSampleLevel(transmission_grab, ibl_sampler, uv_b, grab_mip).rgb * fb;
+//@hook:        return max(seen / max(fr + fg + fb, vec3<f32>(1e-4)), vec3<f32>(0.0));
+//@hook:    }
     let r = textureSampleLevel(transmission_grab, ibl_sampler, uv_r, grab_mip).r;
     let g = textureSampleLevel(transmission_grab, ibl_sampler, uv_g, grab_mip).g;
     let b = textureSampleLevel(transmission_grab, ibl_sampler, uv_b, grab_mip).b;
