@@ -7,7 +7,9 @@
 
 use relic_core::glam::{Mat4, Quat, Vec3};
 use relic_core::{BoxGeometry, InstancedMesh, Mesh, NodeId, Scene, StandardMaterial};
-use relic_render::{PostProcessConfig, RenderStats, SmaaConfig, TaaConfig, ViewportPool};
+use relic_render::{
+    CpuFrameTimings, PostProcessConfig, RenderStats, SmaaConfig, TaaConfig, ViewportPool,
+};
 
 mod taa_support;
 
@@ -15,10 +17,11 @@ use taa_support::*;
 
 /// `stats` without its wall-clock times, which no two frames share.
 fn untimed(mut stats: RenderStats) -> RenderStats {
-    stats.cpu.prepare_us = 0;
-    stats.cpu.cull_us = 0;
-    stats.cpu.upload_us = 0;
-    stats.cpu.encode_us = 0;
+    stats.cpu = CpuFrameTimings {
+        opaque_bundle_hit: stats.cpu.opaque_bundle_hit,
+        compiled_pipelines: stats.cpu.compiled_pipelines,
+        ..CpuFrameTimings::default()
+    };
     stats
 }
 

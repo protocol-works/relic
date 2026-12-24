@@ -2263,6 +2263,7 @@ mod tests {
             rim_intensity: 0.0,
             lights: Vec::new(),
             ibl_intensity: 1.0,
+            hdr_output: true,
             ..SceneLighting::default()
         };
         let mut spheres = InstancedMeshPass::spheres(&gpu.device, formats, 32, 48, 2);

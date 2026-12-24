@@ -95,20 +95,15 @@ jobs:
       # Temporary: why several tests in one process crash.
       - name: Diagnose crashes
         continue-on-error: true
-        timeout-minutes: 12
+        timeout-minutes: 6
         run: |
           sudo apt-get install -y gdb > /dev/null
           cargo test -p relic-render --features "${{ matrix.features }}" --no-run 2>&1 | grep Executable | sed -E 's/.*\((.*)\)/\1/' > bins
           cd crates/relic-render
-          for t in shadow_coverage surface_detail taa color_hook_world light_culling; do
-            b=../../$(grep "/$t-" ../../bins)
-            for mode in 4 1; do for i in 1 2 3; do
-              timeout 100 $b --test-threads=$mode > out 2>&1; echo "$t threads=$mode run $i: exit $?"
-            done; done
-          done
+          set +e +o pipefail
           for t in shadow_coverage surface_detail; do
             b=../../$(grep "/$t-" ../../bins)
-            timeout 100 gdb -batch -ex run -ex 'bt 25' -ex 'thread apply all bt 8' --args $b --test-threads=4 2>&1 | grep -vE '^\[(New|Thread)' | tail -150
+            timeout 120 gdb -batch -ex run -ex 'bt 40' -ex 'thread apply all bt 8' --args $b --test-threads=4 2>&1 | grep -vE '^\[(New|Thread)' | tail -150
           done
 
       - name: Test
