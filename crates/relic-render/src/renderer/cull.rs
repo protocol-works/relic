@@ -1,60 +1,45 @@
-//! Batched SIMD frustum culling and mesh collection for [`super::Renderer`].
+//! Batched SIMD frustum culling, SoA world-AABB & [`InstanceData`] memoization, and mesh
+//! collection for [`super::Renderer`].
 
-use std::sync::Arc;
+mod cache;
+mod uncached;
 
 use glam::{Mat4, Quat, Vec3, Vec4};
-use relic_core::{Aabb, Camera, Frustum, Geometry, MeshData, NodeId, Scene, StandardMaterial};
+use relic_core::{Aabb, Camera, Frustum, Geometry, NodeId, Scene, StandardMaterial};
 
-use super::batch_arena::BatchLookupCache;
-use super::geo_key::{GeoKey, base_scale};
+use self::cache::sync_and_cull_mesh_cache;
+use super::batch_arena::{BatchId, BatchLookupCache};
 use super::material_cache::{MatTexId, NO_TEXTURES};
 use super::pipeline_key::{
     is_solid_opaque, mesh_pipeline_key, mesh_shading_profile, pipeline_bucket,
-    quantized_front_to_back_depth, shader_pipeline_key,
+    quantized_front_to_back_depth,
 };
 use super::scratch::{
-    Bounds, MeshItem, OffscreenCaster, OffscreenCasterKind, PrepareScratch, ShaderItem, SortedItem,
-    SortedKind, TransmissiveItem, TransmissiveKind,
+    Bounds, CachedGeoSlot, CachedInstState, CachedMaterialSlot, CachedOpaqueRef, CachedResolvedMat,
+    CachedTrs, MeshItem, PrepareScratch, SortedItem, SortedKind, TransmissiveItem,
+    TransmissiveKind, materialize_cached_instance,
 };
-use super::{NO_SHADER_TEXTURES, Renderer, draw, offscreen};
+use super::{Renderer, draw};
 use crate::mesh::{InstanceData, MeshPipelineKey, MeshShadingProfile};
 
 /// L1-resident SoA tile size for SIMD batch AABB frustum culling.
 pub(super) const CULL_TILE: usize = 64;
 
 #[derive(Clone, Copy)]
-struct CachedMeshMaterial {
-    material: StandardMaterial,
-    receive_shadow: bool,
-    template: InstanceData,
-    tex: MatTexId,
-    pipeline: MeshPipelineKey,
-    profile: MeshShadingProfile,
-    pipeline_bucket: u16,
-    solid: bool,
-    alpha_masked: bool,
-    transmissive: bool,
-    transparent: bool,
-    needs_mips: bool,
-    has_thickness: bool,
-}
-
-/// Transforms a local [`Aabb`] by `world` and returns `(center, half_extents)` directly without
-/// materializing `(min, max)` until needed; fast-paths origin-centered primitive bounds.
-#[inline]
-fn transform_aabb_center_half(local: Aabb, world: Mat4) -> (Vec3, Vec3) {
-    let lc = (local.min + local.max) * 0.5;
-    let lh = (local.max - local.min) * 0.5;
-    let c = if lc == Vec3::ZERO {
-        world.w_axis.truncate()
-    } else {
-        world.transform_point3(lc)
-    };
-    let ax = world.x_axis.truncate().abs();
-    let ay = world.y_axis.truncate().abs();
-    let az = world.z_axis.truncate().abs();
-    let h = ax * lh.x + ay * lh.y + az * lh.z;
-    (c, h)
+pub(super) struct CachedMeshMaterial {
+    pub(super) material: StandardMaterial,
+    pub(super) receive_shadow: bool,
+    pub(super) template: InstanceData,
+    pub(super) tex: MatTexId,
+    pub(super) pipeline: MeshPipelineKey,
+    pub(super) profile: MeshShadingProfile,
+    pub(super) pipeline_bucket: u16,
+    pub(super) solid: bool,
+    pub(super) alpha_masked: bool,
+    pub(super) transmissive: bool,
+    pub(super) transparent: bool,
+    pub(super) needs_mips: bool,
+    pub(super) has_thickness: bool,
 }
 
 #[inline]
@@ -83,7 +68,7 @@ pub(super) fn decompose_world(
 }
 
 #[inline]
-fn decompose_world_cached(
+pub(super) fn decompose_world_cached(
     scene: &Scene,
     worlds: &[Mat4],
     node: NodeId,
@@ -113,10 +98,94 @@ fn decompose_world_cached(
 }
 
 impl Renderer {
-    /// Collects all visible [`Scene::meshes`] entries in L1-resident tiles using variable-width
-    /// SIMD AABB frustum culling ([`Frustum::intersects_aabbs_batch`]), deferring geometry key,
-    /// material texture, and transform decomposition work until after visibility and frustum
-    /// rejection.
+    #[inline]
+    pub(super) fn touch_cached_geo_slot(
+        &mut self,
+        device: &wgpu::Device,
+        gs: &mut CachedGeoSlot,
+        geometry: &Geometry,
+        view_gen: u64,
+        frame: u64,
+    ) -> (BatchId, usize) {
+        if gs.last_touched_view == view_gen {
+            return gs.view_batch;
+        }
+        let resolved = match gs.batch_id.and_then(|id| {
+            self.batches
+                .touch_existing(id, &mut self.batch_order, frame)
+                .map(|ord| (id, ord))
+        }) {
+            Some(hit) => hit,
+            None => self.ensure_batch(device, gs.raw_key, geometry, frame),
+        };
+        gs.batch_id = Some(resolved.0);
+        gs.view_batch = resolved;
+        gs.last_touched_view = view_gen;
+        resolved
+    }
+
+    #[inline]
+    pub(super) fn touch_cached_mat_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        ms: &mut CachedMaterialSlot,
+        view_gen: u64,
+        frame: u64,
+    ) -> CachedResolvedMat {
+        if ms.last_touched_view == view_gen
+            && let Some(res) = ms.resolved
+        {
+            return res;
+        }
+        if let Some(res) = ms.resolved
+            && self
+                .material_bgs
+                .touch_id_and_textures(res.tex, &mut self.textures, frame)
+        {
+            ms.last_touched_view = view_gen;
+            return res;
+        }
+        let material = &ms.material;
+        let tex = self.resolve_mesh_textures(device, queue, scene, material, None, frame);
+        let pipeline = mesh_pipeline_key(material);
+        let profile = mesh_shading_profile(material, pipeline, tex);
+        let pipe_bucket = pipeline_bucket(pipeline, profile, self.formats.samples);
+        let solid = is_solid_opaque(material, pipeline, 0.0);
+        let alpha_masked = material.is_alpha_masked();
+        let transmissive = material.is_transmissive();
+        let transparent = material.is_transparent();
+        let needs_mips = transmissive && super::water::material_needs_transmission_mips(material);
+        let template = InstanceData::for_material(
+            material,
+            ms.receive_shadow,
+            Vec3::ZERO,
+            (Vec3::ONE, Vec3::ONE),
+            Quat::IDENTITY,
+        );
+        let res = CachedResolvedMat {
+            template,
+            base_thickness: material.thickness,
+            tex,
+            pipeline,
+            profile,
+            pipeline_bucket: pipe_bucket,
+            solid,
+            alpha_masked,
+            transmissive,
+            transparent,
+            needs_mips,
+            scales_volume_thickness: !material.is_translucent(),
+        };
+        ms.resolved = Some(res);
+        ms.last_touched_view = view_gen;
+        res
+    }
+
+    /// Collects all visible [`Scene::meshes`] entries, using persistent SoA world AABBs, SIMD
+    /// [`Frustum::intersects_aabbs_batch`], and memoized [`InstanceData`] on primary views while
+    /// falling back to tiled collection on offscreen mirror or distance-culled passes.
     #[expect(
         clippy::too_many_arguments,
         reason = "mesh collection receives GPU context, scene/camera/frustum views, pass flags, and scratch outputs"
@@ -138,461 +207,315 @@ impl Renderer {
         plane_bounds: &mut Bounds,
     ) {
         let meshes = scene.meshes();
+        let cacheable_view = !mirror_pass
+            && max_draw_distance.is_none()
+            && self.offscreen.pass.is_none()
+            && scene.render_targets().next().is_none();
         if meshes.is_empty() {
+            if cacheable_view {
+                let was_empty = scratch.mesh_cache.valid
+                    && scratch.mesh_cache.scene_id == scene.id()
+                    && scratch.mesh_cache.entries.is_empty();
+                scratch.mesh_cache.invalidate();
+                scratch.mesh_cache.valid = true;
+                scratch.mesh_cache.active_this_view = true;
+                scratch.mesh_cache.unchanged_this_view = was_empty;
+                scratch.mesh_cache.has_no_uncached_casters = true;
+                scratch.mesh_cache.scene_id = scene.id();
+            }
             return;
         }
-        let scene_id = scene.id();
-        let samples = self.formats.samples;
+        if !cacheable_view {
+            self.collect_meshes_uncached(
+                device,
+                queue,
+                scene,
+                worlds,
+                camera,
+                camera_frustum,
+                mirror_pass,
+                collect_shadow_casters,
+                max_draw_distance,
+                frame,
+                scratch,
+                caster_bounds,
+                plane_bounds,
+            );
+            return;
+        }
+
+        let visible_nodes = scene.graph().world_visibility_slice();
+        sync_and_cull_mesh_cache(
+            &mut scratch.mesh_cache,
+            scene,
+            worlds,
+            visible_nodes,
+            camera_frustum,
+            self.formats_generation,
+            self.formats.samples,
+            self.batches.eviction_generation(),
+        );
+        scratch.mesh_cache.active_this_view = true;
+        scratch.mesh_cache.view_gen = scratch.mesh_cache.view_gen.wrapping_add(1).max(1);
+        let view_gen = scratch.mesh_cache.view_gen;
+
+        if collect_shadow_casters {
+            if scratch.mesh_cache.bounds_dirty {
+                scratch.mesh_cache.recompute_shadow_bounds();
+            }
+            caster_bounds.merge(scratch.mesh_cache.caster_bounds);
+            plane_bounds.merge(scratch.mesh_cache.plane_bounds);
+        }
+
+        let n = scratch.mesh_cache.entries.len();
+
         let eye = camera.eye;
         let forward = camera.forward();
+        let eye_x = Vec4::splat(eye.x);
+        let eye_y = Vec4::splat(eye.y);
+        let eye_z = Vec4::splat(eye.z);
+        let fwd_x = Vec4::splat(forward.x);
+        let fwd_y = Vec4::splat(forward.y);
+        let fwd_z = Vec4::splat(forward.z);
         let has_outlines = !scene.outlined_nodes().is_empty();
-        let visible_nodes = scene.graph().world_visibility_slice();
-
-        let mut batch_cache = BatchLookupCache::default();
         let mut parent_cache: Option<(NodeId, Option<Vec3>)> = None;
+        let mut batch_cache = BatchLookupCache::default();
         let mut mat_cache: [Option<CachedMeshMaterial>; 4] = [None; 4];
         let mut mat_cache_mru = 0_usize;
         let mut mat_cache_next = 0_usize;
 
-        // L1-resident per-tile SoA buffers reused across every 64-mesh tile.
-        let mut active = [false; CULL_TILE];
-        let mut in_camera = [false; CULL_TILE];
-        let mut tile_has_aabb = [false; CULL_TILE];
-        let mut tile_worlds = [Mat4::IDENTITY; CULL_TILE];
-        let mut tile_centers = [Vec3::ZERO; CULL_TILE];
-        let mut tile_halves = [Vec3::ZERO; CULL_TILE];
-        let mut tile_probes = [None; CULL_TILE];
-        let mut tile_morphed: [Option<(u64, Arc<MeshData>)>; CULL_TILE] =
-            std::array::from_fn(|_| None);
+        let mut visible_cached = 0_u32;
+        let mut vis_buf = [0_usize; 4];
+        let mut vis_len = 0_usize;
 
-        let mut cx = [0.0_f32; CULL_TILE];
-        let mut cy = [0.0_f32; CULL_TILE];
-        let mut cz = [0.0_f32; CULL_TILE];
-        let mut hx = [0.0_f32; CULL_TILE];
-        let mut hy = [0.0_f32; CULL_TILE];
-        let mut hz = [0.0_f32; CULL_TILE];
-        let mut batch_slots = [0_usize; CULL_TILE];
-        let mut batch_vis = [false; CULL_TILE];
-
-        let mut tile_base = 0;
-        while tile_base < meshes.len() {
-            let tile_len = (meshes.len() - tile_base).min(CULL_TILE);
-            let mut batch_n = 0;
-
-            for slot in 0..tile_len {
-                let entry = &meshes[tile_base + slot];
-                let probe = offscreen::live_probe(scene, entry);
-                if (mirror_pass && !entry.reflect_in_mirrors)
-                    || !visible_nodes
-                        .get(entry.node.index())
-                        .copied()
-                        .unwrap_or(false)
-                    || self.offscreen.hides(probe)
-                    || entry.geometry.is_empty()
-                {
-                    active[slot] = false;
-                    continue;
-                }
-                let world = worlds
-                    .get(entry.node.index())
-                    .copied()
-                    .unwrap_or(Mat4::IDENTITY);
-                let morphed = if entry.has_active_morphs() {
-                    self.resolve_morphed_mesh(scene_id, entry, frame)
-                } else {
-                    None
-                };
-                let local_aabb = match &morphed {
-                    Some((_, mesh_arc)) => mesh_arc.local_aabb(),
-                    None => entry.geometry.local_aabb(),
-                };
-                let (has_aabb, center, half) = match local_aabb {
-                    Some(b) => {
-                        let (c, h) = transform_aabb_center_half(b, world);
-                        (true, c, h)
-                    }
-                    None => (false, world.w_axis.truncate(), Vec3::ZERO),
-                };
-                if max_draw_distance.is_some()
-                    && !offscreen::within_draw_distance(
-                        eye,
-                        has_aabb.then(|| Aabb {
-                            min: center - half,
-                            max: center + half,
-                        }),
-                        world.w_axis.truncate(),
-                        max_draw_distance,
-                    )
-                {
-                    self.stats.culled_meshes += 1;
-                    active[slot] = false;
-                    continue;
-                }
-
-                active[slot] = true;
-                tile_has_aabb[slot] = has_aabb;
-                tile_worlds[slot] = world;
-                tile_centers[slot] = center;
-                tile_halves[slot] = half;
-                tile_probes[slot] = probe;
-                tile_morphed[slot] = morphed;
-
-                if entry.frustum_culled && has_aabb {
-                    cx[batch_n] = center.x;
-                    cy[batch_n] = center.y;
-                    cz[batch_n] = center.z;
-                    hx[batch_n] = half.x;
-                    hy[batch_n] = half.y;
-                    hz[batch_n] = half.z;
-                    batch_slots[batch_n] = slot;
-                    batch_n += 1;
-                } else {
-                    in_camera[slot] = true;
-                }
+        let flush_vis = |this: &mut Self,
+                         scratch: &mut PrepareScratch,
+                         parent_cache: &mut Option<(NodeId, Option<Vec3>)>,
+                         buf: &[usize]| {
+            let mut vcx = [0.0_f32; 4];
+            let mut vcy = [0.0_f32; 4];
+            let mut vcz = [0.0_f32; 4];
+            for (lane, &ei) in buf.iter().enumerate() {
+                vcx[lane] = scratch.mesh_cache.cx[ei];
+                vcy[lane] = scratch.mesh_cache.cy[ei];
+                vcz[lane] = scratch.mesh_cache.cz[ei];
             }
+            let depths_v = (Vec4::from_array(vcx) - eye_x) * fwd_x
+                + (Vec4::from_array(vcy) - eye_y) * fwd_y
+                + (Vec4::from_array(vcz) - eye_z) * fwd_z;
+            let depths = depths_v.to_array();
 
-            if batch_n > 0 {
-                camera_frustum.intersects_aabbs_batch(
-                    (&cx[..batch_n], &cy[..batch_n], &cz[..batch_n]),
-                    (&hx[..batch_n], &hy[..batch_n], &hz[..batch_n]),
-                    &mut batch_vis[..batch_n],
+            for (lane, &ei) in buf.iter().enumerate() {
+                let meta = scratch.mesh_cache.entries[ei];
+                let (batch_id, batch_order) = {
+                    let gs = &mut scratch.mesh_cache.geo_slots[meta.geo_slot as usize];
+                    if gs.last_touched_view == view_gen {
+                        gs.view_batch
+                    } else {
+                        this.touch_cached_geo_slot(
+                            device,
+                            gs,
+                            &meshes[ei].geometry,
+                            view_gen,
+                            frame,
+                        )
+                    }
+                };
+                let res = this.touch_cached_mat_slot(
+                    device,
+                    queue,
+                    scene,
+                    &mut scratch.mesh_cache.mat_slots[meta.mat_slot as usize],
+                    view_gen,
+                    frame,
                 );
-                for k in 0..batch_n {
-                    in_camera[batch_slots[k]] = batch_vis[k];
+                if scratch.mesh_cache.inst_state[ei] != CachedInstState::Ready {
+                    let geom_scale =
+                        scratch.mesh_cache.geo_slots[meta.geo_slot as usize].geom_scale;
+                    let world = worlds
+                        .get(meta.node.index())
+                        .copied()
+                        .unwrap_or(Mat4::IDENTITY);
+                    let (ws, wr, _) =
+                        decompose_world_cached(scene, worlds, meta.node, world, parent_cache);
+                    scratch.mesh_cache.trs[ei] = CachedTrs {
+                        scale_geom: (ws * geom_scale).to_array(),
+                        volume_scale: crate::mesh::instance_ext::volume_scale(ws),
+                        rotation: wr.to_array(),
+                    };
+                    scratch.mesh_cache.inst_state[ei] = CachedInstState::Ready;
+                }
+
+                let depth = depths[lane];
+                let depth_bucket = quantized_front_to_back_depth(depth);
+                let outlined = has_outlines && draw::is_node_outlined(scene, meta.node);
+
+                if !res.transmissive && !res.transparent {
+                    if res.tex != NO_TEXTURES {
+                        scratch.has_textured_opaque = true;
+                    }
+                    scratch.opaque_cached.push(CachedOpaqueRef {
+                        entry_idx: ei as u32,
+                        batch_order: batch_order as u32,
+                        depth_bucket,
+                        outlined,
+                    });
+                } else {
+                    let key = scratch.mesh_cache.geo_slots[meta.geo_slot as usize].raw_key;
+                    let pos = worlds
+                        .get(meta.node.index())
+                        .map_or([0.0; 3], |w| w.w_axis.truncate().to_array());
+                    let trs = &scratch.mesh_cache.trs[ei];
+                    let instance = materialize_cached_instance(&res, pos, trs);
+                    let world_aabb = meta.has_aabb().then(|| {
+                        let c = Vec3::new(vcx[lane], vcy[lane], vcz[lane]);
+                        let h = Vec3::new(
+                            scratch.mesh_cache.hx[ei],
+                            scratch.mesh_cache.hy[ei],
+                            scratch.mesh_cache.hz[ei],
+                        );
+                        Aabb::new(c - h, c + h)
+                    });
+                    let item = MeshItem {
+                        node: meta.node,
+                        batch_id,
+                        key,
+                        batch_order,
+                        instance,
+                        pipeline: res.pipeline,
+                        profile: res.profile,
+                        pipeline_bucket: res.pipeline_bucket,
+                        tex: res.tex,
+                        depth_bucket,
+                        solid: res.solid,
+                        alpha_masked: res.alpha_masked,
+                        cast_shadow: meta.cast_shadow(),
+                        frustum_culled: meta.is_frustum_culled(),
+                        world_aabb,
+                        outlined,
+                    };
+                    if res.transmissive {
+                        scratch.transmissive.push(TransmissiveItem {
+                            depth,
+                            order: scratch.transmissive.len(),
+                            needs_mips: res.needs_mips,
+                            kind: TransmissiveKind::Mesh(Box::new(item)),
+                        });
+                    } else {
+                        scratch.sorted.push(SortedItem {
+                            depth,
+                            order: scratch.sorted.len(),
+                            kind: SortedKind::Mesh(item),
+                        });
+                    }
                 }
             }
+        };
 
-            for slot in 0..tile_len {
-                if !active[slot] {
+        if scratch.mesh_cache.fallback_indices.is_empty() {
+            let mut i = 0;
+            while i + 8 <= n {
+                if scratch.mesh_cache.in_camera[i..i + 8] == [false; 8] {
+                    i += 8;
                     continue;
                 }
-                let entry_index = tile_base + slot;
-                let entry = &meshes[entry_index];
-                let world = tile_worlds[slot];
-                let has_aabb = tile_has_aabb[slot];
-                let center = tile_centers[slot];
-                let half = tile_halves[slot];
-                let probe = tile_probes[slot];
-                let morphed = tile_morphed[slot].take();
-
-                if !in_camera[slot] {
-                    self.stats.culled_meshes += 1;
-                    if collect_shadow_casters
-                        && entry.shader.is_none()
-                        && !entry.material.wireframe
-                        && !entry.material.is_transparent()
-                        && !entry.material.is_transmissive()
-                        && entry.cast_shadow
-                    {
-                        if has_aabb {
-                            let wb = Aabb {
-                                min: center - half,
-                                max: center + half,
-                            };
-                            if morphed.is_none() && matches!(entry.geometry, Geometry::Plane(_)) {
-                                plane_bounds.add_aabb(wb);
-                            } else {
-                                caster_bounds.add_aabb(wb);
-                            }
-                        }
-                        let morph_idx = match morphed {
-                            Some(m) => {
-                                let idx = scratch.offscreen_morphed.len() as u32;
-                                scratch.offscreen_morphed.push(m);
-                                idx
-                            }
-                            None => u32::MAX,
-                        };
-                        scratch.offscreen_casters.push(OffscreenCaster {
-                            kind: OffscreenCasterKind::Mesh {
-                                entry_index: entry_index as u32,
-                                probe,
-                                morph_idx,
-                            },
-                            bounded: entry.frustum_culled && has_aabb,
-                            center,
-                            half,
-                        });
-                    }
-                    continue;
-                }
-
-                let world_aabb = has_aabb.then(|| Aabb {
-                    min: center - half,
-                    max: center + half,
-                });
-                let (key, geom_scale) = match &morphed {
-                    Some(_) => (GeoKey::Morphed(scene_id, entry.node), Vec3::ONE),
-                    None => (GeoKey::of(&entry.geometry), base_scale(&entry.geometry)),
-                };
-                let plain =
-                    entry.shader.is_none() && !entry.material.wireframe && morphed.is_none();
-                let key = self.probed_key(scene_id, entry.node, probe, key, plain);
-
-                if let Some(shader) = &entry.shader {
-                    if let Some((morph_gen, ref mesh_arc)) = morphed {
-                        self.ensure_morphed_shader_mesh(device, key, mesh_arc, morph_gen, frame);
-                    } else {
-                        self.ensure_shader_mesh(key, &entry.geometry, frame);
-                    }
-                    let mut tex = NO_SHADER_TEXTURES;
-                    for (tex_slot, id) in tex.iter_mut().zip(shader.textures) {
-                        *tex_slot = self.textures.resolve(device, queue, scene, id, frame);
-                    }
-                    let item = ShaderItem {
-                        key,
-                        entry_index,
-                        world: world * Mat4::from_scale(geom_scale),
-                        pipeline: shader_pipeline_key(shader),
-                        tex,
-                    };
-                    self.stats.instances += 1;
-                    if shader.is_transparent() {
-                        scratch.sorted.push(SortedItem {
-                            depth: (center - eye).dot(forward),
-                            order: scratch.sorted.len(),
-                            kind: SortedKind::Shader(item),
-                        });
-                    } else {
-                        scratch.shader_items.push(item);
-                    }
-                    continue;
-                }
-
-                let material = &entry.material;
-                if material.wireframe {
-                    if let Some((_, ref mesh_arc)) = morphed {
-                        self.push_mesh_data_wireframe(mesh_arc, material, world, Vec3::ONE);
-                    } else {
-                        self.push_wireframe(&entry.geometry, material, key, world, frame);
-                    }
-                    continue;
-                }
-
-                self.stats.instances += 1;
-                let (world_scale, world_rot, world_pos) =
-                    decompose_world_cached(scene, worlds, entry.node, world, &mut parent_cache);
-                let (batch_id, batch_order) = if let Some((morph_gen, ref mesh_arc)) = morphed {
-                    batch_cache.invalidate(&key);
-                    self.ensure_morphed_batch(device, queue, key, mesh_arc, morph_gen, frame)
-                } else if let Some(hit) = batch_cache.get(&key) {
-                    hit
-                } else {
-                    let resolved = self.ensure_batch(device, key, &entry.geometry, frame);
-                    batch_cache.insert(key, resolved.0, resolved.1);
-                    resolved
-                };
-
-                let mut matched_mat: Option<CachedMeshMaterial> = None;
-                if entry.lightmap.is_none() {
-                    if let Some(c) = mat_cache[mat_cache_mru]
-                        && c.receive_shadow == entry.receive_shadow
-                        && c.material == *material
-                    {
-                        matched_mat = Some(c);
-                    } else {
-                        for (idx, slot_opt) in mat_cache.iter().enumerate() {
-                            if idx != mat_cache_mru
-                                && let Some(c) = *slot_opt
-                                && c.receive_shadow == entry.receive_shadow
-                                && c.material == *material
-                            {
-                                mat_cache_mru = idx;
-                                matched_mat = Some(c);
-                                break;
-                            }
+                for k in 0..8 {
+                    if scratch.mesh_cache.in_camera[i + k] {
+                        vis_buf[vis_len] = i + k;
+                        vis_len += 1;
+                        visible_cached += 1;
+                        if vis_len == 4 {
+                            flush_vis(self, scratch, &mut parent_cache, &vis_buf);
+                            vis_len = 0;
                         }
                     }
                 }
-
-                let (
-                    instance,
-                    tex,
-                    pipeline,
-                    profile,
-                    pipe_bucket,
-                    solid,
-                    alpha_masked,
-                    transmissive,
-                    transparent,
-                    needs_mips,
-                ) = if let Some(c) = matched_mat {
-                    let mut inst = c.template;
-                    inst.pos_emissive[..3].copy_from_slice(&world_pos.to_array());
-                    inst.scale_fog[..3].copy_from_slice(&(world_scale * geom_scale).to_array());
-                    inst.rotation = world_rot.to_array();
-                    if c.has_thickness {
-                        inst.set_volume_thickness(
-                            material.thickness
-                                * crate::mesh::instance_ext::volume_scale(world_scale),
-                        );
+                i += 8;
+            }
+            while i < n {
+                if scratch.mesh_cache.in_camera[i] {
+                    vis_buf[vis_len] = i;
+                    vis_len += 1;
+                    visible_cached += 1;
+                    if vis_len == 4 {
+                        flush_vis(self, scratch, &mut parent_cache, &vis_buf);
+                        vis_len = 0;
                     }
-                    (
-                        inst,
-                        c.tex,
-                        c.pipeline,
-                        c.profile,
-                        c.pipeline_bucket,
-                        c.solid,
-                        c.alpha_masked,
-                        c.transmissive,
-                        c.transparent,
-                        c.needs_mips,
-                    )
-                } else {
-                    let tex = self.resolve_mesh_textures(
+                }
+                i += 1;
+            }
+            if vis_len > 0 {
+                flush_vis(self, scratch, &mut parent_cache, &vis_buf[..vis_len]);
+            }
+        } else {
+            for i in 0..n {
+                if scratch.mesh_cache.entries[i].is_fallback() {
+                    if vis_len > 0 {
+                        flush_vis(self, scratch, &mut parent_cache, &vis_buf[..vis_len]);
+                        vis_len = 0;
+                    }
+                    self.collect_single_fallback_mesh(
                         device,
                         queue,
                         scene,
-                        material,
-                        entry.lightmap,
-                        frame,
+                        worlds,
+                        visible_nodes,
+                        camera_frustum,
+                        (eye, forward, has_outlines, collect_shadow_casters, frame),
+                        i,
+                        (&mut batch_cache, &mut parent_cache),
+                        (&mut mat_cache, &mut mat_cache_mru, &mut mat_cache_next),
+                        scratch,
+                        caster_bounds,
+                        plane_bounds,
                     );
-                    let pipeline = mesh_pipeline_key(material);
-                    let profile = mesh_shading_profile(material, pipeline, tex);
-                    let pipe_bucket = pipeline_bucket(pipeline, profile, samples);
-                    let solid = is_solid_opaque(material, pipeline, 0.0);
-                    let alpha_masked = material.is_alpha_masked();
-                    let transmissive = material.is_transmissive();
-                    let transparent = material.is_transparent();
-                    let needs_mips =
-                        transmissive && super::water::material_needs_transmission_mips(material);
-                    let inst = if entry.lightmap.is_none() {
-                        let template = InstanceData::for_material(
-                            material,
-                            entry.receive_shadow,
-                            Vec3::ZERO,
-                            (Vec3::ONE, Vec3::ONE),
-                            Quat::IDENTITY,
-                        );
-                        let has_thickness = material.thickness > 0.0;
-                        mat_cache[mat_cache_next] = Some(CachedMeshMaterial {
-                            material: *material,
-                            receive_shadow: entry.receive_shadow,
-                            template,
-                            tex,
-                            pipeline,
-                            profile,
-                            pipeline_bucket: pipe_bucket,
-                            solid,
-                            alpha_masked,
-                            transmissive,
-                            transparent,
-                            needs_mips,
-                            has_thickness,
-                        });
-                        mat_cache_mru = mat_cache_next;
-                        mat_cache_next = (mat_cache_next + 1) & 3;
-                        let mut inst = template;
-                        inst.pos_emissive[..3].copy_from_slice(&world_pos.to_array());
-                        inst.scale_fog[..3].copy_from_slice(&(world_scale * geom_scale).to_array());
-                        inst.rotation = world_rot.to_array();
-                        if has_thickness {
-                            inst.set_volume_thickness(
-                                material.thickness
-                                    * crate::mesh::instance_ext::volume_scale(world_scale),
-                            );
-                        }
-                        inst
-                    } else {
-                        let raw = InstanceData::for_material(
-                            material,
-                            entry.receive_shadow,
-                            world_pos,
-                            (world_scale, geom_scale),
-                            world_rot,
-                        );
-                        self.lightmapped_instance(device, batch_id, raw, entry.lightmap)
-                    };
-                    (
-                        inst,
-                        tex,
-                        pipeline,
-                        profile,
-                        pipe_bucket,
-                        solid,
-                        alpha_masked,
-                        transmissive,
-                        transparent,
-                        needs_mips,
-                    )
-                };
-
-                let depth = (center - eye).dot(forward);
-                let outlined = has_outlines && draw::is_node_outlined(scene, entry.node);
-                let item = MeshItem {
-                    node: entry.node,
-                    batch_id,
-                    key,
-                    batch_order,
-                    instance,
-                    pipeline,
-                    profile,
-                    pipeline_bucket: pipe_bucket,
-                    tex,
-                    depth_bucket: quantized_front_to_back_depth(depth),
-                    solid,
-                    alpha_masked,
-                    cast_shadow: entry.cast_shadow,
-                    frustum_culled: entry.frustum_culled,
-                    world_aabb,
-                    outlined,
-                };
-                if transmissive {
-                    scratch.transmissive.push(TransmissiveItem {
-                        depth,
-                        order: scratch.transmissive.len(),
-                        needs_mips,
-                        kind: TransmissiveKind::Mesh(Box::new(item)),
-                    });
-                } else if transparent {
-                    scratch.sorted.push(SortedItem {
-                        depth,
-                        order: scratch.sorted.len(),
-                        kind: SortedKind::Mesh(item),
-                    });
-                } else {
-                    if tex != NO_TEXTURES {
-                        scratch.has_textured_opaque = true;
+                    continue;
+                }
+                if scratch.mesh_cache.in_camera[i] {
+                    vis_buf[vis_len] = i;
+                    vis_len += 1;
+                    visible_cached += 1;
+                    if vis_len == 4 {
+                        flush_vis(self, scratch, &mut parent_cache, &vis_buf);
+                        vis_len = 0;
                     }
-                    if entry.cast_shadow
-                        && let Some(wb) = world_aabb
-                    {
-                        if morphed.is_none() && matches!(entry.geometry, Geometry::Plane(_)) {
-                            plane_bounds.add_aabb(wb);
-                        } else {
-                            caster_bounds.add_aabb(wb);
-                        }
-                    }
-                    scratch.opaque.push(item);
                 }
             }
-
-            tile_base += tile_len;
+            if vis_len > 0 {
+                flush_vis(self, scratch, &mut parent_cache, &vis_buf[..vis_len]);
+            }
         }
+
+        self.stats.instances += visible_cached;
+        self.stats.culled_meshes += scratch
+            .mesh_cache
+            .active_count
+            .saturating_sub(visible_cached);
     }
 }
 
-/// Evaluates `0..shadow_frustums.len()` (`<= 16`) shadow-slot visibility bitmasks in SIMD across a
-/// tile of up to [`CULL_TILE`] bounded shadow casters (`batch_slots` maps SoA lanes back to tile
-/// indices in `masks`).
-pub(super) fn eval_shadow_slot_masks_simd(
+/// Evaluates shadow-slot visibility bitmasks for `candidate_mask` slots in SIMD across up to
+/// [`CULL_TILE`] bounded shadow casters (`batch_slots` maps SoA lanes back to tile indices).
+pub(super) fn eval_shadow_slot_masks_filtered_simd(
     shadow_frustums: &[Frustum],
-    cx: &[f32],
-    cy: &[f32],
-    cz: &[f32],
-    hx: &[f32],
-    hy: &[f32],
-    hz: &[f32],
+    candidate_mask: u16,
+    (cx, cy, cz): (&[f32], &[f32], &[f32]),
+    (hx, hy, hz): (&[f32], &[f32], &[f32]),
     batch_slots: &[usize],
     masks: &mut [u16; CULL_TILE],
 ) {
     let batch_n = batch_slots.len();
-    if batch_n == 0 {
+    if batch_n == 0 || candidate_mask == 0 {
         return;
     }
     let mut batch_vis = [false; CULL_TILE];
-    for (slot, frustum) in shadow_frustums.iter().enumerate() {
+    let mut rem = candidate_mask;
+    while rem != 0 {
+        let slot = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let Some(frustum) = shadow_frustums.get(slot) else {
+            continue;
+        };
         frustum.intersects_aabbs_batch(
             (&cx[..batch_n], &cy[..batch_n], &cz[..batch_n]),
             (&hx[..batch_n], &hy[..batch_n], &hz[..batch_n]),
@@ -720,5 +643,149 @@ mod tests {
             1,
             "only the off-camera caster inside the 20 m CSM frustum should allocate a batch"
         );
+    }
+
+    #[test]
+    fn mesh_prep_cache_matches_fresh_renderer_across_camera_parent_transform_and_material_edits() {
+        use glam::Quat;
+        use relic_core::{
+            BoxGeometry, CylinderGeometry, DirectionalLight, PlaneGeometry, SphereGeometry,
+            Texture2D,
+        };
+
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let formats = TargetFormats::single_sample();
+        let target_cached = OffscreenTarget::new(&gpu.device, 128, 96, formats);
+        let target_fresh = OffscreenTarget::new(&gpu.device, 128, 96, formats);
+        let mut renderer = Renderer::new(&gpu.device, formats);
+
+        let mut scene = Scene::new()
+            .with_background(0x0b0f18)
+            .with_directional_light(
+                DirectionalLight::new(Vec3::new(-0.45, 0.85, 0.35), 1.6).with_cast_shadow(true),
+            );
+        let tex_a = scene.add_texture(Texture2D::checkerboard(16, 4, 0xeeaa55, 0x223344));
+        scene.add_mesh(
+            Mesh::new(
+                PlaneGeometry::new(60.0, 60.0),
+                StandardMaterial::dielectric_hex(0x7c828d, 0.75),
+            )
+            .with_cast_shadow(false),
+        );
+
+        let parent = scene.add_group("cluster", Transform::from_xyz(0.0, 0.0, 0.0));
+        let mut nodes = Vec::new();
+        for i in 0..24_i32 {
+            let x = ((i % 6) as f32 - 2.5) * 2.2;
+            let z = ((i / 6) as f32 - 1.5) * 3.0;
+            let geo = match i % 4 {
+                0 => BoxGeometry::new(0.8, 1.3, 0.8),
+                1 => SphereGeometry::new(0.55, 16),
+                2 => CylinderGeometry::uniform(0.45, 1.2, 16),
+                _ => Geometry::custom(relic_core::box_mesh(Vec3::new(0.7, 0.9, 1.1))),
+            };
+            let mat = if i % 5 == 0 {
+                StandardMaterial::from_hex(0xffffff).with_albedo_map(tex_a)
+            } else if i == 23 {
+                StandardMaterial::from_hex(0x55aaff).transparent(0.55)
+            } else {
+                StandardMaterial::dielectric_hex(0xd46a4c, 0.45)
+            };
+            let n = scene.add_mesh_to(
+                parent,
+                Mesh::new(geo, mat).with_transform(
+                    Transform::from_xyz(x, 0.7, z)
+                        .with_rotation(Quat::from_rotation_y(i as f32 * 0.3)),
+                ),
+            );
+            nodes.push(n);
+        }
+
+        let cam_a = PerspectiveCamera::new(0.85, 128.0 / 96.0, 0.1, 120.0)
+            .look_at(Vec3::new(0.0, 4.5, 11.0), Vec3::new(0.0, 0.6, 0.0))
+            .into_camera();
+        let cam_b = PerspectiveCamera::new(0.85, 128.0 / 96.0, 0.1, 120.0)
+            .look_at(Vec3::new(8.5, 5.0, -7.5), Vec3::new(-1.0, 0.5, 1.0))
+            .into_camera();
+
+        let assert_exact = |label: &str, r: &mut Renderer, s: &Scene, c: &relic_core::Camera| {
+            r.render(&gpu.device, &gpu.queue, s, c, &target_cached);
+            let got = target_cached
+                .read_rgba(&gpu.device, &gpu.queue)
+                .expect("cached readback");
+            let mut fresh = Renderer::new(&gpu.device, formats);
+            fresh.render(&gpu.device, &gpu.queue, s, c, &target_fresh);
+            let expected = target_fresh
+                .read_rgba(&gpu.device, &gpu.queue)
+                .expect("fresh readback");
+            assert_eq!(got, expected, "{label}: cached render diverged from fresh");
+        };
+
+        // 1. Cold build, 2. Still frame (ShadowSceneMemo + MeshPrepCache hit), 3. Camera turn.
+        assert_exact("cold", &mut renderer, &scene, &cam_a);
+        assert_exact("still", &mut renderer, &scene, &cam_a);
+        assert_eq!(renderer.stats().cached_shadow_tiles, 1);
+        assert_exact("camera_turn", &mut renderer, &scene, &cam_b);
+
+        // 4. Parent pure-translation move.
+        if let Some(t) = scene.transform_mut(parent) {
+            t.position.x = 1.35;
+        }
+        assert_exact("parent_translate", &mut renderer, &scene, &cam_a);
+
+        // 5. Individual prop translation + rotation/scale moves.
+        if let Some(t) = scene.transform_mut(nodes[2]) {
+            t.position.y = 1.65;
+        }
+        if let Some(t) = scene.transform_mut(nodes[3]) {
+            t.rotation = Quat::from_rotation_x(0.65);
+            t.scale = Vec3::new(1.3, 0.8, 1.15);
+        }
+        assert_exact("prop_trs_moves", &mut renderer, &scene, &cam_a);
+
+        // 6. Material edit (including off-camera mesh edited while behind cam_a, then viewed by
+        //    turning around), texture replacement, geometry replacement, visibility toggle, and
+        //    node addition.
+        let behind = scene.add_mesh(
+            Mesh::new(
+                BoxGeometry::cube(1.2),
+                StandardMaterial::dielectric_hex(0xaa3333, 0.5),
+            )
+            .with_xyz(0.0, 1.0, 35.0),
+        );
+        assert_exact("with_offscreen_prop", &mut renderer, &scene, &cam_a);
+        if let Some(m) = scene.material_mut(behind) {
+            *m = StandardMaterial::gold();
+        }
+        assert_exact(
+            "offscreen_mat_edit_still_hidden",
+            &mut renderer,
+            &scene,
+            &cam_a,
+        );
+        let cam_behind = PerspectiveCamera::new(0.85, 128.0 / 96.0, 0.1, 120.0)
+            .look_at(Vec3::new(0.0, 2.5, 28.0), Vec3::new(0.0, 1.0, 35.0))
+            .into_camera();
+        assert_exact(
+            "turn_to_edited_offscreen_prop",
+            &mut renderer,
+            &scene,
+            &cam_behind,
+        );
+
+        if let Some(m) = scene.material_mut(nodes[1]) {
+            *m = StandardMaterial::gold();
+        }
+        if let Some(entry) = scene.mesh_mut(nodes[5]) {
+            entry.geometry = SphereGeometry::new(0.8, 16);
+        }
+        scene.replace_texture(tex_a, Texture2D::checkerboard(16, 2, 0x44dd88, 0x111122));
+        scene.set_visible(nodes[4], false);
+        scene.add_mesh(
+            Mesh::new(BoxGeometry::cube(0.9), StandardMaterial::ceramic()).with_xyz(0.2, 1.8, 1.5),
+        );
+        assert_exact("edits_and_add", &mut renderer, &scene, &cam_a);
     }
 }

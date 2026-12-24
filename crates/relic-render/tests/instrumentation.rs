@@ -71,6 +71,26 @@ fn detailed_gpu_timings_and_cpu_frame_timings_populate_on_rendered_frames() {
     assert!(stats.draw_calls > 0);
     assert!(stats.triangles > 0);
     assert!(
+        stats.pipeline_switches > 0,
+        "expected pipeline_switches > 0, got {}",
+        stats.pipeline_switches
+    );
+    assert!(
+        stats.bind_group_switches > 0,
+        "expected bind_group_switches > 0, got {}",
+        stats.bind_group_switches
+    );
+    assert!(
+        stats.vertex_buffer_switches > 0,
+        "expected vertex_buffer_switches > 0, got {}",
+        stats.vertex_buffer_switches
+    );
+    assert!(
+        stats.bytes_uploaded > 0,
+        "expected bytes_uploaded > 0, got {}",
+        stats.bytes_uploaded
+    );
+    assert!(
         stats.cpu.compiled_pipelines > 0,
         "expected compiled pipelines > 0, got {}",
         stats.cpu.compiled_pipelines
@@ -80,6 +100,22 @@ fn detailed_gpu_timings_and_cpu_frame_timings_populate_on_rendered_frames() {
         "prepare_us ({}) should cover cull_us ({})",
         stats.cpu.prepare_us,
         stats.cpu.cull_us
+    );
+    assert!(
+        stats.cpu.cull_us
+            >= stats
+                .cpu
+                .graph_us
+                .saturating_add(stats.cpu.collect_us)
+                .saturating_add(stats.cpu.sort_us)
+                .saturating_add(stats.cpu.shadow_cull_us)
+                .saturating_sub(4),
+        "cull_us ({}) should cover sub-phases (graph={}, collect={}, sort={}, shadow={})",
+        stats.cpu.cull_us,
+        stats.cpu.graph_us,
+        stats.cpu.collect_us,
+        stats.cpu.sort_us,
+        stats.cpu.shadow_cull_us
     );
     assert!(
         stats.cpu.prepare_us >= stats.cpu.upload_us,

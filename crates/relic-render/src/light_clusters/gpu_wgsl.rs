@@ -44,6 +44,10 @@ struct ClusterBinUniforms {
 
 var<workgroup> wg_count: atomic<u32>;
 var<workgroup> wg_spheres: array<u32, 128>;
+// Cached monocular slice-clamped parameters `(sx, sy, sd, rem2_z)` and `(za, zb, r2_plane, slot)`
+// so the per-tile phase broadcasts sequentially from on-chip Threadgroup SRAM.
+var<workgroup> wg_mono_xyz_rem2: array<vec4<f32>, 128>;
+var<workgroup> wg_mono_zab_r2p_slot: array<vec4<f32>, 128>;
 
 fn set_mask_bit(mask: vec4<u32>, light_slot: u32) -> vec4<u32> {
     let word = light_slot >> 5u;
@@ -79,26 +83,18 @@ fn tile_rect_k(
     return vec4<f32>(kx0, kx1, ky0, ky1);
 }
 
-fn sphere_hits_frustum_rect(
+fn sphere_hits_frustum_rect_norm(
     rect_k: vec4<f32>,
+    rect_norm2: vec4<f32>,
     is_persp: bool,
     za: f32,
     zb: f32,
-    s_xyzr: vec4<f32>,
+    sx: f32,
+    sy: f32,
+    sd: f32,
+    rem2_z: f32,
+    r2_plane: f32,
 ) -> bool {
-    if (za > zb) {
-        return false;
-    }
-    let sx = s_xyzr.x;
-    let sy = s_xyzr.y;
-    let sd = s_xyzr.z;
-    let r = s_xyzr.w;
-    let r2 = r * r;
-    let dz = max(max(za - sd, sd - zb), 0.0);
-    let dz2 = dz * dz;
-    if (dz2 >= r2) {
-        return false;
-    }
     let kx0 = rect_k.x;
     let kx1 = rect_k.y;
     let ky0 = rect_k.z;
@@ -106,12 +102,12 @@ fn sphere_hits_frustum_rect(
     if (!is_persp) {
         let dx = max(max(kx0 - sx, sx - kx1), 0.0);
         let dy = max(max(ky0 - sy, sy - ky1), 0.0);
-        return ((dx * dx + dy * dy + dz2) <= r2);
+        return ((dx * dx + dy * dy) <= rem2_z);
     }
     let vx_min = min(kx0 * za, kx0 * zb);
     let vx_max = max(kx1 * za, kx1 * zb);
     let dx = max(max(vx_min - sx, sx - vx_max), 0.0);
-    let rem2_x = r2 - dz2 - dx * dx;
+    let rem2_x = rem2_z - dx * dx;
     if (rem2_x < 0.0) {
         return false;
     }
@@ -123,21 +119,20 @@ fn sphere_hits_frustum_rect(
     }
     // Conservative Cauchy-Schwarz plane distance tests against the 4 perspective side planes
     // through the camera origin (`+2e-5` relative slack guards FMA rounding at grazing tangency).
-    let r2_plane = r2 * 1.00002;
     let dl = kx0 * sd - sx;
-    if ((dl > 0.0) && ((dl * dl) > (r2_plane * (1.0 + kx0 * kx0)))) {
+    if ((dl > 0.0) && ((dl * dl) > (r2_plane * rect_norm2.x))) {
         return false;
     }
     let dr = sx - kx1 * sd;
-    if ((dr > 0.0) && ((dr * dr) > (r2_plane * (1.0 + kx1 * kx1)))) {
+    if ((dr > 0.0) && ((dr * dr) > (r2_plane * rect_norm2.y))) {
         return false;
     }
     let db = ky0 * sd - sy;
-    if ((db > 0.0) && ((db * db) > (r2_plane * (1.0 + ky0 * ky0)))) {
+    if ((db > 0.0) && ((db * db) > (r2_plane * rect_norm2.z))) {
         return false;
     }
     let dt = sy - ky1 * sd;
-    if ((dt > 0.0) && ((dt * dt) > (r2_plane * (1.0 + ky1 * ky1)))) {
+    if ((dt > 0.0) && ((dt * dt) > (r2_plane * rect_norm2.w))) {
         return false;
     }
     // Exact Cauchy-Schwarz separating hyperplane across the active corner edge where an X side
@@ -151,8 +146,8 @@ fn sphere_hits_frustum_rect(
         let sy_s = select(1.0, -1.0, use_b);
         let kx = select(kx1, kx0, use_l);
         let ky = select(ky1, ky0, use_b);
-        let ax = 1.0 + kx * kx;
-        let ay = 1.0 + ky * ky;
+        let ax = select(rect_norm2.y, rect_norm2.x, use_l);
+        let ay = select(rect_norm2.w, rect_norm2.z, use_b);
         let c_xy = sx_s * sy_s * kx * ky;
         let u_w = max(ay * dx_p - c_xy * dy_p, 0.0);
         let v_w = max(ax * dy_p - c_xy * dx_p, 0.0);
@@ -163,6 +158,39 @@ fn sphere_hits_frustum_rect(
         }
     }
     return true;
+}
+
+fn sphere_hits_frustum_rect(
+    rect_k: vec4<f32>,
+    is_persp: bool,
+    za: f32,
+    zb: f32,
+    s_xyzr: vec4<f32>,
+) -> bool {
+    if (za > zb) {
+        return false;
+    }
+    let sd = s_xyzr.z;
+    let r = s_xyzr.w;
+    let r2 = r * r;
+    let dz = max(max(za - sd, sd - zb), 0.0);
+    let dz2 = dz * dz;
+    if (dz2 >= r2) {
+        return false;
+    }
+    let rect_norm2 = vec4<f32>(1.0) + rect_k * rect_k;
+    return sphere_hits_frustum_rect_norm(
+        rect_k,
+        rect_norm2,
+        is_persp,
+        za,
+        zb,
+        s_xyzr.x,
+        s_xyzr.y,
+        sd,
+        r2 - dz2,
+        r2 * 1.00002,
+    );
 }
 
 fn sphere_hits_rect_for_slice(
@@ -252,30 +280,70 @@ fn cs_main(
 
     if ((sphere_count > 0u) && (wg_tx0 < tiles_x) && (wg_ty0 < tiles_y)) {
         let wg_left_rect = tile_rect_k(wg_tx0, wg_tx1, wg_ty0, wg_ty1, u.left_inv_proj);
-        var wg_right_rect = vec4<f32>(0.0);
-        if (is_stereo) {
-            wg_right_rect = tile_rect_k(wg_tx0, wg_tx1, wg_ty0, wg_ty1, u.right_inv_proj);
-        }
-        for (var idx: u32 = local_idx; idx < sphere_count; idx = idx + 32u) {
-            let sphere = u.spheres[idx];
-            let slice_pack = sphere.bins.y;
-            let first_slice = slice_pack & 0xffffu;
-            let last_slice = slice_pack >> 16u;
-            if ((slice < first_slice) || (slice > last_slice)) {
-                continue;
+        let wg_left_norm2 = vec4<f32>(1.0) + wg_left_rect * wg_left_rect;
+        if (!is_stereo) {
+            for (var idx: u32 = local_idx; idx < sphere_count; idx = idx + 32u) {
+                let slice_pack = u.spheres[idx].bins.y;
+                if ((slice < (slice_pack & 0xffffu)) || (slice > (slice_pack >> 16u))) {
+                    continue;
+                }
+                let span = u.spheres[idx].depth_span.xy;
+                let za_l = max(max(slab.x, span.x), u.clip_planes.x);
+                let zb_l = min(min(slab.y, span.y), u.clip_planes.y);
+                if (za_l > zb_l) {
+                    continue;
+                }
+                let s_xyzr = u.spheres[idx].left_xyzr;
+                let r2 = s_xyzr.w * s_xyzr.w;
+                let dz = max(max(za_l - s_xyzr.z, s_xyzr.z - zb_l), 0.0);
+                let rem2_z = r2 - dz * dz;
+                if (rem2_z <= 0.0) {
+                    continue;
+                }
+                let r2_plane = r2 * 1.00002;
+                if (sphere_hits_frustum_rect_norm(
+                    wg_left_rect,
+                    wg_left_norm2,
+                    is_persp_l,
+                    za_l,
+                    zb_l,
+                    s_xyzr.x,
+                    s_xyzr.y,
+                    s_xyzr.z,
+                    rem2_z,
+                    r2_plane,
+                )) {
+                    let dst = atomicAdd(&wg_count, 1u);
+                    if (dst < 128u) {
+                        let slot = u.spheres[idx].bins.x;
+                        wg_mono_xyz_rem2[dst] = vec4<f32>(s_xyzr.xyz, rem2_z);
+                        wg_mono_zab_r2p_slot[dst] = vec4<f32>(za_l, zb_l, r2_plane, bitcast<f32>(slot));
+                    }
+                }
             }
-            if (sphere_hits_rect_for_slice(
-                sphere,
-                slab,
-                wg_left_rect,
-                wg_right_rect,
-                is_persp_l,
-                is_persp_r,
-                is_stereo,
-            )) {
-                let dst = atomicAdd(&wg_count, 1u);
-                if (dst < 128u) {
-                    wg_spheres[dst] = idx;
+        } else {
+            let wg_right_rect = tile_rect_k(wg_tx0, wg_tx1, wg_ty0, wg_ty1, u.right_inv_proj);
+            for (var idx: u32 = local_idx; idx < sphere_count; idx = idx + 32u) {
+                let sphere = u.spheres[idx];
+                let slice_pack = sphere.bins.y;
+                let first_slice = slice_pack & 0xffffu;
+                let last_slice = slice_pack >> 16u;
+                if ((slice < first_slice) || (slice > last_slice)) {
+                    continue;
+                }
+                if (sphere_hits_rect_for_slice(
+                    sphere,
+                    slab,
+                    wg_left_rect,
+                    wg_right_rect,
+                    is_persp_l,
+                    is_persp_r,
+                    true,
+                )) {
+                    let dst = atomicAdd(&wg_count, 1u);
+                    if (dst < 128u) {
+                        wg_spheres[dst] = idx;
+                    }
                 }
             }
         }
@@ -292,22 +360,41 @@ fn cs_main(
     let count = min(atomicLoad(&wg_count), 128u);
     if (count > 0u) {
         let tile_left_rect = tile_rect_k(tx, tx + 1u, ty, ty + 1u, u.left_inv_proj);
-        var tile_right_rect = vec4<f32>(0.0);
-        if (is_stereo) {
-            tile_right_rect = tile_rect_k(tx, tx + 1u, ty, ty + 1u, u.right_inv_proj);
-        }
-        for (var k: u32 = 0u; k < count; k = k + 1u) {
-            let sphere = u.spheres[wg_spheres[k]];
-            if (sphere_hits_rect_for_slice(
-                sphere,
-                slab,
-                tile_left_rect,
-                tile_right_rect,
-                is_persp_l,
-                is_persp_r,
-                is_stereo,
-            )) {
-                mask = set_mask_bit(mask, sphere.bins.x);
+        if (!is_stereo) {
+            let tile_left_norm2 = vec4<f32>(1.0) + tile_left_rect * tile_left_rect;
+            for (var k: u32 = 0u; k < count; k = k + 1u) {
+                let xyz_rem = wg_mono_xyz_rem2[k];
+                let zab_r2p = wg_mono_zab_r2p_slot[k];
+                if (sphere_hits_frustum_rect_norm(
+                    tile_left_rect,
+                    tile_left_norm2,
+                    is_persp_l,
+                    zab_r2p.x,
+                    zab_r2p.y,
+                    xyz_rem.x,
+                    xyz_rem.y,
+                    xyz_rem.z,
+                    xyz_rem.w,
+                    zab_r2p.z,
+                )) {
+                    mask = set_mask_bit(mask, bitcast<u32>(zab_r2p.w));
+                }
+            }
+        } else {
+            let tile_right_rect = tile_rect_k(tx, tx + 1u, ty, ty + 1u, u.right_inv_proj);
+            for (var k: u32 = 0u; k < count; k = k + 1u) {
+                let sphere = u.spheres[wg_spheres[k]];
+                if (sphere_hits_rect_for_slice(
+                    sphere,
+                    slab,
+                    tile_left_rect,
+                    tile_right_rect,
+                    is_persp_l,
+                    is_persp_r,
+                    true,
+                )) {
+                    mask = set_mask_bit(mask, sphere.bins.x);
+                }
             }
         }
     }

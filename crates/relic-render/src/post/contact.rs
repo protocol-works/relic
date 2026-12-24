@@ -164,6 +164,7 @@ pub(super) struct OcclusionUniforms {
 #[derive(Debug)]
 struct OcclusionPipeline {
     msaa: bool,
+    use_f16: bool,
     hdr_format: wgpu::TextureFormat,
     bgl: wgpu::BindGroupLayout,
     /// Per key, and per whether it calls the colour hook. All have the layout with its block.
@@ -177,6 +178,7 @@ impl OcclusionPipeline {
         hdr_format: wgpu::TextureFormat,
         hook: Option<&ColorHookBinding>,
     ) -> Self {
+        let use_f16 = crate::context::supports_shader_f16(device);
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-occlusion-bgl"),
             entries: &ColorHookBinding::with_layout_entry(
@@ -195,6 +197,7 @@ impl OcclusionPipeline {
         });
         Self {
             msaa,
+            use_f16,
             hdr_format,
             bgl,
             variants: HashMap::new(),
@@ -208,7 +211,7 @@ impl OcclusionPipeline {
         hook: Option<&ColorHookBinding>,
     ) -> wgpu::ShaderModule {
         let hook = hook.map(|hook| hook.shader(0));
-        let wgsl = build_occlusion_wgsl(key, self.msaa);
+        let wgsl = build_occlusion_wgsl(key, self.msaa, self.use_f16);
         crate::shader_module::create(device, "relic-occlusion-shader", &wgsl, hook, None)
     }
 

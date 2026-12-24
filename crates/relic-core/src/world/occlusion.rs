@@ -65,7 +65,8 @@ impl Scene {
 
         if self.meshes.len() >= super::pick_tlas::TLAS_MIN_MESHES {
             let occluded = self.mesh_pick_tlas.with_valid(
-                self.graph.version(),
+                &self.graph,
+                &self.node_attachments,
                 self.meshes_tlas_revision,
                 &self.meshes,
                 worlds,

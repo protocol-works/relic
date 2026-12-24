@@ -700,9 +700,11 @@ impl Renderer {
         if gpu_cull_mode.is_some() {
             self.begin_gpu_cull_view(target_size);
         }
-        let t_cull = stats::FrameClock::start();
+        let mut phase_clock = stats::FrameClock::start();
+        let cull_start = phase_clock;
 
         let worlds = scene.graph().world_matrices_slice();
+        let graph_us = phase_clock.lap();
         let world_of = |node: NodeId| worlds.get(node.index()).copied().unwrap_or(Mat4::IDENTITY);
         let eye = camera.eye;
         let forward = camera.forward();
@@ -846,6 +848,7 @@ impl Renderer {
             (&mut caster_bounds, &mut plane_bounds),
             (&mut scratch.sorted, &mut scratch.transmissive),
         );
+        let collect_us = phase_clock.lap();
 
         // 5. Assign contiguous auto-instanced batch ranges and sort/partition `opaque_draws`
         //    strictly by TBDR tier (`Solid` -> `AlphaToCoverage` -> `AlphaMaskDiscard`) and coarse
@@ -1119,6 +1122,7 @@ impl Renderer {
         }
 
         // 7. Lights, shadow slots, and per-slot shadow frustum culling (retaining off-camera casters!).
+        let sort_us = phase_clock.lap();
         let (lighting, lit) = match eye_mode {
             #[cfg(feature = "xr")]
             PrepareEyeMode::StereoSecondary {
@@ -1168,8 +1172,8 @@ impl Renderer {
         };
 
         // 8. Uploads (VAT source slots, IBL cubemap bake/fetch, skybox preparation, transmission grab sizing, and mesh batches).
-        let cull_us = t_cull.elapsed_us();
-        let t_upload = stats::FrameClock::start();
+        let shadow_cull_us = phase_clock.lap();
+        let cull_us = cull_start.elapsed_to(phase_clock);
         #[cfg(feature = "vat")]
         self.bind_active_vat_source_slots(device, queue, encoder.as_deref_mut());
         if self.scene_capture.any() {
@@ -1580,13 +1584,22 @@ impl Renderer {
                 self.viewport[1].max(1.0) as u32,
             ]),
         );
-        let upload_us = t_upload.elapsed_us();
+        let upload_us = phase_clock.lap();
+        let prepare_us = t_prepare.elapsed_to(phase_clock);
         self.finalize_stats(
             &lighting,
             #[cfg(feature = "skinned")]
             &scratch.skinned_items,
             &scratch.shader_tri_counts,
-            (t_prepare.elapsed_us(), cull_us, upload_us),
+            stats::CpuPhaseSamples {
+                prepare_us,
+                graph_us,
+                collect_us,
+                sort_us,
+                shadow_cull_us,
+                cull_us,
+                upload_us,
+            },
         );
         scratch.lights = lighting.lights;
         self.scratch = scratch;
