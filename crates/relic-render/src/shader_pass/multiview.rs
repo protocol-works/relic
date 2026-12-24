@@ -155,7 +155,8 @@ fn _relic_finish_color(raw: vec4<f32>) -> vec4<f32> {
 }
 "#;
 
-const VIEW_INDEX_PARAM: &str = "@builtin(view_index) _relic_view_idx: u32";
+/// How [`transform_custom_wgsl`] asks for the eye. An entry point that has it already keeps it.
+pub(super) const VIEW_INDEX_PARAM: &str = "@builtin(view_index) _relic_view_idx: u32";
 
 /// Transforms a complete WGSL module (`src`) for single-pass stereo `multiview` and/or
 /// `direct_mode` LDR exposure + tone mapping.
@@ -195,7 +196,7 @@ pub(crate) fn transform_custom_wgsl(
     if let Some(vs) = vs_entry {
         if multiview {
             let orig_params = &src[vs.params_open + 1..vs.params_close];
-            let new_params = append_wgsl_param(orig_params, VIEW_INDEX_PARAM);
+            let new_params = with_view_index(orig_params);
             edits.push((vs.params_open + 1..vs.params_close, new_params));
             edits.push((
                 vs.body_open..vs.body_open + 1,
@@ -215,7 +216,7 @@ pub(crate) fn transform_custom_wgsl(
         match direct_mode {
             DirectShaderMode::None => {
                 if multiview {
-                    let new_params = append_wgsl_param(orig_params, VIEW_INDEX_PARAM);
+                    let new_params = with_view_index(orig_params);
                     edits.push((fs.params_open + 1..fs.params_close, new_params));
                     edits.push((
                         fs.body_open..fs.body_open + 1,
@@ -235,7 +236,7 @@ pub(crate) fn transform_custom_wgsl(
                 edits.push((fs.attr_start..fs.body_open + 1, helper_header));
 
                 let outer_params = if multiview && has_scene {
-                    append_wgsl_param(orig_params, VIEW_INDEX_PARAM)
+                    with_view_index(orig_params)
                 } else {
                     orig_params.trim().to_owned()
                 };
@@ -278,16 +279,18 @@ pub(crate) fn transform_custom_wgsl(
     out
 }
 
-#[derive(Clone, Copy, Debug)]
-struct EntryFnSpan {
-    attr_start: usize,
-    params_open: usize,
-    params_close: usize,
-    arrow_end: Option<usize>,
-    body_open: usize,
+#[derive(Clone, Debug)]
+pub(super) struct EntryFnSpan {
+    pub(super) attr_start: usize,
+    /// Between the stage attribute and `fn`.
+    pub(super) extra_attrs: Range<usize>,
+    pub(super) params_open: usize,
+    pub(super) params_close: usize,
+    pub(super) arrow_end: Option<usize>,
+    pub(super) body_open: usize,
 }
 
-fn is_zero_literal(tok: &str) -> bool {
+pub(super) fn is_zero_literal(tok: &str) -> bool {
     matches!(tok, "0" | "0u" | "0i")
 }
 
@@ -353,7 +356,7 @@ fn match_scene_var_tail(src: &str, mut pos: usize) -> Option<usize> {
     Some(pos)
 }
 
-fn skip_paren_group(src: &str, open_paren_end: usize) -> Option<Range<usize>> {
+pub(super) fn skip_paren_group(src: &str, open_paren_end: usize) -> Option<Range<usize>> {
     let mut depth = 1_u32;
     let mut pos = open_paren_end;
     while let Some(tok) = next_token(src, pos) {
@@ -370,7 +373,7 @@ fn skip_paren_group(src: &str, open_paren_end: usize) -> Option<Range<usize>> {
     None
 }
 
-fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Option<EntryFnSpan> {
+pub(super) fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Option<EntryFnSpan> {
     let mut pos = 0;
     while let Some(tok) = next_token(src, pos) {
         if tok.text != "@" {
@@ -384,6 +387,7 @@ fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Option<EntryFnSp
         }
         let attr_start = tok.span.start;
         let mut cursor = attr_name.span.end;
+        let mut attrs_end = cursor;
 
         // Skip any additional attributes preceding `fn` (for example `@must_use` or `@diagnostic(...)`).
         loop {
@@ -397,6 +401,7 @@ fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Option<EntryFnSp
                     let close = skip_paren_group(src, maybe_paren.span.end)?;
                     cursor = close.end;
                 }
+                attrs_end = cursor;
                 continue;
             }
             if next.text == "fn" {
@@ -441,6 +446,7 @@ fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Option<EntryFnSp
 
         return Some(EntryFnSpan {
             attr_start,
+            extra_attrs: attr_name.span.end..attrs_end,
             params_open: open_tok.span.start,
             params_close: close_span.start,
             arrow_end,
@@ -450,7 +456,15 @@ fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Option<EntryFnSp
     None
 }
 
-fn append_wgsl_param(raw_params: &str, extra_param: &str) -> String {
+/// `raw_params` with [`VIEW_INDEX_PARAM`].
+fn with_view_index(raw_params: &str) -> String {
+    if raw_params.contains(VIEW_INDEX_PARAM) {
+        return raw_params.to_owned();
+    }
+    append_wgsl_param(raw_params, VIEW_INDEX_PARAM)
+}
+
+pub(super) fn append_wgsl_param(raw_params: &str, extra_param: &str) -> String {
     let mut last_tok: Option<Token<'_>> = None;
     let mut pos = 0;
     while let Some(tok) = next_token(raw_params, pos) {
@@ -464,7 +478,7 @@ fn append_wgsl_param(raw_params: &str, extra_param: &str) -> String {
     }
 }
 
-fn strip_leading_wgsl_attrs(segment: &str) -> &str {
+pub(super) fn strip_leading_wgsl_attrs(segment: &str) -> &str {
     let mut pos = 0;
     while let Some(tok) = next_token(segment, pos) {
         if tok.text != "@" {
@@ -486,7 +500,7 @@ fn strip_leading_wgsl_attrs(segment: &str) -> &str {
     ""
 }
 
-fn strip_fn_params(raw_params: &str) -> (String, String) {
+pub(super) fn strip_fn_params(raw_params: &str) -> (String, String) {
     let mut stripped_params: Vec<&str> = Vec::new();
     let mut call_args: Vec<&str> = Vec::new();
 

@@ -21,7 +21,9 @@ use crate::mesh::{GpuVertex, MeshPipelineKey, VERTEX_ATTRS};
 use crate::texture::{GpuTexture2D, GpuTextureDesc, sampled_texture_entry};
 
 mod multiview;
+mod world_pos;
 use multiview::{DirectShaderMode, RelicSceneStereoUniform, transform_custom_wgsl};
+use world_pos::hook_fs_main;
 
 const MODULE_CACHE_SLOTS: usize = 2 * 2 * DirectShaderMode::COUNT;
 
@@ -402,6 +404,10 @@ struct PreparedDraw {
 /// `(wgsl, is_fragment_only, MeshPipelineKey)` and static mesh buffers per `mesh_id`, while
 /// pooling per-draw [`RelicModel`] uniform buffers and custom texture bind groups so steady-state
 /// frames perform zero `String` or `wgpu::BindGroup` allocations.
+///
+/// The pass of a [`crate::Renderer`] with a colour hook ([`crate::Renderer::set_color_hook`])
+/// recolours what `fs_main` returns at `@location(0)`. A shader does nothing for it, but must not
+/// declare names that start with `color_hook`, `ColorHook` or `_relic`.
 #[derive(Debug)]
 pub struct ShaderPass {
     hook: Option<ColorHookBinding>,
@@ -430,16 +436,18 @@ fn create_scene_group(
     device: &wgpu::Device,
     scene_buffer: &wgpu::Buffer,
     #[cfg(feature = "audio-reactive")] audio_spectrum: &crate::audio_spectrum::GpuAudioSpectrum,
+    hook: Option<&ColorHookBinding>,
 ) -> (wgpu::BindGroupLayout, wgpu::BindGroup) {
+    let with_layout_entry = |entries: &[_]| ColorHookBinding::with_layout_entry(hook, entries);
     #[cfg(not(feature = "audio-reactive"))]
     let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("relic-shader-pass-scene-bgl"),
-        entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+        entries: &with_layout_entry(&[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)]),
     });
     #[cfg(feature = "audio-reactive")]
     let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("relic-shader-pass-scene-bgl"),
-        entries: &[
+        entries: &with_layout_entry(&[
             uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
             uniform_entry(1, wgpu::ShaderStages::VERTEX_FRAGMENT),
             wgpu::BindGroupLayoutEntry {
@@ -458,39 +466,45 @@ fn create_scene_group(
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
-        ],
+        ]),
     });
     #[cfg(not(feature = "audio-reactive"))]
     let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("relic-shader-pass-scene-bg"),
         layout: &scene_bgl,
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: scene_buffer.as_entire_binding(),
-        }],
+        entries: &ColorHookBinding::with_entry(
+            hook,
+            &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: scene_buffer.as_entire_binding(),
+            }],
+        ),
     });
     #[cfg(feature = "audio-reactive")]
     let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("relic-shader-pass-scene-bg"),
         layout: &scene_bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: scene_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: audio_spectrum.uniform_buffer().as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(audio_spectrum.view()),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::Sampler(audio_spectrum.sampler()),
-            },
-        ],
+        entries: &ColorHookBinding::with_entry(
+            hook,
+            &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: scene_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: audio_spectrum.uniform_buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(audio_spectrum.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(audio_spectrum.sampler()),
+                },
+            ],
+        ),
     });
     (scene_bgl, scene_bg)
 }
@@ -542,6 +556,7 @@ impl ShaderPass {
             &scene_buffer,
             #[cfg(feature = "audio-reactive")]
             &audio_spectrum,
+            hook,
         );
 
         let model_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -602,6 +617,7 @@ impl ShaderPass {
             &self.scene_buffer,
             #[cfg(feature = "audio-reactive")]
             &self.audio_spectrum,
+            hook,
         );
         self.pipeline_layout =
             create_pipeline_layout(device, &scene_bgl, &self.model_bgl, &self.probe_light);
@@ -892,12 +908,19 @@ impl ShaderPass {
             } else {
                 wgsl.to_owned()
             };
+            let hook = self.hook.as_ref().map(|hook| hook.shader(0));
             let shader = crate::shader_module::create(
                 device,
                 "relic-custom-wgsl-shader",
                 &base_wgsl,
-                self.hook.as_ref().map(|hook| hook.shader(0)),
-                Some(&|src| transform_custom_wgsl(src, is_multiview, direct_mode)),
+                hook,
+                Some(&|src| match hook {
+                    Some(_) => {
+                        let hooked = hook_fs_main(src, is_multiview);
+                        transform_custom_wgsl(&hooked, is_multiview, direct_mode)
+                    }
+                    None => transform_custom_wgsl(src, is_multiview, direct_mode),
+                }),
             );
             self.modules[slot].insert(
                 wgsl.to_owned(),
