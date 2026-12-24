@@ -243,8 +243,8 @@ pub use shape::{
     ShapePoints, shape_mesh, triangulate_polygon,
 };
 pub use skin::{
-    MAX_SKIN_JOINTS, MorphTarget, Skeleton, SkinnedMesh, SkinnedMeshEntry, evaluate_morph_vertices,
-    normalize_skin_weights,
+    DualQuat, MAX_SKIN_JOINTS, MorphTarget, Skeleton, SkinnedMesh, SkinnedMeshEntry, SkinningMode,
+    evaluate_morph_vertices, normalize_skin_weights,
 };
 pub use splat::{
     GaussianSplat, GaussianSplatCloud, SH_C0, SPLAT_RECORD_BYTES, SplatDepthSorter,

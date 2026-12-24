@@ -12,6 +12,8 @@ mod audio_pulse;
 mod baked_light;
 mod batching;
 mod camera_rigs;
+mod character_lab;
+mod character_rig;
 mod dispersion_decals;
 mod dust_motes;
 mod dynamic_bounce;
@@ -52,6 +54,8 @@ pub use audio_pulse::{AudioPulse, SynthPattern};
 pub use baked_light::BakedLight;
 pub use batching::Batching;
 pub use camera_rigs::{CameraRigs, RigKind};
+pub use character_lab::{CharacterArchetype, CharacterLab};
+pub use character_rig::CharacterRig;
 pub use dispersion_decals::DispersionDecals;
 pub use dust_motes::DustMotesAtrium;
 pub use dynamic_bounce::DynamicBounce;
@@ -227,6 +231,14 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: VelvetStrand::INFO,
         build: || Box::new(VelvetStrand::new()),
+    },
+    FeatureEntry {
+        info: CharacterRig::INFO,
+        build: || Box::new(CharacterRig::new()),
+    },
+    FeatureEntry {
+        info: CharacterLab::INFO,
+        build: || Box::new(CharacterLab::new()),
     },
 ];
 

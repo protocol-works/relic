@@ -1494,6 +1494,8 @@ dependencies = [
 name = "relic"
 version = "0.1.0-dev"
 dependencies = [
+ "relic-anim",
+ "relic-character",
  "relic-core",
  "relic-image",
  "relic-physics",
@@ -1501,9 +1503,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "relic-anim"
+version = "0.1.0-dev"
+dependencies = [
+ "glam",
+ "relic-core",
+]
+
+[[package]]
+name = "relic-character"
+version = "0.1.0-dev"
+dependencies = [
+ "glam",
+ "relic-anim",
+ "relic-core",
+]
+
+[[package]]
 name = "relic-core"
 version = "0.1.0-dev"
 dependencies = [
+ "bytemuck",
  "glam",
  "pulp",
 ]
@@ -1548,6 +1568,8 @@ dependencies = [
 name = "relic-example-scenes"
 version = "0.1.0-dev"
 dependencies = [
+ "relic-anim",
+ "relic-character",
  "relic-core",
  "relic-physics",
 ]

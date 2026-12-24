@@ -50,6 +50,7 @@ dust-motes = []
 pbr-strand = []
 
 [dependencies]
+bytemuck.workspace = true
 glam.workspace = true
 pulp.workspace = true
 

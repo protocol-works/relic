@@ -15,6 +15,7 @@
 //! |--------|-------|------|
 //! | [`core`] | `relic-core` — keyed `Scene`, `NodeMut`, `SceneHost` / `Cx3d` (`.init_with` + `.sync_with` + `prune_scope`), `Mesh`, `VatMesh`, `GeometryVideo`, `SkinnedMesh`, `InstancedMesh`, `BatchedMesh`, `Lod`, `Bvh`, `Frustum`, `Curve` / `Shape2D` / `ExtrudeGeometry` / `TubeGeometry` / `LatheGeometry`, `Font` / `TextGeometry` / `SdfFontAtlas`, `AnimationMixer`, OBJ/glTF/GLB/`.hdr` loaders, `StandardMaterial` / `PhysicalMaterial`, `EnvironmentMap`, `TransformControls`, `DecalGeometry`, debug helpers, UI anchors, `ShaderMaterial`, `Texture2D`, lights, `Sprite`, `LineSegments`, `Points`, cameras, `Raycaster` | no |
 //! | [`physics`] | `relic-physics` — deterministic `PhysicsWorld` (`RigidBody`, `PhysicsShape`, `DistanceJoint`, `HingeJoint`, raycast/sweep/character/vehicle queries), 1D/3D damped springs, `SpringCamera`, and the `MapControls` / `ArcballControls` / `FlyControls` camera rigs | no |
+//! | `anim` | `relic-anim` (opt-in `feature = "anim"`) — topological `Rig`, `LocalPose` / `ModelPose`, `PoseClip` + `AnimEvent`, critically-damped `Inertializer`, `AnimStateMachine` + `BlendSpace1D` / `BlendSpace2D`, Two-Bone / FABRIK / Look-At IK, stride & orientation warping, `SpringBoneChain`, and `MotionDatabase` motion matching | no |
 //! | [`render`] | `relic-render` — `Renderer`, `RenderStats`, `EmbeddedViewport`, `ViewportPool`, `IblCache` / `SkyboxPass` / `TransmissionGrabChain`, `EffectComposer` (+ `OutlineConfig`), `VatMeshPass`, `SkinnedMeshPass`, `InstancedMeshPass`, 16-tile CSM/omnidirectional `ShadowAtlas`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `SplatPass` (3D Gaussian splats), `RibbonPass`, `OffscreenTarget`, `BlitPass`, and opt-in `compute` (`GpuParticleSystem`, `GpuSpringCloth`) | yes |
 //!
 //! Most programs only need the [`prelude`]:
@@ -279,6 +280,15 @@
 #![warn(missing_docs)]
 #![warn(clippy::expect_used, clippy::panic)]
 
+/// Character animation, spring inertialization, blend spaces, inverse kinematics, spring bones,
+/// and motion matching (the `relic-anim` crate; requires the `anim` cargo feature).
+#[cfg(feature = "anim")]
+pub use relic_anim as anim;
+/// Procedural SDF character & creature synthesis, Dual Surface Nets, Geodesic Voxel Binding skin
+/// weights, and morphology-agnostic IK locomotion (the `relic-character` crate; requires the
+/// `character` cargo feature).
+#[cfg(feature = "character")]
+pub use relic_character as character;
 pub use relic_core as core;
 /// PNG / JPEG decoding into [`core::Texture2D`] (the `relic-image` crate; requires the `image`
 /// cargo feature).
@@ -295,6 +305,33 @@ pub use relic_render::wgpu;
 
 /// The most commonly used Relic types in one import.
 pub mod prelude {
+    #[cfg(feature = "anim")]
+    pub use relic_anim::{
+        AnimEvent, AnimParams, AnimStateMachine, AnimStateSource, ArmPose, BlendMode2D,
+        BlendSample1D, BlendSample2D, BlendSpace1D, BlendSpace2D, BlendWeights1D,
+        BoneInertialState, BoneJointLimit, BoneMask, BoneTrack, ClipAuditIssue, ClipAuditReport,
+        ClipAuditThresholds, ClipBuilder, DEFAULT_INERTIAL_HALF_LIFE, DEFAULT_TRAJECTORY_HORIZONS,
+        Ease, FabrikConfig, GaitGenerator, GaitParams, HumanoidAnimator, HumanoidBone, HumanoidRig,
+        HumanoidRigBuilder, IdleParams, Inertializer, JointAngleRange, JointAxis,
+        JointLimitViolation, JointLimits, LegPose, LocalPose, LookAtBone, LookAtConfig,
+        MAX_BLEND2D_ACTIVE, MOTION_FEATURE_DIM, ModelPose, MotionDatabase, MotionDatabaseBuilder,
+        MotionFeature, MotionFeatureWeights, MotionFrameMeta, MotionMatchResult, MotionQuery,
+        OrientationWarpConfig, PoseBuilder, PoseClip, Rig, RigBuilder, RigError, RootMotionDelta,
+        RootMotionMode, Side, SpringBoneChain, SpringBoneCollider, SpringBoneConfig, StairParams,
+        StrideWarpConfig, TrajectoryPredictor, TransitionKind, TwistHelper, TwoBoneIkConfig,
+        apply_orientation_warp, apply_stride_warp, apply_twist_bone, apply_twist_chain, audit_clip,
+        audit_clip_with_thresholds, search_best_frame, solve_fabrik, solve_look_at_chain,
+        solve_two_bone_ik,
+    };
+    #[cfg(feature = "character")]
+    pub use relic_character::{
+        BoneSegment, CharacterSceneInstance, CreatureAnimator, CreatureBlueprint,
+        CreatureMaterialPreset, ExtractedSurface, GeneratedCharacter, GeodesicBindConfig,
+        HumanoidBodyParams, LimbChain, SdfBlendOp, SdfEntry, SdfField, SdfGrid, SdfPrimitive,
+        SkinBinding, SurfaceNetsConfig, build_creature, build_humanoid,
+        compute_geodesic_skin_weights, extract_surface_nets, smax_poly, smin_gradient_controlled,
+        smin_poly,
+    };
     #[cfg(feature = "pbr-strand")]
     pub use relic_core::StrandParams;
     #[cfg(feature = "foliage-wind")]
@@ -492,6 +529,31 @@ pub mod prelude {
         WideLinePass, WideLineSegment, WideLineUniforms, push_wide_polyline,
         push_wide_polyline_world,
     };
+}
+
+#[cfg(all(test, feature = "anim"))]
+mod anim_prelude_tests {
+    use crate::prelude::*;
+
+    #[test]
+    fn prelude_reexports_character_anim_types() {
+        let mut b = Rig::builder();
+        let root = b.add_root("root", Transform::IDENTITY);
+        let child = b.add_bone("child", root, Transform::from_xyz(0.0, 1.0, 0.0));
+        let rig = b.build().expect("valid rig");
+        assert_eq!(rig.bone_index("child"), Some(child));
+
+        let local = LocalPose::from_rig(&rig);
+        let mut model = ModelPose::from_rig(&rig);
+        model.compute_from(&rig, &local);
+        let _inertial = Inertializer::new(rig.bone_count(), DEFAULT_INERTIAL_HALF_LIFE);
+        let _pred = TrajectoryPredictor::new();
+        assert_eq!(MOTION_FEATURE_DIM, 27);
+
+        let humanoid = HumanoidRig::standard();
+        let walk = GaitGenerator::walk(&humanoid, &GaitParams::default());
+        assert!(audit_clip(&humanoid, &walk, 1.2).is_clean());
+    }
 }
 
 #[cfg(all(test, feature = "compute"))]

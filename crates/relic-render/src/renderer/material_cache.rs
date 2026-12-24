@@ -11,7 +11,12 @@ use super::batch_arena::BatchId;
 use super::{FastHashMap, FastHashSet, Renderer};
 use crate::mesh::InstanceData;
 #[cfg(feature = "skinned")]
-use crate::skinned::SkinnedDrawUniforms;
+use relic_core::{DualQuat, MAX_SKIN_JOINTS, SkinningMode};
+
+#[cfg(feature = "skinned")]
+use super::scratch::SkinnedPaletteUniforms;
+#[cfg(feature = "skinned")]
+use crate::skinned::{SkinnedDqsDrawUniforms, SkinnedDrawUniforms};
 use crate::texture::{
     GpuTexture2D, LightmapBinding, LightmapParams, SurfaceDetailBinding, SurfaceDetailParams,
     SurfaceDetailUniform, create_surface_detail_bind_group,
@@ -546,13 +551,30 @@ impl Renderer {
         queue: &wgpu::Queue,
         scene: &Scene,
         entry: &SkinnedMeshEntry,
-        joint_matrices: &[Mat4],
+        worlds: &[Mat4],
         mesh_id: u64,
         frame: u64,
-    ) -> (SkinnedDrawUniforms, MatTexId) {
+    ) -> (SkinnedPaletteUniforms, MatTexId) {
         let material = &entry.material;
-        let uniforms = SkinnedDrawUniforms::from_standard_material(joint_matrices, material)
-            .with_receive_shadow(entry.receive_shadow);
+        let mut uniforms = match entry.skinning_mode {
+            SkinningMode::LinearBlend => {
+                let joint_matrices = entry.skeleton.compute_joint_matrices(worlds);
+                SkinnedPaletteUniforms::LinearBlend(
+                    SkinnedDrawUniforms::from_standard_material(&joint_matrices, material)
+                        .with_receive_shadow(entry.receive_shadow),
+                )
+            }
+            SkinningMode::DualQuaternion => {
+                let mut dq_stack = [DualQuat::IDENTITY; MAX_SKIN_JOINTS];
+                let count = entry
+                    .skeleton
+                    .compute_joint_dual_quats_stack(worlds, &mut dq_stack);
+                SkinnedPaletteUniforms::DualQuaternion(
+                    SkinnedDqsDrawUniforms::from_standard_material(&dq_stack[..count], material)
+                        .with_receive_shadow(entry.receive_shadow),
+                )
+            }
+        };
         let tex = self.resolve_mesh_textures(device, queue, scene, material, entry.lightmap, frame);
         let Some(lightmap) = entry
             .lightmap
@@ -563,7 +585,14 @@ impl Renderer {
         if let Some(pass) = &mut self.skinned_pass {
             pass.ensure_lightmap_uvs(device, mesh_id, &entry.base_mesh);
         }
-        let uniforms = uniforms.with_lightmap_transform(lightmap.uv_scale, lightmap.uv_offset);
+        uniforms = match uniforms {
+            SkinnedPaletteUniforms::LinearBlend(u) => SkinnedPaletteUniforms::LinearBlend(
+                u.with_lightmap_transform(lightmap.uv_scale, lightmap.uv_offset),
+            ),
+            SkinnedPaletteUniforms::DualQuaternion(u) => SkinnedPaletteUniforms::DualQuaternion(
+                u.with_lightmap_transform(lightmap.uv_scale, lightmap.uv_offset),
+            ),
+        };
         (uniforms, tex)
     }
 }

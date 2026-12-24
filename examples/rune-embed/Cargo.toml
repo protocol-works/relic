@@ -12,8 +12,8 @@ description = "Zero-copy Relic 3D + Rune Compositor<S> integration example"
 [workspace]
 
 [dependencies]
-relic = { path = "../../crates/relic", features = ["compute", "wide-lines", "postfx-cinematic", "foliage-wind", "water-caustics", "water-ripples", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps", "grass-blades", "lens-flare", "aerial-perspective", "pbr-dispersion", "pbr-sss", "weather-rain", "dynamic-bounce", "dust-motes", "pbr-strand"] }
-relic-example-scenes = { path = "../scenes", features = ["wide-lines", "foliage-wind", "water-caustics", "water-ripples", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps", "grass-blades", "lens-flare", "aerial-perspective", "pbr-dispersion", "pbr-sss", "weather-rain", "dynamic-bounce", "dust-motes", "pbr-strand"] }
+relic = { path = "../../crates/relic", features = ["compute", "wide-lines", "postfx-cinematic", "foliage-wind", "water-caustics", "water-ripples", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps", "grass-blades", "lens-flare", "aerial-perspective", "pbr-dispersion", "pbr-sss", "weather-rain", "dynamic-bounce", "dust-motes", "pbr-strand", "anim", "character"] }
+relic-example-scenes = { path = "../scenes", features = ["wide-lines", "foliage-wind", "water-caustics", "water-ripples", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps", "grass-blades", "lens-flare", "aerial-perspective", "pbr-dispersion", "pbr-sss", "weather-rain", "dynamic-bounce", "dust-motes", "pbr-strand", "anim", "character"] }
 relic-rune = { path = "../../crates/relic-rune", features = ["tooling", "water-ripples", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps", "grass-blades", "lens-flare", "aerial-perspective", "pbr-dispersion", "pbr-sss", "weather-rain", "dynamic-bounce", "dust-motes", "pbr-strand"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "6f892d4753ebf2056ffe0ce273d0731e90bce1bf", features = ["tooling"] }
 
