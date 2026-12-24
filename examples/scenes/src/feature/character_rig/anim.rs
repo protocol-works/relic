@@ -132,7 +132,7 @@ impl AnimRuntime {
             }
         }
         let rig = builder.build().ok()?;
-        let clips = build_locomotion_clips(&rig);
+        let (_humanoid, clips) = build_locomotion_clips(&rig);
 
         let walk_blend = BlendSpace1D::new()
             .with_sample(0.0, CLIP_IDLE)
