@@ -7,8 +7,11 @@ set -euo pipefail
 cd "$(dirname "$0")/../crates/relic-render"
 
 run_one() {
-  local out status=0
+  local out status=0 start=$SECONDS
   out=$("$1" --exact "$2" 2>&1) || status=$?
+  if [ $((SECONDS - start)) -ge 20 ]; then
+    printf 'slow (%s s) %s %s\n' $((SECONDS - start)) "$(basename "$1")" "$2"
+  fi
   if [ "$status" -ne 0 ]; then
     printf 'FAILED (exit %s) %s %s\n%s\n' "$status" "$(basename "$1")" "$2" "$out"
     return 1
