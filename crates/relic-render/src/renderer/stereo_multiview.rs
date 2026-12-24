@@ -5,8 +5,8 @@
 use glam::Vec3;
 use relic_core::{Camera, Scene, XrEye, XrStereoViews};
 
-#[cfg(feature = "compute")]
 use super::color_hook::clear_color;
+#[cfg(feature = "compute")]
 use super::opaque::GpuIndirectKind;
 use super::shadow_cache::PrepareEyeMode;
 use super::{GeoBatch, Renderer};
