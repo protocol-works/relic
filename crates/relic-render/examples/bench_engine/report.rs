@@ -103,6 +103,10 @@ pub(crate) struct BenchRow {
     pub(crate) draws: Option<u32>,
     pub(crate) triangles: Option<u64>,
     pub(crate) compiled_pipelines: Option<u32>,
+    pub(crate) pipeline_switches: Option<u32>,
+    pub(crate) bind_group_switches: Option<u32>,
+    pub(crate) vertex_buffer_switches: Option<u32>,
+    pub(crate) bytes_uploaded: Option<u64>,
 }
 
 impl BenchRow {
@@ -117,6 +121,10 @@ impl BenchRow {
             draws: None,
             triangles: None,
             compiled_pipelines: None,
+            pipeline_switches: None,
+            bind_group_switches: None,
+            vertex_buffer_switches: None,
+            bytes_uploaded: None,
         }
     }
 
@@ -131,8 +139,40 @@ impl BenchRow {
         self.draws = Some(stats.draw_calls);
         self.triangles = Some(stats.triangles);
         self.compiled_pipelines = Some(stats.cpu.compiled_pipelines);
+        self.pipeline_switches = Some(stats.pipeline_switches);
+        self.bind_group_switches = Some(stats.bind_group_switches);
+        self.vertex_buffer_switches = Some(stats.vertex_buffer_switches);
+        self.bytes_uploaded = Some(stats.bytes_uploaded);
         self
     }
+}
+
+/// Prints finer CPU sub-phase timings and encoder state-change / upload counters under a
+/// benchmark row when `--detailed-timings` is active.
+pub(crate) fn print_detailed_cpu_and_encoder(stats: RenderStats) {
+    let c = stats.cpu;
+    let upload_kib = stats.bytes_uploaded as f64 / 1024.0;
+    println!(
+        "          {:<24}: prep {:4} us (graph {}, collect {}, sort {}, shadow {}, upload {}) | enc {:4} us",
+        "cpu phases",
+        c.prepare_us,
+        c.graph_us,
+        c.collect_us,
+        c.sort_us,
+        c.shadow_cull_us,
+        c.upload_us,
+        c.encode_us,
+    );
+    println!(
+        "          {:<24}: draws {}, pipe {}, bg {}, vb {}, upload {:.1} KiB (bundle={})",
+        "encoder & upload",
+        stats.draw_calls,
+        stats.pipeline_switches,
+        stats.bind_group_switches,
+        stats.vertex_buffer_switches,
+        upload_kib,
+        c.opaque_bundle_hit,
+    );
 }
 
 /// Complete JSON report emitted by `bench_engine --json <path>`.
@@ -301,6 +341,16 @@ fn write_row_json(out: &mut String, row: &BenchRow) {
                 out,
                 format_args!("        \"prepare_us\": {},\n", c.prepare_us),
             );
+            push_fmt(out, format_args!("        \"graph_us\": {},\n", c.graph_us));
+            push_fmt(
+                out,
+                format_args!("        \"collect_us\": {},\n", c.collect_us),
+            );
+            push_fmt(out, format_args!("        \"sort_us\": {},\n", c.sort_us));
+            push_fmt(
+                out,
+                format_args!("        \"shadow_cull_us\": {},\n", c.shadow_cull_us),
+            );
             push_fmt(out, format_args!("        \"cull_us\": {},\n", c.cull_us));
             push_fmt(
                 out,
@@ -324,7 +374,16 @@ fn write_row_json(out: &mut String, row: &BenchRow) {
     }
     write_opt_u32(out, "draws", row.draws, true);
     write_opt_u64(out, "triangles", row.triangles, true);
-    write_opt_u32(out, "compiled_pipelines", row.compiled_pipelines, false);
+    write_opt_u32(out, "compiled_pipelines", row.compiled_pipelines, true);
+    write_opt_u32(out, "pipeline_switches", row.pipeline_switches, true);
+    write_opt_u32(out, "bind_group_switches", row.bind_group_switches, true);
+    write_opt_u32(
+        out,
+        "vertex_buffer_switches",
+        row.vertex_buffer_switches,
+        true,
+    );
+    write_opt_u64(out, "bytes_uploaded", row.bytes_uploaded, false);
     out.push_str("    }");
 }
 
@@ -419,6 +478,10 @@ mod tests {
         ];
         row.cpu = Some(CpuFrameTimings {
             prepare_us: 120,
+            graph_us: 5,
+            collect_us: 25,
+            sort_us: 7,
+            shadow_cull_us: 8,
             cull_us: 45,
             upload_us: 60,
             encode_us: 210,
@@ -428,6 +491,10 @@ mod tests {
         row.draws = Some(196);
         row.triangles = Some(123_456);
         row.compiled_pipelines = Some(12);
+        row.pipeline_switches = Some(8);
+        row.bind_group_switches = Some(19);
+        row.vertex_buffer_switches = Some(14);
+        row.bytes_uploaded = Some(65_536);
         rep.push(row);
 
         let json = rep.to_json();
@@ -435,9 +502,17 @@ mod tests {
         assert!(json.contains("\"Apple \\\"M5\\\" GPU\""));
         assert!(json.contains("\"detailed_timings\": true"));
         assert!(json.contains("\"ssao:depth-mip\": 0.1200"));
+        assert!(json.contains("\"graph_us\": 5"));
+        assert!(json.contains("\"collect_us\": 25"));
+        assert!(json.contains("\"sort_us\": 7"));
+        assert!(json.contains("\"shadow_cull_us\": 8"));
         assert!(json.contains("\"opaque_bundle_hit\": true"));
         assert!(json.contains("\"compiled_pipelines\": 12"));
         assert!(json.contains("\"draws\": 196"));
         assert!(json.contains("\"triangles\": 123456"));
+        assert!(json.contains("\"pipeline_switches\": 8"));
+        assert!(json.contains("\"bind_group_switches\": 19"));
+        assert!(json.contains("\"vertex_buffer_switches\": 14"));
+        assert!(json.contains("\"bytes_uploaded\": 65536"));
     }
 }

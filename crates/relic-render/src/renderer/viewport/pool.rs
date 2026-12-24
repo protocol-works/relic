@@ -612,7 +612,22 @@ impl ViewportPool {
             total.cached_reflections = total
                 .cached_reflections
                 .saturating_add(s.cached_reflections);
+            total.pipeline_switches = total.pipeline_switches.saturating_add(s.pipeline_switches);
+            total.bind_group_switches = total
+                .bind_group_switches
+                .saturating_add(s.bind_group_switches);
+            total.vertex_buffer_switches = total
+                .vertex_buffer_switches
+                .saturating_add(s.vertex_buffer_switches);
+            total.bytes_uploaded = total.bytes_uploaded.saturating_add(s.bytes_uploaded);
             total.cpu.prepare_us = total.cpu.prepare_us.saturating_add(s.cpu.prepare_us);
+            total.cpu.graph_us = total.cpu.graph_us.saturating_add(s.cpu.graph_us);
+            total.cpu.collect_us = total.cpu.collect_us.saturating_add(s.cpu.collect_us);
+            total.cpu.sort_us = total.cpu.sort_us.saturating_add(s.cpu.sort_us);
+            total.cpu.shadow_cull_us = total
+                .cpu
+                .shadow_cull_us
+                .saturating_add(s.cpu.shadow_cull_us);
             total.cpu.cull_us = total.cpu.cull_us.saturating_add(s.cpu.cull_us);
             total.cpu.upload_us = total.cpu.upload_us.saturating_add(s.cpu.upload_us);
             total.cpu.encode_us = total.cpu.encode_us.saturating_add(s.cpu.encode_us);

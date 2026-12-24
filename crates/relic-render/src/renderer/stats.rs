@@ -1,8 +1,13 @@
 //! Per-frame [`RenderStats`] tallying for [`Renderer`].
 
-use crate::mesh::{MAX_LIGHTS, SceneLighting};
+use crate::context::SceneUniforms;
+use crate::line::LineVertex;
+use crate::mesh::{InstanceData, MAX_LIGHTS, SceneLighting};
+use crate::points::PointInstance;
+use crate::ribbon::RibbonVertex;
 #[cfg(feature = "skinned")]
 use crate::skinned::SkinnedMeshPass;
+use crate::sprite::SpriteInstance;
 #[cfg(feature = "vat")]
 use crate::vat::VatMeshPass;
 
@@ -14,12 +19,21 @@ use super::{Renderer, SortedDraw, TransmissiveDraw};
 /// Zero-allocation CPU frame-phase timings (in microseconds) and frame-level cache telemetry
 /// recorded on [`RenderStats::cpu`].
 ///
-/// On `wasm32`, wall-clock timing fields (`prepare_us`, `cull_us`, `upload_us`, `encode_us`)
-/// remain `0` because `std::time::Instant` is unavailable without a browser clock dependency.
+/// On `wasm32`, wall-clock timing fields (`prepare_us`, `graph_us`, `collect_us`, `sort_us`,
+/// `shadow_cull_us`, `cull_us`, `upload_us`, `encode_us`) remain `0` because `std::time::Instant`
+/// is unavailable without a browser clock dependency.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CpuFrameTimings {
     /// Total CPU time spent in `Renderer::prepare` / `prepare_for` (µs).
     pub prepare_us: u64,
+    /// CPU time spent computing or reading `SceneGraph` world matrices (µs).
+    pub graph_us: u64,
+    /// CPU time spent collecting and frustum-culling scene primitives (µs).
+    pub collect_us: u64,
+    /// CPU time spent assigning auto-instanced batch ranges and sorting draw lists (µs).
+    pub sort_us: u64,
+    /// CPU time spent extracting lighting, shadow frustums, and culling shadow casters (µs).
+    pub shadow_cull_us: u64,
     /// CPU time spent traversing, frustum-culling, sorting, and light/shadow-culling the scene (µs).
     pub cull_us: u64,
     /// CPU time spent uploading instance/material/IBL/ribbon buffers and preparing bundles (µs).
@@ -30,6 +44,18 @@ pub struct CpuFrameTimings {
     pub opaque_bundle_hit: bool,
     /// Total compiled GPU pipelines currently held by the [`Renderer`].
     pub compiled_pipelines: u32,
+}
+
+/// Internal per-frame CPU phase measurements passed into `Renderer::finalize_stats`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct CpuPhaseSamples {
+    pub(super) prepare_us: u64,
+    pub(super) graph_us: u64,
+    pub(super) collect_us: u64,
+    pub(super) sort_us: u64,
+    pub(super) shadow_cull_us: u64,
+    pub(super) cull_us: u64,
+    pub(super) upload_us: u64,
 }
 
 /// Zero-allocation monotonic stopwatch for CPU frame phases; compiles to a no-op on `wasm32`.
@@ -56,6 +82,44 @@ impl FrameClock {
         }
         #[cfg(target_arch = "wasm32")]
         {
+            0
+        }
+    }
+
+    /// Advances this clock to now in a single timestamp read and returns the microseconds elapsed
+    /// since its previous mark (`0` on `wasm32`).
+    #[inline]
+    pub(super) fn lap(&mut self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let now = std::time::Instant::now();
+            let us = now
+                .saturating_duration_since(self.start)
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            self.start = now;
+            us
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
+
+    /// Returns microseconds between `self` and an already-sampled `end` clock without issuing an
+    /// extra clock read (`0` on `wasm32`).
+    #[inline]
+    pub(super) fn elapsed_to(self, end: Self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            end.start
+                .saturating_duration_since(self.start)
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = end;
             0
         }
     }
@@ -120,6 +184,15 @@ pub struct RenderStats {
     /// Planar mirror and water reflections served from the motion-bounded / amortized reflection
     /// cache this frame (`0` offscreen draw calls for each hit).
     pub cached_reflections: u32,
+    /// Distinct GPU render-pipeline bindings across shadow and main camera passes this frame.
+    pub pipeline_switches: u32,
+    /// Distinct GPU bind-group bindings across shadow and main camera passes this frame.
+    pub bind_group_switches: u32,
+    /// Distinct GPU vertex-buffer bindings across shadow and main camera passes this frame.
+    pub vertex_buffer_switches: u32,
+    /// Per-frame dynamic GPU buffer upload volume in bytes (scene uniforms, lighting/shadow
+    /// buffers, dynamic instance/primitive buffers, and dirty retained chunks).
+    pub bytes_uploaded: u64,
     /// Zero-allocation CPU frame-phase timings and render-bundle / pipeline telemetry.
     pub cpu: CpuFrameTimings,
 }
@@ -255,130 +328,284 @@ impl Renderer {
         lighting: &SceneLighting,
         #[cfg(feature = "skinned")] skinned_items: &[SkinnedItem],
         shader_tri_counts: &[u64],
-        cpu_phases: (u64, u64, u64),
+        cpu_phases: CpuPhaseSamples,
     ) {
         let mut draw_calls = 0_u32;
         let mut triangles = 0_u64;
+        let mut pipeline_switches = 0_u32;
+        let mut bind_group_switches = 0_u32;
+        let mut vertex_buffer_switches = 0_u32;
 
         let batch_tris = |id: BatchId, batches: &BatchArena| -> u64 {
             batches.get_id(id).map_or(0, |b| b.tri_count)
         };
 
-        // Shadow pass draw calls & triangles, of the tiles that are drawn again.
+        // Shadow pass draw calls, triangles, and encoder state switches for dirty tiles.
         for slot in 0..self.shadow_count {
             if !self.shadow_cache.is_dirty(slot) {
                 continue;
             }
+            let mut shadow_pipe_bound = false;
+            let mut prev_shadow_batch: Option<BatchId> = None;
             for d in &self.shadow_draws[slot] {
                 let count = d.range.len() as u64;
                 let tris = batch_tris(d.batch_id, &self.batches);
                 if count > 0 && tris > 0 {
                     draw_calls = draw_calls.saturating_add(1);
                     triangles = triangles.saturating_add(tris * count);
+                    if !shadow_pipe_bound {
+                        pipeline_switches = pipeline_switches.saturating_add(1);
+                        bind_group_switches = bind_group_switches.saturating_add(1);
+                        shadow_pipe_bound = true;
+                    }
+                    if prev_shadow_batch != Some(d.batch_id) {
+                        vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+                        prev_shadow_batch = Some(d.batch_id);
+                    }
                 }
             }
             #[cfg(feature = "skinned")]
-            for range in &self.skinned_shadow_draws[slot] {
-                for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
-                    if item.tri_count > 0 {
-                        draw_calls = draw_calls.saturating_add(1);
-                        triangles = triangles.saturating_add(item.tri_count);
+            {
+                let mut skinned_pipe_bound = false;
+                for range in &self.skinned_shadow_draws[slot] {
+                    for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
+                        if item.tri_count > 0 {
+                            draw_calls = draw_calls.saturating_add(1);
+                            triangles = triangles.saturating_add(item.tri_count);
+                            if !skinned_pipe_bound {
+                                pipeline_switches = pipeline_switches.saturating_add(1);
+                                skinned_pipe_bound = true;
+                            }
+                            bind_group_switches = bind_group_switches.saturating_add(1);
+                            vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+                        }
                     }
                 }
             }
             #[cfg(feature = "vat")]
-            for d in &self.vat_state.shadow_draws[slot] {
-                let count = d.range.len() as u64;
-                let tris = d.carrier.triangle_count();
-                if count > 0 && tris > 0 {
-                    draw_calls = draw_calls.saturating_add(1);
-                    triangles = triangles.saturating_add(tris * count);
+            {
+                let mut vat_pipe_bound = false;
+                for d in &self.vat_state.shadow_draws[slot] {
+                    let count = d.range.len() as u64;
+                    let tris = d.carrier.triangle_count();
+                    if count > 0 && tris > 0 {
+                        draw_calls = draw_calls.saturating_add(1);
+                        triangles = triangles.saturating_add(tris * count);
+                        if !vat_pipe_bound {
+                            pipeline_switches = pipeline_switches.saturating_add(1);
+                            vat_pipe_bound = true;
+                        }
+                        bind_group_switches = bind_group_switches.saturating_add(1);
+                        vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+                    }
                 }
             }
         }
 
         // Opaque camera-pass draws.
-        for d in &self.opaque_draws {
-            let count = d.range.len() as u64;
-            let tris = batch_tris(d.batch_id, &self.batches);
-            if count > 0 && tris > 0 {
-                draw_calls = draw_calls.saturating_add(1);
-                triangles = triangles.saturating_add(tris * count);
+        {
+            let mut prev_pipe = None;
+            let mut prev_tex = None;
+            let mut prev_batch = None;
+            let mut mesh_bound = false;
+            for d in &self.opaque_draws {
+                let count = d.range.len() as u64;
+                let tris = batch_tris(d.batch_id, &self.batches);
+                if count > 0 && tris > 0 {
+                    draw_calls = draw_calls.saturating_add(1);
+                    triangles = triangles.saturating_add(tris * count);
+                    if !mesh_bound {
+                        bind_group_switches = bind_group_switches.saturating_add(2);
+                        mesh_bound = true;
+                    }
+                    let pipe_key = (d.pipeline, d.profile);
+                    if prev_pipe != Some(pipe_key) {
+                        pipeline_switches = pipeline_switches.saturating_add(1);
+                        prev_pipe = Some(pipe_key);
+                    }
+                    if prev_tex != Some(d.tex) {
+                        bind_group_switches = bind_group_switches.saturating_add(1);
+                        prev_tex = Some(d.tex);
+                    }
+                    if prev_batch != Some(d.batch_id) {
+                        vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+                        prev_batch = Some(d.batch_id);
+                    }
+                }
             }
         }
         #[cfg(feature = "vat")]
-        for d in &self.vat_state.opaque_draws {
-            let count = d.range.len() as u64;
-            let tris = d.carrier.triangle_count();
-            if count > 0 && tris > 0 {
-                draw_calls = draw_calls.saturating_add(1);
-                triangles = triangles.saturating_add(tris * count);
+        {
+            let mut prev_pipe = None;
+            let mut prev_tex = None;
+            let mut prev_carrier = None;
+            for d in &self.vat_state.opaque_draws {
+                let count = d.range.len() as u64;
+                let tris = d.carrier.triangle_count();
+                if count > 0 && tris > 0 {
+                    draw_calls = draw_calls.saturating_add(1);
+                    triangles = triangles.saturating_add(tris * count);
+                    let pipe_key = (d.pipeline, d.eval_mode);
+                    if prev_pipe != Some(pipe_key) {
+                        pipeline_switches = pipeline_switches.saturating_add(1);
+                        prev_pipe = Some(pipe_key);
+                    }
+                    if prev_tex != Some((d.source_slot, d.tex)) {
+                        bind_group_switches = bind_group_switches.saturating_add(1);
+                        prev_tex = Some((d.source_slot, d.tex));
+                    }
+                    if prev_carrier != Some(d.carrier) {
+                        vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+                        prev_carrier = Some(d.carrier);
+                    }
+                }
             }
         }
         #[cfg(feature = "skinned")]
-        for item in skinned_items.iter().take(self.opaque_skinned_count) {
-            if item.tri_count > 0 {
-                draw_calls = draw_calls.saturating_add(1);
-                triangles = triangles.saturating_add(item.tri_count);
+        {
+            let mut prev_pipe = None;
+            for item in skinned_items.iter().take(self.opaque_skinned_count) {
+                if item.tri_count > 0 {
+                    draw_calls = draw_calls.saturating_add(1);
+                    triangles = triangles.saturating_add(item.tri_count);
+                    if prev_pipe != Some(item.pipeline) {
+                        pipeline_switches = pipeline_switches.saturating_add(1);
+                        prev_pipe = Some(item.pipeline);
+                    }
+                    bind_group_switches = bind_group_switches.saturating_add(1);
+                    vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+                }
             }
         }
         for &tris in shader_tri_counts.iter().take(self.opaque_shader_count) {
             if tris > 0 {
                 draw_calls = draw_calls.saturating_add(1);
                 triangles = triangles.saturating_add(tris);
+                pipeline_switches = pipeline_switches.saturating_add(1);
+                bind_group_switches = bind_group_switches.saturating_add(1);
+                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
             }
         }
-        draw_calls = draw_calls.saturating_add(self.opaque_line_draws.len() as u32);
+        let opaque_lines = self.opaque_line_draws.len() as u32;
+        if opaque_lines > 0 {
+            draw_calls = draw_calls.saturating_add(opaque_lines);
+            pipeline_switches = pipeline_switches.saturating_add(1);
+            bind_group_switches = bind_group_switches.saturating_add(1);
+            vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+        }
         #[cfg(feature = "wide-lines")]
         {
-            draw_calls = draw_calls.saturating_add(self.wide_lines.opaque_draw_count());
+            let wide_opaque = self.wide_lines.opaque_draw_count();
+            if wide_opaque > 0 {
+                draw_calls = draw_calls.saturating_add(wide_opaque);
+                pipeline_switches = pipeline_switches.saturating_add(1);
+                bind_group_switches = bind_group_switches.saturating_add(1);
+                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+            }
         }
         #[cfg(feature = "terrain-clipmaps")]
         if let Some(terrain) = &self.terrain {
-            draw_calls = draw_calls.saturating_add(terrain.draw_count());
-            triangles = triangles.saturating_add(u64::from(terrain.triangle_count()));
+            let terrain_draws = terrain.draw_count();
+            if terrain_draws > 0 {
+                draw_calls = draw_calls.saturating_add(terrain_draws);
+                triangles = triangles.saturating_add(u64::from(terrain.triangle_count()));
+                pipeline_switches = pipeline_switches.saturating_add(1);
+                bind_group_switches = bind_group_switches.saturating_add(1);
+                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+            }
         }
         #[cfg(feature = "grass-blades")]
         if let Some(grass) = &self.grass {
-            draw_calls = draw_calls.saturating_add(grass.draw_count());
-            triangles = triangles.saturating_add(grass.triangle_count());
+            let grass_draws = grass.draw_count();
+            if grass_draws > 0 {
+                draw_calls = draw_calls.saturating_add(grass_draws);
+                triangles = triangles.saturating_add(grass.triangle_count());
+                pipeline_switches = pipeline_switches.saturating_add(1);
+                bind_group_switches = bind_group_switches.saturating_add(1);
+                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+            }
         }
         #[cfg(feature = "dust-motes")]
         if let Some(dust_motes) = &self.dust_motes {
-            draw_calls = draw_calls.saturating_add(dust_motes.draw_count());
-            triangles = triangles.saturating_add(dust_motes.triangle_count());
+            let mote_draws = dust_motes.draw_count();
+            if mote_draws > 0 {
+                draw_calls = draw_calls.saturating_add(mote_draws);
+                triangles = triangles.saturating_add(dust_motes.triangle_count());
+                pipeline_switches = pipeline_switches.saturating_add(1);
+                bind_group_switches = bind_group_switches.saturating_add(1);
+                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+            }
         }
         if self.backdrop.is_active() {
             draw_calls = draw_calls.saturating_add(1);
             triangles = triangles.saturating_add(1);
+            pipeline_switches = pipeline_switches.saturating_add(1);
+            bind_group_switches = bind_group_switches.saturating_add(1);
         }
 
         // Back-to-front sorted refractive transmission draws.
-        for draw in &self.transmissive_draws {
-            match draw {
-                TransmissiveDraw::Mesh(d) => {
-                    let count = d.range.len() as u64;
-                    let tris = batch_tris(d.batch_id, &self.batches);
-                    if count > 0 && tris > 0 {
-                        draw_calls = draw_calls.saturating_add(1);
-                        triangles = triangles.saturating_add(tris * count);
-                    }
-                }
-                #[cfg(feature = "vat")]
-                TransmissiveDraw::Vat(d) => {
-                    let count = d.range.len() as u64;
-                    let tris = d.carrier.triangle_count();
-                    if count > 0 && tris > 0 {
-                        draw_calls = draw_calls.saturating_add(1);
-                        triangles = triangles.saturating_add(tris * count);
-                    }
-                }
-                #[cfg(feature = "skinned")]
-                TransmissiveDraw::Skinned(range) => {
-                    for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
-                        if item.tri_count > 0 {
+        {
+            let mut prev_pipe = None;
+            let mut prev_tex = None;
+            let mut prev_batch = None;
+            let mut mesh_bound = false;
+            for draw in &self.transmissive_draws {
+                match draw {
+                    TransmissiveDraw::Mesh(d) => {
+                        let count = d.range.len() as u64;
+                        let tris = batch_tris(d.batch_id, &self.batches);
+                        if count > 0 && tris > 0 {
                             draw_calls = draw_calls.saturating_add(1);
-                            triangles = triangles.saturating_add(item.tri_count);
+                            triangles = triangles.saturating_add(tris * count);
+                            if !mesh_bound {
+                                bind_group_switches = bind_group_switches.saturating_add(2);
+                                mesh_bound = true;
+                            }
+                            let pipe_key = (d.pipeline, d.profile);
+                            if prev_pipe != Some(pipe_key) {
+                                pipeline_switches = pipeline_switches.saturating_add(1);
+                                prev_pipe = Some(pipe_key);
+                            }
+                            if prev_tex != Some(d.tex) {
+                                bind_group_switches = bind_group_switches.saturating_add(1);
+                                prev_tex = Some(d.tex);
+                            }
+                            if prev_batch != Some(d.batch_id) {
+                                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+                                prev_batch = Some(d.batch_id);
+                            }
+                        }
+                    }
+                    #[cfg(feature = "vat")]
+                    TransmissiveDraw::Vat(d) => {
+                        let count = d.range.len() as u64;
+                        let tris = d.carrier.triangle_count();
+                        if count > 0 && tris > 0 {
+                            draw_calls = draw_calls.saturating_add(1);
+                            triangles = triangles.saturating_add(tris * count);
+                            prev_pipe = None;
+                            prev_tex = None;
+                            prev_batch = None;
+                            mesh_bound = false;
+                            pipeline_switches = pipeline_switches.saturating_add(1);
+                            bind_group_switches = bind_group_switches.saturating_add(2);
+                            vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+                        }
+                    }
+                    #[cfg(feature = "skinned")]
+                    TransmissiveDraw::Skinned(range) => {
+                        prev_pipe = None;
+                        prev_tex = None;
+                        prev_batch = None;
+                        mesh_bound = false;
+                        for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
+                            if item.tri_count > 0 {
+                                draw_calls = draw_calls.saturating_add(1);
+                                triangles = triangles.saturating_add(item.tri_count);
+                                pipeline_switches = pipeline_switches.saturating_add(1);
+                                bind_group_switches = bind_group_switches.saturating_add(1);
+                                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+                            }
                         }
                     }
                 }
@@ -386,72 +613,188 @@ impl Renderer {
         }
 
         // Back-to-front sorted transparent draws.
-        for draw in &self.sorted_draws {
-            match draw {
-                SortedDraw::Mesh(d) => {
-                    let count = d.range.len() as u64;
-                    let tris = batch_tris(d.batch_id, &self.batches);
-                    if count > 0 && tris > 0 {
-                        draw_calls = draw_calls.saturating_add(1);
-                        triangles = triangles.saturating_add(tris * count);
-                    }
-                }
-                #[cfg(feature = "vat")]
-                SortedDraw::Vat(d) => {
-                    let count = d.range.len() as u64;
-                    let tris = d.carrier.triangle_count();
-                    if count > 0 && tris > 0 {
-                        draw_calls = draw_calls.saturating_add(1);
-                        triangles = triangles.saturating_add(tris * count);
-                    }
-                }
-                #[cfg(feature = "skinned")]
-                SortedDraw::Skinned(range) => {
-                    for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
-                        if item.tri_count > 0 {
+        {
+            let mut prev_pipe = None;
+            let mut prev_tex = None;
+            let mut prev_batch = None;
+            let mut mesh_bound = false;
+            for draw in &self.sorted_draws {
+                match draw {
+                    SortedDraw::Mesh(d) => {
+                        let count = d.range.len() as u64;
+                        let tris = batch_tris(d.batch_id, &self.batches);
+                        if count > 0 && tris > 0 {
                             draw_calls = draw_calls.saturating_add(1);
-                            triangles = triangles.saturating_add(item.tri_count);
+                            triangles = triangles.saturating_add(tris * count);
+                            if !mesh_bound {
+                                bind_group_switches = bind_group_switches.saturating_add(2);
+                                mesh_bound = true;
+                            }
+                            let pipe_key = (d.pipeline, d.profile);
+                            if prev_pipe != Some(pipe_key) {
+                                pipeline_switches = pipeline_switches.saturating_add(1);
+                                prev_pipe = Some(pipe_key);
+                            }
+                            if prev_tex != Some(d.tex) {
+                                bind_group_switches = bind_group_switches.saturating_add(1);
+                                prev_tex = Some(d.tex);
+                            }
+                            if prev_batch != Some(d.batch_id) {
+                                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+                                prev_batch = Some(d.batch_id);
+                            }
                         }
                     }
-                }
-                SortedDraw::Shader(range) => {
-                    for &tris in shader_tri_counts.get(range.clone()).unwrap_or(&[]) {
-                        if tris > 0 {
+                    #[cfg(feature = "vat")]
+                    SortedDraw::Vat(d) => {
+                        let count = d.range.len() as u64;
+                        let tris = d.carrier.triangle_count();
+                        if count > 0 && tris > 0 {
                             draw_calls = draw_calls.saturating_add(1);
-                            triangles = triangles.saturating_add(tris);
+                            triangles = triangles.saturating_add(tris * count);
+                            prev_pipe = None;
+                            prev_tex = None;
+                            prev_batch = None;
+                            mesh_bound = false;
+                            pipeline_switches = pipeline_switches.saturating_add(1);
+                            bind_group_switches = bind_group_switches.saturating_add(2);
+                            vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
                         }
                     }
-                }
-                SortedDraw::Sprite(prim) => {
-                    let count = prim.range.len() as u64;
-                    if count > 0 {
-                        draw_calls = draw_calls.saturating_add(1);
-                        triangles = triangles.saturating_add(count * 2);
+                    #[cfg(feature = "skinned")]
+                    SortedDraw::Skinned(range) => {
+                        prev_pipe = None;
+                        prev_tex = None;
+                        prev_batch = None;
+                        mesh_bound = false;
+                        for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
+                            if item.tri_count > 0 {
+                                draw_calls = draw_calls.saturating_add(1);
+                                triangles = triangles.saturating_add(item.tri_count);
+                                pipeline_switches = pipeline_switches.saturating_add(1);
+                                bind_group_switches = bind_group_switches.saturating_add(1);
+                                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+                            }
+                        }
+                    }
+                    SortedDraw::Shader(range) => {
+                        prev_pipe = None;
+                        prev_tex = None;
+                        prev_batch = None;
+                        mesh_bound = false;
+                        for &tris in shader_tri_counts.get(range.clone()).unwrap_or(&[]) {
+                            if tris > 0 {
+                                draw_calls = draw_calls.saturating_add(1);
+                                triangles = triangles.saturating_add(tris);
+                                pipeline_switches = pipeline_switches.saturating_add(1);
+                                bind_group_switches = bind_group_switches.saturating_add(1);
+                                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+                            }
+                        }
+                    }
+                    SortedDraw::Sprite(prim) => {
+                        let count = prim.range.len() as u64;
+                        if count > 0 {
+                            draw_calls = draw_calls.saturating_add(1);
+                            triangles = triangles.saturating_add(count * 2);
+                            prev_pipe = None;
+                            prev_tex = None;
+                            prev_batch = None;
+                            mesh_bound = false;
+                            pipeline_switches = pipeline_switches.saturating_add(1);
+                            bind_group_switches = bind_group_switches.saturating_add(1);
+                            vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+                        }
                     }
                 }
             }
         }
 
-        draw_calls = draw_calls.saturating_add(self.transparent_line_draws.len() as u32);
+        let trans_lines = self.transparent_line_draws.len() as u32;
+        if trans_lines > 0 {
+            draw_calls = draw_calls.saturating_add(trans_lines);
+            pipeline_switches = pipeline_switches.saturating_add(1);
+            bind_group_switches = bind_group_switches.saturating_add(1);
+            vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+        }
         #[cfg(feature = "wide-lines")]
         {
-            draw_calls = draw_calls.saturating_add(self.wide_lines.transparent_draw_count());
+            let wide_trans = self.wide_lines.transparent_draw_count();
+            if wide_trans > 0 {
+                draw_calls = draw_calls.saturating_add(wide_trans);
+                pipeline_switches = pipeline_switches.saturating_add(1);
+                bind_group_switches = bind_group_switches.saturating_add(1);
+                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
+            }
         }
-        for d in &self.points_draws {
-            let count = d.range.len() as u64;
-            if count > 0 {
-                draw_calls = draw_calls.saturating_add(1);
-                triangles = triangles.saturating_add(count * 2);
+        if !self.points_draws.is_empty() {
+            let mut any_points = false;
+            for d in &self.points_draws {
+                let count = d.range.len() as u64;
+                if count > 0 {
+                    draw_calls = draw_calls.saturating_add(1);
+                    triangles = triangles.saturating_add(count * 2);
+                    any_points = true;
+                    bind_group_switches = bind_group_switches.saturating_add(1);
+                }
+            }
+            if any_points {
+                pipeline_switches = pipeline_switches.saturating_add(1);
+                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
             }
         }
         if !self.ribbon_verts.is_empty() {
             draw_calls = draw_calls.saturating_add(1);
             triangles = triangles.saturating_add((self.ribbon_verts.len() / 3) as u64);
+            pipeline_switches = pipeline_switches.saturating_add(1);
+            bind_group_switches = bind_group_switches.saturating_add(1);
+            vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
         }
+
+        // Dynamic per-frame GPU buffer upload volume (uniforms, lights, shadows, instances, prims).
+        let active_lights = lighting.lights.len().min(MAX_LIGHTS) as u64;
+        let mut bytes_uploaded = (std::mem::size_of::<SceneUniforms>() as u64)
+            .saturating_add(active_lights.saturating_mul(80))
+            .saturating_add(
+                (self.shadow_count as u64).saturating_mul(std::mem::size_of::<glam::Mat4>() as u64),
+            );
+        for &batch_id in &self.batch_order {
+            if let Some(batch) = self.batches.get_id(batch_id) {
+                bytes_uploaded = bytes_uploaded.saturating_add(
+                    (batch.instances.len() as u64)
+                        .saturating_mul(std::mem::size_of::<InstanceData>() as u64),
+                );
+            }
+        }
+        bytes_uploaded = bytes_uploaded
+            .saturating_add(
+                u64::from(self.stats.uploaded_instances)
+                    .saturating_mul(std::mem::size_of::<InstanceData>() as u64),
+            )
+            .saturating_add(
+                (self.sprite_instances.len() as u64)
+                    .saturating_mul(std::mem::size_of::<SpriteInstance>() as u64),
+            )
+            .saturating_add(
+                (self.line_verts.len() as u64)
+                    .saturating_mul(std::mem::size_of::<LineVertex>() as u64),
+            )
+            .saturating_add(
+                (self.point_instances.len() as u64)
+                    .saturating_mul(std::mem::size_of::<PointInstance>() as u64),
+            )
+            .saturating_add(
+                (self.ribbon_verts.len() as u64)
+                    .saturating_mul(std::mem::size_of::<RibbonVertex>() as u64),
+            );
 
         self.stats.draw_calls = draw_calls;
         self.stats.triangles = triangles;
-        self.stats.active_lights = lighting.lights.len().min(MAX_LIGHTS) as u32;
+        self.stats.pipeline_switches = pipeline_switches;
+        self.stats.bind_group_switches = bind_group_switches;
+        self.stats.vertex_buffer_switches = vertex_buffer_switches;
+        self.stats.bytes_uploaded = bytes_uploaded;
+        self.stats.active_lights = active_lights as u32;
         self.stats.shadow_tiles = self.shadow_count as u32;
         self.stats.cached_shadow_tiles = self.shadow_cache.cached_count() as u32;
         self.stats.render_bundle_replays = u32::from(self.opaque_bundle.is_active());
@@ -479,9 +822,13 @@ impl Renderer {
         self.stats.compressed_textures = compressed;
         self.stats.texture_bytes = bytes;
         self.stats.cpu = CpuFrameTimings {
-            prepare_us: cpu_phases.0,
-            cull_us: cpu_phases.1,
-            upload_us: cpu_phases.2,
+            prepare_us: cpu_phases.prepare_us,
+            graph_us: cpu_phases.graph_us,
+            collect_us: cpu_phases.collect_us,
+            sort_us: cpu_phases.sort_us,
+            shadow_cull_us: cpu_phases.shadow_cull_us,
+            cull_us: cpu_phases.cull_us,
+            upload_us: cpu_phases.upload_us,
             encode_us: 0,
             opaque_bundle_hit: self.opaque_bundle.is_active(),
             compiled_pipelines: self.compiled_pipeline_count(),
@@ -499,15 +846,28 @@ mod tests {
         let stats = RenderStats::default();
         assert_eq!(stats.cpu, CpuFrameTimings::default());
         assert_eq!(stats.cpu.prepare_us, 0);
+        assert_eq!(stats.cpu.graph_us, 0);
+        assert_eq!(stats.cpu.collect_us, 0);
+        assert_eq!(stats.cpu.sort_us, 0);
+        assert_eq!(stats.cpu.shadow_cull_us, 0);
         assert_eq!(stats.cpu.cull_us, 0);
         assert_eq!(stats.cpu.upload_us, 0);
         assert_eq!(stats.cpu.encode_us, 0);
         assert!(!stats.cpu.opaque_bundle_hit);
         assert_eq!(stats.cpu.compiled_pipelines, 0);
+        assert_eq!(stats.pipeline_switches, 0);
+        assert_eq!(stats.bind_group_switches, 0);
+        assert_eq!(stats.vertex_buffer_switches, 0);
+        assert_eq!(stats.bytes_uploaded, 0);
 
-        let clock = FrameClock::start();
-        let t1 = clock.elapsed_us();
-        let t2 = clock.elapsed_us();
+        let start = FrameClock::start();
+        let mut phase = start;
+        let lap1 = phase.lap();
+        let lap2 = phase.lap();
+        let total = start.elapsed_to(phase);
+        assert!(total >= lap1.saturating_add(lap2).saturating_sub(1));
+        let t1 = start.elapsed_us();
+        let t2 = start.elapsed_us();
         assert!(t2 >= t1);
     }
 }
