@@ -92,17 +92,9 @@ jobs:
       - name: Adapter
         run: cargo test -p relic-render --features "${{ matrix.features }}" --test gpu_required -- --nocapture
 
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-
-      # One process per test.
-      - name: Test
-        run: cargo nextest run -p relic-render --features "${{ matrix.features }}" --no-fail-fast
-
       # Temporary: why several tests in one process crash.
       - name: Diagnose crashes
-        if: always()
+        continue-on-error: true
         timeout-minutes: 12
         run: |
           sudo apt-get install -y gdb > /dev/null
@@ -118,3 +110,9 @@ jobs:
             b=../../$(grep "/$t-" ../../bins)
             timeout 100 gdb -batch -ex run -ex 'bt 25' -ex 'thread apply all bt 8' --args $b --test-threads=4 2>&1 | grep -vE '^\[(New|Thread)' | tail -150
           done
+
+      - name: Test
+        run: scripts/test-isolated.sh --features "${{ matrix.features }}"
+
+      - name: Doc-tests
+        run: cargo test -p relic-render --features "${{ matrix.features }}" --doc
