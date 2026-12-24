@@ -326,7 +326,7 @@ fn both(add: &Add) -> Scene {
     scene
 }
 
-/// Whole scenes besides [`kinds`]: red fog over grey tiles, and red shadows.
+/// All [`kinds`], then red fog over some of them, and red shadows.
 fn scenes() -> Vec<(&'static str, Scene)> {
     let mut scenes: Vec<_> = kinds()
         .iter()
@@ -334,7 +334,7 @@ fn scenes() -> Vec<(&'static str, Scene)> {
         .collect();
     let fog = Fog::from_linear(RED, 0.0, 7.0);
     for (what, add) in opaque_kinds() {
-        // Unlit tiles in fog are mostly fog, as every other kind is.
+        // One kind for each shader that mixes the fog in itself.
         let what = match what {
             "lean untextured" => "fog over lean",
             "coated" => "fog over coated",
@@ -352,12 +352,11 @@ fn scenes() -> Vec<(&'static str, Scene)> {
 
     let mut shadows = Scene::new().with_background(0x000000);
     shadows.add_directional_light(DirectionalLight::new(TO_LIGHT, 1.0).with_cast_shadow(true));
-    let colour = StandardMaterial::new(RED, 0.0, 1.0).color;
     let catcher = ShadowMaterial {
-        color: colour,
+        color: RED,
         opacity: 1.0,
     };
-    let ground = Geometry::from(PlaneGeometry::new(2.0, 2.0));
+    let ground = PlaneGeometry::new(2.0, 2.0);
     shadows.add_mesh(Mesh::shadow_catcher(ground, catcher));
     // Out of the picture, but between the ground and the light.
     let lid = Mesh::new(Geometry::Box(Vec3::new(2.4, 0.1, 2.4)), red());
@@ -511,8 +510,7 @@ mod multiview {
         [Frame(left.to_vec()), Frame(right.to_vec())]
     }
 
-    /// Draws both eyes in one pass, exposed and tone-mapped in the shaders as for a headset, and
-    /// with [`REGION`], with [`IDENTITY`] and without a hook.
+    /// Both eyes are exposed and tone-mapped in the shaders, as for a headset.
     #[test]
     fn both_eyes_of_one_pass_are_grey_outside_a_region() {
         for shader_f16 in [false, true] {
