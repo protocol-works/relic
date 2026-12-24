@@ -299,8 +299,8 @@ optional `wgpu::Features`, and `supports_compute` lets a caller fall back at run
 - **GPU tests** in `relic-render` create a `GpuContext::headless()` and return early when no adapter
   exists, so runners without a GPU stay green. `tests/gpu_smoke.rs` renders complete frames and
   asserts on pixels. CI's GPU jobs run them on lavapipe, a software Vulkan adapter, through
-  `scripts/test-isolated.sh`; the few that only pass on a GPU are listed with reasons in
-  `scripts/lavapipe-expected-failures.txt`. `RELIC_REQUIRE_GPU=1` makes `tests/gpu_required.rs` fail
+  `scripts/test-isolated.sh`; the few that need a real GPU are listed with reasons in
+  `scripts/lavapipe-exceptions.txt`. `RELIC_REQUIRE_GPU=1` makes `tests/gpu_required.rs` fail
   where the others would skip.
 - **Rune integration** is tested without a GPU through `App::headless_relic_runtime`, which pairs
   Rune's headless runtime with `RelicCompositor::step_headless`.

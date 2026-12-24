@@ -64,13 +64,14 @@ jobs:
   # The job above has no adapter, so every GPU test there returns early and passes. This one
   # installs a software adapter to run them.
   gpu:
-    name: GPU tests (${{ matrix.features || 'default' }})
+    name: GPU tests (${{ matrix.features || 'default' }}, ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         features: ["", compute]
+        shard: [1/2, 2/2]
     env:
       # Turns "no adapter" from a skip into a failure (crates/relic-render/tests/gpu_required.rs).
       RELIC_REQUIRE_GPU: 1
@@ -96,7 +97,8 @@ jobs:
         run: scripts/test-isolated.sh --features "${{ matrix.features }}"
         env:
           SHARD: ${{ matrix.shard }}
-          EXPECTED_FAILURES: scripts/lavapipe-expected-failures.txt
+          EXCEPTIONS: scripts/lavapipe-exceptions.txt
 
       - name: Doc-tests
+        if: matrix.shard == '1/2'
         run: cargo test -p relic-render --features "${{ matrix.features }}" --doc
