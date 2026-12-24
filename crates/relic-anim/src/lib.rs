@@ -25,6 +25,10 @@
 //!   push-out for hair, capes, and straps.
 //! * [`MotionDatabase`] / [`TrajectoryPredictor`] / [`search_best_frame`] — pure-Rust z-score
 //!   normalized motion matching paired with [`Inertializer`].
+//! * [`HumanoidRig`] / [`PoseBuilder`] / [`ClipBuilder`] / [`GaitGenerator`] /
+//!   [`HumanoidAnimator`] / [`audit_clip`] — degree-based anatomical DSL, pose-to-pose spline &
+//!   overlapping-action clip authoring, biomechanical locomotion & gesture synthesizers, one-call
+//!   character controller facade, and self-verifying clip auditing.
 //!
 //! ```
 //! use glam::{Quat, Vec3};
@@ -51,25 +55,70 @@
 //! assert!(solve_two_bone_ik(&rig, &mut local, &mut model, &ik));
 //! assert!(model.transform(foot).position.distance(target) < 1e-4);
 //! ```
+//!
+//! Or synthesize, self-audit, and drive a full humanoid character with zero raw quaternion math:
+//!
+//! ```
+//! use glam::Vec3;
+//! use relic_anim::{
+//!     AnimStateSource, GaitGenerator, GaitParams, HumanoidAnimator, HumanoidRig, IdleParams,
+//!     audit_clip,
+//! };
+//!
+//! #[derive(Clone, Copy, PartialEq, Eq)]
+//! enum Loco { Idle, Walk }
+//!
+//! let humanoid = HumanoidRig::standard();
+//! let idle = GaitGenerator::idle(&humanoid, &IdleParams::default());
+//! let walk = GaitGenerator::walk(&humanoid, &GaitParams::default());
+//! assert!(audit_clip(&humanoid, &walk, 1.2).is_clean());
+//!
+//! let mut animator = HumanoidAnimator::new(
+//!     humanoid,
+//!     vec![idle, walk],
+//!     Loco::Idle,
+//!     AnimStateSource::looping_clip(0),
+//! )
+//! .with_state(Loco::Walk, AnimStateSource::looping_clip(1));
+//!
+//! animator.set_state(Loco::Walk);
+//! animator.set_look_at(Some(Vec3::new(0.4, 1.6, 2.5)));
+//! animator.step(1.0 / 60.0, 1.2, |_x, _z| 0.0);
+//! ```
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![warn(clippy::expect_used, clippy::panic)]
 
+pub mod audit;
 pub mod clip;
+pub mod clip_builder;
+pub mod gait;
 pub mod graph;
+pub mod humanoid;
 pub mod ik;
 pub mod inertialize;
 pub mod math;
 pub mod motion_match;
 pub mod pose;
+pub mod pose_builder;
 pub mod rig;
 pub mod secondary;
 
+pub use audit::{
+    ClipAuditIssue, ClipAuditReport, ClipAuditThresholds, JointAxis, JointLimitViolation,
+    audit_clip, audit_clip_with_thresholds,
+};
 pub use clip::{AnimEvent, BoneTrack, PoseClip};
+pub use clip_builder::{ClipBuilder, Ease};
+pub use gait::{GaitGenerator, GaitParams, IdleParams, StairParams};
 pub use graph::{
     AnimParams, AnimStateMachine, AnimStateSource, BlendMode2D, BlendSample1D, BlendSample2D,
     BlendSpace1D, BlendSpace2D, BlendWeights1D, MAX_BLEND2D_ACTIVE, TransitionKind,
+};
+pub use humanoid::{
+    BoneJointLimit, HumanoidAnimator, HumanoidBone, HumanoidRig, HumanoidRigBuilder,
+    JointAngleRange, JointLimits, Side,
 };
 pub use ik::{
     FabrikConfig, LookAtBone, LookAtConfig, OrientationWarpConfig, StrideWarpConfig,
@@ -83,6 +132,7 @@ pub use motion_match::{
     TrajectoryPredictor, search_best_frame,
 };
 pub use pose::{BoneMask, LocalPose, ModelPose, RootMotionDelta, RootMotionMode};
+pub use pose_builder::{ArmPose, LegPose, PoseBuilder};
 pub use rig::{Rig, RigBuilder, RigError};
 pub use secondary::{
     SpringBoneChain, SpringBoneCollider, SpringBoneConfig, TwistHelper, apply_twist_bone,

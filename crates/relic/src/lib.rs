@@ -302,16 +302,21 @@ pub use relic_render::wgpu;
 pub mod prelude {
     #[cfg(feature = "anim")]
     pub use relic_anim::{
-        AnimEvent, AnimParams, AnimStateMachine, AnimStateSource, BlendMode2D, BlendSample1D,
-        BlendSample2D, BlendSpace1D, BlendSpace2D, BlendWeights1D, BoneInertialState, BoneMask,
-        BoneTrack, DEFAULT_INERTIAL_HALF_LIFE, DEFAULT_TRAJECTORY_HORIZONS, FabrikConfig,
-        Inertializer, LocalPose, LookAtBone, LookAtConfig, MAX_BLEND2D_ACTIVE, MOTION_FEATURE_DIM,
-        ModelPose, MotionDatabase, MotionDatabaseBuilder, MotionFeature, MotionFeatureWeights,
-        MotionFrameMeta, MotionMatchResult, MotionQuery, OrientationWarpConfig, PoseClip, Rig,
-        RigBuilder, RigError, RootMotionDelta, RootMotionMode, SpringBoneChain, SpringBoneCollider,
-        SpringBoneConfig, StrideWarpConfig, TrajectoryPredictor, TransitionKind, TwistHelper,
-        TwoBoneIkConfig, apply_orientation_warp, apply_stride_warp, apply_twist_bone,
-        apply_twist_chain, search_best_frame, solve_fabrik, solve_look_at_chain, solve_two_bone_ik,
+        AnimEvent, AnimParams, AnimStateMachine, AnimStateSource, ArmPose, BlendMode2D,
+        BlendSample1D, BlendSample2D, BlendSpace1D, BlendSpace2D, BlendWeights1D,
+        BoneInertialState, BoneJointLimit, BoneMask, BoneTrack, ClipAuditIssue, ClipAuditReport,
+        ClipAuditThresholds, ClipBuilder, DEFAULT_INERTIAL_HALF_LIFE, DEFAULT_TRAJECTORY_HORIZONS,
+        Ease, FabrikConfig, GaitGenerator, GaitParams, HumanoidAnimator, HumanoidBone, HumanoidRig,
+        HumanoidRigBuilder, IdleParams, Inertializer, JointAngleRange, JointAxis,
+        JointLimitViolation, JointLimits, LegPose, LocalPose, LookAtBone, LookAtConfig,
+        MAX_BLEND2D_ACTIVE, MOTION_FEATURE_DIM, ModelPose, MotionDatabase, MotionDatabaseBuilder,
+        MotionFeature, MotionFeatureWeights, MotionFrameMeta, MotionMatchResult, MotionQuery,
+        OrientationWarpConfig, PoseBuilder, PoseClip, Rig, RigBuilder, RigError, RootMotionDelta,
+        RootMotionMode, Side, SpringBoneChain, SpringBoneCollider, SpringBoneConfig, StairParams,
+        StrideWarpConfig, TrajectoryPredictor, TransitionKind, TwistHelper, TwoBoneIkConfig,
+        apply_orientation_warp, apply_stride_warp, apply_twist_bone, apply_twist_chain, audit_clip,
+        audit_clip_with_thresholds, search_best_frame, solve_fabrik, solve_look_at_chain,
+        solve_two_bone_ik,
     };
     #[cfg(feature = "pbr-strand")]
     pub use relic_core::StrandParams;
@@ -530,6 +535,10 @@ mod anim_prelude_tests {
         let _inertial = Inertializer::new(rig.bone_count(), DEFAULT_INERTIAL_HALF_LIFE);
         let _pred = TrajectoryPredictor::new();
         assert_eq!(MOTION_FEATURE_DIM, 27);
+
+        let humanoid = HumanoidRig::standard();
+        let walk = GaitGenerator::walk(&humanoid, &GaitParams::default());
+        assert!(audit_clip(&humanoid, &walk, 1.2).is_clean());
     }
 }
 
