@@ -16,6 +16,7 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable};
 
 use super::RelicScene;
+use super::world_pos::FragmentReturn;
 use crate::mesh::GpuBlendMode;
 use crate::wgsl_tokens::{Token, next_token};
 
@@ -252,8 +253,17 @@ pub(crate) fn transform_custom_wgsl(
                 } else {
                     "    scene = _relic_stereo_scene.eyes[0u];\n"
                 };
+                let finish = match FragmentReturn::of(src, stripped_ret) {
+                    // The colour is one member of a struct, whose others pass as they are.
+                    Some(FragmentReturn::Member(member)) => format!(
+                        "    var _relic_raw = _relic_user_fs_main({call_args});\n    _relic_raw.{member} = _relic_finish_color(_relic_raw.{member});\n    return _relic_raw;"
+                    ),
+                    _ => format!(
+                        "    let _relic_raw = _relic_user_fs_main({call_args});\n    return _relic_finish_color(_relic_raw);"
+                    ),
+                };
                 suffix = format!(
-                    "\n{finish_wgsl}\n@fragment\nfn fs_main({outer_params}) -> {orig_ret} {{\n{scene_init}    let _relic_raw = _relic_user_fs_main({call_args});\n    return _relic_finish_color(_relic_raw);\n}}\n"
+                    "\n{finish_wgsl}\n@fragment\nfn fs_main({outer_params}) -> {orig_ret} {{\n{scene_init}{finish}\n}}\n"
                 );
             }
         }
@@ -624,6 +634,29 @@ fn fs_main(in: LampOut, @builtin(front_facing) above: bool,) -> @location(0) vec
         let out = transform_custom_wgsl(two_sided, true, DirectShaderMode::Agx);
         assert!(out.contains("fn _relic_user_fs_main(in: LampOut, above: bool) -> vec4<f32>"));
         assert!(out.contains("let _relic_raw = _relic_user_fs_main(in, above);"));
+    }
+
+    #[test]
+    fn a_colour_in_a_struct_is_exposed_and_its_other_members_are_kept() {
+        let source = r#"
+struct Painted { @builtin(frag_depth) depth: f32, @location(0) paint: vec4<f32> };
+@fragment
+fn fs_main(@builtin(position) at: vec4<f32>) -> Painted {
+    return Painted(at.z, vec4<f32>(0.5));
+}
+"#;
+        for mode in [DirectShaderMode::Agx, DirectShaderMode::Additive] {
+            let out = transform_custom_wgsl(source, false, mode);
+            assert!(out.contains("_relic_raw.paint = _relic_finish_color(_relic_raw.paint);"));
+            let module = wgpu::naga::front::wgsl::parse_str(&out)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&out)));
+            wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        }
     }
 
     fn read_multiview_layers(

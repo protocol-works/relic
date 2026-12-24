@@ -78,7 +78,7 @@ fn fs_main({entry_params}) -> {entry_ret} {{
 }
 
 /// Where the colour is in what a fragment entry point returns.
-enum FragmentReturn<'a> {
+pub(super) enum FragmentReturn<'a> {
     /// It is a bare `vec4<f32>`.
     Color,
     /// This member of a struct is the `vec4<f32>` at `@location(0)`.
@@ -87,7 +87,7 @@ enum FragmentReturn<'a> {
 
 impl<'a> FragmentReturn<'a> {
     /// `None` when `ret`, the return type without its attributes, is neither.
-    fn of(src: &'a str, ret: &str) -> Option<Self> {
+    pub(super) fn of(src: &'a str, ret: &str) -> Option<Self> {
         if is_vec4_f32(ret) {
             return Some(Self::Color);
         }
