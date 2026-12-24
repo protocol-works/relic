@@ -236,6 +236,7 @@ struct VertOut {
     @location(1) uv: vec2<f32>,
     @location(2) @interpolate(flat) color: vec4<f32>,
     //PROBE_VARYINGS
+    //@hook:    @location(5) @interpolate(flat) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -247,6 +248,7 @@ fn vs_main(v: VertIn) -> VertOut {
     out.fog_factor = 0.0;
     out.uv = v.uv;
     out.color = v.inst_color;
+    //@hook:    out.world_pos = world_center;
 
     if v.inst_color.a < 0.004 || size == 0.0 {
         out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);

@@ -830,6 +830,7 @@ impl Renderer {
                         r.set_shadow_atlas_size(512);
                         r
                     });
+                    pr.set_color_hook(self.color_hook().cloned());
                     pr.set_hdr_output(true);
                     pr.set_light_culling(self.light_culling);
                     for face in 0..6_u32 {

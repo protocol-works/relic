@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Wave 17: Physics CPU/GPU, Splat/Points/Probe Heavyweights & Core `f16` Shaders (`relic-physics`, `relic-render`)
+
+- **`relic-physics` CPU Solver, Narrowphase & SIMD Broadphase (`solver.rs`, `world.rs`, `collide.rs`, `collide/trimesh.rs`, `bvh.rs`, `broadphase.rs`):**
+  - Replaced `Vec3A` dot chains with 16-byte-aligned `Vec4` (`w = 0.0`) paired loads in PGS velocity solver (`-26% to -34%`), added L1-resident `SolverPosBody` + `clean_epoch_sum` watermarks in the position solver (`-44% to -56%`), pre-normalized body quaternions + Gottschalk unnormalized SAT bounds + `TriPrecomp` leaf plane culling (`-38% to -41%` narrowphase), and fixed SIMD broadphase alignment + 2-pass `O(slots + P)` pair counting sort (`-26.4%` `MovedBodies` / `-29.0%` `EverySubstep` `us/step`, 100% bit-identical checksums).
+- **GPU Compute `GpuSpringCloth` & `1.05M GpuParticleSystem` (`crates/relic-render/src/compute/{cloth*,particles*,colliders*}.rs`):**
+  - Added lossless 29-bit substep broadphase tags, 2D `8×8` spatial workgroup PBD projection/relaxation, fixed-point polish early-out, fused `cs_finalize_and_predict`/`cs_finalize_and_pack`, and batched uniform uploads (`cloth:pbd` `-30.5% to -35.0%` GPU time).
+  - Optimized `particles:sim` (`-40.1%` GPU time via partial pos/vel loads skipping `.color` on non-respawning particles and 1-hash-per-corner ILP curl noise) and `particles:draw` (`-7% to -18%` via `@builtin(vertex_index)` quads, frustum/faded degenerate culling, `pack2x16float` flat color varyings, and `exp2` falloff).
+- **`SplatPass`, `PointsPass`, `LinePass` & `256px 6-View Probe` (`crates/relic-render/src/{splat*,points,line,ibl/probe,renderer/offscreen}.rs`):**
+  - Switched `SplatPass` to a 6-vertex circumscribing hexagon (`-13.4%` corner area), `@interpolate(flat)` `pack2x16float` varyings, `exp2(-e2)` falloff, and opt-in `f16` (`1M SplatPass` `-10.4%`); switched untextured `PointsPass` discs to 3-vertex circumscribing triangles with vertex fog + lazy lean no-fog `LinePass` (`1M points + 500k lines` `-26.6% to -29.8%`); baked cubemap probes directly from cubemap-array faces on a dedicated 1× MSAA probe renderer (`-28.7%`).
+- **Core `f16` Shaders (`crates/relic-render/src/mesh/**`, `post/shaders/{ssao_f16,vbgi_f16}.rs`, `post/taa_wgsl_f16.rs`):**
+  - Trimmed Apple TBDR parameter-cache varyings and shortened `f32` live ranges in PBR shaders (`scene opaque` `-5% to -13%`), added streaming early-out `ssao:trace` (`-7% to -13%`), branchless quadrant-popcount `vbgi:trace` (`-2% to -6%`), and low-register streaming `taa:resolve` (`-9% to -13%`), all strictly `> 55 dB` PSNR parity (`wgpu::Features::empty()` default preserved).
+
 ### Performance — Wave 16: Instrumentation, SoA Culling & Bind Dedup, GPU Pass Tightening & Incremental Core/Physics (`relic-core`, `relic-physics`, `relic-render`)
 
 - **Instrumentation & Profiling (`crates/relic-render/src/renderer/{stats,stereo,viewport/pool}.rs`, `examples/bench_engine`):**

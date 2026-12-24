@@ -26,11 +26,11 @@ use super::{
 #[path = "particles_wgsl.rs"]
 mod particles_wgsl;
 
+pub(super) use particles_wgsl::PARTICLE_RENDER_WGSL;
 use particles_wgsl::{
     PARTICLE_COMPUTE_BINDINGS_WGSL, PARTICLE_COMPUTE_BODY_WGSL, PARTICLE_DEPTH_1X_DECL,
     PARTICLE_DEPTH_MSAA_DECL,
 };
-pub(super) use particles_wgsl::PARTICLE_RENDER_WGSL;
 
 const PARTICLE_WORKGROUP_SIZE: u32 = 256;
 const FLOOR_RESTITUTION: f32 = 0.55;
