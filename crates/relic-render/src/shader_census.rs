@@ -238,9 +238,10 @@ fn custom_shaders() {
                 pass.warm_pipeline(device, wgsl, *fragment_only, key, direct, 1);
             }
         }
-        // Direct exposure takes no struct from `fs_main`, with a hook or without.
         let (wgsl, fragment_only) = &depth_writer;
-        pass.warm_pipeline(device, wgsl, *fragment_only, opaque, false, 1);
+        for direct in [false, true] {
+            pass.warm_pipeline(device, wgsl, *fragment_only, opaque, direct, 1);
+        }
     });
 }
 
