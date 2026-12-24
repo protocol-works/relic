@@ -269,7 +269,7 @@ impl CloudStage {
             let march = group(
                 "relic-clouds-march-bg",
                 &pipes.march_bgl,
-                &[ubo.clone(), depth.clone()],
+                &ColorHookBinding::with_entry(cx.hook_binding(), &[ubo.clone(), depth.clone()]),
             );
             let pair = std::array::from_fn(|i| {
                 let prev = &targets.history[1 - i].view;
@@ -478,7 +478,7 @@ impl CloudStage {
         let depth = depth_entry(1, msaa);
         let march_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-clouds-march-bgl"),
-            entries: &[ubo, depth],
+            entries: &ColorHookBinding::with_layout_entry(hook, &[ubo, depth]),
         });
         let reproject_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-clouds-reproject-bgl"),

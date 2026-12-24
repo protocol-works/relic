@@ -17,6 +17,7 @@ use glam::{Mat4, Vec2, Vec3};
 use relic_core::{AERIAL_PERSPECTIVE_LUT_SIZE, AerialPerspectiveConfig, AtmosphereConfig};
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::{color_target, uniform_entry};
 use crate::ibl::create_trilinear_clamp_sampler;
 use crate::post::stage::{
@@ -393,22 +394,27 @@ impl AerialPerspectiveStage {
                 .device
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("relic-aerial-apply-bgl"),
-                    entries: &[
-                        uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
-                        depth_entry(1, cx.msaa),
-                        sampled_texture_entry(2),
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 3,
-                            visibility: wgpu::ShaderStages::FRAGMENT,
-                            ty: wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                                view_dimension: wgpu::TextureViewDimension::D3,
-                                multisampled: false,
+                    entries: &ColorHookBinding::with_layout_entry(
+                        cx.hook_binding(),
+                        &[
+                            uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                            depth_entry(1, cx.msaa),
+                            sampled_texture_entry(2),
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 3,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Texture {
+                                    sample_type: wgpu::TextureSampleType::Float {
+                                        filterable: true,
+                                    },
+                                    view_dimension: wgpu::TextureViewDimension::D3,
+                                    multisampled: false,
+                                },
+                                count: None,
                             },
-                            count: None,
-                        },
-                        sampler_entry(4),
-                    ],
+                            sampler_entry(4),
+                        ],
+                    ),
                 });
             let shader = hooked_fullscreen_shader(
                 cx.device,
@@ -452,13 +458,16 @@ impl AerialPerspectiveStage {
             let bg = cx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-aerial-apply-bg"),
                 layout: &pipe.bgl,
-                entries: &[
-                    buffer_entry(0, &self.ubo),
-                    view_entry(1, cx.depth),
-                    view_entry(2, color),
-                    view_entry(3, &sources.lut_view),
-                    sampler_bind(4, &sources.sampler),
-                ],
+                entries: &ColorHookBinding::with_entry(
+                    cx.hook_binding(),
+                    &[
+                        buffer_entry(0, &self.ubo),
+                        view_entry(1, cx.depth),
+                        view_entry(2, color),
+                        view_entry(3, &sources.lut_view),
+                        sampler_bind(4, &sources.sampler),
+                    ],
+                ),
             });
             self.bind_group = Some((sources.lut_view.clone(), bg));
         }
@@ -770,7 +779,12 @@ fn fs_aerial_apply(in: FsOut) -> @location(0) vec4<f32> {
 
     let uvw = vec3<f32>(t_u, t_v, t_w) * u.sun_lut_scale.z + vec3<f32>(u.sun_lut_scale.w);
     let ap = textureSampleLevel(ap_lut_tex, ap_sampler, uvw, 0.0);
-    let out_rgb = max(color.rgb, vec3<f32>(0.0)) * clamp(ap.a, 0.0, 1.0) + max(ap.rgb, vec3<f32>(0.0));
+    let out_rgb = max(color.rgb, vec3<f32>(0.0)) * clamp(ap.a, 0.0, 1.0) + max(ap.rgb, vec3<f32>(0.0)); //@nohook
+//@hook:    // The surface is recoloured already. The air in front of it takes the colour of the sky it
+//@hook:    // fades into, wherever the surface stands.
+//@hook:    let seen = clamp(ap.a, 0.0, 1.0);
+//@hook:    let veil = _relic_hook_veil(max(ap.rgb, vec3<f32>(0.0)), 1.0 - seen, ray_dir);
+//@hook:    let out_rgb = max(color.rgb, vec3<f32>(0.0)) * seen + veil;
     return vec4<f32>(out_rgb, color.a);
 }
 "#;

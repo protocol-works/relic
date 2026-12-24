@@ -50,7 +50,6 @@ pub(crate) struct StageHook<'a> {
 
 impl StageCx<'_> {
     /// The hook that this frame's shaders are woven with, whether or not it is active.
-    #[cfg(any(feature = "aerial-perspective", feature = "volumetric-clouds"))]
     pub(crate) fn hook_binding(&self) -> Option<&ColorHookBinding> {
         self.color_hook.map(|hook| hook.binding)
     }

@@ -73,7 +73,10 @@ impl SsrSurfacePipeline {
     pub(crate) fn with_hook(device: &wgpu::Device, hook: Option<&ColorHookBinding>) -> Self {
         let cam_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-ssr-surface-cam-bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            ),
         });
         let defaults = DefaultTextures::from_device(device);
         let pipelines = Self::compile_pair(device, &cam_bgl, &defaults.layout, None, hook);
@@ -82,7 +85,7 @@ impl SsrSurfacePipeline {
         let camera_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-ssr-surface-cam-bg"),
             layout: &cam_bgl,
-            entries: &[buffer_entry(0, &camera_buf)],
+            entries: &ColorHookBinding::with_entry(hook, &[buffer_entry(0, &camera_buf)]),
         });
         Self {
             hook: hook.cloned(),

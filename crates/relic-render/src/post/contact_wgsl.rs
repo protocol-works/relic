@@ -98,7 +98,8 @@ impl OcclusionKey {
             )
     }
 
-    fn needs_bent_gtso(self) -> bool {
+    /// Whether bent normals steer light, which is all that a colour hook changes here.
+    pub(super) fn needs_bent_gtso(self) -> bool {
         matches!(
             self.ao_mode,
             OcclusionAoMode::FullBentSsao { .. } | OcclusionAoMode::BilateralBentSsao { .. }

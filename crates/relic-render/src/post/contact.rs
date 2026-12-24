@@ -166,24 +166,32 @@ struct OcclusionPipeline {
     msaa: bool,
     hdr_format: wgpu::TextureFormat,
     bgl: wgpu::BindGroupLayout,
-    /// Per key, and per whether the hook recolours the picture.
+    /// Per key, and per whether it calls the colour hook. All have the layout with its block.
     variants: HashMap<(OcclusionKey, bool), wgpu::RenderPipeline>,
 }
 
 impl OcclusionPipeline {
-    fn new(device: &wgpu::Device, msaa: bool, hdr_format: wgpu::TextureFormat) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        msaa: bool,
+        hdr_format: wgpu::TextureFormat,
+        hook: Option<&ColorHookBinding>,
+    ) -> Self {
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-occlusion-bgl"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
-                depth_entry(1, msaa),
-                sampled_texture_entry(2),
-                sampled_texture_entry(3),
-                sampler_entry(4),
-                sampled_texture_entry(5),
-                sampled_cube_entry(6),
-                sampled_cube_entry(7),
-            ],
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[
+                    uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                    depth_entry(1, msaa),
+                    sampled_texture_entry(2),
+                    sampled_texture_entry(3),
+                    sampler_entry(4),
+                    sampled_texture_entry(5),
+                    sampled_cube_entry(6),
+                    sampled_cube_entry(7),
+                ],
+            ),
         });
         Self {
             msaa,
@@ -224,6 +232,17 @@ impl OcclusionPipeline {
         );
         self.variants.insert((key, hook.is_some()), pipeline);
     }
+
+    /// Compiles what a frame with `key` may draw. Where a colour hook makes a difference, that is
+    /// a version with it and one without, for scenes with and without values: a mere branch would
+    /// change how a compiler rounds the bilateral upsample. Both at once, so that giving a scene
+    /// values compiles nothing.
+    fn ensure_key(&mut self, cx: &StageCx<'_>, key: OcclusionKey) {
+        self.ensure_variant(cx.device, key, None);
+        if key.needs_bent_gtso() && cx.hook_binding().is_some() {
+            self.ensure_variant(cx.device, key, cx.hook_binding());
+        }
+    }
 }
 
 /// Compiles the occlusion variants with contact shadows, which are the longest, and creates the
@@ -234,7 +253,7 @@ pub(crate) fn compile_every_occlusion_shader(
     msaa: bool,
     hook: Option<&ColorHookBinding>,
 ) {
-    let mut pipeline = OcclusionPipeline::new(device, msaa, wgpu::TextureFormat::Rgba16Float);
+    let mut pipeline = OcclusionPipeline::new(device, msaa, wgpu::TextureFormat::Rgba16Float, hook);
     for key in OcclusionKey::every() {
         if key.contact {
             pipeline.ensure_variant(device, key, hook);
@@ -308,18 +327,18 @@ impl OcclusionStage {
             .as_ref()
             .is_none_or(|p| p.msaa != cx.msaa || p.hdr_format != cx.hdr_format)
         {
-            self.pipeline = Some(OcclusionPipeline::new(cx.device, cx.msaa, cx.hdr_format));
+            self.pipeline = Some(OcclusionPipeline::new(
+                cx.device,
+                cx.msaa,
+                cx.hdr_format,
+                cx.hook_binding(),
+            ));
             self.bind_group = None;
         }
         if let Some(pipe) = &mut self.pipeline {
-            let hook = cx.active_hook_binding();
-            pipe.ensure_variant(
-                cx.device,
-                OcclusionKey::new(contact, ao_enabled, ssao),
-                hook,
-            );
+            pipe.ensure_key(cx, OcclusionKey::new(contact, ao_enabled, ssao));
             if contact {
-                pipe.ensure_variant(cx.device, OcclusionKey::new(false, ao_enabled, ssao), hook);
+                pipe.ensure_key(cx, OcclusionKey::new(false, ao_enabled, ssao));
             }
         }
         let irr_opt = ibl.and_then(|s| s.irradiance_view.clone());
@@ -349,16 +368,19 @@ impl OcclusionStage {
             let bg = cx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-occlusion-bg"),
                 layout: &pipe.bgl,
-                entries: &[
-                    buffer_entry(0, &self.ubo),
-                    view_entry(1, cx.depth),
-                    view_entry(2, color),
-                    view_entry(3, ao),
-                    sampler_bind(4, cx.sampler),
-                    view_entry(5, ao_norm),
-                    view_entry(6, irr_view),
-                    view_entry(7, pref_view),
-                ],
+                entries: &ColorHookBinding::with_entry(
+                    cx.hook_binding(),
+                    &[
+                        buffer_entry(0, &self.ubo),
+                        view_entry(1, cx.depth),
+                        view_entry(2, color),
+                        view_entry(3, ao),
+                        sampler_bind(4, cx.sampler),
+                        view_entry(5, ao_norm),
+                        view_entry(6, irr_view),
+                        view_entry(7, pref_view),
+                    ],
+                ),
             });
             self.bind_group = Some((irr_opt, pref_opt, bg));
         }
@@ -395,10 +417,8 @@ impl OcclusionStage {
         let ao_w = cx.width.div_ceil(res_div).max(1) as f32;
         let ao_h = cx.height.div_ceil(res_div).max(1) as f32;
         let key = OcclusionKey::new(light_view.is_some(), ao_enabled, ssao);
-        let Some(variant_pipeline) = pipe
-            .variants
-            .get(&(key, cx.active_hook_binding().is_some()))
-        else {
+        let hooked = key.needs_bent_gtso() && cx.active_hook_binding().is_some();
+        let Some(variant_pipeline) = pipe.variants.get(&(key, hooked)) else {
             return;
         };
         let gtso_strength = if ssao.specular_occlusion.is_finite() {
@@ -516,5 +536,53 @@ mod tests {
         assert!(!ContactShadowConfig::disabled().active());
         assert!(!ContactShadowConfig::new().with_intensity(0.0).active());
         assert!(!ContactShadowConfig::new().with_max_distance(0.0).active());
+    }
+
+    /// With a colour hook, a scene that gets values finds its variant compiled. Without one, and
+    /// where no bent normals steer light, there is only the version that knows of no hook.
+    #[test]
+    fn both_variants_of_a_hooked_frame_are_made_at_once() {
+        use crate::{
+            ColorHook, EffectComposer, GpuContext, OffscreenTarget, PostProcessConfig, Renderer,
+            TargetFormats,
+        };
+        use relic_core::{ColorHookValues, PerspectiveCamera, Scene};
+
+        let gpu = match GpuContext::headless() {
+            Ok(gpu) => gpu,
+            Err(e) => {
+                eprintln!("skipping GPU test: {e}");
+                return;
+            }
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let plain = "fn color_hook(rgb: vec3<f32>, at: vec4<f32>) -> vec3<f32> { return rgb; }";
+        let hook = ColorHook::new(plain).expect("a valid hook");
+        let camera = PerspectiveCamera::new(0.8, 1.0, 0.1, 10.0).into_camera();
+        let target = OffscreenTarget::new(device, 32, 32, TargetFormats::default());
+        for (bent, hooked, variants) in [(true, true, 2), (true, false, 1), (false, true, 1)] {
+            let config = PostProcessConfig::new()
+                .with_ssao(SsaoConfig::default().with_bent_normals(bent))
+                .with_contact_shadows(ContactShadowConfig::new());
+            let mut composer = EffectComposer::with_config(device, 32, 32, 1, config);
+            let mut renderer = Renderer::new(device, composer.hdr_formats());
+            renderer.set_color_hook(hooked.then(|| hook.clone()));
+            let mut scene = Scene::new();
+            for values in [None, Some(ColorHookValues::EMPTY)] {
+                scene.set_color_hook_values(values);
+                renderer.render_with_composer(
+                    &mut composer,
+                    device,
+                    queue,
+                    &scene,
+                    &camera,
+                    &target,
+                );
+                let stage = composer.lazy.occlusion.as_ref().expect("the stage ran");
+                let pipeline = stage.pipeline.as_ref().expect("it has pipelines");
+                // Each with and without contact shadows.
+                assert_eq!(pipeline.variants.len(), 2 * variants, "bent {bent}");
+            }
+        }
     }
 }
