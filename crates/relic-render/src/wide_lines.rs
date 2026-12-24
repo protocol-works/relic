@@ -18,6 +18,7 @@ use glam::{Mat4, Vec3};
 use relic_core::{Camera, Fog};
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::line::LineBlend;
 
@@ -321,7 +322,8 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
         let fog = clamp((dist - u.fog_params.x) / u.fog_params.y, 0.0, 1.0);
         rgb = mix(rgb, u.fog_color.rgb, fog);
     }
-    return vec4<f32>(rgb, in.color.a * coverage);
+    //@hook:    return vec4<f32>(_relic_hook(rgb, in.world_pos), in.color.a * coverage);
+    return vec4<f32>(rgb, in.color.a * coverage); //@nohook
 }
 "#;
 
@@ -356,13 +358,28 @@ pub struct WideLinePass {
 impl WideLinePass {
     /// Creates a wide-line pass targeting `formats` with initial room for `capacity` segments.
     pub fn new(device: &wgpu::Device, formats: TargetFormats, capacity: usize) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-wide-line-shader"),
-            source: wgpu::ShaderSource::Wgsl(WIDE_LINE_WGSL.into()),
-        });
+        Self::with_hook(device, formats, capacity, None)
+    }
+
+    pub(crate) fn with_hook(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        capacity: usize,
+        hook: Option<&ColorHookBinding>,
+    ) -> Self {
+        let shader = crate::shader_module::create(
+            device,
+            "relic-wide-line-shader",
+            WIDE_LINE_WGSL,
+            hook.map(|hook| hook.shader(0)),
+            None,
+        );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-wide-line-bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            ),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-wide-line-pl"),
@@ -433,10 +450,13 @@ impl WideLinePass {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-wide-line-bg"),
             layout: &bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
+            entries: &ColorHookBinding::with_entry(
+                hook,
+                &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                }],
+            ),
         });
 
         Self {
@@ -569,6 +589,22 @@ impl WideLinesState {
         self.pass = None;
     }
 
+    pub(crate) fn is_warm(&self) -> bool {
+        self.pass.is_some()
+    }
+
+    /// Creates the pass, unless there is one.
+    pub(crate) fn warm(
+        &mut self,
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        hook: Option<&ColorHookBinding>,
+    ) {
+        let _ = self
+            .pass
+            .get_or_insert_with(|| WideLinePass::with_hook(device, formats, 512, hook));
+    }
+
     pub(crate) fn clear_frame(&mut self) {
         self.segments.clear();
         self.opaque_draws.clear();
@@ -622,13 +658,14 @@ impl WideLinesState {
         viewport: (u32, u32),
         formats: TargetFormats,
         fog: Option<Fog>,
+        hook: Option<&ColorHookBinding>,
     ) {
         if !self.segments.is_empty() {
             let uniforms = WideLineUniforms::new(camera, viewport.0, viewport.1, fog);
-            let pass = self
-                .pass
-                .get_or_insert_with(|| WideLinePass::new(device, formats, 512));
-            pass.prepare_with(device, uploader, &uniforms, &self.segments);
+            self.warm(device, formats, hook);
+            if let Some(pass) = &mut self.pass {
+                pass.prepare_with(device, uploader, &uniforms, &self.segments);
+            }
         } else if let Some(pass) = &mut self.pass {
             let uniforms = WideLineUniforms::new(camera, viewport.0, viewport.1, fog);
             pass.prepare_with(device, uploader, &uniforms, &[]);

@@ -4,6 +4,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::{CameraBinding, TargetFormats, color_target};
 
 /// One ribbon vertex (36 bytes).
@@ -147,6 +148,7 @@ struct VertOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
+    //@hook:@location(2) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -155,6 +157,7 @@ fn vs_main(v: VertIn) -> VertOut {
     out.clip_pos = cam.view_proj * vec4<f32>(v.pos, 1.0);
     out.uv = v.uv;
     out.color = v.color;
+    //@hook:    out.world_pos = v.pos;
     return out;
 }
 
@@ -165,7 +168,9 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let end_fade = smoothstep(0.0, 0.12, in.uv.y) * smoothstep(1.0, 0.88, in.uv.y);
     let pulse = 0.78 + 0.22 * sin(in.uv.y * 12.0 - cam.params.x * 3.0);
     let alpha = in.color.a * profile * end_fade * pulse;
-    return vec4<f32>(in.color.rgb * (1.1 + 0.35 * profile), alpha);
+    //@hook:    let rgb = in.color.rgb * (1.1 + 0.35 * profile);
+    //@hook:    return vec4<f32>(_relic_hook(rgb, in.world_pos), alpha);
+    return vec4<f32>(in.color.rgb * (1.1 + 0.35 * profile), alpha); //@nohook
 }
 "#;
 
@@ -176,6 +181,7 @@ pub struct RibbonPass {
     vertex_buf: wgpu::Buffer,
     capacity: usize,
     count: u32,
+    hook: Option<ColorHookBinding>,
 }
 
 impl RibbonPass {
@@ -186,13 +192,27 @@ impl RibbonPass {
         formats: TargetFormats,
         capacity: usize,
     ) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-ribbon-shader"),
-            source: wgpu::ShaderSource::Wgsl(RIBBON_WGSL.into()),
-        });
+        Self::with_hook(device, camera, formats, capacity, None)
+    }
+
+    pub(crate) fn with_hook(
+        device: &wgpu::Device,
+        camera: &CameraBinding,
+        formats: TargetFormats,
+        capacity: usize,
+        hook: Option<&ColorHookBinding>,
+    ) -> Self {
+        let shader = crate::shader_module::create(
+            device,
+            "relic-ribbon-shader",
+            RIBBON_WGSL,
+            hook.map(|hook| hook.shader(1)),
+            None,
+        );
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-ribbon-pl"),
-            bind_group_layouts: &[Some(&camera.layout)],
+            bind_group_layouts: &[Some(&camera.layout), hook.map(ColorHookBinding::layout)]
+                [..if hook.is_some() { 2 } else { 1 }],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -236,6 +256,7 @@ impl RibbonPass {
             vertex_buf,
             capacity,
             count: 0,
+            hook: hook.cloned(),
         }
     }
 
@@ -287,6 +308,9 @@ impl RibbonPass {
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &camera.bind_group, &[]);
+        if let Some(hook) = &self.hook {
+            pass.set_bind_group(1, hook.bind_group(), &[]);
+        }
         pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
         pass.draw(0..self.count, 0..1);
     }

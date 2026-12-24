@@ -1,14 +1,14 @@
 //! What temporal anti-aliasing needs to know beyond the scene's entries: whether the scene-wide
 //! state changed since the last frame (scene time, morph weights, lights, fog, background,
-//! environment, irradiance volume, box bevel), whether the scene holds geometry that animates
+//! environment, irradiance volume, box bevel, values of a colour hook), whether the scene holds geometry that animates
 //! without motion vectors (skinned and VAT meshes), and the settings of the post stages that run
 //! before the resolve. The entries themselves (meshes, materials, textures, instances, sprites,
 //! lines, points, ribbons, mirrors, water, offscreen views, placements) are compared by the
 //! renderer's content watch.
 
 use relic_core::{
-    AmbientLight, AtmosphereConfig, DirectionalLight, EnvironmentConfig, Fog, HemisphereLight,
-    PointLight, RectAreaLight, Scene, SpotLight,
+    AmbientLight, AtmosphereConfig, ColorHookValues, DirectionalLight, EnvironmentConfig, Fog,
+    HemisphereLight, PointLight, RectAreaLight, Scene, SpotLight,
 };
 
 #[cfg(feature = "pbr-sss")]
@@ -121,6 +121,9 @@ pub(super) struct SceneWatch {
     time: u32,
     morphs: u64,
     background: [u32; 3],
+    clear_color: Option<[u32; 3]>,
+    /// The values that the renderer's colour hook reads: none without a hook.
+    color_hook: Option<ColorHookValues>,
     environment_intensity: u32,
     studio_fill_intensity: u32,
     multi_scattering_ggx: bool,
@@ -163,8 +166,9 @@ impl SceneWatch {
         self.seen = false;
     }
 
-    /// Compares `scene` with the last observed frame.
-    pub(super) fn observe(&mut self, scene: &Scene) -> SceneChange {
+    /// Compares `scene`, drawn with or without a colour hook (`hooked`), with the last observed
+    /// frame.
+    pub(super) fn observe(&mut self, scene: &Scene, hooked: bool) -> SceneChange {
         let fold = |hash: u64, generation: u64| {
             hash.wrapping_mul(0x0100_0000_01b3).wrapping_add(generation)
         };
@@ -183,6 +187,9 @@ impl SceneWatch {
         changed |= update(&mut self.time, scene.time.to_bits());
         changed |= update(&mut self.morphs, morphs);
         changed |= update(&mut self.background, scene.background.map(f32::to_bits));
+        let clear_color = scene.clear_color.map(|c| c.map(f32::to_bits));
+        changed |= update(&mut self.clear_color, clear_color);
+        changed |= update(&mut self.color_hook, scene.color_hook.filter(|_| hooked));
         changed |= update(
             &mut self.environment_intensity,
             scene.environment_intensity.to_bits(),
@@ -266,42 +273,68 @@ mod tests {
             StandardMaterial::default(),
         ));
         let mut watch = SceneWatch::default();
-        assert_eq!(watch.observe(&scene), SceneChange::default(), "first frame");
-        assert!(!watch.observe(&scene).changed, "nothing changed");
+        assert_eq!(
+            watch.observe(&scene, true),
+            SceneChange::default(),
+            "first frame"
+        );
+        assert!(!watch.observe(&scene, true).changed, "nothing changed");
 
         scene.time += 1.0 / 60.0;
-        assert!(watch.observe(&scene).changed, "time-driven animation");
-        assert!(!watch.observe(&scene).changed);
+        assert!(watch.observe(&scene, true).changed, "time-driven animation");
+        assert!(!watch.observe(&scene, true).changed);
 
         scene.add_point_light(PointLight::new(Vec3::Y, 0xffffff, 2.0, 10.0));
-        assert!(watch.observe(&scene).changed, "a new light");
-        assert!(!watch.observe(&scene).changed);
+        assert!(watch.observe(&scene, true).changed, "a new light");
+        assert!(!watch.observe(&scene, true).changed);
 
         scene.directional_light.intensity *= 2.0;
-        assert!(watch.observe(&scene).changed, "a brighter sun");
+        assert!(watch.observe(&scene, true).changed, "a brighter sun");
 
         scene.fog = Some(Fog::new(0x000000, 1.0, 10.0));
-        assert!(watch.observe(&scene).changed, "fog");
-        assert!(!watch.observe(&scene).changed);
+        assert!(watch.observe(&scene, true).changed, "fog");
+        assert!(!watch.observe(&scene, true).changed);
 
         scene.set_atmosphere(Some(AtmosphereConfig::golden_hour()));
-        assert!(watch.observe(&scene).changed, "procedural atmosphere");
-        assert!(!watch.observe(&scene).changed);
+        assert!(watch.observe(&scene, true).changed, "procedural atmosphere");
+        assert!(!watch.observe(&scene, true).changed);
+
+        scene.set_clear_color(Some([0.5; 3]));
+        assert!(watch.observe(&scene, true).changed, "clear colour");
+        assert!(!watch.observe(&scene, true).changed);
 
         watch.reset();
         scene.time += 1.0;
         assert!(
-            !watch.observe(&scene).changed,
+            !watch.observe(&scene, true).changed,
             "a reset forgets the last frame"
         );
+    }
+
+    #[test]
+    fn values_count_only_with_a_hook_and_settle_even_if_they_are_not_numbers() {
+        let mut scene = Scene::new();
+        let mut watch = SceneWatch::default();
+        watch.observe(&scene, true);
+        for value in [1.0, 2.0, f32::NAN] {
+            scene.set_color_hook_values(Some(ColorHookValues::new([[value; 4]])));
+            assert!(watch.observe(&scene, true).changed, "values of {value}");
+            assert!(!watch.observe(&scene, true).changed, "still {value}");
+        }
+        assert!(watch.observe(&scene, false).changed, "the hook is gone");
+        scene.set_color_hook_values(Some(ColorHookValues::EMPTY));
+        assert!(!watch.observe(&scene, false).changed, "nothing reads them");
+        assert!(watch.observe(&scene, true).changed, "a hook without values");
+        scene.set_color_hook_values(None);
+        assert!(watch.observe(&scene, true).changed, "values taken away");
     }
 
     #[test]
     fn skinned_meshes_count_as_animating_without_motion_vectors_but_not_as_a_change() {
         let mut scene = Scene::new();
         let mut watch = SceneWatch::default();
-        watch.observe(&scene);
-        assert!(!watch.observe(&scene).unvectored);
+        watch.observe(&scene, true);
+        assert!(!watch.observe(&scene, true).unvectored);
         let mesh = sphere_mesh(1.0, 8, 8);
         let count = mesh.vertices.len();
         scene.add_skinned_mesh(SkinnedMesh::new(
@@ -311,7 +344,7 @@ mod tests {
             Skeleton::new(Vec::new(), Vec::new()),
             StandardMaterial::default(),
         ));
-        let seen = watch.observe(&scene);
+        let seen = watch.observe(&scene, true);
         assert!(
             seen.unvectored,
             "tight clip while skinned meshes are in the scene"

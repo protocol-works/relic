@@ -149,10 +149,11 @@ impl EffectComposer {
         } else {
             self.outline_scissor = OutlineScissorState::Empty;
         }
+        let hooked = self.lazy.color_hook.is_some();
         let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) else {
             return;
         };
-        stage.scene = stage.watch.observe(scene);
+        stage.scene = stage.watch.observe(scene, hooked);
     }
 
     /// Readies the reactive mask at the size the scene renders at (the internal size while

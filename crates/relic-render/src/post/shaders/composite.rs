@@ -84,16 +84,19 @@ impl CompositeKey {
         }
     }
 
-    /// Predicts the active composite key for pipeline pre-warming from `config`.
+    /// Predicts the active composite key for pipeline pre-warming from `config`. `passes_active`
+    /// says whether a [`crate::post::RenderPassHook`] runs.
     pub(in crate::post) fn predicted(
         config: &PostProcessConfig,
         froxel_active: bool,
         rc_active: bool,
+        passes_active: bool,
     ) -> Self {
         let run_ssao = config.ssao.active();
         let hdr_folds_ao = config.contact_shadows.active()
             || config.ssao.bent_normals_active()
             || rc_active
+            || passes_active
             || config.ssr.active()
             || config.light_shafts.active()
             || froxel_active

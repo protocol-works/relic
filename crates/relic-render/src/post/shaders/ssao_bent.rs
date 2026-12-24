@@ -820,21 +820,29 @@ fn apply_gtso_and_bent_ibl(
     let cone_vis = bent_cone_specular_occlusion(r_unbent, b_w, ao, est_rough);
     let spec_vis = mix(ao, gtso * cone_vis, gtso_strength);
 
+//@hook:    // `rgb` is recoloured already, so the environment that steers it is too.
+//@hook:    let hook_here = _relic_hook_at((u.inv_view * vec4<f32>(p_c, 1.0)).xyz);
     let diff_steer = mix(
         vec3<f32>(1.0),
-        clamp((irr_b + vec3<f32>(1e-3)) / (irr_n + vec3<f32>(1e-3)), vec3<f32>(0.08), vec3<f32>(1.0)),
+        clamp((irr_b + vec3<f32>(1e-3)) / (irr_n + vec3<f32>(1e-3)), vec3<f32>(0.08), vec3<f32>(1.0)), //@nohook
+//@hook:        clamp((_relic_hook_filter(irr_b, hook_here) + vec3<f32>(1e-3)) / (_relic_hook_filter(irr_n, hook_here) + vec3<f32>(1e-3)), vec3<f32>(0.08), vec3<f32>(1.0)),
         gtso_strength,
     );
     let spec_steer = mix(
         vec3<f32>(1.0),
-        clamp((pref_b + vec3<f32>(1e-3)) / (pref_n + vec3<f32>(1e-3)), vec3<f32>(0.05), vec3<f32>(1.0)),
+        clamp((pref_b + vec3<f32>(1e-3)) / (pref_n + vec3<f32>(1e-3)), vec3<f32>(0.05), vec3<f32>(1.0)), //@nohook
+//@hook:        clamp((_relic_hook_filter(pref_b, hook_here) + vec3<f32>(1e-3)) / (_relic_hook_filter(pref_n, hook_here) + vec3<f32>(1e-3)), vec3<f32>(0.05), vec3<f32>(1.0)),
         gtso_strength,
     );
 
     let om_nv = 1.0 - ndotv;
     let om2 = om_nv * om_nv;
     let f_grazing = 0.04 + 0.96 * (om2 * om2 * om_nv);
-    let ibl_ceiling = max(irr_n * 1.25 + pref_n * (0.30 + 0.95 * f_grazing), vec3<f32>(0.40));
+    let ibl_ceiling = max(irr_n * 1.25 + pref_n * (0.30 + 0.95 * f_grazing), vec3<f32>(0.40)); //@nohook
+//@hook:    let ibl_ceiling = _relic_hook_grade(
+//@hook:        max(irr_n * 1.25 + pref_n * (0.30 + 0.95 * f_grazing), vec3<f32>(0.40)),
+//@hook:        hook_here,
+//@hook:    );
     let indirect_rgb = min(rgb, ibl_ceiling);
     let direct_excess = max(rgb - ibl_ceiling, vec3<f32>(0.0));
 

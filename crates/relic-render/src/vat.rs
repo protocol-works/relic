@@ -432,11 +432,13 @@ impl VatMeshPass {
         let idx = usize::from(coverage) + eval_mode.index() * 2;
         self.pbr_shaders[idx].get_or_init(|| {
             let pbr_wgsl = wgsl::build_vat_pbr_wgsl(coverage, bilinear);
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(pbr_wgsl.into()),
-                })
+            crate::shader_module::create(
+                &self.device,
+                label,
+                &pbr_wgsl,
+                self.shared.hook_shader(),
+                None,
+            )
         })
     }
 
@@ -457,12 +459,38 @@ impl VatMeshPass {
         })
     }
 
+    /// Compiles one pipeline of every lit shader variant.
+    #[cfg(test)]
+    pub(crate) fn compile_every_shader(&self) {
+        for eval_mode in [VatEvalMode::Bicubic, VatEvalMode::Bilinear] {
+            for coverage in [false, true] {
+                let key = MeshPipelineKey::OPAQUE.with_alpha_to_coverage(coverage);
+                self.pipeline(key, eval_mode);
+            }
+        }
+    }
+
+    fn pipeline_slot(&self, key: MeshPipelineKey, eval_mode: VatEvalMode) -> usize {
+        key.index()
+            + usize::from(key.covers(self.formats.samples)) * MeshPipelineKey::KEY_COUNT
+            + eval_mode.index() * (MeshPipelineKey::KEY_COUNT * 2)
+    }
+
+    /// Whether the lit pipeline for `key` is compiled.
+    pub(crate) fn has_pipeline(&self, key: MeshPipelineKey, eval_mode: VatEvalMode) -> bool {
+        self.pipelines[self.pipeline_slot(key, eval_mode)]
+            .get()
+            .is_some()
+    }
+
+    /// Compiles the lit pipeline for `key` ahead of its first draw.
+    pub(crate) fn warm_pipeline(&self, key: MeshPipelineKey, eval_mode: VatEvalMode) {
+        let _ = self.pipeline(key, eval_mode);
+    }
+
     fn pipeline(&self, key: MeshPipelineKey, eval_mode: VatEvalMode) -> &wgpu::RenderPipeline {
         let coverage = key.covers(self.formats.samples);
-        let slot = key.index()
-            + usize::from(coverage) * MeshPipelineKey::KEY_COUNT
-            + eval_mode.index() * (MeshPipelineKey::KEY_COUNT * 2);
-        self.pipelines[slot].get_or_init(|| {
+        self.pipelines[self.pipeline_slot(key, eval_mode)].get_or_init(|| {
             let pbr_shader = self.pbr_shader(coverage, eval_mode);
             let pbr_buffers = Self::pbr_buffers();
             let compare = wgpu::CompareFunction::LessEqual;

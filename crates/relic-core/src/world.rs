@@ -14,6 +14,7 @@ use crate::camera::{Camera, Ray};
 #[cfg(feature = "volumetric-clouds")]
 use crate::clouds::VolumetricCloudConfig;
 use crate::color::{hex_rgb, srgb_to_linear};
+use crate::color_hook::ColorHookValues;
 #[cfg(feature = "dust-motes")]
 use crate::dust_motes::DustMotesConfig;
 use crate::environment::EnvironmentConfig;
@@ -123,6 +124,11 @@ pub struct Scene {
     pub directional_light: DirectionalLight,
     /// Optional distance fog.
     pub fog: Option<Fog>,
+    /// Values for the renderer's colour hook. `None`: the hook leaves this scene alone.
+    pub color_hook: Option<ColorHookValues>,
+    /// What a view is cleared to (**linear** RGB), if not [`Self::background`]. Never recoloured by
+    /// a colour hook.
+    pub clear_color: Option<[f32; 3]>,
     /// Optional baked light for meshes that have no [`crate::Lightmap`].
     pub irradiance_volume: Option<IrradianceVolume>,
     /// Optional HDR equirectangular environment map for Image-Based Lighting (IBL) and skybox rendering.
@@ -208,6 +214,8 @@ impl Scene {
             hemisphere_light: None,
             directional_light: DirectionalLight::default(),
             fog: None,
+            color_hook: None,
+            clear_color: None,
             irradiance_volume: None,
             environment: None,
             atmosphere: None,
@@ -263,6 +271,13 @@ impl Scene {
     #[must_use]
     pub fn with_fog(mut self, fog: Fog) -> Self {
         self.fog = Some(fog);
+        self
+    }
+
+    /// Hands `values` to the renderer's colour hook. Does nothing unless the renderer has a hook.
+    #[must_use]
+    pub fn with_color_hook_values(mut self, values: ColorHookValues) -> Self {
+        self.color_hook = Some(values);
         self
     }
 

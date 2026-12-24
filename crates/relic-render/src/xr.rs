@@ -712,6 +712,10 @@ impl StereoSwapchainAttachments {
 /// Dedicated left and right [`EffectComposer`] instances so temporal post-processing stages
 /// (`TaaConfig`, temporal SSR, temporal light shafts) keep independent history buffers per eye
 /// without stereo parallax cross-talk.
+///
+/// Nothing warms the two by itself. To compile nothing in the first frame, call
+/// [`EffectComposer::set_color_hook`] (if the renderer has a [`crate::ColorHook`]) and then
+/// [`EffectComposer::warm_pipelines`] on each, and give each its own [`crate::RenderPassHook`]s.
 #[derive(Debug)]
 pub struct StereoComposer {
     /// Left-eye HDR post-processing composer.

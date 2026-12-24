@@ -14,10 +14,12 @@ use glam::Vec3;
 use relic_core::{Camera, Fog};
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::irradiance_volume::{
     IrradianceVolumeBinding, ProbeLightGroup, ProbeShader, probe_variant_wgsl,
 };
+use crate::shader_module::Patch;
 
 const ADDITIVE_BLENDING: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
@@ -250,9 +252,11 @@ fn shade(base: vec3<f32>, in: VertOut) -> vec3<f32> {
     if u.viewport_fog.w > 0.0001 {
         let dist = length(in.world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - u.viewport_fog.z) / u.viewport_fog.w, 0.0, 1.0);
-        return mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, fog);
+    //@hook:        return _relic_hook(mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, fog), in.world_pos);
+        return mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, fog); //@nohook
     }
-    return rgb;
+    //@hook:    return _relic_hook(rgb, in.world_pos);
+    return rgb; //@nohook
 }
 
 @fragment
@@ -296,6 +300,7 @@ pub(crate) struct PointsPipelineKey {
 /// texture by each point's linear RGBA color.
 #[derive(Debug)]
 pub struct PointsPass {
+    hook: Option<ColorHookBinding>,
     device: wgpu::Device,
     formats: TargetFormats,
     multiview_mask: Option<NonZeroU32>,
@@ -356,7 +361,7 @@ fn patch_points_wgsl_for_multiview(src: &str) -> String {
 impl PointsPass {
     /// Builds a particle/point-cloud pass for `formats` with initial room for `capacity` points.
     pub fn new(device: &wgpu::Device, formats: TargetFormats, capacity: usize) -> Self {
-        Self::new_with_multiview(device, formats, capacity, None)
+        Self::new_with_multiview(device, formats, capacity, None, None)
     }
 
     /// Builds a particle/point-cloud pass for `formats` and an optional multiview mask.
@@ -365,10 +370,14 @@ impl PointsPass {
         formats: TargetFormats,
         capacity: usize,
         multiview_mask: Option<NonZeroU32>,
+        hook: Option<&ColorHookBinding>,
     ) -> Self {
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-points-uniform-bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            ),
         });
         let texture_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-points-texture-bgl"),
@@ -432,10 +441,13 @@ impl PointsPass {
         let uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-points-uniform-bg"),
             layout: &uniform_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
+            entries: &ColorHookBinding::with_entry(
+                hook,
+                &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                }],
+            ),
         });
 
         let default_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -464,6 +476,7 @@ impl PointsPass {
         let white_bg = create_texture_bg(device, &texture_bgl, &white_view, &default_sampler);
 
         Self {
+            hook: hook.cloned(),
             device: device.clone(),
             formats,
             multiview_mask,
@@ -489,17 +502,25 @@ impl PointsPass {
     fn shader(&self, probe: bool) -> &wgpu::ShaderModule {
         self.shaders[usize::from(probe)].get_or_init(|| {
             let base = probe_variant_wgsl(POINTS_WGSL, probe, PROBE_SHADER);
-            let source = if self.multiview_mask.is_some() {
-                patch_points_wgsl_for_multiview(&base)
-            } else {
-                base
-            };
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("relic-points-shader"),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                })
+            let hook = self.hook.as_ref().map(|hook| hook.shader(0));
+            let patch: Option<Patch<'_>> = self
+                .multiview_mask
+                .map(|_| &patch_points_wgsl_for_multiview as _);
+            crate::shader_module::create(&self.device, "relic-points-shader", &base, hook, patch)
         })
+    }
+
+    /// Compiles one pipeline of every shader variant.
+    #[cfg(test)]
+    pub(crate) fn compile_every_shader(&self) {
+        for probe in [false, true] {
+            self.pipeline(PointsPipelineKey {
+                probe,
+                textured: false,
+                additive: false,
+                depth_write: true,
+            });
+        }
     }
 
     fn pipeline(&self, key: PointsPipelineKey) -> &wgpu::RenderPipeline {
@@ -1077,6 +1098,7 @@ mod tests {
                 TargetFormats::single_sample(),
                 16,
                 NonZeroU32::new(0b11),
+                None,
             );
         }
     }

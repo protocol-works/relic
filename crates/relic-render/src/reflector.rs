@@ -11,6 +11,7 @@ use glam::{Mat4, Vec3};
 use relic_core::{Camera, Fog, ReflectorEntry};
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::irradiance_volume::{IrradianceVolumeBinding, ProbeLightGroup, probe_light_wgsl};
 
@@ -116,12 +117,17 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let f0 = clamp(u.color_reflectivity.w, 0.0, 1.0);
     let fresnel = f0 + (1.0 - f0) * grazing2 * grazing2 * grazing;
 
-    var rgb = mirrored * u.color_reflectivity.rgb * fresnel;
+    //@hook:    // The hook already recoloured the mirror image, but not the mirror's tint and the fog.
+    //@hook:    let hook_here = _relic_hook_at(in.world_pos);
+    //@hook:    var rgb = mirrored * _relic_hook_filter(u.color_reflectivity.rgb, hook_here) * fresnel;
+    var rgb = mirrored * u.color_reflectivity.rgb * fresnel; //@nohook
     let fog_range = u.size_fog.w;
     if fog_range > 0.0001 {
         let fog = clamp((dist - u.size_fog.z) / fog_range, 0.0, 1.0);
         if (fog > 0.0) {
-            rgb = mix(rgb, u.fog_color.rgb * probe_tint(in.world_pos).fog, fog);
+    //@hook:            let fog_color = u.fog_color.rgb * probe_tint(in.world_pos).fog;
+    //@hook:            rgb = mix(rgb, _relic_hook_grade(fog_color, hook_here), fog);
+            rgb = mix(rgb, u.fog_color.rgb * probe_tint(in.world_pos).fog, fog); //@nohook
         }
     }
     return vec4<f32>(rgb, 1.0);
@@ -206,6 +212,7 @@ impl ReflectorUniforms {
 /// Pipeline that draws planar mirrors into a color + depth target.
 #[derive(Debug)]
 pub struct ReflectorPass {
+    hook: Option<ColorHookBinding>,
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
@@ -215,24 +222,36 @@ pub struct ReflectorPass {
 impl ReflectorPass {
     /// Compiles the mirror pipeline for `formats`.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-reflector-shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!("{REFLECTOR_WGSL}\n{}", probe_light_wgsl(PROBE_GROUP)).into(),
-            ),
-        });
+        Self::with_hook(device, formats, None)
+    }
+
+    pub(crate) fn with_hook(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        hook: Option<&ColorHookBinding>,
+    ) -> Self {
+        let shader = crate::shader_module::create(
+            device,
+            "relic-reflector-shader",
+            &format!("{REFLECTOR_WGSL}\n{}", probe_light_wgsl(PROBE_GROUP)),
+            hook.map(|hook| hook.shader(0)),
+            None,
+        );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-reflector-bgl"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                sampled_texture_entry(2),
-            ],
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[
+                    uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    sampled_texture_entry(2),
+                ],
+            ),
         });
         let probe_light = ProbeLightGroup::new(device, wgpu::ShaderStages::FRAGMENT);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -275,6 +294,7 @@ impl ReflectorPass {
             ..Default::default()
         });
         Self {
+            hook: hook.cloned(),
             bgl,
             pipeline,
             sampler,
@@ -370,20 +390,23 @@ impl ReflectorSurface {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-reflector-bg"),
             layout: &pass.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniforms.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(reflection),
-                },
-            ],
+            entries: &ColorHookBinding::with_entry(
+                pass.hook.as_ref(),
+                &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniforms.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(reflection),
+                    },
+                ],
+            ),
         });
         self.bound = Some((reflection.clone(), bind_group));
     }

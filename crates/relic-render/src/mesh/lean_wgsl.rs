@@ -428,6 +428,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
+//@hook:    var hook_here = vec4<f32>(0.0);
 
     if glow >= 0.0 {
         let metallic = clamp(in.color_metallic.w, 0.0, 1.0);
@@ -491,6 +492,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
+//@hook:    var hook_here = vec4<f32>(0.0);
 
     if glow >= 0.0 {
         let metallic = clamp(in.color_metallic.w, 0.0, 1.0);
@@ -592,12 +594,17 @@ const LEAN_FRAGMENT_MID_WGSL: &str = r#"
 "#;
 
 const LEAN_FRAGMENT_TAIL_WGSL: &str = r#"
+//@hook:        hook_here = _relic_hook_at(in.world_pos);
+//@hook:        lo = _relic_hook_grade(lo, hook_here);
         if u.fog_color.w >= 0.5 {
             shaded = lo;
         } else {
             let exposed = lo * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
             shaded = tonemap_agx(max(exposed, vec3<f32>(0.0)));
         }
+//@hook:    } else {
+//@hook:        hook_here = _relic_hook_at(in.world_pos);
+//@hook:        shaded = _relic_hook_grade(shaded, hook_here);
     }
 
     var rgb = shaded;
@@ -607,7 +614,9 @@ const LEAN_FRAGMENT_TAIL_WGSL: &str = r#"
         let dist = length(in.world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
         if (fog > 0.0) {
-            rgb = mix(shaded, fog_color_at(in.world_pos), fog);
+//@hook:            let fog_rgb = _relic_hook_grade(fog_color_at(in.world_pos), hook_here);
+//@hook:            rgb = mix(shaded, fog_rgb, fog);
+            rgb = mix(shaded, fog_color_at(in.world_pos), fog); //@nohook
         }
     }
     return vec4<f32>(rgb, alpha);
@@ -633,6 +642,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
+//@hook:    var hook_here = vec4<f32>(0.0);
 
     if (glow >= 0.0) {
         let metallic = clamp(in.color_metallic.w, 0.0, 1.0);
@@ -703,6 +713,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
+//@hook:    var hook_here = vec4<f32>(0.0);
 
     if (glow >= 0.0) {
         let metallic = clamp(in.color_metallic.w, 0.0, 1.0);

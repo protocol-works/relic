@@ -24,7 +24,9 @@ use bytemuck::{Pod, Zeroable};
 use relic_core::Camera;
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::{TargetFormats, color_target, uniform_entry};
+use crate::shader_module::Patch;
 use crate::texture::sampled_texture_entry;
 
 mod transmission;
@@ -1015,6 +1017,7 @@ impl SkyboxParams {
 /// environment skybox pass sampling [`IblEnvironment::prefiltered_view`].
 #[derive(Debug)]
 pub struct SkyboxPass {
+    hook: Option<ColorHookBinding>,
     formats: TargetFormats,
     multiview_mask: Option<std::num::NonZeroU32>,
     bgl: wgpu::BindGroupLayout,
@@ -1023,55 +1026,60 @@ pub struct SkyboxPass {
     cached_bg: Option<(wgpu::TextureView, wgpu::Sampler, wgpu::BindGroup)>,
 }
 
+/// The single-pass stereo version of [`SKYBOX_WGSL`], which finds the rays of both eyes.
+fn patch_skybox_wgsl_for_multiview(src: &str) -> String {
+    src.replace(
+            "@location(0) ndc: vec2<f32>,",
+            "@location(0) ndc: vec2<f32>,\n    @location(1) @interpolate(flat) view_index: u32,",
+        )
+        .replace(
+            "fn vs_skybox(@builtin(vertex_index) vi: u32) -> SkyOut",
+            "fn vs_skybox(@builtin(vertex_index) vi: u32, @builtin(view_index) view_index: u32) -> SkyOut",
+        )
+        .replace("out.ndc = ndc;", "out.ndc = ndc;\n    out.view_index = view_index;")
+        .replace(
+            "let near_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);\n    let far_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);",
+            "var near_h: vec4<f32>;\n    var far_h: vec4<f32>;\n    if (in.view_index == 0u) {\n        near_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);\n        far_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);\n    } else {\n        near_h = u.inv_view_proj_right * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);\n        far_h = u.inv_view_proj_right * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);\n    }",
+        )
+}
+
 impl SkyboxPass {
     /// Compiles the fullscreen skybox pipeline for `formats`.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
-        Self::new_with_multiview(device, formats, None)
+        Self::new_with_multiview(device, formats, None, None)
     }
 
     pub(crate) fn new_with_multiview(
         device: &wgpu::Device,
         formats: TargetFormats,
         multiview_mask: Option<std::num::NonZeroU32>,
+        hook: Option<&ColorHookBinding>,
     ) -> Self {
-        let src = format!(
-            "{}\n{}",
-            crate::post::TONEMAP_AGX_WGSL,
-            if multiview_mask.is_some() {
-                SKYBOX_WGSL
-                    .replace(
-                        "@location(0) ndc: vec2<f32>,",
-                        "@location(0) ndc: vec2<f32>,\n    @location(1) @interpolate(flat) view_index: u32,",
-                    )
-                    .replace(
-                        "fn vs_skybox(@builtin(vertex_index) vi: u32) -> SkyOut",
-                        "fn vs_skybox(@builtin(vertex_index) vi: u32, @builtin(view_index) view_index: u32) -> SkyOut",
-                    )
-                    .replace("out.ndc = ndc;", "out.ndc = ndc;\n    out.view_index = view_index;")
-                    .replace(
-                        "let near_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);\n    let far_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);",
-                        "var near_h: vec4<f32>;\n    var far_h: vec4<f32>;\n    if (in.view_index == 0u) {\n        near_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);\n        far_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);\n    } else {\n        near_h = u.inv_view_proj_right * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);\n        far_h = u.inv_view_proj_right * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);\n    }",
-                    )
-            } else {
-                SKYBOX_WGSL.to_owned()
-            }
+        let src = format!("{}\n{SKYBOX_WGSL}", crate::post::TONEMAP_AGX_WGSL);
+        let patch: Option<Patch<'_>> =
+            multiview_mask.map(|_| &patch_skybox_wgsl_for_multiview as _);
+        let shader = crate::shader_module::create(
+            device,
+            "relic-skybox-shader",
+            &src,
+            hook.map(|hook| hook.shader(0)),
+            patch,
         );
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-skybox-shader"),
-            source: wgpu::ShaderSource::Wgsl(src.into()),
-        });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-skybox-bgl"),
-            entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                sampled_cube_entry(2),
-            ],
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[
+                    uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    sampled_cube_entry(2),
+                ],
+            ),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-skybox-pl"),
@@ -1110,6 +1118,7 @@ impl SkyboxPass {
         });
 
         Self {
+            hook: hook.cloned(),
             formats,
             multiview_mask,
             bgl,
@@ -1146,7 +1155,8 @@ impl SkyboxPass {
         multiview_mask: Option<std::num::NonZeroU32>,
     ) {
         if self.formats != formats || self.multiview_mask != multiview_mask {
-            *self = Self::new_with_multiview(device, formats, multiview_mask);
+            let hook = self.hook.take();
+            *self = Self::new_with_multiview(device, formats, multiview_mask, hook.as_ref());
         }
     }
 
@@ -1215,20 +1225,23 @@ impl SkyboxPass {
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-skybox-bg"),
                 layout: &self.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(env_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(env_view),
-                    },
-                ],
+                entries: &ColorHookBinding::with_entry(
+                    self.hook.as_ref(),
+                    &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(env_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(env_view),
+                        },
+                    ],
+                ),
             });
             self.cached_bg = Some((env_view.clone(), env_sampler.clone(), bg));
         }

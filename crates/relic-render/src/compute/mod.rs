@@ -13,6 +13,7 @@
 //! without panicking.
 
 mod cloth;
+mod cloth_draw;
 mod cloth_wgsl;
 mod colliders;
 pub(crate) mod cull;
@@ -22,6 +23,7 @@ pub(crate) mod cull_draw;
 mod cull_draw_wgsl;
 mod cull_wgsl;
 pub mod hiz;
+mod particle_draw;
 mod particle_probe_light;
 mod particles;
 mod taa_mask;

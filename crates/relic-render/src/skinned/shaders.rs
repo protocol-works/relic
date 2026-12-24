@@ -390,7 +390,9 @@ fn apply_skinned_unlit_tonemap_and_fog(
     base_rgb: vec3<f32>,
     alpha: f32,
 ) -> vec4<f32> {
-    var shaded = base_rgb;
+//@hook:    let hook_here = _relic_hook_at(world_pos);
+//@hook:    var shaded = _relic_hook_grade(base_rgb, hook_here);
+    var shaded = base_rgb; //@nohook
     if (u.fog_color.w < 0.5) {
         let exposed = max(
             shaded * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4),
@@ -411,7 +413,9 @@ fn apply_skinned_unlit_tonemap_and_fog(
         let dist = length(world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
         if (fog > 0.0) {
-            rgb = mix(shaded, fog_color_at(world_pos), fog);
+//@hook:            let fog_rgb = _relic_hook_grade(fog_color_at(world_pos), hook_here);
+//@hook:            rgb = mix(shaded, fog_rgb, fog);
+            rgb = mix(shaded, fog_color_at(world_pos), fog); //@nohook
         }
     }
     return vec4<f32>(rgb, alpha);
@@ -439,6 +443,8 @@ fn shade_skinned_physical(
     var albedo = in.color_metallic.rgb * albedo_sample.rgb;
     let glow = in.emissive_fog_shadow.x;
     var shaded = albedo;
+//@hook:    var hook_here = vec4<f32>(0.0);
+//@hook:    var hook_seen = vec3<f32>(0.0);
     // Written by the shared light loop; only instanced meshes draw shadow catchers.
     var shadow_mask = 1.0;
 
@@ -645,6 +651,15 @@ const SKINNED_MID_WGSL: &str = r#"
             if max(sigma_a.x, max(sigma_a.y, sigma_a.z)) > 0.0 {
                 transmitted *= exp(-sigma_a * thickness);
             }
+//@hook:            if color_hook_data.eye.w != 0.0 {
+//@hook:                // The hook has recoloured the scene behind the surface where it stands, so only the
+//@hook:                // surface's filter is recoloured; the tail adds this to the surface's own light.
+//@hook:                hook_here = _relic_hook_at(in.world_pos);
+//@hook:                let through = albedo * transmission * (vec3<f32>(1.0) - f_env) * (1.0 - metallic)
+//@hook:                    * cc_atten * exp(-sigma_a * thickness);
+//@hook:                hook_seen = grab_rgb * _relic_hook_filter(through, hook_here);
+//@hook:                transmitted = vec3<f32>(0.0);
+//@hook:            }
         }
 
         var fresnel_rim = vec3<f32>(0.0);
@@ -669,14 +684,21 @@ const SKINNED_MID_WGSL: &str = r#"
 
 /// The lit skinned shader after the trailing unshadowed point-light loop.
 const SKINNED_TAIL_WGSL: &str = r#"
-        let hdr = non_point_hdr + lo;
+//@hook:        hook_here = _relic_hook_at(in.world_pos);
+//@hook:        let hdr = _relic_hook_grade(non_point_hdr + lo, hook_here) + hook_seen;
+        let hdr = non_point_hdr + lo; //@nohook
         if u.fog_color.w >= 0.5 {
             shaded = hdr;
         } else {
             let exposed = hdr * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
             shaded = tonemap_agx(max(exposed, vec3<f32>(0.0)));
         }
-    } else if u.fog_color.w < 0.5 {
+//@hook:    } else {
+//@hook:        hook_here = _relic_hook_at(in.world_pos);
+//@hook:        shaded = _relic_hook_grade(shaded, hook_here);
+//@hook:    }
+//@hook:    if !(glow >= 0.0) && u.fog_color.w < 0.5 {
+    } else if u.fog_color.w < 0.5 { //@nohook
         let exposed = max(
             shaded * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4),
             vec3<f32>(0.0),
@@ -697,7 +719,9 @@ const SKINNED_TAIL_WGSL: &str = r#"
         let dist = length(in.world_pos - u.camera_pos.xyz);
         let fog = clamp((dist - fog_near) / fog_range, 0.0, 1.0);
         if (fog > 0.0) {
-            rgb = mix(shaded, fog_color_at(in.world_pos), fog);
+//@hook:            let fog_rgb = _relic_hook_grade(fog_color_at(in.world_pos), hook_here);
+//@hook:            rgb = mix(shaded, fog_rgb, fog);
+            rgb = mix(shaded, fog_color_at(in.world_pos), fog); //@nohook
         }
     }
     return vec4<f32>(rgb, alpha);
@@ -877,7 +901,7 @@ pub(super) fn patch_skinned_wgsl_for_multiview(src: &str) -> String {
 /// The lit skinned shader: its own vertex stage around the light loops and cluster lookup it
 /// shares with the instanced mesh shader, plus `discard`-free `fs_unlit_solid`, `fs_lean_solid`
 /// (mixed-precision `enable f16;` when `shader_f16` is `true`), and `fs_solid_physical` entry points.
-pub(super) fn build_skinned_wgsl_for(multiview: bool, shader_f16: bool) -> String {
+pub(super) fn build_skinned_wgsl(shader_f16: bool) -> String {
     let enables = wgsl_enable_directives(MeshShaderCaps {
         shader_f16,
         subgroups: false,
@@ -892,17 +916,12 @@ pub(super) fn build_skinned_wgsl_for(multiview: bool, shader_f16: bool) -> Strin
         );
     let tail = SKINNED_TAIL_WGSL.replace("/*MATERIAL_SAMPLES*/", BASE_SAMPLES_WGSL);
     let fast_entries = lean_shaders::build_skinned_fast_entry_points_wgsl(shader_f16);
-    let base = format!(
+    format!(
         "{enables}{head}{}{}{}{tail}\n{fast_entries}\n{}\n{}\n{PHYSICAL_EXT_WGSL}\n{LIGHTING_EXT_WGSL}\n{LIGHTMAP_WGSL}{TRANSLUCENCY_WGSL}",
         light_prefix_loop_wgsl(MESH_LIGHT_BODY_WGSL),
         SKINNED_MID_WGSL.replace("/*TRANSLUCENT_AMBIENT*/", TRANSLUCENT_AMBIENT_WGSL),
         light_point_tail_loop_wgsl(MESH_PLAIN_POINT_BODY_WGSL, MESH_UNSHADOWED_POINT_BODY_WGSL),
         crate::post::TONEMAP_AGX_WGSL,
         lit_irradiance_volume_wgsl()
-    );
-    if multiview {
-        patch_skinned_wgsl_for_multiview(&base)
-    } else {
-        base
-    }
+    )
 }
