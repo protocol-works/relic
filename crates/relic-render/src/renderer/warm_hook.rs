@@ -262,4 +262,41 @@ mod tests {
         );
         assert!(renderer.ribbons.is_none());
     }
+
+    /// Two renderers with the same code share the pipelines of what a caller draws itself.
+    #[cfg(feature = "compute")]
+    #[test]
+    fn particles_and_cloth_of_two_renderers_compile_a_hook_once() {
+        use relic_core::glam::Vec2;
+
+        use crate::{ClothParams, ClothPins, GpuParticleParams, GpuParticleSystem, GpuSpringCloth};
+
+        let Ok(gpu) = GpuContext::headless_compute() else {
+            return;
+        };
+        let (device, formats) = (&gpu.device, TargetFormats::default());
+        let hooked = || {
+            let mut renderer = Renderer::new(device, formats);
+            renderer.set_color_hook(Some(ColorHook::new(PLAIN).expect("a valid hook")));
+            renderer
+        };
+        let (first, second) = (hooked(), hooked());
+        let params = GpuParticleParams::new();
+        let particles = GpuParticleSystem::try_new(device, formats, 4, params);
+        let size = Vec2::ONE;
+        let (pins, params) = (ClothPins::default(), ClothParams::new());
+        let cloth = GpuSpringCloth::try_new(device, formats, 4, 4, size, pins, params);
+        let (Some(mut particles), Some(mut cloth)) = (particles, cloth) else {
+            return;
+        };
+        let mut made = |renderer: &Renderer| {
+            let before = hooked_modules_made_here();
+            particles.set_color_hook(device, renderer.color_hook_binding());
+            cloth.set_color_hook(device, renderer.color_hook_binding());
+            hooked_modules_made_here() - before
+        };
+        assert!(made(&first) > 0, "the first one compiles");
+        assert_eq!(made(&second), 0, "the second one shares");
+        assert_eq!(made(&first), 0, "and back");
+    }
 }

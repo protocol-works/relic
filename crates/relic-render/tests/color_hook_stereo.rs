@@ -5,7 +5,10 @@
 //! Skips (passes) when no GPU adapter is available, e.g. on CI runners or in sandboxes.
 
 use relic_core::glam::{Quat, Vec3};
-use relic_core::{ColorHookValues, LineSegments, RibbonCurve, Scene, XrPose, XrStereoViews};
+use relic_core::{
+    ColorHookValues, Geometry, LineSegments, Mesh, RibbonCurve, Scene, ShaderMaterial, XrPose,
+    XrStereoViews,
+};
 use relic_render::{
     ColorHook, EffectComposer, GpuContext, OffscreenTarget, PostProcessConfig, Renderer,
     StereoComposer, StereoOffscreenTargets, TargetFormats,
@@ -57,7 +60,20 @@ fn each_eye_reads_its_own_position() {
 
     let formats = TargetFormats::single_sample();
     let config = PostProcessConfig::new();
-    for (scene, name) in [(lines(), "lines"), (with_ribbon, "ribbon")] {
+    // So does a custom shader, which is recoloured by a wrapper of its own.
+    let mut with_shader = Scene::new()
+        .with_background(0x000000)
+        .with_color_hook_values(ColorHookValues::EMPTY);
+    let shader = ShaderMaterial::from_fragment(
+        "@fragment fn fs_main(in: VertOut) -> @location(0) vec4<f32> { return vec4<f32>(0.8); }",
+    );
+    let tile = Mesh::from_shader(Geometry::Box(Vec3::ONE), shader);
+    with_shader.add_mesh(tile.with_position(Vec3::NEG_Z * 3.0));
+    for (scene, name) in [
+        (lines(), "lines"),
+        (with_ribbon, "ribbon"),
+        (with_shader, "custom shader"),
+    ] {
         for path in ["plain", "one composer", "two composers"] {
             let mut renderer = Renderer::new(device, formats);
             renderer.set_color_hook(Some(ColorHook::new(BY_EYE).expect("a valid hook")));

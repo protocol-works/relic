@@ -468,6 +468,43 @@ fn dispersive_glass_has_no_coloured_fringes_where_a_hook_leaves_grey() {
     }
 }
 
+/// In front of one colour the three taps of dispersive glass see the same, also when a hook that is
+/// not linear recolours them one by one.
+#[cfg(feature = "pbr-dispersion")]
+#[test]
+fn glass_with_and_without_dispersion_is_the_same_in_front_of_one_colour() {
+    const CONTRAST: &str = "fn color_hook(rgb: vec3<f32>, at: vec4<f32>) -> vec3<f32> {
+        return 0.18 * pow(max(rgb, vec3<f32>(0.0)) / 0.18, vec3<f32>(1.6));
+    }";
+    use relic_core::{PerspectiveCamera, SphereGeometry};
+
+    let camera = PerspectiveCamera::new(0.65, 1.0, 0.1, 40.0)
+        .look_at(Vec3::new(0.0, 0.0, 4.2), Vec3::ZERO)
+        .into_camera();
+    let scene = |dispersion: f32| {
+        let mut scene = lit_scene().with_color_hook_values(ColorHookValues::EMPTY);
+        let paint = unlit(StandardMaterial::new([0.5, 0.3, 0.2], 0.0, 1.0));
+        let wall = Mesh::new(Geometry::Box(Vec3::new(60.0, 60.0, 0.1)), paint);
+        scene.add_mesh(wall.with_position(Vec3::NEG_Z * 3.0));
+        let glass = StandardMaterial::refractive_glass(0xffe0c0, 1.5, 0.04)
+            .with_thickness(0.6)
+            .with_dispersion(dispersion);
+        scene.add_mesh(Mesh::new(SphereGeometry::new(1.0, 40), glass));
+        scene
+    };
+    for (f16, gpu) in &gpus() {
+        for output in OUTPUTS {
+            for wgsl in [None, Some(CONTRAST)] {
+                let mut painter = Painter::new(gpu, output, 0.9, wgsl);
+                let [without, with] = [0.0, 4.0].map(|d| painter.draw(&scene(d), &camera));
+                let off = with.most_difference(&without);
+                let what = format!("{output:?}, f16 {f16}, hook {}", wgsl.is_some());
+                assert!(off <= 1, "{what}: {off}");
+            }
+        }
+    }
+}
+
 #[cfg(feature = "xr")]
 mod multiview {
     use relic_core::glam::Quat;
