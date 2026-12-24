@@ -126,7 +126,11 @@ enum WarmPipelineTask {
     Mesh(MeshPipelineKey, MeshColorMode),
     Points(crate::points::PointsPipelineKey),
     Sprites,
-    Lines,
+    Lines {
+        has_fog: bool,
+        has_probe: bool,
+        variants: Vec<(crate::line::LineBlend, bool)>,
+    },
     Skybox,
     #[cfg(feature = "water")]
     Water,
@@ -603,7 +607,28 @@ impl Renderer {
         }
         if self.multiview_mask.is_none() && !scene.lines().is_empty() && self.lines.is_none() {
             if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                tracker.queued_pipelines.push(WarmPipelineTask::Lines);
+                let has_fog = scene.fog.is_some();
+                let has_probe = scene.irradiance_volume.is_some();
+                let mut variants = Vec::new();
+                for entry in scene.lines() {
+                    let blend = match entry.blend_mode {
+                        relic_core::BlendMode::Alpha => crate::line::LineBlend::Alpha,
+                        relic_core::BlendMode::Additive => crate::line::LineBlend::Additive,
+                        relic_core::BlendMode::Opaque => crate::line::LineBlend::Opaque,
+                    };
+                    let pair = (blend, entry.depth_write);
+                    if !variants.contains(&pair) {
+                        variants.push(pair);
+                    }
+                }
+                if variants.is_empty() {
+                    variants.push((crate::line::LineBlend::Alpha, false));
+                }
+                tracker.queued_pipelines.push(WarmPipelineTask::Lines {
+                    has_fog,
+                    has_probe,
+                    variants,
+                });
                 tracker.compiled_pipelines += 1;
             } else {
                 tracker.pending_extra_pipelines += 1;
@@ -950,9 +975,21 @@ impl Renderer {
                     WarmPipelineTask::Sprites => WarmPipelineResult::Sprites(Box::new(
                         crate::sprite::SpritePass::with_hook(device, formats, 256, color_hook),
                     )),
-                    WarmPipelineTask::Lines => WarmPipelineResult::Lines(Box::new(
-                        crate::line::LinePass::with_hook(device, formats, 4096, color_hook),
-                    )),
+                    WarmPipelineTask::Lines {
+                        has_fog,
+                        has_probe,
+                        variants,
+                    } => {
+                        let pass =
+                            crate::line::LinePass::with_hook(device, formats, 4096, color_hook);
+                        for (blend, depth_write) in variants {
+                            pass.warm_pipeline(has_fog, false, blend, depth_write);
+                            if has_probe {
+                                pass.warm_pipeline(has_fog, true, blend, depth_write);
+                            }
+                        }
+                        WarmPipelineResult::Lines(Box::new(pass))
+                    }
                     WarmPipelineTask::Skybox => WarmPipelineResult::Skybox(Box::new(
                         crate::ibl::SkyboxPass::new_with_multiview(
                             device,

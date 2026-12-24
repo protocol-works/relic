@@ -356,6 +356,29 @@ impl LinePass {
         }
     }
 
+    fn shader_index(&self, has_fog: bool, probe: bool) -> usize {
+        if probe {
+            2
+        } else if has_fog || self.hook.is_some() {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Pre-compiles the shader and render pipeline for `(has_fog, probe, blend, depth_write)` so
+    /// [`crate::Renderer::warm_scene`] avoids first-frame pipeline compilation hitches.
+    pub(crate) fn warm_pipeline(
+        &self,
+        has_fog: bool,
+        probe: bool,
+        blend: LineBlend,
+        depth_write: bool,
+    ) {
+        let shader_idx = self.shader_index(has_fog, probe);
+        let _ = self.pipeline(shader_idx, blend, depth_write);
+    }
+
     fn shader(&self, shader_idx: usize) -> &wgpu::ShaderModule {
         self.shaders[shader_idx].get_or_init(|| {
             let source = match shader_idx {
@@ -517,13 +540,7 @@ impl LinePass {
             return;
         }
         let probe = self.probe_light.applies(false);
-        let shader_idx = if probe {
-            2
-        } else if self.has_fog {
-            1
-        } else {
-            0
-        };
+        let shader_idx = self.shader_index(self.has_fog, probe);
         let pipeline = self.pipeline(shader_idx, blend, depth_write);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
