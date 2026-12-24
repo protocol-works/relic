@@ -2,7 +2,7 @@
 //! ([`TriMeshBvh`]) accelerating `O(log N)` [`Aabb`] overlap, raycast, and sphere-sweep queries
 //! against [`relic_core::MeshData`] triangle meshes.
 
-use glam::Vec3;
+use glam::{Vec3, Vec3A};
 use relic_core::{Aabb, MeshData, Ray, raycast_triangle};
 
 const NUM_SAH_BINS: usize = 12;
@@ -88,16 +88,6 @@ impl SahBin {
 fn aabb_half_area(aabb: Aabb) -> f32 {
     let e = (aabb.max - aabb.min).max(Vec3::ZERO);
     e.x * e.y + e.y * e.z + e.z * e.x
-}
-
-#[inline]
-fn aabbs_overlap(a: &Aabb, b: &Aabb) -> bool {
-    a.min.x <= b.max.x
-        && a.max.x >= b.min.x
-        && a.min.y <= b.max.y
-        && a.max.y >= b.min.y
-        && a.min.z <= b.max.z
-        && a.max.z >= b.min.z
 }
 
 #[derive(Clone, Copy)]
@@ -301,7 +291,12 @@ impl TriMeshBvh {
         let Some(root) = self.nodes.first() else {
             return;
         };
-        if !aabbs_overlap(&root.aabb, query_aabb) {
+        let qmin = Vec3A::from(query_aabb.min);
+        let qmax = Vec3A::from(query_aabb.max);
+        let overlaps_q = |aabb: &Aabb| -> bool {
+            (Vec3A::from(aabb.min).cmple(qmax) & Vec3A::from(aabb.max).cmpge(qmin)).all()
+        };
+        if !overlaps_q(&root.aabb) {
             return;
         }
         let mut stack = [0_u32; TRAVERSAL_STACK_CAP];
@@ -319,15 +314,12 @@ impl TriMeshBvh {
                 let end = start.saturating_add(node.tri_count as usize);
                 if let Some(leaf) = self.tris.get(start..end) {
                     for &tri in leaf {
-                        let tri_min = tri.a.min(tri.b).min(tri.c);
-                        let tri_max = tri.a.max(tri.b).max(tri.c);
-                        if tri_min.x <= query_aabb.max.x
-                            && tri_max.x >= query_aabb.min.x
-                            && tri_min.y <= query_aabb.max.y
-                            && tri_max.y >= query_aabb.min.y
-                            && tri_min.z <= query_aabb.max.z
-                            && tri_max.z >= query_aabb.min.z
-                        {
+                        let a = Vec3A::from(tri.a);
+                        let b = Vec3A::from(tri.b);
+                        let c = Vec3A::from(tri.c);
+                        let tri_min = a.min(b).min(c);
+                        let tri_max = a.max(b).max(c);
+                        if (tri_min.cmple(qmax) & tri_max.cmpge(qmin)).all() {
                             visit(tri);
                         }
                     }
@@ -337,14 +329,14 @@ impl TriMeshBvh {
                 let right_idx = node.right_or_first;
                 // Push right first so left is popped first (deterministic pre-order).
                 if let Some(right) = self.nodes.get(right_idx as usize)
-                    && aabbs_overlap(&right.aabb, query_aabb)
+                    && overlaps_q(&right.aabb)
                     && sp < stack.len()
                 {
                     stack[sp] = right_idx;
                     sp += 1;
                 }
                 if let Some(left) = self.nodes.get(left_idx as usize)
-                    && aabbs_overlap(&left.aabb, query_aabb)
+                    && overlaps_q(&left.aabb)
                     && sp < stack.len()
                 {
                     stack[sp] = left_idx;

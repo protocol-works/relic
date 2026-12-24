@@ -109,6 +109,9 @@ pub(crate) fn bench_temporal_upscaling(
         if timing.gpu_timings {
             passes.print_medians();
         }
+        if timing.detailed_timings {
+            super::report::print_detailed_cpu_and_encoder(stats);
+        }
         report.push(
             BenchRow::scalar(label, "ms/frame", ms)
                 .with_passes(&passes)

@@ -115,11 +115,39 @@ fn combine_stereo_stats(left_with_shared: RenderStats, right_eye_only: RenderSta
             .saturating_add(right_eye_only.uploaded_instances),
         offscreen_views: left_with_shared.offscreen_views,
         cached_reflections: left_with_shared.cached_reflections,
+        pipeline_switches: left_with_shared
+            .pipeline_switches
+            .saturating_add(right_eye_only.pipeline_switches),
+        bind_group_switches: left_with_shared
+            .bind_group_switches
+            .saturating_add(right_eye_only.bind_group_switches),
+        vertex_buffer_switches: left_with_shared
+            .vertex_buffer_switches
+            .saturating_add(right_eye_only.vertex_buffer_switches),
+        bytes_uploaded: left_with_shared
+            .bytes_uploaded
+            .saturating_add(right_eye_only.bytes_uploaded),
         cpu: super::CpuFrameTimings {
             prepare_us: left_with_shared
                 .cpu
                 .prepare_us
                 .saturating_add(right_eye_only.cpu.prepare_us),
+            graph_us: left_with_shared
+                .cpu
+                .graph_us
+                .saturating_add(right_eye_only.cpu.graph_us),
+            collect_us: left_with_shared
+                .cpu
+                .collect_us
+                .saturating_add(right_eye_only.cpu.collect_us),
+            sort_us: left_with_shared
+                .cpu
+                .sort_us
+                .saturating_add(right_eye_only.cpu.sort_us),
+            shadow_cull_us: left_with_shared
+                .cpu
+                .shadow_cull_us
+                .saturating_add(right_eye_only.cpu.shadow_cull_us),
             cull_us: left_with_shared
                 .cpu
                 .cull_us
@@ -1020,7 +1048,11 @@ impl Renderer {
             #[cfg(feature = "skinned")]
             &[],
             &[],
-            (prepare_us, 0, upload_us),
+            stats::CpuPhaseSamples {
+                prepare_us,
+                upload_us,
+                ..stats::CpuPhaseSamples::default()
+            },
         );
         self.shadow_count = saved_shadow_count;
         self.stats.uploaded_instances = 0;

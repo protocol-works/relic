@@ -216,8 +216,7 @@ impl Bvh {
             vertices,
             indices,
             face_indices: &build.face_indices,
-            aabbs: &build.aabbs,
-            centroids: &build.centroids,
+            tris: &build.tris,
         };
         bvh.build_recursive(&ctx, &mut build.order, root_aabb, root_cmin, root_cmax, 1);
         if let Some(root) = bvh.nodes.first() {

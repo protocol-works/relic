@@ -4,68 +4,79 @@
 //! forwards exact child `(aabb, centroid_min, centroid_max)` bounds directly from the winning SAH
 //! bin prefix/suffix accumulators so recursive splits never re-scan triangle bounds.
 
-use glam::{Vec2, Vec3, Vec3A};
+use glam::{UVec3, Vec2, Vec3, Vec3A};
 
-use super::{Bvh, BvhNode, LeafTri, MAX_LEAF_TRIS, MAX_TREE_DEPTH, aabb_half_area};
+use super::{Bvh, BvhNode, LeafTri, MAX_LEAF_TRIS, MAX_TREE_DEPTH};
 use crate::geometry::Vertex;
 use crate::raycast::Aabb;
 
 const NUM_SAH_BINS: usize = 12;
 
+#[derive(Clone, Copy)]
+pub(super) struct BuildTri {
+    bmin: Vec3A,
+    bmax: Vec3A,
+    centroid: Vec3A,
+}
+
 pub(super) struct BuildData {
     pub(super) face_indices: Vec<u32>,
-    pub(super) aabbs: Vec<Aabb>,
-    pub(super) centroids: Vec<Vec3>,
+    pub(super) tris: Vec<BuildTri>,
     pub(super) order: Vec<u32>,
     pub(super) root_aabb: Aabb,
-    pub(super) root_cmin: Vec3,
-    pub(super) root_cmax: Vec3,
+    pub(super) root_cmin: Vec3A,
+    pub(super) root_cmax: Vec3A,
 }
 
 pub(super) struct BuildArrays<'a> {
     pub(super) vertices: &'a [Vertex],
     pub(super) indices: &'a [u16],
     pub(super) face_indices: &'a [u32],
-    pub(super) aabbs: &'a [Aabb],
-    pub(super) centroids: &'a [Vec3],
+    pub(super) tris: &'a [BuildTri],
 }
 
 #[derive(Clone, Copy)]
 struct ChildBounds {
-    aabb: Aabb,
-    cmin: Vec3,
-    cmax: Vec3,
+    bmin: Vec3A,
+    bmax: Vec3A,
+    cmin: Vec3A,
+    cmax: Vec3A,
+}
+
+#[inline]
+fn half_area_vec3a(bmin: Vec3A, bmax: Vec3A) -> f32 {
+    let e = (bmax - bmin).max(Vec3A::ZERO);
+    e.x * e.y + e.y * e.z + e.z * e.x
 }
 
 #[derive(Clone, Copy)]
 struct SahBin {
+    bmin: Vec3A,
+    bmax: Vec3A,
+    cmin: Vec3A,
+    cmax: Vec3A,
     count: u32,
-    aabb: Aabb,
-    cmin: Vec3,
-    cmax: Vec3,
 }
 
 impl SahBin {
     const EMPTY: Self = Self {
+        bmin: Vec3A::splat(f32::INFINITY),
+        bmax: Vec3A::splat(f32::NEG_INFINITY),
+        cmin: Vec3A::splat(f32::INFINITY),
+        cmax: Vec3A::splat(f32::NEG_INFINITY),
         count: 0,
-        aabb: Aabb {
-            min: Vec3::splat(f32::INFINITY),
-            max: Vec3::splat(f32::NEG_INFINITY),
-        },
-        cmin: Vec3::splat(f32::INFINITY),
-        cmax: Vec3::splat(f32::NEG_INFINITY),
     };
 
-    #[inline]
-    fn include(&mut self, tri_aabb: Aabb, centroid: Vec3) {
+    #[inline(always)]
+    fn include(&mut self, tri: BuildTri) {
         self.count += 1;
-        self.aabb.min = self.aabb.min.min(tri_aabb.min);
-        self.aabb.max = self.aabb.max.max(tri_aabb.max);
-        self.cmin = self.cmin.min(centroid);
-        self.cmax = self.cmax.max(centroid);
+        self.bmin = self.bmin.min(tri.bmin);
+        self.bmax = self.bmax.max(tri.bmax);
+        self.cmin = self.cmin.min(tri.centroid);
+        self.cmax = self.cmax.max(tri.centroid);
     }
 
-    #[inline]
+    #[inline(always)]
     fn merge(self, other: Self) -> Self {
         if self.count == 0 {
             return other;
@@ -74,20 +85,19 @@ impl SahBin {
             return self;
         }
         Self {
-            count: self.count + other.count,
-            aabb: Aabb {
-                min: self.aabb.min.min(other.aabb.min),
-                max: self.aabb.max.max(other.aabb.max),
-            },
+            bmin: self.bmin.min(other.bmin),
+            bmax: self.bmax.max(other.bmax),
             cmin: self.cmin.min(other.cmin),
             cmax: self.cmax.max(other.cmax),
+            count: self.count + other.count,
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn into_bounds(self) -> ChildBounds {
         ChildBounds {
-            aabb: self.aabb,
+            bmin: self.bmin,
+            bmax: self.bmax,
             cmin: self.cmin,
             cmax: self.cmax,
         }
@@ -98,12 +108,12 @@ impl BuildData {
     pub(super) fn extract(vertices: &[Vertex], indices: &[u16]) -> Option<Self> {
         let cap = indices.len() / 3;
         let mut face_indices = Vec::with_capacity(cap);
-        let mut aabbs = Vec::with_capacity(cap);
-        let mut centroids = Vec::with_capacity(cap);
-        let mut bmin = Vec3::splat(f32::INFINITY);
-        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-        let mut cmin = Vec3::splat(f32::INFINITY);
-        let mut cmax = Vec3::splat(f32::NEG_INFINITY);
+        let mut tris = Vec::with_capacity(cap);
+        let mut bmin = Vec3A::splat(f32::INFINITY);
+        let mut bmax = Vec3A::splat(f32::NEG_INFINITY);
+        let mut cmin = Vec3A::splat(f32::INFINITY);
+        let mut cmax = Vec3A::splat(f32::NEG_INFINITY);
+        let inv_three = Vec3A::splat(1.0 / 3.0);
 
         for (face_idx, tri) in indices.as_chunks::<3>().0.iter().enumerate() {
             let (Some(va), Some(vb), Some(vc)) = (
@@ -113,22 +123,25 @@ impl BuildData {
             ) else {
                 continue;
             };
-            let a = Vec3::from(va.pos);
-            let b = Vec3::from(vb.pos);
-            let c = Vec3::from(vc.pos);
+            let a = Vec3A::from(va.pos);
+            let b = Vec3A::from(vb.pos);
+            let c = Vec3A::from(vc.pos);
             if !(a.is_finite() && b.is_finite() && c.is_finite()) {
                 continue;
             }
             let lo = a.min(b).min(c);
             let hi = a.max(b).max(c);
-            let centroid = (a + b + c) * (1.0 / 3.0);
+            let centroid = (a + b + c) * inv_three;
             bmin = bmin.min(lo);
             bmax = bmax.max(hi);
             cmin = cmin.min(centroid);
             cmax = cmax.max(centroid);
             face_indices.push(face_idx as u32);
-            aabbs.push(Aabb { min: lo, max: hi });
-            centroids.push(centroid);
+            tris.push(BuildTri {
+                bmin: lo,
+                bmax: hi,
+                centroid,
+            });
         }
 
         if face_indices.is_empty() {
@@ -137,12 +150,11 @@ impl BuildData {
         let order: Vec<u32> = (0..face_indices.len() as u32).collect();
         Some(Self {
             face_indices,
-            aabbs,
-            centroids,
+            tris,
             order,
             root_aabb: Aabb {
-                min: bmin,
-                max: bmax,
+                min: Vec3::from(bmin),
+                max: Vec3::from(bmax),
             },
             root_cmin: cmin,
             root_cmax: cmax,
@@ -156,8 +168,8 @@ impl Bvh {
         ctx: &BuildArrays<'_>,
         order: &mut [u32],
         node_aabb: Aabb,
-        centroid_min: Vec3,
-        centroid_max: Vec3,
+        centroid_min: Vec3A,
+        centroid_max: Vec3A,
         depth: u32,
     ) -> u32 {
         if depth > self.max_depth {
@@ -185,10 +197,18 @@ impl Bvh {
         }
 
         let (left_order, right_order) = order.split_at_mut(mid);
+        let left_aabb = Aabb {
+            min: Vec3::from(left_bounds.bmin),
+            max: Vec3::from(left_bounds.bmax),
+        };
+        let right_aabb = Aabb {
+            min: Vec3::from(right_bounds.bmin),
+            max: Vec3::from(right_bounds.bmax),
+        };
         let _left_idx = self.build_recursive(
             ctx,
             left_order,
-            left_bounds.aabb,
+            left_aabb,
             left_bounds.cmin,
             left_bounds.cmax,
             depth + 1,
@@ -196,7 +216,7 @@ impl Bvh {
         let right_idx = self.build_recursive(
             ctx,
             right_order,
-            right_bounds.aabb,
+            right_aabb,
             right_bounds.cmin,
             right_bounds.cmax,
             depth + 1,
@@ -251,36 +271,68 @@ impl Bvh {
 fn partition_sah_12(
     ctx: &BuildArrays<'_>,
     order: &mut [u32],
-    centroid_min: Vec3,
-    centroid_max: Vec3,
+    centroid_min: Vec3A,
+    centroid_max: Vec3A,
 ) -> Option<(usize, ChildBounds, ChildBounds)> {
     let centroid_span = centroid_max - centroid_min;
+    let active = [
+        centroid_span.x > 1e-7,
+        centroid_span.y > 1e-7,
+        centroid_span.z > 1e-7,
+    ];
+    if !(active[0] || active[1] || active[2]) {
+        return None;
+    }
+
+    let scales = Vec3A::new(
+        if active[0] {
+            NUM_SAH_BINS as f32 / centroid_span.x
+        } else {
+            0.0
+        },
+        if active[1] {
+            NUM_SAH_BINS as f32 / centroid_span.y
+        } else {
+            0.0
+        },
+        if active[2] {
+            NUM_SAH_BINS as f32 / centroid_span.z
+        } else {
+            0.0
+        },
+    );
+    let max_bin = UVec3::splat((NUM_SAH_BINS - 1) as u32);
+    let mut bins = [[SahBin::EMPTY; NUM_SAH_BINS]; 3];
+
+    // Single memory pass over `order`: load each triangle's aligned bounds + centroid once and
+    // scatter into all three axis histograms simultaneously.
+    for &slot in order.iter() {
+        let tri = ctx.tris[slot as usize];
+        let b = ((tri.centroid - centroid_min) * scales)
+            .max(Vec3A::ZERO)
+            .as_uvec3()
+            .min(max_bin);
+        bins[0][b.x as usize].include(tri);
+        bins[1][b.y as usize].include(tri);
+        bins[2][b.z as usize].include(tri);
+    }
+
     let mut best_cost = f32::INFINITY;
     let mut best_split: Option<(usize, usize, f32, f32, ChildBounds, ChildBounds)> = None;
 
     for axis in 0..3 {
-        let extent = centroid_span[axis];
-        if extent <= 1e-7 {
+        if !active[axis] {
             continue;
         }
-        let c_lo = centroid_min[axis];
-        let scale = NUM_SAH_BINS as f32 / extent;
-        let mut bins = [SahBin::EMPTY; NUM_SAH_BINS];
-        for &slot in order.iter() {
-            let idx = slot as usize;
-            let c = ctx.centroids[idx];
-            let b = (((c[axis] - c_lo) * scale) as usize).min(NUM_SAH_BINS - 1);
-            bins[b].include(ctx.aabbs[idx], c);
-        }
-
+        let axis_bins = &bins[axis];
         let mut left_prefix = [SahBin::EMPTY; NUM_SAH_BINS - 1];
         let mut left_area = [0.0_f32; NUM_SAH_BINS - 1];
         let mut acc_left = SahBin::EMPTY;
         for i in 0..(NUM_SAH_BINS - 1) {
-            acc_left = acc_left.merge(bins[i]);
+            acc_left = acc_left.merge(axis_bins[i]);
             left_prefix[i] = acc_left;
             left_area[i] = if acc_left.count > 0 {
-                aabb_half_area(acc_left.aabb)
+                half_area_vec3a(acc_left.bmin, acc_left.bmax)
             } else {
                 0.0
             };
@@ -288,21 +340,21 @@ fn partition_sah_12(
 
         let mut acc_right = SahBin::EMPTY;
         for i in (0..(NUM_SAH_BINS - 1)).rev() {
-            acc_right = acc_right.merge(bins[i + 1]);
+            acc_right = acc_right.merge(axis_bins[i + 1]);
             let rc = acc_right.count;
             let lc = left_prefix[i].count;
             if lc == 0 || rc == 0 {
                 continue;
             }
-            let ra = aabb_half_area(acc_right.aabb);
+            let ra = half_area_vec3a(acc_right.bmin, acc_right.bmax);
             let cost = left_area[i] * (lc as f32) + ra * (rc as f32);
             if cost < best_cost {
                 best_cost = cost;
                 best_split = Some((
                     axis,
                     i,
-                    c_lo,
-                    scale,
+                    centroid_min[axis],
+                    scales[axis],
                     left_prefix[i].into_bounds(),
                     acc_right.into_bounds(),
                 ));
@@ -311,9 +363,10 @@ fn partition_sah_12(
     }
 
     let (axis, split_bin, c_lo, scale, left_bounds, right_bounds) = best_split?;
-    let centroids = ctx.centroids;
+    let tris = ctx.tris;
     let mid = partition_u32_in_place(order, |slot| {
-        let b = (((centroids[slot as usize][axis] - c_lo) * scale) as usize).min(NUM_SAH_BINS - 1);
+        let b =
+            (((tris[slot as usize].centroid[axis] - c_lo) * scale) as usize).min(NUM_SAH_BINS - 1);
         b <= split_bin
     });
     (mid > 0 && mid < order.len()).then_some((mid, left_bounds, right_bounds))
@@ -335,24 +388,20 @@ fn partition_u32_in_place(slice: &mut [u32], mut pred: impl FnMut(u32) -> bool) 
 }
 
 fn scan_bounds(ctx: &BuildArrays<'_>, slice: &[u32]) -> ChildBounds {
-    let mut bmin = Vec3::splat(f32::INFINITY);
-    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-    let mut cmin = Vec3::splat(f32::INFINITY);
-    let mut cmax = Vec3::splat(f32::NEG_INFINITY);
+    let mut bmin = Vec3A::splat(f32::INFINITY);
+    let mut bmax = Vec3A::splat(f32::NEG_INFINITY);
+    let mut cmin = Vec3A::splat(f32::INFINITY);
+    let mut cmax = Vec3A::splat(f32::NEG_INFINITY);
     for &slot in slice {
-        let idx = slot as usize;
-        let a = ctx.aabbs[idx];
-        let c = ctx.centroids[idx];
-        bmin = bmin.min(a.min);
-        bmax = bmax.max(a.max);
-        cmin = cmin.min(c);
-        cmax = cmax.max(c);
+        let tri = ctx.tris[slot as usize];
+        bmin = bmin.min(tri.bmin);
+        bmax = bmax.max(tri.bmax);
+        cmin = cmin.min(tri.centroid);
+        cmax = cmax.max(tri.centroid);
     }
     ChildBounds {
-        aabb: Aabb {
-            min: bmin,
-            max: bmax,
-        },
+        bmin,
+        bmax,
         cmin,
         cmax,
     }
@@ -371,12 +420,12 @@ fn partition_median_fallback(
         2
     };
     let mid = order.len() / 2;
-    let centroids = ctx.centroids;
+    let tris = ctx.tris;
     let face_indices = ctx.face_indices;
     if mid > 0 && mid < order.len() {
         let _ = order.select_nth_unstable_by(mid, |&a, &b| {
-            centroids[a as usize][axis]
-                .total_cmp(&centroids[b as usize][axis])
+            tris[a as usize].centroid[axis]
+                .total_cmp(&tris[b as usize].centroid[axis])
                 .then_with(|| face_indices[a as usize].cmp(&face_indices[b as usize]))
         });
     }
