@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Wave 16: Instrumentation, SoA Culling & Bind Dedup, GPU Pass Tightening & Incremental Core/Physics (`relic-core`, `relic-physics`, `relic-render`)
+
+- **Instrumentation & Profiling (`crates/relic-render/src/renderer/{stats,stereo,viewport/pool}.rs`, `examples/bench_engine`):**
+  - Expanded `CpuFrameTimings` with finer sub-phase wall-clock breakdown (`graph_us`, `collect_us`, `sort_us`, `shadow_cull_us`, `upload_us`, `encode_us`) and added `RenderStats` encoder/bandwidth counters (`pipeline_switches`, `bind_group_binds`, `vertex_buffer_binds`, `index_buffer_binds`, `uploaded_bytes`) propagated across stereo & multi-viewport pools and surfaced in `bench_engine` JSON/table output.
+- **Persistent SoA Culling, Radix Draw Sort & Encoder Bind Deduplication (`crates/relic-render/src/renderer/{cull*,opaque,shadow_casters*,bundles,draw,batch_arena,material_cache,instanced}.rs`):**
+  - Added `MeshPrepCache` with persistent SoA world AABBs (`cx/cy/cz/hx/hy/hz`), `CachedTrs`, and `O(1)` geometry/material slot memoization; frustum-first SIMD culling skips off-camera material comparisons; added 4-wide view-depth quantization + 2-pass 11-bit `radix_sort_22bit` on untextured opaque draws, `ShadowSceneMemo` for unchanged caster/light sets, and `TrackedMeshEncoder` eliminating redundant pipeline/bind-group/vertex/index binds (`-45% to -63%` `prepare_us`, `-29% to -61%` `encode_us`, `-14% to -19%` full frame on 50k/128-light scenes, `PSNR = inf`).
+- **GPU Pass Tightening (`crates/relic-render/src/post/*`, `outline.rs`, `shafts.rs`, `shadow.rs`, `light_clusters/*`):**
+  - Added screen-space AABB scissor clipping for `outline:overlay` (`-98%` GPU time), fixed `shafts:*` MSAA depth-thrash + in-place additive composite (`-42.5%` GPU time, `-29.5 MB` transient VRAM), switched `TaaStage` to zero-copy ping-pong history swapping, added `f16` shader variants for `SGSR+RCAS` (`sgsr_f16_wgsl.rs`) and `OcclusionStage`, vectorized SSAO/VBGI bilateral filters, and tightened shadow/light-cluster passes.
+- **Incremental `SceneGraph` / `MeshPickTlas`, Fused SAH BVH & Compact 1-Body Solver (`crates/relic-core/src/{scene,world/pick_tlas,bvh/*}.rs`, `crates/relic-physics/src/{solver,world}.rs`):**
+  - Added incremental dirty-subtree world-transform propagation in `SceneGraph`, incremental `MeshPickTlas` refit on local moves, fused 3-axis SAH BVH binning, and a compact 128-byte 1-body PGS contact path in `PhysicsWorld` preserving bit-exact determinism.
+
 ### Performance — Wave 12: Engine-Wide Algorithmic Complexity & Hot-Loop Audit (`relic-core`, `relic-physics`, `relic-render`, `relic-rune`, `relic-image`)
 
 - **`relic-core` (`world/{pick_tlas,occlusion,bounds,keyed*}.rs`, `scene.rs`, `bvh/*`, `animation.rs`, `skin.rs`, `bake/*`):**
