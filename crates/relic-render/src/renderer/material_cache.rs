@@ -64,9 +64,17 @@ pub(super) struct MaterialBindCache {
     slots: Vec<Option<MaterialBindSlot>>,
     free_slots: Vec<u32>,
     by_key: FastHashMap<MatTexKey, MatTexId>,
+    eviction_generation: u64,
 }
 
 impl MaterialBindCache {
+    /// Changes whenever slots were freed. A [`MatTexId`] held from before may stand for another
+    /// material since.
+    #[inline]
+    pub(super) const fn eviction_generation(&self) -> u64 {
+        self.eviction_generation
+    }
+
     #[inline]
     pub(super) fn len(&self) -> usize {
         self.by_key.len()
@@ -186,11 +194,13 @@ impl MaterialBindCache {
         self.slots.clear();
         self.free_slots.clear();
         self.by_key.clear();
+        self.eviction_generation = self.eviction_generation.wrapping_add(1);
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(u64) -> bool) {
         let slots = &mut self.slots;
         let free_slots = &mut self.free_slots;
+        let before = self.by_key.len();
         self.by_key.retain(|_, &mut id| {
             let Some(idx) = id.slot_index() else {
                 return false;
@@ -207,6 +217,9 @@ impl MaterialBindCache {
             }
             retain_entry
         });
+        if self.by_key.len() != before {
+            self.eviction_generation = self.eviction_generation.wrapping_add(1);
+        }
     }
 }
 
