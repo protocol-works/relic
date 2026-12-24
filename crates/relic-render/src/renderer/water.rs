@@ -176,9 +176,15 @@ fn in_view(scene: &Scene, entry: &WaterEntry, frustum: &Frustum) -> Option<Mat4>
         .get(entry.node.index())
         .copied()
         .unwrap_or(Mat4::IDENTITY);
-    let half = Vec3::new(entry.size.x * 0.5, 0.0, entry.size.y * 0.5);
+    let local = entry.course.as_ref().map_or_else(
+        || {
+            let half = Vec3::new(entry.size.x * 0.5, 0.0, entry.size.y * 0.5);
+            Aabb::new(-half, half)
+        },
+        |course| course.bounds(),
+    );
     frustum
-        .intersects_aabb(&transform_aabb(Aabb::new(-half, half), world))
+        .intersects_aabb(&transform_aabb(local, world))
         .then_some(world)
 }
 
@@ -197,6 +203,14 @@ impl WaterState {
     /// Nodes of the water surfaces drawn in the view last prepared.
     pub(super) fn drawn_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.draws.iter().map(|&(node, _)| node)
+    }
+
+    /// The vertices of each of [`Self::drawn_nodes`], `None` where there are none to draw.
+    pub(super) fn drawn_vertices(&self) -> impl Iterator<Item = Option<(&wgpu::Buffer, u32)>> {
+        self.draws.iter().map(|(node, _)| {
+            let slot = self.surfaces.get(node)?;
+            self.pass.as_ref()?.vertices(&slot.gpu)
+        })
     }
 
     pub(super) fn compiled_pipeline_count(&self) -> usize {
@@ -323,7 +337,7 @@ impl WaterState {
             let Some(entry) = scene.waters().iter().find(|w| w.node == *node) else {
                 continue;
             };
-            if entry.surface.ripples_sim {
+            if entry.surface.ripples_sim && entry.course.is_none() {
                 any_sim = true;
             } else {
                 self.ripple_sims.remove(node);
@@ -341,7 +355,7 @@ impl WaterState {
             let Some(entry) = scene.waters().iter().find(|w| w.node == *node) else {
                 continue;
             };
-            if !entry.surface.ripples_sim {
+            if !entry.surface.ripples_sim || entry.course.is_some() {
                 continue;
             }
             let sim = self
@@ -428,6 +442,7 @@ impl WaterState {
                 last_used: frame.frame,
             });
             slot.last_used = frame.frame;
+            slot.gpu.follow(device, entry.course.as_ref());
             slot.gpu.upload(
                 device,
                 uploader,
@@ -538,7 +553,7 @@ impl Renderer {
         let [view_w, view_h] = self.viewport;
         let frustum = Frustum::from_camera(camera);
         for entry in scene.waters() {
-            if !entry.surface.planar_reflection {
+            if !entry.surface.planar_reflection || entry.course.is_some() {
                 continue;
             }
             if self.offscreen.water.reflected.len() >= MAX_WATER_REFLECTIONS {

@@ -10,7 +10,7 @@ use relic_core::glam::{Quat, Vec2, Vec3};
 use relic_core::{
     AmbientLight, BoxGeometry, Camera, DirectionalLight, EnvPreset, Mesh, OrthographicCamera,
     PerspectiveCamera, PhysicalMaterial, PlaneGeometry, RenderTarget, Scene, StandardMaterial,
-    Water, WaterSurface, WaveLayer,
+    Water, WaterCourse, WaterSection, WaterSurface, WaveLayer,
 };
 use relic_render::{
     GpuContext, GpuContextOptions, MAX_WATER_REFLECTIONS, OffscreenTarget, Renderer, TargetFormats,
@@ -803,4 +803,97 @@ fn glass_does_not_smear_the_last_row_of_the_picture() {
             "tilt {tilt}, coat {coat}: {count} stripes, the longest {longest} px"
         );
     }
+}
+
+/// Sections of a river of half width `half` through `points`, which are its middle.
+fn course(half: f32, points: &[Vec3]) -> WaterCourse {
+    let mut along = 0.0;
+    WaterCourse::new(points.iter().enumerate().map(|(i, &middle)| {
+        let on = points[(i + 1).min(points.len() - 1)] - points[i.saturating_sub(1)];
+        along += middle.distance(points[i.saturating_sub(1)]);
+        WaterSection {
+            middle,
+            right: on.cross(Vec3::Y).normalize_or(Vec3::X) * half,
+            along,
+        }
+    }))
+}
+
+#[test]
+fn a_straight_course_looks_like_the_rectangle_it_covers() {
+    let Some(gpu) = gpu() else { return };
+    // A low sun ahead glitters on every ripple, so that a pattern in the wrong place shows.
+    let build = |water: Water| {
+        let mut scene = dark_scene().with_directional_light(DirectionalLight::new(
+            Vec3::new(0.2, 0.5, -1.0).normalize(),
+            3.0,
+        ));
+        scene.time = 0.7;
+        scene.add_water(water.with_surface(WaterSurface::stream(Vec2::new(0.0, 1.5))));
+        Frame::render(&gpu, &scene, &low_camera())
+    };
+    let size = Vec2::new(12.0, 16.0);
+    // Downstream is +Z and the left bank +X, as in the rectangle.
+    let river = WaterCourse::new((0..=8).map(|k| {
+        let z = size.y * (k as f32 / 8.0 - 0.5);
+        WaterSection {
+            middle: Vec3::new(0.0, 0.0, z),
+            right: Vec3::NEG_X * size.x * 0.5,
+            along: z,
+        }
+    }));
+    let flat = build(Water::new(size.x, size.y));
+    let along = build(Water::along(river));
+    let still = build(Water::new(size.x, size.y).with_position(Vec3::X * 0.4));
+    assert!(flat.water_difference(&still) > 2.0, "nothing to compare");
+    let off = flat.water_difference(&along);
+    assert!(off < 0.2, "{off} of 255 apart");
+}
+
+#[test]
+fn a_river_keeps_to_its_course_and_its_upper_side_is_up() {
+    let Some(gpu) = gpu() else { return };
+    // Down from the left, round a bend, and out at the bottom of the picture.
+    let points: Vec<Vec3> = (0..=24)
+        .map(|k| {
+            let turn = std::f32::consts::FRAC_PI_2 * k as f32 / 24.0;
+            Vec3::new(-1.0 + turn.sin(), 0.1 - 0.004 * k as f32, 1.0 - turn.cos())
+        })
+        .collect();
+    let mut scene = dark_scene()
+        .with_background(0xff0000)
+        .with_ambient_light(AmbientLight::new(0xffffff, 1.0));
+    let water = Water::along(course(0.2, &points)).with_surface(
+        still()
+            .with_colors_hex(0x00ff00, 0x00ff00)
+            .with_reflectivity(0.0),
+    );
+    let node = scene.add_water(water);
+    let picture = Frame::render(&gpu, &scene, &top_down());
+    let at = |x: f32, z: f32| picture.at(x, z);
+    let is_water = |c: [f32; 3]| c[1] > 60.0 && c[1] > 2.0 * c[0];
+    let on_it = points[12];
+    assert!(is_water(at(on_it.x, on_it.z)), "{:?}", at(on_it.x, on_it.z));
+    assert!(is_water(at(-0.9, 0.0)) && is_water(at(0.0, 0.9)));
+    // Inside the bend and outside it there is none, though both lie in its box.
+    assert!(!is_water(at(-0.8, 0.8)) && !is_water(at(0.4, -0.4)));
+
+    // Too short to be a river, and with nonsense in it: nothing is drawn and nothing breaks.
+    if let Some(entry) = scene.water_mut(node) {
+        let one = course(0.2, &points[..1]).sections().to_vec();
+        let broken = WaterSection {
+            along: f32::NAN,
+            ..one[0]
+        };
+        entry.course = Some(WaterCourse::new([one[0], broken]).into());
+    }
+    let empty = Frame::render(&gpu, &scene, &top_down());
+    assert!(
+        empty
+            .0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|c| c[0] > 200 && c[1] < 60)
+    );
 }

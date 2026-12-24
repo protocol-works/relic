@@ -484,14 +484,10 @@ struct WaterInstIn {
 };
 
 @vertex
-fn vs_reactive_water(@builtin(vertex_index) vi: u32, inst: WaterInstIn) -> ReactiveOut {
-    var corners = array<vec2<f32>, 6>(
-        vec2<f32>(-0.5, 0.5), vec2<f32>(0.5, 0.5), vec2<f32>(0.5, -0.5),
-        vec2<f32>(-0.5, 0.5), vec2<f32>(0.5, -0.5), vec2<f32>(-0.5, -0.5),
-    );
-    let corner = corners[vi] * inst.size_weight.xy;
+fn vs_reactive_water(@location(5) position: vec3<f32>, inst: WaterInstIn) -> ReactiveOut {
+    let size = vec3<f32>(inst.size_weight.x, 1.0, inst.size_weight.y);
     let world_mat = mat4x4<f32>(inst.col0, inst.col1, inst.col2, inst.col3);
-    let world = world_mat * vec4<f32>(corner.x, 0.0, corner.y, 1.0);
+    let world = world_mat * vec4<f32>(position * size, 1.0);
     var out: ReactiveOut;
     out.position = u.view_proj * world;
     out.weight = inst.size_weight.z;

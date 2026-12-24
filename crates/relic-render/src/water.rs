@@ -20,10 +20,11 @@ const WATER_WGSL: &str = wgsl_caustics::WATER_WGSL;
 pub(crate) const DEPTH_COPY_WGSL: &str = wgsl::DEPTH_COPY_WGSL;
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
-use relic_core::{Camera, Scene, WaterEntry};
+use glam::{Mat4, Vec2, Vec3};
+use relic_core::{Camera, Scene, WaterCourse, WaterEntry};
 use wgpu::util::DeviceExt;
 
 use crate::color_hook::ColorHookBinding;
@@ -45,6 +46,81 @@ const FLAG_ENVIRONMENT: u32 = 4;
 /// The surface samples the interactive 2D shallow-water ripple heightfield at `@binding(8)`.
 #[cfg(feature = "water-ripples")]
 const FLAG_RIPPLES_SIM: u32 = 8;
+/// The surface follows a [`WaterCourse`]: its axes come with its vertices.
+const FLAG_COURSE: u32 = 16;
+
+/// One vertex of a surface (WGSL `VertIn`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub(crate) struct WaterVertex {
+    position: [f32; 3],
+    across: [f32; 3],
+    along: [f32; 3],
+    plane: [f32; 2],
+}
+
+const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2];
+
+/// Two counter-clockwise triangles on the local `XZ` plane, facing `+Y`: every water without a course.
+fn flat_vertices() -> [WaterVertex; 6] {
+    [
+        [-0.5, 0.5],
+        [0.5, 0.5],
+        [0.5, -0.5],
+        [-0.5, 0.5],
+        [0.5, -0.5],
+        [-0.5, -0.5],
+    ]
+    .map(|[x, z]| WaterVertex {
+        position: [x, 0.0, z],
+        across: Vec3::X.to_array(),
+        along: Vec3::Z.to_array(),
+        plane: [x, z],
+    })
+}
+
+/// Triangles of a surface along `course`, counter-clockwise seen from above it.
+fn course_vertices(course: &WaterCourse) -> Vec<WaterVertex> {
+    let sections = course.sections();
+    // The right-hand and the left-hand end of each section.
+    let ends: Vec<[WaterVertex; 2]> = sections
+        .iter()
+        .enumerate()
+        .map(|(i, section)| {
+            let before = sections[i.saturating_sub(1)].middle;
+            let after = sections[(i + 1).min(sections.len() - 1)].middle;
+            let half = section.right.length();
+            let left = -section.right / half;
+            let on = after - before;
+            let along = (on - left * on.dot(left)).normalize_or(left.any_orthonormal_vector());
+            [-1.0, 1.0].map(|side: f32| WaterVertex {
+                position: (section.middle + left * (half * side)).to_array(),
+                across: left.to_array(),
+                along: along.to_array(),
+                plane: [half * side, section.along],
+            })
+        })
+        .collect();
+    ends.windows(2)
+        .flat_map(|pair| {
+            let ([near_right, near_left], [far_right, far_left]) = (pair[0], pair[1]);
+            [
+                far_right, far_left, near_left, far_right, near_left, near_right,
+            ]
+        })
+        .collect()
+}
+
+/// What the vertices of `entry` are multiplied by along its local `X` and `Z`: those of a course are
+/// where they are, and those of a rectangle are its unit corners.
+pub(crate) fn vertex_scale(entry: &WaterEntry) -> Vec2 {
+    if entry.course.is_some() {
+        Vec2::ONE
+    } else {
+        entry.size
+    }
+}
 
 /// Per-surface uniform block (WGSL `Uniforms`).
 #[repr(C)]
@@ -160,6 +236,10 @@ impl WaterUniforms {
         if inputs.ripples_sim {
             flags |= FLAG_RIPPLES_SIM;
         }
+        if entry.course.is_some() {
+            flags |= FLAG_COURSE;
+        }
+        let size = vertex_scale(entry);
 
         let rgb = |c: [f32; 3], w: f32| [c[0], c[1], c[2], w];
         #[cfg(feature = "water-caustics")]
@@ -192,7 +272,7 @@ impl WaterUniforms {
                 camera.eye.z,
                 surface.distortion.max(0.0),
             ],
-            size_fog: [entry.size.x, entry.size.y, fog_near, fog_range],
+            size_fog: [size.x, size.y, fog_near, fog_range],
             fog_hdr: rgb(
                 fog_color,
                 if inputs.hdr_output {
@@ -264,6 +344,8 @@ pub(crate) struct WaterPass {
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
+    /// The vertices of every surface that has no course.
+    flat: wgpu::Buffer,
     /// Stand-ins for the images a surface does not have this frame.
     blank: wgpu::TextureView,
     blank_depth: wgpu::TextureView,
@@ -326,8 +408,8 @@ fn patch_water_wgsl_for_multiview(base_source: &str) -> String {
             1,
         )
         .replacen(
-            "fn vs_main(@builtin(vertex_index) vi: u32) -> VertOut {",
-            "fn vs_main(@builtin(vertex_index) vi: u32, @builtin(view_index) view_index: u32) -> VertOut {",
+            "fn vs_main(vertex: VertIn) -> VertOut {",
+            "fn vs_main(vertex: VertIn, @builtin(view_index) view_index: u32) -> VertOut {",
             1,
         )
         .replacen(
@@ -407,7 +489,11 @@ impl WaterPass {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[],
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<WaterVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &VERTEX_ATTRIBUTES,
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -451,6 +537,11 @@ impl WaterPass {
             bgl,
             pipeline,
             sampler: create_trilinear_clamp_sampler(device, "relic-water-sampler"),
+            flat: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("relic-water-flat"),
+                contents: bytemuck::cast_slice(&flat_vertices()),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
             blank,
             blank_depth,
             blank_cube,
@@ -488,6 +579,7 @@ impl WaterPass {
         });
         WaterSurfaceGpu {
             uniforms,
+            course: None,
             bound: [None, None],
             current: 0,
         }
@@ -501,7 +593,23 @@ impl WaterPass {
         };
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &binding.bind_group, &[]);
-        pass.draw(0..6, 0..1);
+        let Some((vertices, count)) = self.vertices(surface) else {
+            return;
+        };
+        pass.set_vertex_buffer(0, vertices.slice(..));
+        pass.draw(0..count, 0..1);
+    }
+
+    /// The [`WaterVertex`] triangles of `surface` and how many vertices they have, or `None` if its
+    /// course is too short to have any.
+    pub(crate) fn vertices<'a>(
+        &'a self,
+        surface: &'a WaterSurfaceGpu,
+    ) -> Option<(&'a wgpu::Buffer, u32)> {
+        match &surface.course {
+            Some(course) => Some((course.vertices.as_ref()?, course.count)),
+            None => Some((&self.flat, 6)),
+        }
     }
 }
 
@@ -513,10 +621,20 @@ struct WaterBinding {
     bind_group: wgpu::BindGroup,
 }
 
+/// The vertices of a surface that follows a course.
+#[derive(Debug)]
+struct CourseGpu {
+    of: Arc<WaterCourse>,
+    /// `None` when the course is too short to have any.
+    vertices: Option<wgpu::Buffer>,
+    count: u32,
+}
+
 /// GPU state of one water surface: its uniforms and the images it is bound to.
 #[derive(Debug)]
 pub(crate) struct WaterSurfaceGpu {
     uniforms: wgpu::Buffer,
+    course: Option<CourseGpu>,
     /// The last two sets of images the surface was bound to. A surface seen in the main view
     /// and in a mirror or probe alternates between two sets each frame, and keeps both.
     bound: [Option<WaterBinding>; 2],
@@ -525,6 +643,33 @@ pub(crate) struct WaterSurfaceGpu {
 }
 
 impl WaterSurfaceGpu {
+    /// Makes the surface follow `course`. Its vertices are built once for each course.
+    pub(crate) fn follow(&mut self, device: &wgpu::Device, course: Option<&Arc<WaterCourse>>) {
+        let Some(course) = course else {
+            self.course = None;
+            return;
+        };
+        if self
+            .course
+            .as_ref()
+            .is_some_and(|have| Arc::ptr_eq(&have.of, course))
+        {
+            return;
+        }
+        let vertices = course_vertices(course);
+        self.course = Some(CourseGpu {
+            of: Arc::clone(course),
+            count: vertices.len() as u32,
+            vertices: (!vertices.is_empty()).then(|| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("relic-water-course"),
+                    contents: bytemuck::cast_slice(&vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+            }),
+        });
+    }
+
     /// Writes `uniforms` and binds `views`, the ripples sampled with `ripple_sampler`. A bind
     /// group is built only for a set of images that neither of the last two uploads used.
     pub(crate) fn upload(

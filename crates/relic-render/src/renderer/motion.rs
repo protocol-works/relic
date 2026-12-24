@@ -605,7 +605,7 @@ impl Renderer {
             || !self.nonsolid_opaque_draws().is_empty()
     }
 
-    /// Prepares uniform and water-quad buffers for stamping built-in reactive surfaces into
+    /// Prepares uniform and water-instance buffers for stamping built-in reactive surfaces into
     /// `composer`'s `1× R8Unorm` reactive mask.
     pub(super) fn prepare_builtin_reactive_mask(
         &mut self,
@@ -625,12 +625,13 @@ impl Renderer {
         waters.clear();
         #[cfg(feature = "water")]
         for node in self.offscreen.water.drawn_nodes() {
-            if let Some(entry) = scene.waters().iter().find(|w| w.node == node) {
-                waters.push(WaterReactiveInstance {
-                    world: scene.world_matrix(node).to_cols_array_2d(),
-                    size_weight: [entry.size.x, entry.size.y, 0.88, 0.0],
-                });
-            }
+            // One for each, also if it were gone: they are drawn by their place in this list.
+            let entry = scene.waters().iter().find(|w| w.node == node);
+            let size = entry.map_or(glam::Vec2::ZERO, crate::water::vertex_scale);
+            waters.push(WaterReactiveInstance {
+                world: scene.world_matrix(node).to_cols_array_2d(),
+                size_weight: [size.x, size.y, 0.88, 0.0],
+            });
         }
         #[cfg(not(feature = "water"))]
         let _ = scene;
@@ -662,10 +663,14 @@ impl Renderer {
     ) -> bool {
         let mask = &self.motion.reactive_mask;
         let mut drew = false;
+        #[cfg(feature = "water")]
         if water_count > 0 {
-            mask.draw_waters(device, depth_msaa, pass, water_count);
+            let surfaces = self.offscreen.water.drawn_vertices();
+            mask.draw_waters(device, depth_msaa, pass, (0..water_count).zip(surfaces));
             drew = true;
         }
+        #[cfg(not(feature = "water"))]
+        let _ = water_count;
         for draw in &self.transmissive_draws {
             if let TransmissiveDraw::Mesh(mesh) = draw
                 && let Some(batch) = self.batches.get_id(mesh.batch_id)

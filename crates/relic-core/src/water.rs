@@ -3,14 +3,17 @@
 //!
 //! A [`Water`] is placed like a [`crate::Reflector`]: a rectangle on its local `XZ` plane facing
 //! `+Y`. Its look is a [`WaterSurface`], whose ripples are two scrolling [`WaveLayer`]s of a
-//! normal map. Nothing here reads a clock: the ripples are a function of [`crate::Scene::time`].
+//! normal map. A river follows a [`WaterCourse`] instead of the rectangle. Nothing here reads a
+//! clock: the ripples are a function of [`crate::Scene::time`].
 
 use std::f32::consts::TAU;
+use std::sync::Arc;
 
 use glam::{Vec2, Vec3};
 
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::math::hash;
+use crate::raycast::Aabb;
 use crate::scene::{NodeId, Transform};
 use crate::texture::{Texture2D, TextureId};
 
@@ -446,7 +449,76 @@ impl WaterSurface {
     }
 }
 
-/// A rectangle of water on its local `XZ` plane, seen from its `+Y` side.
+/// One cross-section of a [`WaterCourse`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaterSection {
+    /// Middle of the water here, in the local space of its node.
+    pub middle: Vec3,
+    /// From the middle to the right-hand edge, looking downstream: its length is half the width of the water.
+    pub right: Vec3,
+    /// World units downstream from the start of the course. The ripples are laid out along it, so they neither
+    /// break nor stretch where the water bends or falls.
+    pub along: f32,
+}
+
+/// Water that follows a course instead of lying in a rectangle: a river that bends, falls and climbs in one surface
+/// without joints. See [`Water::along`].
+#[derive(Clone, Debug)]
+pub struct WaterCourse {
+    sections: Vec<WaterSection>,
+    bounds: Aabb,
+}
+
+impl PartialEq for WaterCourse {
+    /// A course shared by two waters, or by two frames, is not compared section by section.
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.sections == other.sections
+    }
+}
+
+impl WaterCourse {
+    /// A course through `sections`, upstream first. Sections that hold a value that is not a number, or have no
+    /// width, are left out.
+    pub fn new(sections: impl IntoIterator<Item = WaterSection>) -> Self {
+        let sections: Vec<_> = sections
+            .into_iter()
+            .filter(|s| {
+                s.middle.is_finite()
+                    && s.right.is_finite()
+                    && s.right.length_squared() > 1e-12
+                    && s.along.is_finite()
+            })
+            .collect();
+        let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for section in &sections {
+            for edge in [
+                section.middle - section.right,
+                section.middle + section.right,
+            ] {
+                low = low.min(edge);
+                high = high.max(edge);
+            }
+        }
+        let bounds = if sections.is_empty() {
+            Aabb::new(Vec3::ZERO, Vec3::ZERO)
+        } else {
+            Aabb::new(low, high)
+        };
+        Self { sections, bounds }
+    }
+
+    /// Its cross-sections, upstream first.
+    pub fn sections(&self) -> &[WaterSection] {
+        &self.sections
+    }
+
+    /// The box round all of it, in the local space of its node.
+    pub fn bounds(&self) -> Aabb {
+        self.bounds
+    }
+}
+
+/// A rectangle of water on its local `XZ` plane, seen from its `+Y` side, or water [`along`](Self::along) a course.
 ///
 /// Add it with [`crate::Scene::add_water`]. The renderer draws it after the opaque scene. In a
 /// frame drawn into a full target (`Renderer::render`, `encode_into`, the viewports) it shows
@@ -460,6 +532,8 @@ pub struct Water {
     pub name: String,
     /// Width (`X`) and depth (`Z`) of the rectangle in local units.
     pub size: Vec2,
+    /// What the water follows instead of lying in the rectangle of [`Self::size`] (`None`, the default).
+    pub course: Option<Arc<WaterCourse>>,
     /// Transform relative to the parent group (or world root).
     pub transform: Transform,
     /// Ripples, reflection and body colour.
@@ -472,8 +546,25 @@ impl Water {
         Self {
             name: String::from("water"),
             size: Vec2::new(width, depth),
+            course: None,
             transform: Transform::IDENTITY,
             surface: WaterSurface::lake(),
+        }
+    }
+
+    /// A river through `course`, in one surface without joints. Its ripple layers and [`WaterSurface::flow`] count
+    /// `Y` downstream along the course and `X` towards the **left** bank, so `WaterSurface::stream(Vec2::Y * 2.0)`
+    /// runs downstream at two world units per second everywhere, round every bend.
+    ///
+    /// It reflects the scene's environment: [`WaterSurface::planar_reflection`] and the ripple simulation need a
+    /// flat surface and are ignored. Fewer than two sections draw nothing.
+    pub fn along(course: impl Into<Arc<WaterCourse>>) -> Self {
+        let course = course.into();
+        let bounds = course.bounds();
+        Self {
+            course: Some(course),
+            surface: WaterSurface::stream(Vec2::Y),
+            ..Self::new(bounds.max.x - bounds.min.x, bounds.max.z - bounds.min.z)
         }
     }
 
@@ -513,6 +604,8 @@ pub struct WaterEntry {
     pub node: NodeId,
     /// Width (`X`) and depth (`Z`) of the rectangle in local units.
     pub size: Vec2,
+    /// What the water follows instead of lying in the rectangle of [`Self::size`].
+    pub course: Option<Arc<WaterCourse>>,
     /// Ripples, reflection and body colour; change it at any time.
     pub surface: WaterSurface,
 }

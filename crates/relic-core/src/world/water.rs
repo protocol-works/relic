@@ -29,6 +29,7 @@ impl Scene {
         self.offscreen.waters.push(WaterEntry {
             node,
             size: water.size,
+            course: water.course,
             surface: water.surface,
         });
         node
