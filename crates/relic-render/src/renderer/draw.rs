@@ -3,8 +3,11 @@
 
 use relic_core::{NodeId, Scene};
 
+use super::bundles::TrackedMeshEncoder;
 use super::{ActiveBackdrop, LineDraw, MeshDraw, Renderer, SortedDraw, TransmissiveDraw};
-use crate::mesh::{ActiveMeshDrawState, MeshColorMode, MeshDrawEncoder, OpaqueColorMode};
+use crate::mesh::{
+    ActiveMeshDrawState, MeshColorMode, MeshDrawEncoder, OpaqueColorMode, lit_layout_kind,
+};
 use crate::target::OffscreenTarget;
 
 /// Whether `node` or one of its ancestors is marked for the selection outline.
@@ -374,7 +377,6 @@ impl Renderer {
                                     shadow_pass.bind_octa_cutout_pipeline(&mut pass, double_sided);
                                     pass.set_bind_group(0, slot_bg, &[]);
                                     active_pipe = ActiveShadowPipe::Cutout(double_sided);
-                                    active_batch_ptr = 0;
                                     active_mat_ptr = 0;
                                 }
                                 let mat_bg = self.material_bgs.get(tex);
@@ -390,7 +392,6 @@ impl Renderer {
                                     shadow_pass.bind_octa_pipeline(&mut pass);
                                     pass.set_bind_group(0, slot_bg, &[]);
                                     active_pipe = ActiveShadowPipe::DepthOnly;
-                                    active_batch_ptr = 0;
                                 }
                                 batch.pass.draw_shadow_tracked(
                                     &mut pass,
@@ -447,7 +448,6 @@ impl Renderer {
                             shadow_pass.bind_cutout_pipeline(&mut pass, double_sided);
                             pass.set_bind_group(0, slot_bg, &[]);
                             active_pipe = ActiveShadowPipe::Cutout(double_sided);
-                            active_batch_ptr = 0;
                             active_mat_ptr = 0;
                         }
                         let mat_bg = self.material_bgs.get(tex);
@@ -463,7 +463,6 @@ impl Renderer {
                             shadow_pass.bind_pipeline(&mut pass);
                             pass.set_bind_group(0, slot_bg, &[]);
                             active_pipe = ActiveShadowPipe::DepthOnly;
-                            active_batch_ptr = 0;
                         }
                         batch.pass.draw_shadow_tracked(
                             &mut pass,
@@ -557,16 +556,24 @@ impl Renderer {
             pass.execute_bundles(std::iter::once(bundle));
         } else {
             let mut mesh_state = ActiveMeshDrawState::default();
+            let mut tracked = TrackedMeshEncoder::new(pass);
             let solid_mode = if prepass_ran {
                 OpaqueColorMode::SolidAfterPrepass
             } else {
                 OpaqueColorMode::Solid
             };
             for draw in self.solid_opaque_draws() {
-                self.draw_mesh_with_state(pass, draw, solid_mode, &mut mesh_state);
+                tracked.notify_layout(lit_layout_kind(draw.pipeline, draw.profile));
+                self.draw_mesh_with_state(&mut tracked, draw, solid_mode, &mut mesh_state);
             }
             for draw in self.nonsolid_opaque_draws() {
-                self.draw_mesh_with_state(pass, draw, OpaqueColorMode::Standard, &mut mesh_state);
+                tracked.notify_layout(lit_layout_kind(draw.pipeline, draw.profile));
+                self.draw_mesh_with_state(
+                    &mut tracked,
+                    draw,
+                    OpaqueColorMode::Standard,
+                    &mut mesh_state,
+                );
             }
         }
         #[cfg(feature = "vat")]
@@ -614,11 +621,13 @@ impl Renderer {
         // Water covers the opaque scene it shows, and what is transparent blends over it.
         self.offscreen.water.draw(pass);
         let mut mesh_state = ActiveMeshDrawState::default();
+        let mut tracked = TrackedMeshEncoder::new(pass);
         for draw in &self.transmissive_draws {
             match draw {
                 TransmissiveDraw::Mesh(mesh) => {
+                    tracked.notify_layout(lit_layout_kind(mesh.pipeline, mesh.profile));
                     self.draw_mesh_with_state(
-                        pass,
+                        &mut tracked,
                         mesh,
                         OpaqueColorMode::Standard,
                         &mut mesh_state,
@@ -626,14 +635,15 @@ impl Renderer {
                 }
                 #[cfg(feature = "vat")]
                 TransmissiveDraw::Vat(vat) => {
-                    mesh_state = ActiveMeshDrawState::default();
-                    self.draw_vat(pass, vat);
+                    self.draw_vat(tracked.inner_mut_and_reset(&mut mesh_state), vat);
                 }
                 #[cfg(feature = "skinned")]
                 TransmissiveDraw::Skinned(range) => {
                     if let Some(skinned_pass) = &self.skinned_pass {
-                        mesh_state = ActiveMeshDrawState::default();
-                        skinned_pass.draw_range(pass, range.clone());
+                        skinned_pass.draw_range(
+                            tracked.inner_mut_and_reset(&mut mesh_state),
+                            range.clone(),
+                        );
                     }
                 }
             }
@@ -642,8 +652,9 @@ impl Renderer {
         for draw in &self.sorted_draws {
             match draw {
                 SortedDraw::Mesh(mesh) => {
+                    tracked.notify_layout(lit_layout_kind(mesh.pipeline, mesh.profile));
                     self.draw_mesh_with_state(
-                        pass,
+                        &mut tracked,
                         mesh,
                         OpaqueColorMode::Standard,
                         &mut mesh_state,
@@ -651,31 +662,33 @@ impl Renderer {
                 }
                 #[cfg(feature = "vat")]
                 SortedDraw::Vat(vat) => {
-                    mesh_state = ActiveMeshDrawState::default();
-                    self.draw_vat(pass, vat);
+                    self.draw_vat(tracked.inner_mut_and_reset(&mut mesh_state), vat);
                 }
                 #[cfg(feature = "skinned")]
                 SortedDraw::Skinned(range) => {
                     if let Some(skinned_pass) = &self.skinned_pass {
-                        mesh_state = ActiveMeshDrawState::default();
-                        skinned_pass.draw_range(pass, range.clone());
+                        skinned_pass.draw_range(
+                            tracked.inner_mut_and_reset(&mut mesh_state),
+                            range.clone(),
+                        );
                     }
                 }
                 SortedDraw::Shader(range) => {
                     if let Some(shader_pass) = &self.shader_pass {
-                        mesh_state = ActiveMeshDrawState::default();
-                        shader_pass.draw_range(pass, range.clone());
+                        shader_pass.draw_range(
+                            tracked.inner_mut_and_reset(&mut mesh_state),
+                            range.clone(),
+                        );
                     }
                 }
                 SortedDraw::Sprite(sprite) => {
                     if let Some(sprites) = &self.sprites {
-                        mesh_state = ActiveMeshDrawState::default();
                         let bg = sprite
                             .tex
                             .and_then(|k| self.sprite_bgs.get(&k))
                             .map(|c| &c.value);
                         sprites.draw_range_probe_lit(
-                            pass,
+                            tracked.inner_mut_and_reset(&mut mesh_state),
                             sprite.range.clone(),
                             bg,
                             sprite.additive,

@@ -87,12 +87,36 @@ pub(crate) struct BatchArena {
     slots: Vec<Option<GeoBatch>>,
     free_slots: Vec<u32>,
     by_key: FastHashMap<GeoKey, BatchId>,
+    eviction_generation: u64,
 }
 
 impl BatchArena {
     #[inline]
+    pub(crate) const fn eviction_generation(&self) -> u64 {
+        self.eviction_generation
+    }
+
+    #[inline]
     pub(crate) fn len(&self) -> usize {
         self.by_key.len()
+    }
+
+    /// Stamps `last_used = frame` on an already-known [`BatchId`] slot and ensures it is assigned
+    /// an order index in `batch_order` for the active view, avoiding any [`GeoKey`] hash lookup.
+    #[inline]
+    pub(super) fn touch_existing(
+        &mut self,
+        id: BatchId,
+        batch_order: &mut Vec<BatchId>,
+        frame: u64,
+    ) -> Option<usize> {
+        let batch = self.slots.get_mut(id.index())?.as_mut()?;
+        batch.last_used = frame;
+        if batch.order == usize::MAX {
+            batch.order = batch_order.len();
+            batch_order.push(id);
+        }
+        Some(batch.order)
     }
 
     #[inline]
@@ -141,6 +165,7 @@ impl BatchArena {
         if let Some(&existing) = self.by_key.get(&key) {
             batch.id = existing;
             self.slots[existing.index()] = Some(batch);
+            self.eviction_generation = self.eviction_generation.wrapping_add(1);
             existing
         } else {
             let id = self.alloc_slot(batch);
@@ -174,12 +199,14 @@ impl BatchArena {
         let id = self.by_key.remove(key)?;
         let removed = self.slots.get_mut(id.index())?.take();
         self.free_slots.push(id.0);
+        self.eviction_generation = self.eviction_generation.wrapping_add(1);
         removed
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&GeoKey, &mut GeoBatch) -> bool) {
         let slots = &mut self.slots;
         let free_slots = &mut self.free_slots;
+        let mut dropped = false;
         self.by_key.retain(|key, &mut id| {
             let retain_entry = slots
                 .get_mut(id.index())
@@ -190,9 +217,13 @@ impl BatchArena {
                     *slot = None;
                 }
                 free_slots.push(id.0);
+                dropped = true;
             }
             retain_entry
         });
+        if dropped {
+            self.eviction_generation = self.eviction_generation.wrapping_add(1);
+        }
     }
 
     #[cfg(test)]

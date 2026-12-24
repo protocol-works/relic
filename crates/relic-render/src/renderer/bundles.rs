@@ -11,7 +11,126 @@ use std::hash::{Hash, Hasher};
 use super::Renderer;
 use super::opaque::GpuIndirectKind;
 use super::shadow_cache::DeterministicHasher;
-use crate::mesh::{ActiveMeshDrawState, OpaqueColorMode};
+use crate::mesh::{
+    ActiveMeshDrawState, LitPipelineLayoutKind, MeshDrawEncoder, OpaqueColorMode, lit_layout_kind,
+};
+
+/// Deduplicates redundant [`wgpu::RenderPass`] and [`wgpu::RenderBundleEncoder`] state binds
+/// (`pipeline`, `@group(0..=3)`, vertex buffer slots `0..=3`, and index buffer) across adjacent
+/// direct and GPU-indirect mesh draws.
+pub(super) struct TrackedMeshEncoder<'a, 'e, E> {
+    inner: &'e mut E,
+    layout: Option<LitPipelineLayoutKind>,
+    pipeline: Option<&'a wgpu::RenderPipeline>,
+    bind_groups: [Option<&'a wgpu::BindGroup>; 4],
+    vertex_buffers: [Option<wgpu::BufferSlice<'a>>; 4],
+    index_buffer: Option<(wgpu::BufferSlice<'a>, wgpu::IndexFormat)>,
+}
+
+impl<'a, 'e, E: MeshDrawEncoder<'a>> TrackedMeshEncoder<'a, 'e, E> {
+    #[inline]
+    pub(super) fn new(inner: &'e mut E) -> Self {
+        Self {
+            inner,
+            layout: None,
+            pipeline: None,
+            bind_groups: [None; 4],
+            vertex_buffers: [None; 4],
+            index_buffer: None,
+        }
+    }
+
+    /// Invalidates cached bind-group slots whenever the pipeline layout tier changes while
+    /// preserving bound vertex and index buffers.
+    #[inline]
+    pub(super) fn notify_layout(&mut self, next_layout: LitPipelineLayoutKind) {
+        if self.layout != Some(next_layout) {
+            self.layout = Some(next_layout);
+            self.bind_groups = [None; 4];
+        }
+    }
+
+    /// Clears all tracked GPU slots and `mesh_state` before yielding the raw inner encoder to a
+    /// non-mesh render pass (such as skinned, VAT, custom shader, or sprite draws).
+    #[inline]
+    pub(super) fn inner_mut_and_reset(&mut self, mesh_state: &mut ActiveMeshDrawState) -> &mut E {
+        self.layout = None;
+        self.pipeline = None;
+        self.bind_groups = [None; 4];
+        self.vertex_buffers = [None; 4];
+        self.index_buffer = None;
+        *mesh_state = ActiveMeshDrawState::default();
+        self.inner
+    }
+}
+
+impl<'a, E: MeshDrawEncoder<'a>> MeshDrawEncoder<'a> for TrackedMeshEncoder<'a, '_, E> {
+    #[inline]
+    fn set_mesh_pipeline(&mut self, pipeline: &'a wgpu::RenderPipeline) {
+        if self.pipeline != Some(pipeline) {
+            self.inner.set_mesh_pipeline(pipeline);
+            self.pipeline = Some(pipeline);
+        }
+    }
+
+    #[inline]
+    fn set_mesh_bind_group(&mut self, index: u32, bind_group: &'a wgpu::BindGroup) {
+        if let Some(slot) = self.bind_groups.get_mut(index as usize) {
+            if *slot == Some(bind_group) {
+                return;
+            }
+            *slot = Some(bind_group);
+        }
+        self.inner.set_mesh_bind_group(index, bind_group);
+    }
+
+    #[inline]
+    fn set_mesh_vertex_buffer(&mut self, slot: u32, buffer_slice: wgpu::BufferSlice<'a>) {
+        if let Some(tracked) = self.vertex_buffers.get_mut(slot as usize) {
+            if *tracked == Some(buffer_slice) {
+                return;
+            }
+            *tracked = Some(buffer_slice);
+        }
+        self.inner.set_mesh_vertex_buffer(slot, buffer_slice);
+    }
+
+    #[inline]
+    fn set_mesh_index_buffer(
+        &mut self,
+        buffer_slice: wgpu::BufferSlice<'a>,
+        index_format: wgpu::IndexFormat,
+    ) {
+        let next = (buffer_slice, index_format);
+        if self.index_buffer == Some(next) {
+            return;
+        }
+        self.index_buffer = Some(next);
+        self.inner.set_mesh_index_buffer(buffer_slice, index_format);
+    }
+
+    #[inline]
+    fn draw_mesh_indexed(
+        &mut self,
+        indices: std::ops::Range<u32>,
+        base_vertex: i32,
+        instances: std::ops::Range<u32>,
+    ) {
+        self.inner
+            .draw_mesh_indexed(indices, base_vertex, instances);
+    }
+
+    #[cfg(feature = "compute")]
+    #[inline]
+    fn draw_mesh_indexed_indirect(
+        &mut self,
+        indirect_buffer: &'a wgpu::Buffer,
+        indirect_offset: wgpu::BufferAddress,
+    ) {
+        self.inner
+            .draw_mesh_indexed_indirect(indirect_buffer, indirect_offset);
+    }
+}
 
 /// Cached opaque-phase [`wgpu::RenderBundle`] owned by [`Renderer`].
 #[derive(Debug)]
@@ -234,22 +353,27 @@ impl Renderer {
                     sample_count: self.formats.samples,
                     multiview: None,
                 });
-            let mut mesh_state = ActiveMeshDrawState::default();
-            let solid_mode = if prepass_ran {
-                OpaqueColorMode::SolidAfterPrepass
-            } else {
-                OpaqueColorMode::Solid
-            };
-            for draw in self.solid_opaque_draws() {
-                self.draw_mesh_with_state(&mut encoder, draw, solid_mode, &mut mesh_state);
-            }
-            for draw in self.nonsolid_opaque_draws() {
-                self.draw_mesh_with_state(
-                    &mut encoder,
-                    draw,
-                    OpaqueColorMode::Standard,
-                    &mut mesh_state,
-                );
+            {
+                let mut mesh_state = ActiveMeshDrawState::default();
+                let mut tracked = TrackedMeshEncoder::new(&mut encoder);
+                let solid_mode = if prepass_ran {
+                    OpaqueColorMode::SolidAfterPrepass
+                } else {
+                    OpaqueColorMode::Solid
+                };
+                for draw in self.solid_opaque_draws() {
+                    tracked.notify_layout(lit_layout_kind(draw.pipeline, draw.profile));
+                    self.draw_mesh_with_state(&mut tracked, draw, solid_mode, &mut mesh_state);
+                }
+                for draw in self.nonsolid_opaque_draws() {
+                    tracked.notify_layout(lit_layout_kind(draw.pipeline, draw.profile));
+                    self.draw_mesh_with_state(
+                        &mut tracked,
+                        draw,
+                        OpaqueColorMode::Standard,
+                        &mut mesh_state,
+                    );
+                }
             }
             let bundle = encoder.finish(&wgpu::RenderBundleDescriptor {
                 label: Some("relic-opaque-render-bundle"),
@@ -263,5 +387,122 @@ impl Renderer {
             self.opaque_bundle.stable_frames = 1;
             self.opaque_bundle.active_this_frame = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::SharedMeshPipelines;
+    use crate::{GpuContext, TargetFormats};
+
+    #[derive(Default)]
+    struct CountingEncoder {
+        pipelines: u32,
+        bind_groups: [u32; 4],
+        vertex_buffers: [u32; 4],
+        index_buffers: u32,
+        draws: u32,
+    }
+
+    impl<'a> MeshDrawEncoder<'a> for CountingEncoder {
+        fn set_mesh_pipeline(&mut self, _pipeline: &'a wgpu::RenderPipeline) {
+            self.pipelines += 1;
+        }
+
+        fn set_mesh_bind_group(&mut self, index: u32, _bind_group: &'a wgpu::BindGroup) {
+            self.bind_groups[index as usize] += 1;
+        }
+
+        fn set_mesh_vertex_buffer(&mut self, slot: u32, _buffer_slice: wgpu::BufferSlice<'a>) {
+            self.vertex_buffers[slot as usize] += 1;
+        }
+
+        fn set_mesh_index_buffer(
+            &mut self,
+            _buffer_slice: wgpu::BufferSlice<'a>,
+            _index_format: wgpu::IndexFormat,
+        ) {
+            self.index_buffers += 1;
+        }
+
+        fn draw_mesh_indexed(
+            &mut self,
+            _indices: std::ops::Range<u32>,
+            _base_vertex: i32,
+            _instances: std::ops::Range<u32>,
+        ) {
+            self.draws += 1;
+        }
+
+        #[cfg(feature = "compute")]
+        fn draw_mesh_indexed_indirect(
+            &mut self,
+            _indirect_buffer: &'a wgpu::Buffer,
+            _indirect_offset: wgpu::BufferAddress,
+        ) {
+            self.draws += 1;
+        }
+    }
+
+    #[test]
+    fn tracked_mesh_encoder_skips_redundant_binds_and_rebinds_distinct_slices_or_layouts() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let shared = SharedMeshPipelines::new(&gpu.device, TargetFormats::single_sample());
+        let pipe = shared.pipeline_for_mode(
+            crate::mesh::MeshPipelineKey::OPAQUE,
+            crate::mesh::MeshColorMode::STANDARD,
+        );
+        let mat_bg = shared.resources().defaults.bind_group();
+        let buf_a = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test-buf-a"),
+            size: 512,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX,
+            mapped_at_creation: false,
+        });
+        let buf_lm = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test-buf-lm"),
+            size: 64,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        });
+
+        let mut spy = CountingEncoder::default();
+        let mut mesh_state = ActiveMeshDrawState::default();
+        let mut tracked = TrackedMeshEncoder::new(&mut spy);
+
+        // Two draws sharing pipeline, mat_bg, vb0, vb2, and ib, differing only in vb1 slice range.
+        for start in [0_u64, 256_u64] {
+            tracked.notify_layout(LitPipelineLayoutKind::Standard);
+            tracked.set_mesh_pipeline(pipe);
+            tracked.set_mesh_bind_group(1, mat_bg);
+            tracked.set_mesh_vertex_buffer(0, buf_a.slice(..));
+            tracked.set_mesh_vertex_buffer(1, buf_a.slice(start..start + 256));
+            tracked.set_mesh_vertex_buffer(2, buf_lm.slice(..));
+            tracked.set_mesh_index_buffer(buf_a.slice(..), wgpu::IndexFormat::Uint16);
+            tracked.draw_mesh_indexed(0..3, 0, 0..1);
+        }
+
+        // Layout switch invalidates bind groups while keeping vertex/index buffers intact.
+        tracked.notify_layout(LitPipelineLayoutKind::Detail);
+        tracked.set_mesh_bind_group(1, mat_bg);
+        tracked.set_mesh_vertex_buffer(2, buf_lm.slice(..));
+
+        // External pass reset clears all tracked slots.
+        let _ = tracked.inner_mut_and_reset(&mut mesh_state);
+        tracked.set_mesh_vertex_buffer(2, buf_lm.slice(..));
+
+        assert_eq!(spy.pipelines, 1);
+        assert_eq!(spy.bind_groups[1], 2, "rebound once after layout change");
+        assert_eq!(spy.vertex_buffers[0], 1);
+        assert_eq!(
+            spy.vertex_buffers[1], 2,
+            "distinct slice ranges must rebind"
+        );
+        assert_eq!(spy.vertex_buffers[2], 2, "rebound only after reset");
+        assert_eq!(spy.index_buffers, 1);
+        assert_eq!(spy.draws, 2);
     }
 }

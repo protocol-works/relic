@@ -117,6 +117,36 @@ impl MaterialBindCache {
         Some(id)
     }
 
+    /// Stamps `last_used = frame` on a cached non-lightmapped, non-detail [`MatTexId`] slot and
+    /// all of its referenced 2D textures in `textures`. Returns `false` if the bind group or any
+    /// underlying texture upload was evicted and must be re-resolved.
+    #[inline]
+    pub(super) fn touch_id_and_textures(
+        &mut self,
+        id: MatTexId,
+        textures: &mut super::texture_cache::TextureCache,
+        frame: u64,
+    ) -> bool {
+        let Some(idx) = id.slot_index() else {
+            return true;
+        };
+        let Some(Some(slot)) = self.slots.get_mut(idx) else {
+            return false;
+        };
+        if slot.last_used == frame {
+            return true;
+        }
+        for &map_key in &slot.key.maps {
+            if let Some(content_id) = map_key
+                && !textures.touch(content_id, frame)
+            {
+                return false;
+            }
+        }
+        slot.last_used = frame;
+        true
+    }
+
     pub(super) fn insert(
         &mut self,
         key: MatTexKey,
