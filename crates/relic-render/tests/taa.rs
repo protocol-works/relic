@@ -7,11 +7,23 @@
 
 use relic_core::glam::{Mat4, Quat, Vec3};
 use relic_core::{BoxGeometry, InstancedMesh, Mesh, NodeId, Scene, StandardMaterial};
-use relic_render::{PostProcessConfig, RenderStats, SmaaConfig, TaaConfig, ViewportPool};
+use relic_render::{
+    CpuFrameTimings, PostProcessConfig, RenderStats, SmaaConfig, TaaConfig, ViewportPool,
+};
 
 mod taa_support;
 
 use taa_support::*;
+
+/// `stats` without its wall-clock times, which no two frames share.
+fn untimed(mut stats: RenderStats) -> RenderStats {
+    stats.cpu = CpuFrameTimings {
+        opaque_bundle_hit: stats.cpu.opaque_bundle_hit,
+        compiled_pipelines: stats.cpu.compiled_pipelines,
+        ..CpuFrameTimings::default()
+    };
+    stats
+}
 
 #[test]
 fn taa_off_allocates_nothing_and_leaves_frames_unchanged() {
@@ -22,7 +34,6 @@ fn taa_off_allocates_nothing_and_leaves_frames_unchanged() {
 
     let mut fresh = Rig::new(&gpu, W, H, 4);
     let expected = fresh.render(&scene, &cam, config);
-    let expected_stats: RenderStats = fresh.renderer.stats();
     assert!(!fresh.composer.has_taa_attachments());
     assert!(
         !fresh.composer.has_lazy_stage_pipelines(),
@@ -47,7 +58,14 @@ fn taa_off_allocates_nothing_and_leaves_frames_unchanged() {
         toggled.composer.estimated_post_attachment_bytes(),
         fresh.composer.estimated_post_attachment_bytes()
     );
-    assert_eq!(toggled.renderer.stats(), expected_stats);
+    // Same work per frame, once `fresh` has drawn as many frames and replays its bundles too.
+    for _ in 0..3 {
+        fresh.render(&scene, &cam, config);
+    }
+    assert_eq!(
+        untimed(toggled.renderer.stats()),
+        untimed(fresh.renderer.stats())
+    );
     assert_eq!(
         after.max_error(&expected),
         0.0,

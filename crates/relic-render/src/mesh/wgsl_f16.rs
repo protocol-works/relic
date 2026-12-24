@@ -431,7 +431,6 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
 //@hook:    var hook_here = vec4<f32>(0.0);
-//@hook:    var hook_seen = vec3<f32>(0.0);
     var shadow_mask = 1.0;
 
     if (glow >= 0.0) {
@@ -847,12 +846,11 @@ const FULL_PHYSICAL_MID_F16_WGSL: &str = r#"
             }
 //@hook:            if color_hook_data.eye.w != 0.0 {
 //@hook:                // The hook has recoloured the scene behind the surface where it stands, so only the
-//@hook:                // surface's filter is recoloured; the tail adds this to the surface's own light.
+//@hook:                // surface's filter is recoloured; the tail adds it to the surface's own light.
 //@hook:                hook_here = _relic_hook_at(in.world_pos);
 //@hook:                let through = albedo * transmission * (vec3<f32>(1.0) - f_env) * (1.0 - metallic)
 //@hook:                    * cc_atten * exp(-sigma_a * thickness);
-//@hook:                hook_seen = grab_rgb * _relic_hook_filter(through, hook_here);
-//@hook:                transmitted = vec3<f32>(0.0);
+//@hook:                transmitted = grab_rgb * _relic_hook_filter(through, hook_here);
 //@hook:            }
         }
 
@@ -863,7 +861,7 @@ const FULL_PHYSICAL_MID_F16_WGSL: &str = r#"
             let b = (1.0 - smoothstep(0.0, 0.07, edge)) * bevel_strength * (0.35 + 0.65 * ndl);
             bevel = mix(albedo, vec3<f32>(1.0, 0.97, 0.9), 0.45) * b;
         }
-        lo += ambient_diff + env_spec + transmitted + bevel + post_direct;
+        lo += ambient_diff + env_spec + bevel + post_direct;
 
 "#;
 

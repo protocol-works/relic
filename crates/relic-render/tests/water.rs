@@ -61,14 +61,16 @@ fn still() -> WaterSurface {
 struct Frame(Vec<u8>);
 
 impl Frame {
-    fn render_with(
+    fn draw(
         gpu: &GpuContext,
         scene: &Scene,
         camera: &Camera,
         formats: TargetFormats,
+        linear: bool,
     ) -> Self {
         let target = OffscreenTarget::new(&gpu.device, SIZE, SIZE, formats);
         let mut renderer = Renderer::new(&gpu.device, formats);
+        renderer.set_hdr_output(linear);
         renderer.render(&gpu.device, &gpu.queue, scene, camera, &target);
         Self(
             target
@@ -77,8 +79,24 @@ impl Frame {
         )
     }
 
+    /// The frame as displayed: tone mapped by the direct output path.
     fn render(gpu: &GpuContext, scene: &Scene, camera: &Camera) -> Self {
-        Self::render_with(gpu, scene, camera, TargetFormats::default())
+        Self::draw(gpu, scene, camera, TargetFormats::default(), false)
+    }
+
+    /// The frame's radiance, clipped to `[0, 1]`: the colours of water and bed as they are, before
+    /// the display transform mixes the channels.
+    fn radiance(gpu: &GpuContext, scene: &Scene, camera: &Camera) -> Self {
+        Self::radiance_with(gpu, scene, camera, TargetFormats::default())
+    }
+
+    fn radiance_with(
+        gpu: &GpuContext,
+        scene: &Scene,
+        camera: &Camera,
+        formats: TargetFormats,
+    ) -> Self {
+        Self::draw(gpu, scene, camera, formats, true)
     }
 
     fn pixel(&self, px: u32, py: u32) -> [f32; 3] {
@@ -151,8 +169,8 @@ fn is_green(c: [f32; 3]) -> bool {
 #[test]
 fn ripples_break_up_the_mirror_image_of_the_scene() {
     let Some(gpu) = gpu() else { return };
-    let mirror = Frame::render(&gpu, &post_scene(still(), 0.0), &low_camera());
-    let rippled = Frame::render(&gpu, &post_scene(WaterSurface::lake(), 0.0), &low_camera());
+    let mirror = Frame::radiance(&gpu, &post_scene(still(), 0.0), &low_camera());
+    let rippled = Frame::radiance(&gpu, &post_scene(WaterSurface::lake(), 0.0), &low_camera());
 
     // Still water mirrors the post as a clean column under it.
     let column = mirror.count_in_water(is_green);
@@ -225,8 +243,8 @@ fn the_bed_shows_through_shallow_water_and_deep_water_hides_it() {
         .with_colors_hex(0xffffff, 0x0000ff)
         .with_clarity(0.25)
         .with_shore_softness(0.0);
-    let dry = Frame::render(&gpu, &sloping_bed(None), &top_down());
-    let wet = Frame::render(&gpu, &sloping_bed(Some(surface)), &top_down());
+    let dry = Frame::radiance(&gpu, &sloping_bed(None), &top_down());
+    let wet = Frame::radiance(&gpu, &sloping_bed(Some(surface)), &top_down());
 
     // Above the waterline the bed is untouched.
     assert_eq!(dry.at(0.5, 0.0), wet.at(0.5, 0.0));
@@ -344,7 +362,7 @@ fn water_draws_on_a_target_without_multisampling() {
         .with_reflectivity(0.0)
         .with_colors_hex(0xffffff, 0x0000ff)
         .with_clarity(0.25);
-    let wet = Frame::render_with(&gpu, &sloping_bed(Some(surface)), &top_down(), formats);
+    let wet = Frame::radiance_with(&gpu, &sloping_bed(Some(surface)), &top_down(), formats);
     let deep = wet.at(-0.9, 0.0);
     assert!(deep[0] < deep[2] * 0.35, "deep water is blue: {deep:?}");
 }
@@ -361,13 +379,14 @@ fn views_that_cannot_show_what_is_behind_water_draw_it_in_its_deep_colour() {
 
     // A frame drawn into a full target sees the bed through clear water.
     let scene = sloping_bed(Some(clear));
-    let through = Frame::render(&gpu, &scene, &top_down()).at(-0.5, 0.0);
+    let through = Frame::radiance(&gpu, &scene, &top_down()).at(-0.5, 0.0);
     assert!(through[0] > 100.0, "clear water shows the bed: {through:?}");
 
     // The same frame drawn into a pass the application began has no copy of the scene.
     let formats = TargetFormats::default();
     let target = OffscreenTarget::new(&gpu.device, SIZE, SIZE, formats);
     let mut renderer = Renderer::new(&gpu.device, formats);
+    renderer.set_hdr_output(true);
     renderer.set_viewport_size(SIZE, SIZE);
     renderer.prepare(&gpu.device, &gpu.queue, &scene, &top_down());
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -409,7 +428,7 @@ fn views_that_cannot_show_what_is_behind_water_draw_it_in_its_deep_colour() {
             .with_rim(0.0)
             .with_emissive_map(film.texture()),
     ));
-    let screen = Frame::render(&gpu, &filmed, &top_down()).at(0.0, 0.0);
+    let screen = Frame::radiance(&gpu, &filmed, &top_down()).at(0.0, 0.0);
     // The screen is lit by the ambient light as well; the pond adds its blue.
     assert!(screen[2] > screen[0] + 40.0, "the filmed pond: {screen:?}");
 }
@@ -512,9 +531,9 @@ fn analytic_snell_refraction_blocks_foreground_pillar_bleed() {
         scene
     };
 
-    let dry = Frame::render(&gpu, &build(false, 0.0), &camera);
-    let unrefracted = Frame::render(&gpu, &build(true, 0.0), &camera);
-    let refracted = Frame::render(&gpu, &build(true, 1.0), &camera);
+    let dry = Frame::radiance(&gpu, &build(false, 0.0), &camera);
+    let unrefracted = Frame::radiance(&gpu, &build(true, 0.0), &camera);
+    let refracted = Frame::radiance(&gpu, &build(true, 1.0), &camera);
 
     let is_red_pillar = |c: [f32; 3]| c[0] > 120.0 && c[2] < 60.0;
     let mut adjacent_water = 0_usize;

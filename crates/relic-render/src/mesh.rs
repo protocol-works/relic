@@ -75,10 +75,10 @@ pub struct SceneLighting {
     pub shadow_count: u32,
     /// Pixel side length of the bound [`crate::ShadowAtlas`] (used for 3×3 PCF texel pitch).
     pub shadow_atlas_size: f32,
-    /// When `true`, outputs raw linear HDR radiance without the built-in LDR highlight rolloff
+    /// When `true`, outputs raw linear HDR radiance without the built-in AgX tone mapping
     /// (intended for rendering into [`crate::EffectComposer`]'s `Rgba16Float` HDR target).
     pub hdr_output: bool,
-    /// Linear exposure multiplier applied before the built-in LDR highlight rolloff when
+    /// Linear exposure multiplier applied before the built-in AgX tone mapping when
     /// [`Self::hdr_output`] is `false` (default `1.0`).
     pub(crate) direct_exposure: f32,
     /// Split-sum Image-Based Lighting multiplier when an [`IblEnvironment`] is bound via
@@ -1962,6 +1962,8 @@ mod tests {
             ambient_intensity: 0.0,
             environment_intensity: 0.0,
             rim_intensity: 0.0,
+            // The checks compare light colours: read radiance, not the display transform.
+            hdr_output: true,
             lights: vec![
                 GpuLight::point(Vec3::new(-1.5, 0.9, 0.0), [1.0, 0.15, 0.05], 3.5, 1.8),
                 GpuLight::hemisphere(Vec3::Y, [0.05, 0.25, 0.9], [0.4, 0.1, 0.0], 0.35),
@@ -2018,6 +2020,7 @@ mod tests {
             ambient_intensity: 0.05,
             environment_intensity: 0.0,
             rim_intensity: 0.0,
+            hdr_output: true,
             lights: vec![GpuLight::directional(Vec3::Y, [1.0, 1.0, 1.0], 1.5).with_shadow_slot(0)],
             shadows,
             shadow_count: 1,
@@ -2162,6 +2165,8 @@ mod tests {
             ambient_intensity: 0.0,
             environment_intensity: 0.0,
             rim_intensity: 0.0,
+            // The checks compare light colours: read radiance, not the display transform.
+            hdr_output: true,
             lights,
             ..SceneLighting::default()
         };
@@ -2258,6 +2263,7 @@ mod tests {
             rim_intensity: 0.0,
             lights: Vec::new(),
             ibl_intensity: 1.0,
+            hdr_output: true,
             ..SceneLighting::default()
         };
         let mut spheres = InstancedMeshPass::spheres(&gpu.device, formats, 32, 48, 2);

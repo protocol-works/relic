@@ -37,6 +37,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`Scene::clear_color`:** the linear colour a view is cleared to, where it differs from `Scene::background`.
 - New values restart TAA and redraw cached reflections, and `Renderer::warm_scene` also warms the passes that a hook changes.
 
+### Fixed — Glass in direct output
+
+- Transmissive meshes no longer expose and tone map the scene behind them a second time when a `Renderer` draws without an `EffectComposer`; clear glass washed colours out.
+
+### Fixed — Adapters without 2× MSAA or exact 8-bit decoding
+
+- `supports_multiview_samples(device, 2)` and `normalize_multiview_samples` no longer report `2×` MSAA on adapters that offer only `4×` or more, where creating the pipelines failed validation.
+- The SSAO blur, upsample and contact passes read the depth packed beside the occlusion exactly on GPUs that decode 8-bit channels with a rounding error.
+
 ### Fixed — Custom shaders in direct output
 
 - A `ShaderMaterial` whose `fs_main` returns a struct now compiles with `Renderer::set_direct_exposure`; before, its module was invalid.

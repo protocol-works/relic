@@ -540,7 +540,6 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
 //@hook:    var hook_here = vec4<f32>(0.0);
-//@hook:    var hook_seen = vec3<f32>(0.0);
     // Light left after every shadow that falls here; a shadow catcher draws its complement.
     var shadow_mask = 1.0;
 
@@ -996,12 +995,11 @@ const MESH_FRAGMENT_MID_WGSL: &str = r#"
             }
 //@hook:            if color_hook_data.eye.w != 0.0 {
 //@hook:                // The hook has recoloured the scene behind the surface where it stands, so only the
-//@hook:                // surface's filter is recoloured; the tail adds this to the surface's own light.
+//@hook:                // surface's filter is recoloured; the tail adds it to the surface's own light.
 //@hook:                hook_here = _relic_hook_at(in.world_pos);
 //@hook:                let through = albedo * transmission * (vec3<f32>(1.0) - f_env) * (1.0 - metallic)
 //@hook:                    * cc_atten * exp(-sigma_a * thickness);
-//@hook:                hook_seen = grab_rgb * _relic_hook_filter(through, hook_here);
-//@hook:                transmitted = vec3<f32>(0.0);
+//@hook:                transmitted = grab_rgb * _relic_hook_filter(through, hook_here);
 //@hook:            }
         }
 
@@ -1012,20 +1010,22 @@ const MESH_FRAGMENT_MID_WGSL: &str = r#"
             let b = (1.0 - smoothstep(0.0, 0.07, edge)) * bevel_strength * (0.35 + 0.65 * ndl);
             bevel = mix(albedo, vec3<f32>(1.0, 0.97, 0.9), 0.45) * b;
         }
-        lo += ambient_diff + env_spec + transmitted + bevel + post_direct;
+        lo += ambient_diff + env_spec + bevel + post_direct;
 
 "#;
 
 /// Fragment stage after the trailing unshadowed point-light loop.
 const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
 //@hook:        hook_here = _relic_hook_at(in.world_pos);
-//@hook:        let hdr = _relic_hook_grade(lo, hook_here) + hook_seen;
+//@hook:        let hdr = _relic_hook_grade(lo, hook_here);
         let hdr = lo; //@nohook
+        // The surface's own light takes the target's highlight roll-off. The scene seen through it
+        // already has, so it is added afterwards.
         if u.fog_color.w >= 0.5 {
-            shaded = hdr;
+            shaded = hdr + transmitted;
         } else {
             let exposed = hdr * select(-u.fog_color.w, 1.0, u.fog_color.w > -1e-4);
-            shaded = tonemap_agx(max(exposed, vec3<f32>(0.0)));
+            shaded = tonemap_agx(max(exposed, vec3<f32>(0.0))) + transmitted;
         }
 //@hook:    } else {
 //@hook:        hook_here = _relic_hook_at(in.world_pos);

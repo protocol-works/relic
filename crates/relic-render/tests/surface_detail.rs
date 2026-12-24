@@ -86,6 +86,18 @@ fn floor(
     frame
 }
 
+/// Checks that `frame` equals `plain` to the byte, and says by how much it does not.
+fn assert_unchanged(what: &str, frame: &[u8], plain: &[u8]) {
+    let differences = || frame.iter().zip(plain).map(|(a, b)| a.abs_diff(*b));
+    assert!(
+        frame == plain,
+        "{what} changed the floor: {} of {} channels, by up to {}",
+        differences().filter(|d| *d > 0).count(),
+        plain.len(),
+        differences().max().unwrap_or(0)
+    );
+}
+
 /// Brightness (sum of the channels) of pixel `(x, y)`.
 fn brightness(rgba: &[u8], x: u32, y: u32) -> u32 {
     let i = ((y.min(H - 1) * W + x.min(W - 1)) * 4) as usize;
@@ -142,7 +154,7 @@ fn neutral_detail_and_unshifted_parallax_leave_the_floor_as_it_was() {
     ] {
         assert!(material.has_surface_detail() || what.contains("zero"));
         let frame = floor(&gpu, &mut renderer, &mut scene, material, &camera);
-        assert!(frame == plain, "{what} changed the floor");
+        assert_unchanged(what, &frame, &plain);
     }
 }
 
@@ -169,10 +181,7 @@ fn an_srgb_flagged_detail_texture_reads_its_bytes_as_data() {
         base.with_detail_map(DetailMap::new(neutral)),
         &camera,
     );
-    assert!(
-        frame == plain,
-        "an sRGB-flagged neutral detail map changed the floor"
-    );
+    assert_unchanged("an sRGB-flagged neutral detail map", &frame, &plain);
     // The data copy is uploaded once, not again each frame.
     let uploaded = renderer.cached_texture_count();
     let material = base.with_detail_map(DetailMap::new(neutral));
@@ -401,6 +410,8 @@ fn parallax_shifts_a_recessed_floor_by_scale_times_tangent() {
 fn detail_lands_where_its_uv_scale_and_offset_put_it() {
     let Some(gpu) = gpu() else { return };
     let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    // Radiance, so that the ratios below are the detail map's, not the tone curve's.
+    renderer.set_hdr_output(true);
     let mut scene = scene();
     let camera = top_camera();
     let base = StandardMaterial::new([0.8, 0.8, 0.8], 0.0, 0.6).with_rim(0.0);
@@ -506,6 +517,8 @@ fn sampled_height(alpha: &[u8], u: f32) -> f32 {
 fn parallax_marches_and_refines_like_the_cpu_reference() {
     let Some(gpu) = gpu() else { return };
     let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    // The ramp is read back as a scale, so it must not go through the display transform.
+    renderer.set_hdr_output(true);
     let mut scene = scene();
     let degrees = 60.0_f32;
     let camera = tilted_camera(degrees);

@@ -15,10 +15,8 @@ fn ao_with_depth(ao: f32, depth: f32) -> vec4<f32> {
 }
 
 fn unpack_depth(texel: vec4<f32>) -> f32 {
-    return dot(
-        texel.gba,
-        vec3<f32>(255.0 / 256.0, 255.0 / 65536.0, 255.0 / 16777216.0),
-    );
+    let channels = floor(texel.gba * 255.0 + vec3<f32>(0.5));
+    return dot(channels, vec3<f32>(1.0 / 256.0, 1.0 / 65536.0, 1.0 / 16777216.0));
 }
 "#
     };
