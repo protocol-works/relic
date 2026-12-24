@@ -12,6 +12,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use glam::Vec3;
+#[cfg(any(feature = "reflector", feature = "water"))]
+use relic_core::ColorHookValues;
 use relic_core::{
     Aabb, Camera, CubeCamera, CubeCameraId, MeshEntry, NodeId, RefreshPolicy, RenderTarget, Scene,
 };
@@ -211,10 +213,14 @@ impl OffscreenViews {
 
     /// Lazily computes and memoizes the scene reflection signature for the current frame.
     #[cfg(any(feature = "reflector", feature = "water"))]
-    pub(super) fn scene_reflection_signature(&mut self, scene: &Scene) -> u64 {
+    pub(super) fn scene_reflection_signature(
+        &mut self,
+        scene: &Scene,
+        hook_values: Option<&ColorHookValues>,
+    ) -> u64 {
         *self
             .frame_scene_sig
-            .get_or_insert_with(|| scene_reflection_signature(scene))
+            .get_or_insert_with(|| scene_reflection_signature(scene, hook_values))
     }
 
     /// Whether a mesh lit by `probe` is left out of the view being drawn. `probe` is a handle
@@ -860,6 +866,7 @@ impl Renderer {
                 ReflectorPass::with_hook(device, formats, self.color_hook.as_ref())
             });
 
+        let hook_values = self.active_hook_values(scene);
         let visible_nodes = scene.graph().world_visibility_slice();
         let worlds = scene.graph().world_matrices_slice();
         for entry in scene.reflectors() {
@@ -909,9 +916,10 @@ impl Renderer {
                 motion_threshold: entry.cache_motion_threshold,
                 redraw_interval: entry.redraw_interval,
             };
-            let scene_sig = policy
-                .needs_scene_signature()
-                .then(|| self.offscreen.scene_reflection_signature(scene));
+            let scene_sig = policy.needs_scene_signature().then(|| {
+                self.offscreen
+                    .scene_reflection_signature(scene, hook_values)
+            });
             let key = ReflectionKey {
                 scene: scene.id(),
                 mirrored,

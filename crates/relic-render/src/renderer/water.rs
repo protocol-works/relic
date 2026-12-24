@@ -523,6 +523,7 @@ impl Renderer {
             return;
         }
         let formats = self.formats;
+        let hook_values = self.active_hook_values(scene);
         let [view_w, view_h] = self.viewport;
         let frustum = Frustum::from_camera(camera);
         for entry in scene.waters() {
@@ -561,9 +562,10 @@ impl Renderer {
                 motion_threshold: entry.surface.cache_motion_threshold,
                 redraw_interval: entry.surface.redraw_interval,
             };
-            let scene_sig = policy
-                .needs_scene_signature()
-                .then(|| self.offscreen.scene_reflection_signature(scene));
+            let scene_sig = policy.needs_scene_signature().then(|| {
+                self.offscreen
+                    .scene_reflection_signature(scene, hook_values)
+            });
             let normalized_formats = TargetFormats {
                 samples: formats.samples.max(1),
                 ..formats
