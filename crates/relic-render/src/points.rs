@@ -18,6 +18,7 @@ use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::irradiance_volume::{
     IrradianceVolumeBinding, ProbeLightGroup, ProbeShader, probe_variant_wgsl,
 };
+use crate::shader_module::Patch;
 
 const ADDITIVE_BLENDING: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
@@ -489,17 +490,24 @@ impl PointsPass {
     fn shader(&self, probe: bool) -> &wgpu::ShaderModule {
         self.shaders[usize::from(probe)].get_or_init(|| {
             let base = probe_variant_wgsl(POINTS_WGSL, probe, PROBE_SHADER);
-            let source = if self.multiview_mask.is_some() {
-                patch_points_wgsl_for_multiview(&base)
-            } else {
-                base
-            };
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("relic-points-shader"),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                })
+            let patch: Option<Patch<'_>> = self
+                .multiview_mask
+                .map(|_| &patch_points_wgsl_for_multiview as _);
+            crate::shader_module::create(&self.device, "relic-points-shader", &base, patch)
         })
+    }
+
+    /// Compiles one pipeline of every shader variant.
+    #[cfg(test)]
+    pub(crate) fn compile_every_shader(&self) {
+        for probe in [false, true] {
+            self.pipeline(PointsPipelineKey {
+                probe,
+                textured: false,
+                additive: false,
+                depth_write: true,
+            });
+        }
     }
 
     fn pipeline(&self, key: PointsPipelineKey) -> &wgpu::RenderPipeline {

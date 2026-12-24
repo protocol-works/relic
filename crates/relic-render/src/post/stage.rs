@@ -206,10 +206,7 @@ pub(crate) fn fullscreen_shader_maybe_f16(
         None => "",
     };
     let source = format!("{prefix}{FULLSCREEN_VS_WGSL}\n{depth_decl}\n{body}");
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    })
+    crate::shader_module::create(device, label, &source, None)
 }
 
 /// Bind-group layout plus a fullscreen pipeline writing one color target.

@@ -432,11 +432,7 @@ impl VatMeshPass {
         let idx = usize::from(coverage) + eval_mode.index() * 2;
         self.pbr_shaders[idx].get_or_init(|| {
             let pbr_wgsl = wgsl::build_vat_pbr_wgsl(coverage, bilinear);
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(pbr_wgsl.into()),
-                })
+            crate::shader_module::create(&self.device, label, &pbr_wgsl, None)
         })
     }
 
@@ -455,6 +451,17 @@ impl VatMeshPass {
                     source: wgpu::ShaderSource::Wgsl(aux_wgsl.into()),
                 })
         })
+    }
+
+    /// Compiles one pipeline of every lit shader variant.
+    #[cfg(test)]
+    pub(crate) fn compile_every_shader(&self) {
+        for eval_mode in [VatEvalMode::Bicubic, VatEvalMode::Bilinear] {
+            for coverage in [false, true] {
+                let key = MeshPipelineKey::OPAQUE.with_alpha_to_coverage(coverage);
+                self.pipeline(key, eval_mode);
+            }
+        }
     }
 
     fn pipeline(&self, key: MeshPipelineKey, eval_mode: VatEvalMode) -> &wgpu::RenderPipeline {

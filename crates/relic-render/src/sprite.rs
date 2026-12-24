@@ -315,12 +315,8 @@ impl SpritePass {
     /// instances.
     pub fn new(device: &wgpu::Device, formats: TargetFormats, capacity: usize) -> Self {
         let shaders = [false, true].map(|probe| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("relic-sprite-shader"),
-                source: wgpu::ShaderSource::Wgsl(
-                    probe_variant_wgsl(SPRITE_WGSL, probe, PROBE_SHADER).into(),
-                ),
-            })
+            let source = probe_variant_wgsl(SPRITE_WGSL, probe, PROBE_SHADER);
+            crate::shader_module::create(device, "relic-sprite-shader", &source, None)
         });
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-sprite-uniform-bgl"),

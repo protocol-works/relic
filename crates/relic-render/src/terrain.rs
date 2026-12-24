@@ -345,10 +345,12 @@ fn create_pipeline(
     bind_group_layout: &wgpu::BindGroupLayout,
     formats: TargetFormats,
 ) -> wgpu::RenderPipeline {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("relic-terrain-clipmap-shader"),
-        source: wgpu::ShaderSource::Wgsl(wgsl::TERRAIN_WGSL.into()),
-    });
+    let shader = crate::shader_module::create(
+        device,
+        "relic-terrain-clipmap-shader",
+        wgsl::TERRAIN_WGSL,
+        None,
+    );
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("relic-terrain-clipmap-layout"),
         bind_group_layouts: &[Some(bind_group_layout)],

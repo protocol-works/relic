@@ -431,25 +431,6 @@ impl SharedMeshResources {
     }
 
     #[cfg(feature = "xr")]
-    fn create_shader_source(
-        &self,
-        label: &str,
-        src: String,
-        multiview: bool,
-    ) -> wgpu::ShaderModule {
-        let src = if multiview {
-            patch_mesh_wgsl_for_multiview(&src)
-        } else {
-            src
-        };
-        self.device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(src.into()),
-            })
-    }
-
-    #[cfg(feature = "xr")]
     fn multiview_shader(
         &self,
         profile: MeshShadingProfile,
@@ -481,7 +462,12 @@ impl SharedMeshResources {
                 }
                 MeshShadingProfile::Unlit => build_unlit_mesh_wgsl(solid, coverage),
             };
-            self.create_shader_source("relic-mesh-multiview-shader", src, true)
+            crate::shader_module::create(
+                &self.device,
+                "relic-mesh-multiview-shader",
+                &src,
+                Some(&patch_mesh_wgsl_for_multiview),
+            )
         })
     }
 
@@ -518,11 +504,7 @@ impl SharedMeshResources {
         self.shaders[shader_index(solid, coverage, detail)].get_or_init(|| {
             let mesh_wgsl =
                 wgsl::build_mesh_wgsl_mode_with(solid, coverage, detail, self.shader_caps());
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(mesh_wgsl.into()),
-                })
+            crate::shader_module::create(&self.device, label, &mesh_wgsl, None)
         })
     }
 
@@ -538,11 +520,7 @@ impl SharedMeshResources {
         self.coated_shaders[shader_index(solid, coverage, detail)].get_or_init(|| {
             let src =
                 build_coated_surface_mesh_wgsl_with(solid, coverage, detail, self.shader_caps());
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(src.into()),
-                })
+            crate::shader_module::create(&self.device, label, &src, None)
         })
     }
 
@@ -554,11 +532,7 @@ impl SharedMeshResources {
         };
         self.lean_untextured_shaders[usize::from(solid)].get_or_init(|| {
             let src = build_lean_untextured_mesh_wgsl_with(solid, self.shader_caps());
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(src.into()),
-                })
+            crate::shader_module::create(&self.device, label, &src, None)
         })
     }
 
@@ -572,11 +546,7 @@ impl SharedMeshResources {
         };
         self.lean_textured_shaders[idx].get_or_init(|| {
             let src = build_lean_textured_mesh_wgsl_with(solid, coverage, self.shader_caps());
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(src.into()),
-                })
+            crate::shader_module::create(&self.device, label, &src, None)
         })
     }
 
@@ -584,11 +554,12 @@ impl SharedMeshResources {
         let idx = if solid { 2 } else { usize::from(coverage) };
         self.lean_translucent_shaders[idx].get_or_init(|| {
             let src = build_lean_translucent_mesh_wgsl_with(solid, coverage, self.shader_caps());
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("relic-mesh-lean-translucent-shader"),
-                    source: wgpu::ShaderSource::Wgsl(src.into()),
-                })
+            crate::shader_module::create(
+                &self.device,
+                "relic-mesh-lean-translucent-shader",
+                &src,
+                None,
+            )
         })
     }
 
@@ -596,11 +567,12 @@ impl SharedMeshResources {
         let idx = if solid { 2 } else { usize::from(coverage) };
         self.lean_transmissive_shaders[idx].get_or_init(|| {
             let src = build_lean_transmissive_mesh_wgsl_with(solid, coverage, self.shader_caps());
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("relic-mesh-lean-transmissive-shader"),
-                    source: wgpu::ShaderSource::Wgsl(src.into()),
-                })
+            crate::shader_module::create(
+                &self.device,
+                "relic-mesh-lean-transmissive-shader",
+                &src,
+                None,
+            )
         })
     }
 
@@ -608,11 +580,7 @@ impl SharedMeshResources {
         let idx = if solid { 2 } else { usize::from(coverage) };
         self.unlit_shaders[idx].get_or_init(|| {
             let src = build_unlit_mesh_wgsl(solid, coverage);
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("relic-mesh-unlit-shader"),
-                    source: wgpu::ShaderSource::Wgsl(src.into()),
-                })
+            crate::shader_module::create(&self.device, "relic-mesh-unlit-shader", &src, None)
         })
     }
 
@@ -1237,6 +1205,35 @@ impl SharedMeshPipelines {
                     })
                 }
             },
+        }
+    }
+
+    /// Creates every lit shader variant, and one pipeline of each profile.
+    #[cfg(test)]
+    pub(crate) fn compile_every_shader(&self) {
+        use MeshShadingProfile as Profile;
+        for profile in [
+            Profile::FullPhysical,
+            Profile::CoatedSurface,
+            Profile::LeanTranslucent,
+            Profile::LeanTransmissive,
+            Profile::LeanTextured,
+            Profile::LeanUntextured,
+            Profile::Unlit,
+        ] {
+            for variant in 0..8 {
+                let [solid, coverage, detail] = [1, 2, 4].map(|bit| variant & bit != 0);
+                #[cfg(feature = "xr")]
+                if self.multiview_mask.is_some() {
+                    self.resources
+                        .multiview_shader(profile, solid, coverage, detail);
+                    continue;
+                }
+                self.resources
+                    .monocular_shader(profile, solid, coverage, detail);
+            }
+            let mode = MeshColorMode::new(OpaqueColorMode::Solid, profile);
+            self.pipeline_for_mode(MeshPipelineKey::OPAQUE, mode);
         }
     }
 

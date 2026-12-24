@@ -268,10 +268,8 @@ pub struct DecalPass {
 impl DecalPass {
     /// Compiles the projected decal pipelines targeting `formats`.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-decal-shader"),
-            source: wgpu::ShaderSource::Wgsl(wgsl::DECAL_WGSL.into()),
-        });
+        let shader =
+            crate::shader_module::create(device, "relic-decal-shader", wgsl::DECAL_WGSL, None);
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-decal-bgl"),
             entries: &[

@@ -839,11 +839,12 @@ impl ShaderPass {
             } else {
                 wgsl.to_owned()
             };
-            let full_wgsl = transform_custom_wgsl(&base_wgsl, is_multiview, direct_mode);
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("relic-custom-wgsl-shader"),
-                source: wgpu::ShaderSource::Wgsl(full_wgsl.into()),
-            });
+            let shader = crate::shader_module::create(
+                device,
+                "relic-custom-wgsl-shader",
+                &base_wgsl,
+                Some(&|src| transform_custom_wgsl(src, is_multiview, direct_mode)),
+            );
             self.modules[slot].insert(
                 wgsl.to_owned(),
                 CachedShaderModule {

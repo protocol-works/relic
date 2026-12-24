@@ -28,6 +28,7 @@ use wgpu::util::DeviceExt;
 
 use crate::context::{DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
 use crate::ibl::create_trilinear_clamp_sampler;
+use crate::shader_module::Patch;
 use crate::texture::sampled_texture_entry;
 
 /// Most water surfaces that reflect the scene itself in one frame; further ones reflect the
@@ -360,16 +361,9 @@ impl WaterPass {
         #[cfg(feature = "water-ripples")]
         let base_source: std::borrow::Cow<'_, str> =
             ripples::inject_ripples_wgsl(WATER_WGSL).into();
-        let body_source: std::borrow::Cow<'_, str> = if multiview_mask.is_some() {
-            patch_water_wgsl_for_multiview(&base_source).into()
-        } else {
-            base_source
-        };
-        let shader_source = format!("{}\n{}", crate::post::TONEMAP_AGX_WGSL, body_source);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-water-shader"),
-            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
-        });
+        let source = format!("{}\n{base_source}", crate::post::TONEMAP_AGX_WGSL);
+        let patch: Option<Patch<'_>> = multiview_mask.map(|_| &patch_water_wgsl_for_multiview as _);
+        let shader = crate::shader_module::create(device, "relic-water-shader", &source, patch);
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-water-bgl"),
             entries: &[

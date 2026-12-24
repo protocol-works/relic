@@ -468,15 +468,12 @@ impl SkinnedMeshPass {
 
     fn pbr_shader(&self) -> &wgpu::ShaderModule {
         self.shader.get_or_init(|| {
-            let wgsl = shaders::build_skinned_wgsl_for(
-                self.multiview_mask.is_some(),
-                crate::context::supports_shader_f16(&self.device),
-            );
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("relic-skinned-mesh-shader"),
-                    source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-                })
+            let shader_f16 = crate::context::supports_shader_f16(&self.device);
+            let wgsl = shaders::build_skinned_wgsl(shader_f16);
+            let patch: Option<crate::shader_module::Patch<'_>> = self
+                .multiview_mask
+                .map(|_| &shaders::patch_skinned_wgsl_for_multiview as _);
+            crate::shader_module::create(&self.device, "relic-skinned-mesh-shader", &wgsl, patch)
         })
     }
 
@@ -1623,14 +1620,14 @@ mod tests {
             } else {
                 Capabilities::empty()
             };
-            let mono = shaders::build_skinned_wgsl_for(false, shader_f16);
+            let mono = shaders::build_skinned_wgsl(shader_f16);
             assert_eq!(mono.starts_with("enable f16;"), shader_f16);
             let mono_mod = wgsl::parse_str(&mono).expect("parse mono skinned WGSL");
             Validator::new(ValidationFlags::all(), caps)
                 .validate(&mono_mod)
                 .expect("validate mono skinned WGSL");
 
-            let mv = shaders::build_skinned_wgsl_for(true, shader_f16);
+            let mv = shaders::patch_skinned_wgsl_for_multiview(&mono);
             assert_eq!(mv.starts_with("enable f16;"), shader_f16);
             assert!(
                 mv.contains("@builtin(view_index) view_index: u32"),
@@ -1650,7 +1647,7 @@ mod tests {
                 .validate(&mv_mod)
                 .expect("validate multiview skinned WGSL");
         }
-        let mv = shaders::build_skinned_wgsl_for(true, false);
+        let mv = shaders::patch_skinned_wgsl_for_multiview(&shaders::build_skinned_wgsl(false));
 
         let vert_out = mv
             .split("struct VertOut {")

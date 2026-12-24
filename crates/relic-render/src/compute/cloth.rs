@@ -651,10 +651,12 @@ impl GpuSpringCloth {
             ],
         });
 
-        let render_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-compute-cloth-render-shader"),
-            source: wgpu::ShaderSource::Wgsl(CLOTH_RENDER_WGSL.into()),
-        });
+        let render_shader = crate::shader_module::create(
+            device,
+            "relic-compute-cloth-render-shader",
+            CLOTH_RENDER_WGSL,
+            None,
+        );
         let render_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-compute-cloth-render-pl"),
             bind_group_layouts: &[Some(&draw_bgl)],

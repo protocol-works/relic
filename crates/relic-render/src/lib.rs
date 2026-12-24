@@ -81,6 +81,9 @@ pub mod post;
 pub mod reflector;
 pub mod renderer;
 pub mod ribbon;
+#[cfg(test)]
+mod shader_census;
+mod shader_module;
 pub mod shader_pass;
 pub mod shadow;
 #[cfg(feature = "skinned")]

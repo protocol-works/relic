@@ -356,10 +356,8 @@ pub struct WideLinePass {
 impl WideLinePass {
     /// Creates a wide-line pass targeting `formats` with initial room for `capacity` segments.
     pub fn new(device: &wgpu::Device, formats: TargetFormats, capacity: usize) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-wide-line-shader"),
-            source: wgpu::ShaderSource::Wgsl(WIDE_LINE_WGSL.into()),
-        });
+        let shader =
+            crate::shader_module::create(device, "relic-wide-line-shader", WIDE_LINE_WGSL, None);
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-wide-line-bgl"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],

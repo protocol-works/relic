@@ -215,12 +215,12 @@ pub struct ReflectorPass {
 impl ReflectorPass {
     /// Compiles the mirror pipeline for `formats`.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-reflector-shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!("{REFLECTOR_WGSL}\n{}", probe_light_wgsl(PROBE_GROUP)).into(),
-            ),
-        });
+        let shader = crate::shader_module::create(
+            device,
+            "relic-reflector-shader",
+            &format!("{REFLECTOR_WGSL}\n{}", probe_light_wgsl(PROBE_GROUP)),
+            None,
+        );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-reflector-bgl"),
             entries: &[

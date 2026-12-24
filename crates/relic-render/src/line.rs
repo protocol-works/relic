@@ -243,12 +243,8 @@ impl LinePass {
     /// (rounded up to at least 2 even vertices).
     pub fn new(device: &wgpu::Device, formats: TargetFormats, capacity: usize) -> Self {
         let shaders = [false, true].map(|probe| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("relic-line-shader"),
-                source: wgpu::ShaderSource::Wgsl(
-                    probe_variant_wgsl(LINE_WGSL, probe, PROBE_SHADER).into(),
-                ),
-            })
+            let source = probe_variant_wgsl(LINE_WGSL, probe, PROBE_SHADER);
+            crate::shader_module::create(device, "relic-line-shader", &source, None)
         });
         let probe_light = ProbeLightGroup::new(device, wgpu::ShaderStages::VERTEX);
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

@@ -186,10 +186,7 @@ impl RibbonPass {
         formats: TargetFormats,
         capacity: usize,
     ) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-ribbon-shader"),
-            source: wgpu::ShaderSource::Wgsl(RIBBON_WGSL.into()),
-        });
+        let shader = crate::shader_module::create(device, "relic-ribbon-shader", RIBBON_WGSL, None);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-ribbon-pl"),
             bind_group_layouts: &[Some(&camera.layout)],

@@ -121,10 +121,8 @@ fn create_pipeline(
     bind_group_layout: &wgpu::BindGroupLayout,
     formats: TargetFormats,
 ) -> wgpu::RenderPipeline {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("relic-grass-blades-shader"),
-        source: wgpu::ShaderSource::Wgsl(wgsl::GRASS_WGSL.into()),
-    });
+    let shader =
+        crate::shader_module::create(device, "relic-grass-blades-shader", wgsl::GRASS_WGSL, None);
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("relic-grass-blades-layout"),
         bind_group_layouts: &[Some(bind_group_layout)],

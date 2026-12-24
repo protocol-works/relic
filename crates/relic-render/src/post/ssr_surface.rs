@@ -97,14 +97,12 @@ impl SsrSurfacePipeline {
     ) -> [wgpu::RenderPipeline; 2] {
         let with_detail = detail_bgl.is_some();
         let wgsl = build_ssr_surface_wgsl(with_detail);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(if with_detail {
-                "relic-ssr-surface-detail-shader"
-            } else {
-                "relic-ssr-surface-shader"
-            }),
-            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-        });
+        let label = if with_detail {
+            "relic-ssr-surface-detail-shader"
+        } else {
+            "relic-ssr-surface-shader"
+        };
+        let shader = crate::shader_module::create(device, label, &wgsl, None);
         let layout = if let Some(detail) = detail_bgl {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("relic-ssr-surface-detail-pl"),
@@ -171,6 +169,14 @@ impl SsrSurfacePipeline {
                 cache: None,
             })
         })
+    }
+
+    /// Compiles one pipeline of every shader variant.
+    #[cfg(test)]
+    pub(crate) fn compile_every_shader(&self) {
+        for with_detail in [false, true] {
+            self.pipeline_for(with_detail, false);
+        }
     }
 
     fn pipeline_for(&self, with_detail: bool, double_sided: bool) -> &wgpu::RenderPipeline {

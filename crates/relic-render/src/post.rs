@@ -91,6 +91,8 @@ pub use config::{
     BloomConfig, FroxelFogConfig, MAX_RADIANCE_CASCADES, MIN_RADIANCE_CASCADES, OutlineConfig,
     PostProcessConfig, RadianceCascadesConfig, SsaoConfig, ToneMapping,
 };
+#[cfg(test)]
+pub(crate) use contact::compile_every_occlusion_shader;
 pub use contact::{ContactShadowConfig, MAX_CONTACT_SHADOW_STEPS, OcclusionIblSources};
 pub use film::{FilmGrainConfig, VignetteConfig};
 pub use froxel::{

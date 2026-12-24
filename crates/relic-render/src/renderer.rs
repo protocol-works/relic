@@ -55,6 +55,8 @@ use crate::target::OffscreenTarget;
 use crate::texture::GpuTexture2D;
 #[cfg(feature = "vat")]
 use crate::vat::VatMeshPass;
+#[cfg(all(test, feature = "atmosphere"))]
+pub(crate) use atmosphere::compile_sky_shader;
 use atmosphere::{ActiveBackdrop, AtmosphereState, BackdropView, prepare_backdrop_and_ibl};
 pub(crate) use batch_arena::{BatchArena, BatchId, GeoBatch};
 use edge_cache::EdgeCache;

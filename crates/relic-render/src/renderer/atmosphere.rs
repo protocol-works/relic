@@ -18,6 +18,8 @@ use crate::context::TargetFormats;
 #[cfg(feature = "atmosphere")]
 use crate::context::{color_target, uniform_entry};
 use crate::ibl::{IblCache, IblEnvironment, SkyboxParams, SkyboxPass};
+#[cfg(feature = "atmosphere")]
+use crate::shader_module::Patch;
 
 use super::Renderer;
 
@@ -110,6 +112,27 @@ pub(super) struct AtmosphereSkyPass {
     bind_group: wgpu::BindGroup,
 }
 
+/// The single-pass stereo version of [`ATMOSPHERE_WGSL`], which finds the rays of both eyes.
+#[cfg(feature = "atmosphere")]
+fn patch_sky_wgsl_for_multiview(src: &str) -> String {
+    src.replace(
+            "struct SkyOut {\n    @builtin(position) position: vec4<f32>,\n    @location(0) ndc: vec2<f32>,\n};",
+            "struct SkyOut {\n    @builtin(position) position: vec4<f32>,\n    @location(0) ndc: vec2<f32>,\n    @location(1) @interpolate(flat) view_index: u32,\n};",
+        )
+        .replace(
+            "fn vs_sky_dome(@builtin(vertex_index) vi: u32) -> SkyOut {",
+            "fn vs_sky_dome(@builtin(vertex_index) vi: u32, @builtin(view_index) view_index: u32) -> SkyOut {",
+        )
+        .replace(
+            "    out.ndc = ndc;\n    return out;",
+            "    out.ndc = ndc;\n    out.view_index = view_index;\n    return out;",
+        )
+        .replace(
+            "    let near_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);\n    let far_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);",
+            "    var inv_vp = u.inv_view_proj;\n    if (in.view_index != 0u) {\n        inv_vp = u.inv_view_proj_right;\n    }\n    let near_h = inv_vp * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);\n    let far_h = inv_vp * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);",
+        )
+}
+
 #[cfg(feature = "atmosphere")]
 impl AtmosphereSkyPass {
     fn new(
@@ -117,35 +140,10 @@ impl AtmosphereSkyPass {
         formats: TargetFormats,
         multiview_mask: Option<NonZeroU32>,
     ) -> Self {
-        let shader_src = format!(
-            "{}\n{}",
-            crate::post::TONEMAP_AGX_WGSL,
-            if multiview_mask.is_some() {
-                ATMOSPHERE_WGSL
-                    .replace(
-                        "struct SkyOut {\n    @builtin(position) position: vec4<f32>,\n    @location(0) ndc: vec2<f32>,\n};",
-                        "struct SkyOut {\n    @builtin(position) position: vec4<f32>,\n    @location(0) ndc: vec2<f32>,\n    @location(1) @interpolate(flat) view_index: u32,\n};",
-                    )
-                    .replace(
-                        "fn vs_sky_dome(@builtin(vertex_index) vi: u32) -> SkyOut {",
-                        "fn vs_sky_dome(@builtin(vertex_index) vi: u32, @builtin(view_index) view_index: u32) -> SkyOut {",
-                    )
-                    .replace(
-                        "    out.ndc = ndc;\n    return out;",
-                        "    out.ndc = ndc;\n    out.view_index = view_index;\n    return out;",
-                    )
-                    .replace(
-                        "    let near_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);\n    let far_h = u.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);",
-                        "    var inv_vp = u.inv_view_proj;\n    if (in.view_index != 0u) {\n        inv_vp = u.inv_view_proj_right;\n    }\n    let near_h = inv_vp * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);\n    let far_h = inv_vp * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);",
-                    )
-            } else {
-                ATMOSPHERE_WGSL.to_owned()
-            }
-        );
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-atmosphere-sky-shader"),
-            source: wgpu::ShaderSource::Wgsl(shader_src.into()),
-        });
+        let src = format!("{}\n{ATMOSPHERE_WGSL}", crate::post::TONEMAP_AGX_WGSL);
+        let patch: Option<Patch<'_>> = multiview_mask.map(|_| &patch_sky_wgsl_for_multiview as _);
+        let shader =
+            crate::shader_module::create(device, "relic-atmosphere-sky-shader", &src, patch);
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-atmosphere-sky-bgl"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
@@ -238,6 +236,16 @@ impl AtmosphereSkyPass {
     }
 }
 
+/// Compiles the sky dome.
+#[cfg(all(test, feature = "atmosphere"))]
+pub(crate) fn compile_sky_shader(
+    device: &wgpu::Device,
+    formats: TargetFormats,
+    multiview_mask: Option<NonZeroU32>,
+) {
+    AtmosphereSkyPass::new(device, formats, multiview_mask);
+}
+
 #[cfg(feature = "atmosphere")]
 #[derive(Debug)]
 pub(super) struct AtmosphereIblBaker {
@@ -253,10 +261,12 @@ pub(super) struct AtmosphereIblBaker {
 impl AtmosphereIblBaker {
     fn new(device: &wgpu::Device, ibl_cache: &IblCache) -> Self {
         let equirect_src = format!("{}\n{}", crate::post::TONEMAP_AGX_WGSL, ATMOSPHERE_WGSL);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-atmosphere-equirect-shader"),
-            source: wgpu::ShaderSource::Wgsl(equirect_src.into()),
-        });
+        let shader = crate::shader_module::create(
+            device,
+            "relic-atmosphere-equirect-shader",
+            &equirect_src,
+            None,
+        );
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-atmosphere-equirect-bgl"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::FRAGMENT)],

@@ -943,12 +943,13 @@ impl GpuParticleSystem {
 
         let probe_light = ParticleProbeLight::new(device);
         let render_shaders = [false, true].map(|probe| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("relic-compute-particle-render-shader"),
-                source: wgpu::ShaderSource::Wgsl(
-                    probe_variant_wgsl(PARTICLE_RENDER_WGSL, probe, PROBE_SHADER).into(),
-                ),
-            })
+            let source = probe_variant_wgsl(PARTICLE_RENDER_WGSL, probe, PROBE_SHADER);
+            crate::shader_module::create(
+                device,
+                "relic-compute-particle-render-shader",
+                &source,
+                None,
+            )
         });
         let render_pls = [None, Some(probe_light.layout())].map(|probe_bgl| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

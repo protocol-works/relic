@@ -191,15 +191,16 @@ impl OcclusionPipeline {
         }
     }
 
+    fn shader(&self, device: &wgpu::Device, key: OcclusionKey) -> wgpu::ShaderModule {
+        let wgsl = build_occlusion_wgsl(key, self.msaa);
+        crate::shader_module::create(device, "relic-occlusion-shader", &wgsl, None)
+    }
+
     fn ensure_variant(&mut self, device: &wgpu::Device, key: OcclusionKey) {
         if self.variants.contains_key(&key) {
             return;
         }
-        let wgsl = build_occlusion_wgsl(key, self.msaa);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-occlusion-shader"),
-            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-        });
+        let shader = self.shader(device, key);
         let pipeline = fullscreen_pipeline(
             device,
             "relic-occlusion-pipeline",
@@ -209,6 +210,20 @@ impl OcclusionPipeline {
             self.hdr_format,
         );
         self.variants.insert(key, pipeline);
+    }
+}
+
+/// Compiles the occlusion variants with contact shadows, which are the longest, and creates the
+/// shaders of the others.
+#[cfg(test)]
+pub(crate) fn compile_every_occlusion_shader(device: &wgpu::Device, msaa: bool) {
+    let mut pipeline = OcclusionPipeline::new(device, msaa, wgpu::TextureFormat::Rgba16Float);
+    for key in OcclusionKey::every() {
+        if key.contact {
+            pipeline.ensure_variant(device, key);
+        } else {
+            pipeline.shader(device, key);
+        }
     }
 }
 
