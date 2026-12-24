@@ -18,6 +18,8 @@ use super::offscreen::ViewPass;
 use super::reflector_cache::{ReflectionCachePolicy, ReflectionCacheState, ReflectionKey};
 use super::texture_cache::TextureCache;
 #[cfg(feature = "water")]
+use crate::color_hook::ColorHookBinding;
+#[cfg(feature = "water")]
 use crate::context::TargetFormats;
 #[cfg(feature = "water")]
 use crate::depth_copy::SceneDepthCopy;
@@ -217,8 +219,14 @@ impl WaterState {
         device: &wgpu::Device,
         formats: TargetFormats,
         multiview_mask: Option<std::num::NonZeroU32>,
+        hook: Option<&ColorHookBinding>,
     ) -> WaterPass {
-        WaterPass::new_with_multiview(device, formats, multiview_mask)
+        WaterPass::new_with_multiview(device, formats, multiview_mask, hook)
+    }
+
+    /// Drops the pipeline made for another colour hook, which [`Self::release_views`] keeps.
+    pub(super) fn drop_pass(&mut self) {
+        self.pass = None;
     }
 
     pub(super) fn install_pass(&mut self, pass: WaterPass) {
@@ -475,6 +483,8 @@ impl WaterState {
 
     pub(super) fn release_views(&mut self) {}
 
+    pub(super) fn drop_pass(&mut self) {}
+
     pub(super) fn upload(
         &mut self,
         _device: &wgpu::Device,
@@ -513,6 +523,7 @@ impl Renderer {
             return;
         }
         let formats = self.formats;
+        let hook_values = self.active_hook_values(scene);
         let [view_w, view_h] = self.viewport;
         let frustum = Frustum::from_camera(camera);
         for entry in scene.waters() {
@@ -551,9 +562,10 @@ impl Renderer {
                 motion_threshold: entry.surface.cache_motion_threshold,
                 redraw_interval: entry.surface.redraw_interval,
             };
-            let scene_sig = policy
-                .needs_scene_signature()
-                .then(|| self.offscreen.scene_reflection_signature(scene));
+            let scene_sig = policy.needs_scene_signature().then(|| {
+                self.offscreen
+                    .scene_reflection_signature(scene, hook_values)
+            });
             let normalized_formats = TargetFormats {
                 samples: formats.samples.max(1),
                 ..formats
@@ -655,6 +667,7 @@ impl Renderer {
                 device,
                 formats,
                 self.multiview_mask,
+                self.color_hook.as_ref(),
             ));
         }
         if water.ripples.is_none() {

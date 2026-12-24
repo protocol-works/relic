@@ -15,6 +15,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use relic_core::{Camera, GrassFieldConfig, MAX_GRASS_INTERACTORS, Scene};
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::TargetFormats;
 use crate::shadow::{GpuShadowSlot, ShadowAtlas};
 
@@ -107,6 +108,7 @@ impl GrassShadowInfo {
 /// GPU instanced analytical Cubic-Bezier grass blades pass.
 #[derive(Debug)]
 pub struct GrassPass {
+    hook: Option<ColorHookBinding>,
     formats: TargetFormats,
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
@@ -120,11 +122,15 @@ fn create_pipeline(
     device: &wgpu::Device,
     bind_group_layout: &wgpu::BindGroupLayout,
     formats: TargetFormats,
+    hook: Option<&ColorHookBinding>,
 ) -> wgpu::RenderPipeline {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("relic-grass-blades-shader"),
-        source: wgpu::ShaderSource::Wgsl(wgsl::GRASS_WGSL.into()),
-    });
+    let shader = crate::shader_module::create(
+        device,
+        "relic-grass-blades-shader",
+        wgsl::GRASS_WGSL,
+        hook.map(|hook| hook.shader(0)),
+        None,
+    );
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("relic-grass-blades-layout"),
         bind_group_layouts: &[Some(bind_group_layout)],
@@ -178,41 +184,52 @@ fn create_pipeline(
 impl GrassPass {
     /// Creates a new analytical Cubic-Bezier grass pass targeting `formats`.
     pub fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
+        Self::with_hook(device, formats, None)
+    }
+
+    pub(crate) fn with_hook(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        hook: Option<&ColorHookBinding>,
+    ) -> Self {
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-grass-blades-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<GrassUniforms>() as u64,
-                        ),
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(
+                                std::mem::size_of::<GrassUniforms>() as u64,
+                            ),
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
-            ],
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                        count: None,
+                    },
+                ],
+            ),
         });
 
-        let pipeline = create_pipeline(device, &bind_group_layout, formats);
+        let pipeline = create_pipeline(device, &bind_group_layout, formats, hook);
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-grass-blades-uniforms"),
             size: std::mem::size_of::<GrassUniforms>() as u64,
@@ -221,6 +238,7 @@ impl GrassPass {
         });
 
         Self {
+            hook: hook.cloned(),
             formats,
             bind_group_layout,
             pipeline,
@@ -235,7 +253,8 @@ impl GrassPass {
     pub fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
         if self.formats != formats {
             self.formats = formats;
-            self.pipeline = create_pipeline(device, &self.bind_group_layout, formats);
+            self.pipeline =
+                create_pipeline(device, &self.bind_group_layout, formats, self.hook.as_ref());
         }
     }
 
@@ -268,20 +287,23 @@ impl GrassPass {
             self.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-grass-blades-bg"),
                 layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(shadow_atlas.view()),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(shadow_atlas.sampler()),
-                    },
-                ],
+                entries: &ColorHookBinding::with_entry(
+                    self.hook.as_ref(),
+                    &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(shadow_atlas.view()),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(shadow_atlas.sampler()),
+                        },
+                    ],
+                ),
             }));
             self.bind_group_shadow_gen = shadow_gen;
         }

@@ -171,9 +171,13 @@ impl Renderer {
     ) {
         if let Some(motes_cfg) = scene.dust_motes.as_ref().filter(|m| m.active()) {
             let light_info = crate::dust_motes::DustMotesLightInfo::from_lighting(lighting);
-            let pass = self
-                .dust_motes
-                .get_or_insert_with(|| crate::dust_motes::DustMotesPass::new(device, self.formats));
+            let pass = self.dust_motes.get_or_insert_with(|| {
+                crate::dust_motes::DustMotesPass::with_hook(
+                    device,
+                    self.formats,
+                    self.color_hook.as_ref(),
+                )
+            });
             pass.prepare(
                 device,
                 queue,
@@ -202,9 +206,9 @@ impl Renderer {
     ) {
         if let Some(grass_cfg) = scene.grass.as_ref().filter(|g| g.active()) {
             let shadow_info = crate::grass::GrassShadowInfo::from_lighting(lighting);
-            let pass = self
-                .grass
-                .get_or_insert_with(|| crate::grass::GrassPass::new(device, self.formats));
+            let pass = self.grass.get_or_insert_with(|| {
+                crate::grass::GrassPass::with_hook(device, self.formats, self.color_hook.as_ref())
+            });
             pass.prepare(
                 device,
                 queue,
@@ -232,9 +236,13 @@ impl Renderer {
     ) {
         if let Some(terrain_cfg) = scene.terrain.as_ref().filter(|t| t.active()) {
             let shadow_info = crate::terrain::TerrainShadowInfo::from_lighting(lighting);
-            let pass = self
-                .terrain
-                .get_or_insert_with(|| crate::terrain::TerrainPass::new(device, self.formats));
+            let pass = self.terrain.get_or_insert_with(|| {
+                crate::terrain::TerrainPass::with_hook(
+                    device,
+                    self.formats,
+                    self.color_hook.as_ref(),
+                )
+            });
             pass.prepare(
                 device,
                 queue,

@@ -321,6 +321,22 @@ pub struct SkinnedMeshPass {
     prepared: Vec<PreparedSkinDraw>,
 }
 
+fn create_pipeline_layout(
+    device: &wgpu::Device,
+    shared: &SharedMeshResources,
+    skin_bgl: &wgpu::BindGroupLayout,
+) -> wgpu::PipelineLayout {
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("relic-skinned-mesh-pl"),
+        bind_group_layouts: &[
+            Some(&shared.scene_bgl),
+            Some(&shared.defaults.layout),
+            Some(skin_bgl),
+        ],
+        immediate_size: 0,
+    })
+}
+
 impl SkinnedMeshPass {
     /// Creates a skinned-mesh pass targeting `formats`.
     ///
@@ -350,15 +366,7 @@ impl SkinnedMeshPass {
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
         });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-skinned-mesh-pl"),
-            bind_group_layouts: &[
-                Some(&shared.scene_bgl),
-                Some(&shared.defaults.layout),
-                Some(&skin_bgl),
-            ],
-            immediate_size: 0,
-        });
+        let pipeline_layout = create_pipeline_layout(device, &shared, &skin_bgl);
 
         let shadow_light_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-skinned-shadow-light-bgl"),
@@ -447,6 +455,19 @@ impl SkinnedMeshPass {
         }
     }
 
+    /// Takes over the shared resources of another colour hook in place: the meshes and their joint
+    /// buffers stay, and so do the shadow pipelines, which no hook reaches.
+    pub(crate) fn set_shared(&mut self, shared: Arc<SharedMeshResources>) {
+        self.pipeline_layout = create_pipeline_layout(&self.device, &shared, &self.skin_bgl);
+        self.shader = OnceLock::new();
+        self.dqs_shader = OnceLock::new();
+        self.pipelines = std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new()));
+        self.dqs_pipelines = std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new()));
+        self.default_scene_bg = OnceLock::new();
+        self.cached_lit_scene_bg = None;
+        self.shared = shared;
+    }
+
     fn default_scene_bg(&self) -> &wgpu::BindGroup {
         self.default_scene_bg.get_or_init(|| {
             self.shared
@@ -504,16 +525,20 @@ impl SkinnedMeshPass {
 
     fn pbr_shader(&self) -> &wgpu::ShaderModule {
         self.shader.get_or_init(|| {
-            let wgsl = shaders::build_skinned_wgsl_for(
-                self.multiview_mask.is_some(),
-                crate::context::supports_shader_f16(&self.device),
-            );
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("relic-skinned-mesh-shader"),
-                    source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-                })
+            let shader_f16 = crate::context::supports_shader_f16(&self.device);
+            let wgsl = shaders::build_skinned_wgsl(shader_f16);
+            self.lit_shader("relic-skinned-mesh-shader", &wgsl)
         })
+    }
+
+    /// Compiles a lit skinned shader of either skinning mode with the colour hook, for one view or
+    /// for both eyes.
+    fn lit_shader(&self, label: &str, wgsl: &str) -> wgpu::ShaderModule {
+        let patch: Option<crate::shader_module::Patch<'_>> = self
+            .multiview_mask
+            .map(|_| &shaders::patch_skinned_wgsl_for_multiview as _);
+        let hook = self.shared.hook_shader();
+        crate::shader_module::create(&self.device, label, wgsl, hook, patch)
     }
 
     /// Whether the skinned pipeline permutation for `(key, profile)` has already been compiled.
@@ -1704,14 +1729,14 @@ mod tests {
             } else {
                 Capabilities::empty()
             };
-            let mono = shaders::build_skinned_wgsl_for(false, shader_f16);
+            let mono = shaders::build_skinned_wgsl(shader_f16);
             assert_eq!(mono.starts_with("enable f16;"), shader_f16);
             let mono_mod = wgsl::parse_str(&mono).expect("parse mono skinned WGSL");
             Validator::new(ValidationFlags::all(), caps)
                 .validate(&mono_mod)
                 .expect("validate mono skinned WGSL");
 
-            let mv = shaders::build_skinned_wgsl_for(true, shader_f16);
+            let mv = shaders::patch_skinned_wgsl_for_multiview(&mono);
             assert_eq!(mv.starts_with("enable f16;"), shader_f16);
             assert!(
                 mv.contains("@builtin(view_index) view_index: u32"),
@@ -1731,7 +1756,7 @@ mod tests {
                 .validate(&mv_mod)
                 .expect("validate multiview skinned WGSL");
         }
-        let mv = shaders::build_skinned_wgsl_for(true, false);
+        let mv = shaders::patch_skinned_wgsl_for_multiview(&shaders::build_skinned_wgsl(false));
 
         let vert_out = mv
             .split("struct VertOut {")

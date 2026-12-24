@@ -5,6 +5,7 @@ use glam::Vec3;
 
 use crate::camera::Camera;
 use crate::color::{hex_rgb, srgb_to_linear};
+use crate::color_hook::ColorHookValues;
 use crate::environment::EnvPreset;
 use crate::geometry::Geometry;
 use crate::lod::Lod;
@@ -315,6 +316,21 @@ impl Scene {
     /// Sets or clears (`None`) linear distance [`Fog`] in place.
     pub fn set_fog(&mut self, fog: Option<Fog>) -> &mut Self {
         self.fog = fog;
+        self
+    }
+
+    /// Sets or clears (`None`) the values for the renderer's colour hook in place. Does nothing
+    /// unless the renderer has a hook, and never compiles anything, so they may change every
+    /// frame.
+    pub fn set_color_hook_values(&mut self, values: Option<ColorHookValues>) -> &mut Self {
+        self.color_hook = values;
+        self
+    }
+
+    /// Sets the **linear** RGB a view is cleared to in place; `None` clears it to
+    /// [`Scene::background`]. A colour hook never recolours it.
+    pub fn set_clear_color(&mut self, linear: Option<[f32; 3]>) -> &mut Self {
+        self.clear_color = linear;
         self
     }
 

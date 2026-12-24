@@ -273,10 +273,14 @@ fn fs_clouds_march(in: FsOut) -> @location(0) vec4<f32> {
 
     let sun_dir = normalize(u.sun_dir_silver.xyz);
     let silver = u.sun_dir_silver.w;
-    let sun_col = u.sun_color_ambient.xyz;
+    let sun_col = u.sun_color_ambient.xyz; //@nohook
+//@hook:    // Clouds stand in the sky, so the light that lights them is recoloured as the sky is.
+//@hook:    let sun_col = _relic_hook_sky(u.sun_color_ambient.xyz, rd);
     let amb_scale = u.sun_color_ambient.w;
-    let sky_zenith = u.sky_zenith_cov.xyz;
-    let sky_horizon = u.sky_horizon_dens.xyz;
+    let sky_zenith = u.sky_zenith_cov.xyz; //@nohook
+    let sky_horizon = u.sky_horizon_dens.xyz; //@nohook
+//@hook:    let sky_zenith = _relic_hook_sky(u.sky_zenith_cov.xyz, rd);
+//@hook:    let sky_horizon = _relic_hook_sky(u.sky_horizon_dens.xyz, rd);
 
     let cos_theta = dot(rd, sun_dir);
     let phase = cloud_phase(cos_theta, silver);

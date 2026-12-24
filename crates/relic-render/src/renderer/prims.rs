@@ -480,9 +480,9 @@ impl Renderer {
                 lines.set_probe_light(device, &mut uploader, volume, tint_fog);
             }
         } else if !self.line_verts.is_empty() {
-            let lines = self
-                .lines
-                .get_or_insert_with(|| LinePass::new(device, formats, 4096));
+            let lines = self.lines.get_or_insert_with(|| {
+                LinePass::with_hook(device, formats, 4096, self.color_hook.as_ref())
+            });
             lines.ensure_capacity(device, self.line_verts.len());
             lines.upload_with(&mut uploader, camera, fog, &self.line_verts);
             lines.set_probe_light(device, &mut uploader, volume, tint_fog);
@@ -494,9 +494,9 @@ impl Renderer {
         }
 
         if !self.sprite_instances.is_empty() {
-            let sprites = self
-                .sprites
-                .get_or_insert_with(|| SpritePass::new(device, formats, 256));
+            let sprites = self.sprites.get_or_insert_with(|| {
+                SpritePass::with_hook(device, formats, 256, self.color_hook.as_ref())
+            });
             sprites.ensure_capacity(device, self.sprite_instances.len());
             sprites.upload_with(&mut uploader, camera, fog, &self.sprite_instances);
             sprites.set_probe_light(device, &mut uploader, volume, tint_fog);
@@ -522,6 +522,7 @@ impl Renderer {
             ),
             formats,
             fog,
+            self.color_hook.as_ref(),
         );
         if self.retained_prims.points.active_this_view {
             if let Some(points) = &mut self.points {
@@ -536,9 +537,9 @@ impl Renderer {
             }
         } else if !self.point_instances.is_empty() {
             let mv = self.multiview_mask;
-            let points = self
-                .points
-                .get_or_insert_with(|| PointsPass::new_with_multiview(device, formats, 1024, mv));
+            let points = self.points.get_or_insert_with(|| {
+                PointsPass::new_with_multiview(device, formats, 1024, mv, self.color_hook.as_ref())
+            });
             points.ensure_capacity(device, self.point_instances.len());
             points.upload_with_right(
                 &mut uploader,

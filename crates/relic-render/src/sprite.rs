@@ -11,6 +11,7 @@ use glam::{Vec2, Vec3};
 use relic_core::{Camera, Fog};
 use wgpu::util::DeviceExt;
 
+use crate::color_hook::ColorHookBinding;
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::irradiance_volume::{
     IrradianceVolumeBinding, ProbeLightGroup, ProbeShader, probe_variant_wgsl,
@@ -282,7 +283,8 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
             * clamp(in.fog_weight, 0.0, 1.0);
         rgb = mix(rgb, u.fog_color.rgb/*PROBE_FOG*/, fog);
     }
-    return vec4<f32>(rgb, base.a);
+    //@hook:    return vec4<f32>(_relic_hook(rgb, in.world_pos), base.a);
+    return vec4<f32>(rgb, base.a); //@nohook
 }
 "#;
 
@@ -314,17 +316,26 @@ impl SpritePass {
     /// Builds a camera-facing billboard pass for `formats` with initial room for `capacity`
     /// instances.
     pub fn new(device: &wgpu::Device, formats: TargetFormats, capacity: usize) -> Self {
+        Self::with_hook(device, formats, capacity, None)
+    }
+
+    pub(crate) fn with_hook(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        capacity: usize,
+        hook: Option<&ColorHookBinding>,
+    ) -> Self {
         let shaders = [false, true].map(|probe| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("relic-sprite-shader"),
-                source: wgpu::ShaderSource::Wgsl(
-                    probe_variant_wgsl(SPRITE_WGSL, probe, PROBE_SHADER).into(),
-                ),
-            })
+            let source = probe_variant_wgsl(SPRITE_WGSL, probe, PROBE_SHADER);
+            let hook = hook.map(|hook| hook.shader(0));
+            crate::shader_module::create(device, "relic-sprite-shader", &source, hook, None)
         });
         let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-sprite-uniform-bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &ColorHookBinding::with_layout_entry(
+                hook,
+                &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            ),
         });
         let texture_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-sprite-texture-bgl"),
@@ -435,10 +446,13 @@ impl SpritePass {
         let uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("relic-sprite-uniform-bg"),
             layout: &uniform_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buf.as_entire_binding(),
-            }],
+            entries: &ColorHookBinding::with_entry(
+                hook,
+                &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                }],
+            ),
         });
 
         let default_sampler = device.create_sampler(&wgpu::SamplerDescriptor {

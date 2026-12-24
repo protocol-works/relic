@@ -16,15 +16,9 @@ use crate::mesh::{Lighting, MeshPipelineKey, MeshUniforms, SceneLighting};
 impl SkinnedMeshPass {
     pub(super) fn dqs_pbr_shader(&self) -> &wgpu::ShaderModule {
         self.dqs_shader.get_or_init(|| {
-            let wgsl = shaders::build_skinned_dqs_wgsl_for(
-                self.multiview_mask.is_some(),
-                crate::context::supports_shader_f16(&self.device),
-            );
-            self.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("relic-skinned-dqs-mesh-shader"),
-                    source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-                })
+            let shader_f16 = crate::context::supports_shader_f16(&self.device);
+            let wgsl = shaders::build_skinned_dqs_wgsl(shader_f16);
+            self.lit_shader("relic-skinned-dqs-mesh-shader", &wgsl)
         })
     }
 

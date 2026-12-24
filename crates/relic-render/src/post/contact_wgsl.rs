@@ -37,6 +37,26 @@ pub(super) struct OcclusionKey {
 }
 
 impl OcclusionKey {
+    /// Every variant there is.
+    #[cfg(test)]
+    pub(super) fn every() -> Vec<Self> {
+        let mut modes = vec![OcclusionAoMode::Off];
+        for multi_bounce in [false, true] {
+            modes.extend([
+                OcclusionAoMode::FullSsao { multi_bounce },
+                OcclusionAoMode::BilateralSsao { multi_bounce },
+                OcclusionAoMode::FullBentSsao { multi_bounce },
+                OcclusionAoMode::BilateralBentSsao { multi_bounce },
+            ]);
+            modes.extend([false, true].map(|bilateral| OcclusionAoMode::Vbgi {
+                bilateral,
+                multi_bounce,
+            }));
+        }
+        let both = |ao_mode| [false, true].map(|contact| Self { contact, ao_mode });
+        modes.into_iter().flat_map(both).collect()
+    }
+
     pub(super) fn new(contact: bool, ao_enabled: bool, ssao: &SsaoConfig) -> Self {
         let ao_mode = if !ao_enabled {
             OcclusionAoMode::Off
@@ -67,6 +87,12 @@ impl OcclusionKey {
         Self { contact, ao_mode }
     }
 
+    /// The variants that a frame may draw: with `contact`, also the one for a scene that has no
+    /// light to cast contact shadows.
+    pub(super) fn of_frame(contact: bool, ao_enabled: bool, ssao: &SsaoConfig) -> [Self; 2] {
+        [contact, false].map(|contact| Self::new(contact, ao_enabled, ssao))
+    }
+
     pub(super) fn needs_depth(self) -> bool {
         self.contact
             || matches!(
@@ -78,7 +104,8 @@ impl OcclusionKey {
             )
     }
 
-    fn needs_bent_gtso(self) -> bool {
+    /// Whether bent normals steer light, which is all that a colour hook changes here.
+    pub(super) fn needs_bent_gtso(self) -> bool {
         matches!(
             self.ao_mode,
             OcclusionAoMode::FullBentSsao { .. } | OcclusionAoMode::BilateralBentSsao { .. }
@@ -653,52 +680,14 @@ mod tests {
 
     #[test]
     fn all_specialized_occlusion_wgsl_variants_validate() {
-        let ao_modes = [
-            OcclusionAoMode::Off,
-            OcclusionAoMode::FullSsao {
-                multi_bounce: false,
-            },
-            OcclusionAoMode::FullSsao { multi_bounce: true },
-            OcclusionAoMode::BilateralSsao {
-                multi_bounce: false,
-            },
-            OcclusionAoMode::BilateralSsao { multi_bounce: true },
-            OcclusionAoMode::FullBentSsao {
-                multi_bounce: false,
-            },
-            OcclusionAoMode::FullBentSsao { multi_bounce: true },
-            OcclusionAoMode::BilateralBentSsao {
-                multi_bounce: false,
-            },
-            OcclusionAoMode::BilateralBentSsao { multi_bounce: true },
-            OcclusionAoMode::Vbgi {
-                bilateral: false,
-                multi_bounce: false,
-            },
-            OcclusionAoMode::Vbgi {
-                bilateral: false,
-                multi_bounce: true,
-            },
-            OcclusionAoMode::Vbgi {
-                bilateral: true,
-                multi_bounce: false,
-            },
-            OcclusionAoMode::Vbgi {
-                bilateral: true,
-                multi_bounce: true,
-            },
-        ];
         for msaa in [false, true] {
-            for contact in [false, true] {
-                for ao_mode in ao_modes {
-                    let key = OcclusionKey { contact, ao_mode };
-                    let src = build_occlusion_wgsl(key, msaa);
-                    let module = wgsl::parse_str(&src)
-                        .unwrap_or_else(|e| panic!("{key:?} msaa={msaa} parse error: {e}"));
-                    Validator::new(ValidationFlags::all(), Capabilities::empty())
-                        .validate(&module)
-                        .unwrap_or_else(|e| panic!("{key:?} msaa={msaa} validation error: {e:?}"));
-                }
+            for key in OcclusionKey::every() {
+                let src = build_occlusion_wgsl(key, msaa);
+                let module = wgsl::parse_str(&src)
+                    .unwrap_or_else(|e| panic!("{key:?} msaa={msaa} parse error: {e}"));
+                Validator::new(ValidationFlags::all(), Capabilities::empty())
+                    .validate(&module)
+                    .unwrap_or_else(|e| panic!("{key:?} msaa={msaa} validation error: {e:?}"));
             }
         }
     }

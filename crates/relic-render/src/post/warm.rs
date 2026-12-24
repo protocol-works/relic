@@ -134,7 +134,9 @@ impl EffectComposer {
     /// Already-compiled pipelines are skipped without consuming budget. Calling this across frames
     /// (or via [`crate::ViewportPool::warm_slot`]) eliminates mid-frame shader/pipeline compilation
     /// hitches when toggling VBGI, SSAO, TAA, Bloom, Froxel Fog, SSR, Contact Shadows, Light
-    /// Shafts, Bokeh, SMAA, FXAA, or Selection Outlines.
+    /// Shafts, Bokeh, SMAA, FXAA, or Selection Outlines. Passes of
+    /// [`Self::add_render_pass`] count one each, whether or not they are active, and so do the
+    /// stages that a colour hook changes ([`Self::set_color_hook`]).
     pub fn warm_pipelines(
         &mut self,
         device: &wgpu::Device,
@@ -204,33 +206,32 @@ impl EffectComposer {
             && supports_radiance_cascades_compute(device);
         #[cfg(not(feature = "compute"))]
         let rc_on = false;
-        let comp_key = CompositeKey::predicted(cfg, froxel_on, rc_on);
+        // A project's pass moves ambient occlusion out of the composite while it runs, so with one
+        // both versions are warmed.
+        let [plain_key, passes_key] =
+            [false, true].map(|passes| CompositeKey::predicted(cfg, froxel_on, rc_on, passes));
+        let passes_key =
+            (!self.lazy.passes.is_empty() && passes_key != plain_key).then_some(passes_key);
         let use_aa_intermediate = cfg.smaa.enabled || cfg.fxaa || cfg.upscale.active();
         let composite_format = if use_aa_intermediate {
             FXAA_INTERMEDIATE_FORMAT
         } else {
             color_format
         };
-        let composite_warm = if multisampled {
-            self.composite_msaa
+        for comp_key in [Some(plain_key), passes_key].into_iter().flatten() {
+            let composite = if multisampled {
+                &mut self.composite_msaa
+            } else {
+                &mut self.composite_1x
+            };
+            if composite
                 .as_ref()
                 .is_some_and(|c| c.get(composite_format, comp_key).is_some())
-        } else {
-            self.composite_1x
-                .as_ref()
-                .is_some_and(|c| c.get(composite_format, comp_key).is_some())
-        };
-        if !composite_warm {
+            {
+                continue;
+            }
             if compiled < max_pipelines {
-                if multisampled {
-                    let _ = self
-                        .composite_msaa
-                        .get_or_insert_with(|| CompositePipelines::new(device, true));
-                } else {
-                    let _ = self
-                        .composite_1x
-                        .get_or_insert_with(|| CompositePipelines::new(device, false));
-                }
+                composite.get_or_insert_with(|| CompositePipelines::new(device, multisampled));
                 tasks.push(PostWarmTask::Composite {
                     format: composite_format,
                     key: comp_key,
@@ -240,6 +241,22 @@ impl EffectComposer {
                 remaining += 1;
             }
         }
+
+        // The project's own passes, on this thread: they may hold anything.
+        let hdr_format = self.hdr_format();
+        let budget = max_pipelines.saturating_sub(compiled);
+        let (built, left) = self
+            .lazy
+            .passes
+            .warm(device, hdr_format, multisampled, budget);
+        compiled += built;
+        remaining += left;
+        let budget = max_pipelines.saturating_sub(compiled);
+        let (built, left) = self
+            .lazy
+            .warm_for_hooks(device, hdr_format, multisampled, cfg, budget);
+        compiled += built;
+        remaining += left;
 
         // 2. FXAA pipeline for `fxaa_dst_format`.
         let fxaa_dst_format = if cfg.upscale.active() {
@@ -467,6 +484,8 @@ impl EffectComposer {
         let fxaa_pl = &self.fxaa_pl;
         let fxaa_shader = &self.fxaa_shader;
         let bloom_bgl = &self.bloom_bgl;
+        #[cfg(feature = "postfx-extended")]
+        let color_hook = self.lazy.hook_binding();
 
         let compile_task = |task: PostWarmTask| -> PostWarmResult {
             match task {
@@ -548,7 +567,9 @@ impl EffectComposer {
                     PostWarmResult::RadianceCascades(stage)
                 }
                 #[cfg(feature = "postfx-extended")]
-                PostWarmTask::Ssr => PostWarmResult::Ssr(Box::new(SsrStage::new(device))),
+                PostWarmTask::Ssr => {
+                    PostWarmResult::Ssr(Box::new(SsrStage::new(device, color_hook)))
+                }
                 #[cfg(feature = "postfx-extended")]
                 PostWarmTask::Shafts => PostWarmResult::Shafts(Box::new(ShaftStage::new(device))),
                 #[cfg(feature = "compute")]

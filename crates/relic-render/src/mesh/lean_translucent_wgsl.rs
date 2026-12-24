@@ -183,6 +183,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
+//@hook:    var hook_here = vec4<f32>(0.0);
 
     if (glow >= 0.0) {
         let metallic = clamp(in.color_metallic.w, 0.0, 1.0);
@@ -256,6 +257,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     let glow = in.emissive_fog_shadow_ao.x;
     var shaded = albedo;
+//@hook:    var hook_here = vec4<f32>(0.0);
 
     if (glow >= 0.0) {
         let metallic = clamp(in.color_metallic.w, 0.0, 1.0);

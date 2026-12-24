@@ -287,10 +287,12 @@ fn fs_skybox(in: SkyOut) -> @location(0) vec4<f32> {
 
     let mip = clamp(u.params.x, 0.0, 1.0) * 5.0;
     let intensity = max(u.params.y, 0.0);
-    let hdr = max(
+    //@hook:    let radiance = max(
+    let hdr = max( //@nohook
         textureSampleLevel(prefiltered_cube, lin_sampler, env_dir, mip).rgb,
         vec3<f32>(0.0),
     ) * intensity;
+    //@hook:    let hdr = _relic_hook_sky(radiance, world_dir);
 
     let ldr = tonemap_agx(max(hdr, vec3<f32>(0.0)));
     let out_rgb = select(ldr, hdr, u.params.z >= 0.5);

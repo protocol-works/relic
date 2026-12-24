@@ -658,6 +658,9 @@ impl StandardMaterial {
 
 /// Custom WGSL shader material (`THREE.ShaderMaterial` analogue) with up to 16 `vec4<f32>`
 /// user uniform slots and up to 4 bound 2D textures.
+///
+/// A renderer with a colour hook recolours what `fs_main` returns, so the shader need not know about
+/// it. Names that start with `color_hook`, `ColorHook` or `_relic` belong to the engine then.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShaderMaterial {
     /// WGSL source code (either a complete module with `vs_main` + `fs_main` or fragment-only).
