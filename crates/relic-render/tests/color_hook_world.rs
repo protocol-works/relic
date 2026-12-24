@@ -505,8 +505,9 @@ fn mirrors_are_grey_outside_the_region() {
                 add_mirror(scene, at, tint, above);
             });
         }
-        studios.check(&gpu, "a mirror in fog", &|scene, at| {
-            add_fog(scene);
+        studios.check_from(&gpu, "a mirror in fog", &camera, &|scene, at| {
+            // It has set in fully before the mirror, which is 0.2 away.
+            scene.set_fog(Some(Fog::from_linear(RED, 0.0, 0.1)));
             add_mirror(scene, at, [1.0; 3], [0.5; 3]);
         });
     }
@@ -595,13 +596,20 @@ fn water_is_grey_outside_the_region() {
 fn no_part_of_the_look_of_water_keeps_a_colour() {
     let Some(gpu) = gpu() else { return };
     let above = looking(Vec3::new(0.0, 1.5, 6.0), Vec3::new(0.0, 0.0, -2.0));
-    let below = looking(Vec3::new(0.0, -1.5, 3.0), Vec3::new(0.0, 0.0, -1.0));
+    // At the edge of the window to the sky, with the sun in it.
+    let below = looking(Vec3::new(0.0, -1.5, 1.0), Vec3::new(0.0, 0.0, -0.5));
+    // Far enough along that the surface mirrors the part of the ground that is in the picture.
+    let along = looking(Vec3::new(0.0, -1.0, 4.0), Vec3::new(0.0, -1.2, -2.0));
     let mut lake = lit_scene().with_background(0x2050c0);
     lake.set_clear_color(Some([0.2; 3]));
+    lake.directional_light = DirectionalLight::new(Vec3::new(0.0, 1.0, -0.9), 1.0);
     lake.directional_light.color = [1.0, 0.5, 0.2];
     lake.add_mesh(plate(60.0, 0.6).with_position(Vec3::Y * -2.5));
     lake.add_mesh(plate(1.5, 0.9).with_position(Vec3::new(0.5, 0.8, -1.0)));
-    let surface = WaterSurface::lake().with_reflectivity(0.1);
+    let mut surface = WaterSurface::lake()
+        .with_reflectivity(0.1)
+        .with_clarity(8.0);
+    surface.shallow_color = [0.1, 0.7, 0.8];
     #[cfg(feature = "water-caustics")]
     let surface = surface.with_caustics(1.0).with_shoreline_foam(1.0);
     let mut plain = lake.clone();
@@ -621,6 +629,7 @@ fn no_part_of_the_look_of_water_keeps_a_colour() {
     for studios in &mut Studios::all(&gpu) {
         studios.check_all_grey(&gpu, "from above", &plain, &above);
         studios.check_all_grey(&gpu, "from below", &plain, &below);
+        studios.check_all_grey(&gpu, "along the ground", &plain, &along);
         studios.check_all_grey(&gpu, "a shore", &shore, &above);
         // The bed and the plate are lit by nothing, so they stay grey under a coloured sky.
         studios.check_all_grey(&gpu, "from above, under a sky", &pictured, &above);
@@ -650,9 +659,10 @@ fn skies_terrain_and_grass_are_grey_outside_the_region() {
     }
     #[cfg(feature = "grass-blades")]
     {
+        // Few blades: a dense field differs in some pixels from frame to frame, without any hook.
         let grass = relic_core::GrassFieldConfig::new()
             .with_area_size([16.0, 16.0])
-            .with_blade_count(20_000)
+            .with_blade_count(2_000)
             .with_blade_height(0.65);
         let low = looking(Vec3::new(0.0, 2.2, 5.5), Vec3::new(0.0, 0.3, 0.0));
         scenes.push(("grass", low, lit_scene().with_grass(grass)));
