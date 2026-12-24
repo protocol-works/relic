@@ -4,6 +4,7 @@
 //! muscles and bones that break the outline.
 
 use glam::{Quat, Vec3};
+use relic_core::Aabb;
 
 use super::head::sculpt_head;
 use super::landmarks::{ArmJoints, Landmarks, LegJoints, side_sign};
@@ -31,6 +32,50 @@ pub(super) fn sculpt_body(p: &HumanoidBodyParams, lm: &Landmarks) -> SdfField {
     f
 }
 
+/// Height of the cut between the finely sampled head and the rest of the body.
+pub(super) fn neck_cut(lm: &Landmarks) -> Vec3 {
+    lm.face(0.0, -0.034, -0.022)
+}
+
+/// The part of space that holds the head, reaching a little below [`neck_cut`].
+pub(super) fn head_window(lm: &Landmarks) -> Aabb {
+    let y = neck_cut(lm).y - 0.012 * lm.hs;
+    let (lo, hi) = (lm.face(-0.15, 0.0, -0.16), lm.face(0.15, 0.26, 0.17));
+    Aabb::new(Vec3::new(lo.x, y, lo.z), hi)
+}
+
+/// Spacing on the skull for a torso spacing of `voxel`, and the finer regions of the face.
+pub(super) fn head_detail(lm: &Landmarks, voxel: f32) -> (f32, Vec<DetailRegion>) {
+    let hs = lm.hs;
+    let q = voxel / DEFAULT_VOXEL * hs;
+    let region = |x: f32, h: f32, z: f32, half: [f32; 3], fine: f32| {
+        DetailRegion::around(lm.face(x, h, z), Vec3::from_array(half) * hs, fine * q)
+    };
+    let mut out = vec![
+        // The front of the face, then nose and mouth.
+        region(0.0, 0.074, 0.080, [0.046, 0.066, 0.034], 0.0024),
+        region(0.0, 0.0600, 0.098, [0.028, 0.028, 0.018], 0.0015),
+        region(0.0, 0.0472, 0.092, [0.027, 0.0050, 0.010], 0.0010),
+    ];
+    for x in [-1.0, 1.0] {
+        out.push(region(
+            x * 0.0315,
+            0.1175,
+            0.074,
+            [0.0160, 0.0085, 0.010],
+            0.0009,
+        ));
+        out.push(region(
+            x * 0.080,
+            0.0985,
+            -0.010,
+            [0.012, 0.032, 0.020],
+            0.0015,
+        ));
+    }
+    (0.0056 * q, out)
+}
+
 /// Where the mesh is finer than on the torso, for a torso spacing of `voxel`.
 pub(super) fn detail_regions(
     p: &HumanoidBodyParams,
@@ -38,37 +83,11 @@ pub(super) fn detail_regions(
     voxel: f32,
 ) -> Vec<DetailRegion> {
     let q = voxel / DEFAULT_VOXEL;
-    let hs = lm.hs;
-    let mut out = vec![
-        // The whole head, the features of the face, and the eyes with the lids.
-        DetailRegion::around(
-            lm.face(0.0, 0.095, 0.0),
-            Vec3::new(0.092, 0.115, 0.115) * hs,
-            0.0084 * q * hs,
-        ),
-        DetailRegion::around(
-            lm.face(0.0, 0.075, 0.092),
-            Vec3::new(0.034, 0.058, 0.030) * hs,
-            0.0039 * q * hs,
-        ),
-        DetailRegion::around(
-            lm.face(0.0, 0.0475, 0.090),
-            Vec3::new(0.028, 0.012, 0.014) * hs,
-            0.0027 * q * hs,
-        ),
-        DetailRegion::around(
-            lm.face(0.0, 0.1165, 0.076),
-            Vec3::new(0.049, 0.012, 0.014) * hs,
-            0.0029 * q * hs,
-        ),
-    ];
-    for x in [-1.0, 1.0] {
-        out.push(DetailRegion::around(
-            lm.face(x * 0.078, 0.0985, -0.006),
-            Vec3::new(0.012, 0.034, 0.020) * hs,
-            0.0044 * q * hs,
-        ));
-    }
+    let mut out = vec![DetailRegion::around(
+        neck_cut(lm),
+        Vec3::new(0.060, 0.012, 0.070) * lm.s,
+        0.0084 * q * lm.hs,
+    )];
     for arm in &lm.arms {
         let mut lo = arm.wrist;
         let mut hi = arm.wrist;

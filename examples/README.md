@@ -75,7 +75,7 @@ Headless tools in [`crates/relic-render/examples`](../crates/relic-render/exampl
 | --- | --- |
 | [`bench_engine`](../crates/relic-render/examples/bench_engine/main.rs) | The benchmark suite: median and p90 `ms/frame`, `us/step` and `ns/ray` across the renderer, physics, raycasts and splats. Takes no `--out`; add `--features compute`. `-- --cpu-only`, `-- --skinned-vat-only` and `-- --upscale-only` run a subset; `-- --gpu-timings` adds each pass's median GPU time under the temporal upscaling rows |
 | [`camera_rigs`](../crates/relic-render/examples/camera_rigs.rs) | One town through `MapControls`, `ArcballControls` and `FlyControls` after a scripted input sequence (`--at SECONDS`) |
-| [`character_sheet`](../crates/relic-render/examples/character_sheet.rs) | The procedural humanoid in contact sheets: `--sheet body`, `anatomy`, `face`, `detail`, `poses`, `people` (`--seed N`), `walk`, `run`, `jump` or `sit` |
+| [`character_sheet`](../crates/relic-render/examples/character_sheet.rs) | The procedural humanoid in contact sheets: `--sheet body`, `anatomy`, `face`, `features`, `detail`, `poses`, `people` (`--seed N`), `walk`, `run`, `jump` or `sit` |
 | [`glb_round_trip`](../crates/relic-render/examples/glb_round_trip.rs) | A textured, skinned, animated scene exported with `GltfExporter`, re-imported, and rendered beside the original |
 | [`ply_viewer`](../crates/relic-render/examples/ply_viewer.rs) | A `.ply` / `.splat` file as a lit mesh, point cloud or splats (`[FILE]` optional) |
 | [`splat_viewer`](../crates/relic-render/examples/splat_viewer.rs) | Gaussian splats through `SplatPass`, depth-tested against meshes, beside the point preview (`--sort cpu`; `--features compute` for the GPU sort) |

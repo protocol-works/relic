@@ -40,9 +40,29 @@ pub(crate) fn for_each_chunk<T: Send>(
     });
 }
 
+/// Runs two independent jobs side by side where threads are available, and returns both results.
+pub(crate) fn join<A: Send, B>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> (A, B) {
+    if cfg!(target_arch = "wasm32") {
+        return (a(), b());
+    }
+    std::thread::scope(|scope| {
+        let a = scope.spawn(a);
+        let b = b();
+        match a.join() {
+            Ok(a) => (a, b),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_jobs_return_their_own_result() {
+        assert_eq!(join(|| 6 * 7, || "b"), (42, "b"));
+    }
 
     #[test]
     fn every_chunk_is_visited_once_with_its_index() {

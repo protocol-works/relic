@@ -10,13 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Features — Realistic Humanoids & Contact-Driven Animation Builders (`relic-character`, `relic-anim`)
 
 - **`relic-character`:**
-  - `build_humanoid` sculpts a face, hands and feet, paints the skin, and adds hair, eyes that turn and
-    clothes that follow the body, on a rig with clavicles, fingers and toes. `HumanoidBodyParams` gains
-    femininity, age, weight, facial features, `HairStyle` and `Outfit`, and `random(seed)`.
+  - `build_humanoid` sculpts a face, hands and feet, and adds eyes that turn, on a rig with clavicles,
+    fingers and toes. `HumanoidBodyParams` gains femininity, age, weight, facial features, `HairStyle`
+    and `Outfit`, and `random(seed)`.
+  - Skin has color, normal, occlusion and roughness maps with pores, wrinkles, stubble and lips. Hair,
+    brows and lashes are strand cards. Clothes are simulated once as cloth, so that they fold, and have
+    woven fabric, hems, seams and pockets. Skin deep below the clothes is left out.
+  - **Breaking:** `GeneratedCharacter::body_maps` and `accent_maps` (`SurfaceMaps`) replace
+    `body_texture` and `accent_textures`.
+  - Added `Relief` with `Stroke`s, which raise and lower the surface of a primitive like a sculptor's
+    tool, and `extract_graded_surface_nets_within` for a part of a field.
   - Added `Loft` sections and `DetailRegion`s, which sample parts of an `SdfField` more finely.
     `GeneratedCharacter::replace_in` swaps a rebuilt character into a scene and reuses its textures.
-  - Creatures build about a fifth faster (hound: `25.8 -> 20.1 ms`). Humanoids carry about eleven times
-    the vertices and take `326 ms` instead of `25.7 ms` (`bench_character`, medians of paired runs on
+  - Creatures build about a fifth faster (hound: `25.8 -> 20.1 ms`). Humanoids carry about nineteen
+    times the vertices and take `540` to `700 ms` instead of `25.7 ms` (`bench_character`, medians on
     a busy machine); a larger `with_voxel_size` lowers both.
 - **`relic-anim`:**
   - Gaits derive from speed and leg length (`GaitParams::with_speed`, `GaitCycle`) and keep their

@@ -4,7 +4,7 @@
 use std::f32::consts::TAU;
 
 use glam::Vec3;
-use relic_core::{MAX_SUBMESH_VERTICES, MeshData, Vertex};
+use relic_core::{Aabb, MAX_SUBMESH_VERTICES, MeshData, Vertex};
 
 use crate::parallel::for_each_chunk;
 use crate::sdf::{DetailRegion, SdfField, SdfGrid};
@@ -36,6 +36,9 @@ const CORNER_OFFSETS: [Vec3; 8] = [
     Vec3::new(0.0, 1.0, 1.0),
     Vec3::new(1.0, 1.0, 1.0),
 ];
+
+/// Finest spacing of the unrefined grid.
+const MIN_VOXEL: f32 = 0.002;
 
 /// Configuration for Dual Surface Nets extraction and Taubin smoothing.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,14 +83,14 @@ impl SurfaceNetsConfig {
         }
     }
 
-    /// Sets target voxel spacing in meters (`>= 0.004`).
+    /// Sets target voxel spacing in meters (`>= 0.002`).
     #[inline]
     #[must_use]
     pub const fn with_voxel_size(mut self, voxel_size: f32) -> Self {
-        self.voxel_size = if voxel_size > 0.004 {
+        self.voxel_size = if voxel_size > MIN_VOXEL {
             voxel_size
         } else {
-            0.004
+            MIN_VOXEL
         };
         self
     }
@@ -150,9 +153,22 @@ pub fn extract_graded_surface_nets(
     config: &SurfaceNetsConfig,
     regions: &[DetailRegion],
 ) -> ExtractedSurface {
+    extract_graded_surface_nets_within(field, config, regions, None)
+}
+
+/// Like [`extract_graded_surface_nets`] for the part of the field inside `window` only.
+///
+/// The surface is closed off where it leaves the window, so a part can be sampled on its own,
+/// as finely as it needs, and cut to join the rest.
+pub fn extract_graded_surface_nets_within(
+    field: &SdfField,
+    config: &SurfaceNetsConfig,
+    regions: &[DetailRegion],
+    window: Option<Aabb>,
+) -> ExtractedSurface {
     let cap = config.max_vertices.clamp(256, MAX_SUBMESH_VERTICES);
-    let mut h = config.voxel_size.max(0.004);
-    if let Some(bounds) = field.bounds() {
+    let mut h = config.voxel_size.max(MIN_VOXEL);
+    if let Some(bounds) = window.or(field.bounds()) {
         let size = bounds.size();
         // Surface area upper bound heuristic so huge creatures start near a safe voxel spacing.
         let approx_area = 2.0 * (size.x * size.y + size.y * size.z + size.z * size.x).max(1e-4);
@@ -164,7 +180,7 @@ pub fn extract_graded_surface_nets(
 
     let mut regions = regions.to_vec();
     let (grid, mut positions, vertex_cells, quads) = loop {
-        let grid = field.evaluate_graded_grid(h, &regions);
+        let grid = field.evaluate_graded_grid_within(h, &regions, window);
         match place_dual_vertices_and_quads(&grid, cap) {
             Ok(res) => break (grid, res.0, res.1, res.2),
             Err(needed) => {
@@ -226,7 +242,7 @@ pub fn extract_graded_surface_nets(
     }
     let inv_h = 1.0 / (max_y - min_y).max(1e-4);
 
-    let vertices: Vec<Vertex> = positions
+    let mut vertices: Vec<Vertex> = positions
         .iter()
         .zip(normals.iter())
         .map(|(&p, &n)| {
@@ -251,6 +267,8 @@ pub fn extract_graded_surface_nets(
         }
     }
 
+    right_stray_normals(&mut vertices, &indices);
+
     let mut mesh = MeshData::new(vertices, indices);
     mesh.optimize_vertex_cache();
 
@@ -258,6 +276,25 @@ pub fn extract_graded_surface_nets(
         mesh,
         grid,
         vertex_cells,
+    }
+}
+
+/// Replaces normals that point into the surface by those of the triangles around them.
+///
+/// In a crevice narrower than a cell, the gradient of the field may belong to the opposite wall.
+fn right_stray_normals(vertices: &mut [Vertex], indices: &[u16]) {
+    let mut faces = vec![Vec3::ZERO; vertices.len()];
+    for tri in indices.as_chunks::<3>().0 {
+        let [a, b, c] = tri.map(|i| Vec3::from_array(vertices[usize::from(i)].pos));
+        let normal = (b - a).cross(c - a);
+        for &i in tri {
+            faces[usize::from(i)] += normal;
+        }
+    }
+    for (v, face) in vertices.iter_mut().zip(faces) {
+        if Vec3::from_array(v.normal).dot(face) < 0.0 {
+            v.normal = face.normalize_or(Vec3::Y).to_array();
+        }
     }
 }
 
@@ -460,5 +497,24 @@ fn taubin_smooth_quads(
     for _ in 0..iterations {
         apply_pass(positions, &mut sum_neighbors, &mut degree, lambda);
         apply_pass(positions, &mut sum_neighbors, &mut degree, mu);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_normal_that_points_inwards_is_replaced_by_that_of_its_faces() {
+        let vertex = |x: f32, z: f32, normal: [f32; 3]| Vertex::new([x, 0.0, z], normal, [0.0; 2]);
+        let slanted = Vec3::new(0.6, 0.8, 0.0).to_array();
+        let mut vertices = [
+            vertex(0.0, 0.0, [0.0, -1.0, 0.0]),
+            vertex(0.0, 1.0, slanted),
+            vertex(1.0, 0.0, slanted),
+        ];
+        right_stray_normals(&mut vertices, &[0, 1, 2]);
+        assert_eq!(vertices[0].normal, [0.0, 1.0, 0.0]);
+        assert_eq!(vertices[1].normal, slanted, "a sound normal stays");
     }
 }

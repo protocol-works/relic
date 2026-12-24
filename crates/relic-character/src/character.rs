@@ -47,14 +47,15 @@ impl CreatureMaterialPreset {
             }
             Self::HumanSkin => {
                 let mut mat = StandardMaterial::from_hex(base_hex)
-                    .with_roughness(0.52)
+                    .with_roughness(0.62)
                     .with_metallic(0.0)
-                    .with_rim(0.06);
+                    .with_ior(1.40)
+                    .with_rim(0.02);
                 // Oil film over a rough dermis: two specular lobes.
-                mat.clearcoat = 0.14;
-                mat.clearcoat_roughness = 0.34;
+                mat.clearcoat = 0.10;
+                mat.clearcoat_roughness = 0.36;
                 // Peach fuzz at grazing angles.
-                mat.sheen = 0.10;
+                mat.sheen = 0.06;
                 mat.sheen_roughness = 0.55;
                 mat.sheen_color = mix_rgb(base_lin, accent_lin, 0.50);
                 mat.translucency = 0.16;
@@ -189,6 +190,27 @@ pub struct LimbChain {
     pub foot_height: f32,
 }
 
+/// Painted detail of one mesh, multiplied onto the values of its material.
+#[derive(Clone, Debug, Default)]
+pub struct SurfaceMaps {
+    /// Tint of the color, with coverage in the alpha channel for hair.
+    pub color: Option<Texture2D>,
+    /// Tangent-space normals (linear).
+    pub normal: Option<Texture2D>,
+    /// Ambient occlusion in red and roughness in green (linear).
+    pub occlusion_roughness: Option<Texture2D>,
+}
+
+impl SurfaceMaps {
+    /// Maps with a color texture only.
+    pub fn from_color(color: Texture2D) -> Self {
+        Self {
+            color: Some(color),
+            ..Self::default()
+        }
+    }
+}
+
 /// Live scene-graph handles created when mounting a [`GeneratedCharacter`] into a [`Scene`].
 #[derive(Clone, Debug)]
 pub struct CharacterSceneInstance {
@@ -241,10 +263,10 @@ pub struct GeneratedCharacter {
     pub body_mesh: SkinnedMesh,
     /// Expressive secondary skinned meshes (eyes, pupils, horns, garments) sharing `skeleton`.
     pub accent_meshes: Vec<SkinnedMesh>,
-    /// Tint of the body, multiplied onto the color of its material, if it is painted.
-    pub body_texture: Option<Texture2D>,
-    /// Color texture of each of [`Self::accent_meshes`], in the same order.
-    pub accent_textures: Vec<Option<Texture2D>>,
+    /// Painted detail of the body.
+    pub body_maps: SurfaceMaps,
+    /// Painted detail of each of [`Self::accent_meshes`], in the same order.
+    pub accent_maps: Vec<SurfaceMaps>,
     /// Semantic leg chains for [`crate::locomotion::CreatureAnimator`] multi-leg terrain IK.
     pub limbs: Vec<LimbChain>,
     /// Ordered `[tail_0, ..., tail_tip]` chain for [`relic_anim::SpringBoneChain`] secondary physics.
@@ -317,13 +339,14 @@ impl GeneratedCharacter {
 
         let mut textures = Vec::new();
         let mut clone_for_scene =
-            |scene: &mut Scene, src: &SkinnedMesh, texture: Option<&Texture2D>| -> SkinnedMesh {
+            |scene: &mut Scene, src: &SkinnedMesh, maps: &SurfaceMaps| -> SkinnedMesh {
                 let mut m = src.clone();
                 m.base_mesh = Arc::clone(&src.base_mesh);
                 m.joints = Arc::clone(&src.joints);
                 m.weights = Arc::clone(&src.weights);
                 m.skeleton = scene_skeleton.clone();
-                if let Some(texture) = texture {
+                let mut place = |texture: Option<&Texture2D>| {
+                    let texture = texture?;
                     let id = match spare.pop() {
                         Some(id) => {
                             scene.replace_texture(id, texture.clone());
@@ -331,18 +354,24 @@ impl GeneratedCharacter {
                         }
                         None => scene.add_texture(texture.clone()),
                     };
-                    m.material.albedo_map = Some(id);
                     textures.push(id);
-                }
+                    Some(id)
+                };
+                m.material.albedo_map = place(maps.color.as_ref());
+                m.material.normal_map = place(maps.normal.as_ref());
+                let shared = place(maps.occlusion_roughness.as_ref());
+                m.material.ao_map = shared;
+                m.material.roughness_map = shared;
                 m
             };
 
-        let body = clone_for_scene(scene, &self.body_mesh, self.body_texture.as_ref());
+        let body = clone_for_scene(scene, &self.body_mesh, &self.body_maps);
         let body_node = scene.add_skinned_mesh_to(root_node, body);
         let mut accent_nodes = Vec::with_capacity(self.accent_meshes.len());
+        let plain = SurfaceMaps::default();
         for (i, acc) in self.accent_meshes.iter().enumerate() {
-            let texture = self.accent_textures.get(i).and_then(Option::as_ref);
-            let accent = clone_for_scene(scene, acc, texture);
+            let maps = self.accent_maps.get(i).unwrap_or(&plain);
+            let accent = clone_for_scene(scene, acc, maps);
             accent_nodes.push(scene.add_skinned_mesh_to(root_node, accent));
         }
 

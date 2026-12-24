@@ -193,7 +193,7 @@ pub(super) fn jump(humanoid: &HumanoidRig, params: &JumpParams) -> PoseClip {
         );
     }
     clip.key(landing, airborne(landed, 38.0, 12.0, -14.0))
-        .key(landing + at(0.17), crouched(0.72, 12.0))
+        .key(landing + at(0.17), crouched(0.84, 34.0))
         .key(1.0, standing(humanoid))
         .with_flight(takeoff, landing)
         .with_foot_plant(Side::Left, 0.0, takeoff - at(0.03))
@@ -224,10 +224,10 @@ pub(super) fn sit(humanoid: &HumanoidRig, params: &SitParams, down: bool) -> Pos
             .head_look_deg(0.0, 3.0, 0.0)
             .hands(HandPose::relaxed()),
         ArmPose::new()
-            .with_shoulder_swing_deg(24.0)
+            .with_shoulder_swing_deg(27.0)
             .with_shoulder_raise_deg(9.0)
-            .with_elbow_bend_deg(38.0)
-            .with_forearm_twist_deg(28.0),
+            .with_elbow_bend_deg(23.0)
+            .with_forearm_twist_deg(-58.0),
     );
     // Halfway the trunk leans over the feet, which keeps the balance.
     let bowing = arms(
@@ -239,9 +239,9 @@ pub(super) fn sit(humanoid: &HumanoidRig, params: &SitParams, down: bool) -> Pos
             .head_look_deg(0.0, 24.0, 0.0)
             .hands(HandPose::relaxed()),
         ArmPose::new()
-            .with_shoulder_swing_deg(34.0)
+            .with_shoulder_swing_deg(58.0)
             .with_shoulder_raise_deg(10.0)
-            .with_elbow_bend_deg(26.0),
+            .with_elbow_bend_deg(32.0),
     );
     let duration = if params.duration.is_finite() {
         params.duration.clamp(0.4, 6.0)

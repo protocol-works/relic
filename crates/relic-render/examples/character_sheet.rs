@@ -5,6 +5,7 @@
 //! | `body` | A-pose from the front, three-quarter, side and back |
 //! | `anatomy` | The same views in athletic clothes |
 //! | `face` | Close-ups of the face from three sides |
+//! | `features` | The bare head, and close-ups of an eye, the nose, the mouth and an ear |
 //! | `detail` | Close-ups of a hand and a foot |
 //! | `walk` / `run` | Eight evenly spaced phases of the gait from the side |
 //! | `jump` / `sit` | Eight evenly spaced phases of the action from the side |
@@ -93,12 +94,15 @@ fn parse_args() -> Result<Args, Box<dyn Error>> {
 fn studio() -> Scene {
     let mut scene = Scene::new()
         .with_background(BACKGROUND_HEX)
-        .with_ambient_light(AmbientLight::new(0xffffff, 0.22))
-        .with_hemisphere_light(HemisphereLight::new(0xdfe8f5, 0x6b5a4c, 0.45))
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.30))
+        .with_hemisphere_light(HemisphereLight::new(0xdfe8f5, 0x7a6a5c, 0.70))
         .with_directional_light(
-            DirectionalLight::new(Vec3::new(-0.62, 0.70, 0.62).normalize(), 2.4)
+            DirectionalLight::new(Vec3::new(-0.50, 0.62, 0.80).normalize(), 2.1)
                 .with_color_hex(0xfff1e0)
-                .with_cast_shadow(true),
+                .with_cast_shadow(true)
+                .with_shadow_bias(0.0005)
+                .with_shadow_extent(1.1)
+                .with_shadow_light_radius(0.04),
         );
     scene.add(Mesh::new(
         PlaneGeometry::new(12.0, 12.0),
@@ -299,6 +303,33 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
         }
+        "features" => {
+            let params = HumanoidBodyParams::random(args.seed)
+                .with_hair(HairStyle::Bald, 0x33231a)
+                .with_outfit(default.outfit);
+            let params = if args.seed == 0 {
+                default.with_hair(HairStyle::Bald, 0x33231a)
+            } else {
+                params
+            };
+            let posed = Posed::new(&params, Vec3::ZERO);
+            let eye = posed.joint("r_eye");
+            let middle = eye * Vec3::new(0.0, 1.0, 1.0);
+            for yaw in [0.0, 40.0, 90.0] {
+                sheet.shoot(
+                    &posed.scene,
+                    View::orbit(middle - Vec3::new(0.0, 0.020, 0.05), yaw, 0.0, 0.95, 18.0),
+                )?;
+            }
+            for (at, yaw, rise, fov) in [
+                (eye, 0.0, 0.0, 5.0),
+                (middle - Vec3::Y * 0.036, 12.0, -0.12, 6.0),
+                (middle - Vec3::Y * 0.070, 8.0, 0.0, 6.0),
+                (middle + Vec3::new(0.080, -0.020, -0.075), 80.0, 0.0, 6.5),
+            ] {
+                sheet.shoot(&posed.scene, View::orbit(at, yaw, rise, 0.75, fov))?;
+            }
+        }
         "detail" => {
             let posed = Posed::new(&default.with_outfit(Outfit::athletic()), Vec3::ZERO);
             let hand = posed.joint("l_middle_1");
@@ -327,7 +358,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let t = clip.duration * (k as f32) / panels;
                 clip.sample_into(&posed.character.rig, t, mode, &mut pose);
                 posed.apply(&pose);
-                sheet.shoot(&posed.scene, View::orbit(body, 78.0, 0.1, 4.2, 28.0))?;
+                // Room for the flight.
+                let (at, fov) = match action {
+                    "jump" => (body + Vec3::Y * 0.22, 36.0),
+                    _ => (body, 28.0),
+                };
+                sheet.shoot(&posed.scene, View::orbit(at, 78.0, 0.1, 4.2, fov))?;
             }
         }
         "poses" => {

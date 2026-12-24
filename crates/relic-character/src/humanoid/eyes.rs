@@ -8,12 +8,13 @@ use relic_core::{MeshData, Skeleton, SkinnedMesh, StandardMaterial, Texture2D, V
 
 use super::landmarks::Landmarks;
 use super::rig::B_EYE;
+use super::skin::noise;
 use crate::character::merge_rigid_skinned_parts;
 
 /// Radius of the iris over that of the eyeball.
 const IRIS: f32 = 0.49;
-const PUPIL: f32 = 0.19;
-const TEXTURE_SIZE: u32 = 128;
+const PUPIL: f32 = 0.17;
+const TEXTURE_SIZE: u32 = 256;
 
 pub(super) fn build_eyes(lm: &Landmarks, skeleton: &Skeleton) -> Option<SkinnedMesh> {
     let ball = eyeball();
@@ -98,7 +99,13 @@ pub(super) fn eye_texture(iris: [f32; 3]) -> Texture2D {
 
             // Whites are never white: they warm and redden towards the corners.
             let edge = smoothstep(0.45, 1.0, r);
-            let sclera = [0.84 - 0.06 * edge, 0.80 - 0.18 * edge, 0.76 - 0.19 * edge];
+            let mut sclera = [0.74 - 0.08 * edge, 0.68 - 0.19 * edge, 0.64 - 0.20 * edge];
+            // Veins run in from the corners and fade before the iris.
+            let wander = 0.10 * noise(Vec3::new(px * 9.0, py * 9.0, 1.0));
+            let across = noise(Vec3::new(px * 3.0, (py + wander) * 26.0, 2.0));
+            let vein = smoothstep(0.075, 0.0, (across - 0.5).abs()) * smoothstep(0.55, 0.95, r);
+            sclera[1] *= 1.0 - 0.32 * vein;
+            sclera[2] *= 1.0 - 0.32 * vein;
             // Radial fibers, two octaves around the pupil.
             let fiber = |count: f32, channel: i32| {
                 let f = angle * count;
@@ -121,9 +128,12 @@ pub(super) fn eye_texture(iris: [f32; 3]) -> Texture2D {
             ];
             let in_iris = 1.0 - smoothstep(IRIS - 0.025, IRIS + 0.030, r);
             let in_pupil = 1.0 - smoothstep(PUPIL - 0.02, PUPIL + 0.02, r);
+            // The upper lid and its lashes shade the ball below them.
+            let shade =
+                1.0 - 0.62 * smoothstep(-0.02, -0.42, py) - 0.22 * smoothstep(0.30, 0.55, py);
             for c in 0..3 {
                 let v = sclera[c] + (iris_color[c] - sclera[c]) * in_iris;
-                let v = v * (1.0 - in_pupil) + 0.004 * in_pupil;
+                let v = (v * (1.0 - in_pupil) + 0.004 * in_pupil) * shade;
                 rgba.push(encode_srgb(v));
             }
             rgba.push(255);

@@ -15,9 +15,19 @@ use relic_character::{
     HairStyle, HumanoidBodyParams, SdfField, SdfPrimitive, SurfaceNetsConfig, build_creature,
     build_humanoid, compute_geodesic_skin_weights, extract_surface_nets,
 };
-use relic_core::{MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES, MeshData, Scene, SkinningMode};
+use relic_core::{MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES, MeshData, Scene, SkinningMode, Vertex};
 
 fn assert_watertight_manifold_and_ccw_normals(label: &str, mesh: &MeshData) {
+    assert_manifold_and_ccw_normals(label, mesh, |_| false);
+}
+
+/// Like [`assert_watertight_manifold_and_ccw_normals`], but the surface may end at vertices that
+/// `may_open` accepts.
+fn assert_manifold_and_ccw_normals(
+    label: &str,
+    mesh: &MeshData,
+    may_open: impl Fn(&Vertex) -> bool,
+) {
     assert!(
         !mesh.vertices.is_empty() && !mesh.indices.is_empty(),
         "{label}: mesh must be non-empty"
@@ -71,9 +81,12 @@ fn assert_watertight_manifold_and_ccw_normals(label: &str, mesh: &MeshData) {
             count, 1,
             "{label}: non-manifold duplicate half-edge ({a}, {b}) count={count}"
         );
-        let rev = directed_edges.get(&(b, a)).copied().unwrap_or(0);
-        assert_eq!(
-            rev, 1,
+        let closed = directed_edges.contains_key(&(b, a));
+        assert!(
+            closed
+                || [a, b]
+                    .iter()
+                    .all(|&i| may_open(&mesh.vertices[usize::from(i)])),
             "{label}: open boundary edge ({a}, {b}) missing opposite half-edge"
         );
     }
@@ -243,7 +256,21 @@ fn parametric_humanoid_builds_a_watertight_fully_mapped_character_and_animates()
         human.accent_meshes.len() >= 3,
         "expected eyes, hair and clothes"
     );
-    assert_watertight_manifold_and_ccw_normals("humanoid_body", &human.body_mesh.base_mesh);
+    // The skin may only be missing where cloth lies right over it.
+    let cloth: Vec<Vec3> = human
+        .accent_meshes
+        .iter()
+        .filter(|m| m.name.starts_with("humanoid_top") || m.name.starts_with("humanoid_bottom"))
+        .flat_map(|m| &m.base_mesh.vertices)
+        .map(|v| Vec3::from_array(v.pos))
+        .collect();
+    assert_manifold_and_ccw_normals("humanoid_body", &human.body_mesh.base_mesh, |v| {
+        let (p, n) = (Vec3::from_array(v.pos), Vec3::from_array(v.normal));
+        cloth.iter().any(|c| {
+            let above = (*c - p).dot(n);
+            (0.0..0.06).contains(&above) && (*c - p - n * above).length() < 0.02
+        })
+    });
 
     println!(
         "humanoid generated in {elapsed_ms:.2} ms ({} verts, {} tris)",
@@ -395,8 +422,8 @@ fn random_people_are_reproducible_dressed_adults() {
     for garment in ["humanoid_top", "humanoid_bottom"] {
         assert!(names.contains(&garment), "{garment} missing in {names:?}");
     }
-    assert_eq!(person.accent_meshes.len(), person.accent_textures.len());
-    assert!(person.body_texture.is_some());
+    assert_eq!(person.accent_meshes.len(), person.accent_maps.len());
+    assert!(person.body_maps.color.is_some());
 }
 
 #[test]

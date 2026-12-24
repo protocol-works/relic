@@ -7,7 +7,8 @@ use relic_core::{SkinnedMesh, SkinningMode, SphereGeometry, StandardMaterial, Tr
 
 use super::CreatureBlueprint;
 use crate::character::{
-    GeneratedCharacter, LimbChain, merge_rigid_skinned_parts, standalone_skeleton_for_rig,
+    GeneratedCharacter, LimbChain, SurfaceMaps, merge_rigid_skinned_parts,
+    standalone_skeleton_for_rig,
 };
 use crate::sdf::{SdfField, SdfPrimitive};
 use crate::skin_weights::{BoneSegment, GeodesicBindConfig, compute_geodesic_skin_weights};
@@ -615,8 +616,8 @@ pub fn build_creature(bp: &CreatureBlueprint) -> GeneratedCharacter {
         rig,
         skeleton,
         body_mesh,
-        body_texture: None,
-        accent_textures: vec![None; accent_meshes.len()],
+        body_maps: SurfaceMaps::default(),
+        accent_maps: vec![SurfaceMaps::default(); accent_meshes.len()],
         accent_meshes,
         limbs,
         tail_bones,

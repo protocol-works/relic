@@ -424,16 +424,16 @@ impl Trunk {
             let late = forward;
             if run {
                 ArmPose::new()
-                    .with_shoulder_swing_deg(-10.0 + 34.0 * k.min(1.3) * self.arms * late)
+                    .with_shoulder_swing_deg(-15.0 + 32.0 * k.min(1.3) * self.arms * late)
                     .with_shoulder_raise_deg(12.0)
-                    .with_elbow_bend_deg(92.0 + 12.0 * late * self.arms)
+                    .with_elbow_bend_deg(86.0 + 7.0 * late * self.arms)
                     .with_forearm_twist_deg(-6.0)
             } else {
                 ArmPose::new()
                     .with_shoulder_swing_deg(-3.0 + 20.0 * k * self.arms * late)
                     .with_shoulder_raise_deg(7.0)
                     .with_elbow_bend_deg(
-                        16.0 + 10.0 * self.crouch + 13.0 * k * self.arms * (0.5 + 0.5 * late),
+                        9.0 + 10.0 * self.crouch + 11.0 * k * self.arms * (0.5 + 0.5 * late),
                     )
                     .with_forearm_twist_deg(-10.0)
                     .with_wrist_pitch_deg(4.0 * k * self.arms * late)

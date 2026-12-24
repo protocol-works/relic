@@ -32,9 +32,13 @@ applications that do not use procedural characters pay `0 KB` in default builds)
      bone segments strictly through the body interior, producing `C^∞` logistic-softmax normalized
      4-bone weights ready for `SkinningMode::DualQuaternion` with zero cross-gap weight bleed.
 4. **Parametric Realistic Humanoid (`humanoid`) & Non-Human Creatures (`creature`)**
-   - `HumanoidBodyParams` + `build_humanoid`: an adult with a sculpted face, hands and feet, painted
-     skin, eyes that turn, hair, and clothes cut from the body so that they bend with it. The rig has
-     clavicles, eyes, toes and every finger joint, mapped as a `HumanoidRig`.
+   - `HumanoidBodyParams` + `build_humanoid`: an adult with a sculpted face, hands and feet, and eyes
+     that turn. The rig has clavicles, eyes, toes and every finger joint, mapped as a `HumanoidRig`.
+   - The face is a lofted skull worked over with `Stroke`s (`Relief`). The head is sampled on its own
+     and joined to the body at the neck. Its `SurfaceMaps` are painted on the sculpted surface.
+   - Hair, brows and lashes are cards of strands that are grown from the scalp and combed.
+   - Clothes are cut from the body with some excess and settle on it once as cloth (position-based
+     dynamics, *Müller et al. 2007*), which gives them folds; after that they bend with the body.
    - Height, femininity, age, musculature, weight and the facial features shape the body together:
      age rounds the back and thins the muscles, for example. `HumanoidBodyParams::random(seed)`
      picks a plausible person.
@@ -91,8 +95,8 @@ textures, for example while a slider moves.
 
 ## Build time
 
-A humanoid takes a noticeable fraction of a second, most of it for the face and hands, so build it
-once and keep it. `with_voxel_size` trades detail for time and vertices, for people in the distance.
+A humanoid takes a noticeable fraction of a second, most of it for the head, its maps and the clothes,
+so build it once and keep it. `with_voxel_size` trades detail for time and vertices, for people in the distance.
 
 ```bash
 cargo run -p relic-character --example bench_character --release

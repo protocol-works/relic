@@ -112,7 +112,7 @@ impl Landmarks {
         let knee_y = ankle_y + 0.408 * s * p.leg_ratio;
         let hip_y = knee_y + 0.427 * s * p.leg_ratio;
         let chin_y = p.height - HEAD_HEIGHT * hs;
-        let neck_base_y = chin_y - 0.078 * s;
+        let neck_base_y = chin_y - 0.068 * s;
         let torso_stretch = (neck_base_y - hip_y) / (REF_NECK_BASE_Y - REF_HIP_Y);
         let ty = |y: f32| hip_y + (y - REF_HIP_Y) * torso_stretch;
         let head_z = (HEAD_AXIS_Z + 0.022 * shape.aged) * s;
@@ -120,7 +120,7 @@ impl Landmarks {
         let face = |x: f32, h: f32, z: f32| Vec3::new(x * hs, chin_y + h * hs, head_z + z * hs);
 
         let hip_x = (0.088 + 0.004 * shape.fem) * s;
-        let shoulder_x = (0.182 - 0.021 * shape.fem + 0.012 * shape.muscle) * s * p.shoulder_ratio;
+        let shoulder_x = (0.188 - 0.024 * shape.fem + 0.012 * shape.muscle) * s * p.shoulder_ratio;
         let legs = [0, 1].map(|side| {
             let x = side_sign(side);
             LegJoints {
@@ -156,7 +156,7 @@ impl Landmarks {
             neck: Vec3::new(0.0, ty(1.462), -0.022 * s),
             head: face(0.0, 0.046, -0.020),
             jaw: face(0.0, 0.070, 0.004),
-            eyes: [0, 1].map(|side| face(side_sign(side) * 0.0315, 0.1165, 0.0665)),
+            eyes: [0, 1].map(|side| face(side_sign(side) * 0.0315, 0.1165, 0.0635)),
             eye_radius: 0.0122 * hs,
             arms,
             legs,

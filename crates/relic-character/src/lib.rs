@@ -53,7 +53,7 @@ pub mod skin_weights;
 pub mod surface_nets;
 
 pub use character::{
-    CharacterSceneInstance, CreatureMaterialPreset, GeneratedCharacter, LimbChain,
+    CharacterSceneInstance, CreatureMaterialPreset, GeneratedCharacter, LimbChain, SurfaceMaps,
 };
 pub use creature::{CreatureBlueprint, build_creature};
 pub use humanoid::{
@@ -61,13 +61,14 @@ pub use humanoid::{
 };
 pub use locomotion::CreatureAnimator;
 pub use sdf::{
-    DetailRegion, Loft, LoftSection, SdfBlendOp, SdfEntry, SdfField, SdfGrid, SdfPrimitive,
-    smax_poly, smin_gradient_controlled, smin_poly,
+    DetailRegion, Loft, LoftSection, Relief, SdfBlendOp, SdfEntry, SdfField, SdfGrid, SdfPrimitive,
+    Stroke, StrokePoint, smax_poly, smin_gradient_controlled, smin_poly,
 };
 pub use skin_weights::{
     BoneSegment, GeodesicBindConfig, SkinBinding, compute_geodesic_skin_weights,
     smooth_skin_weights,
 };
 pub use surface_nets::{
-    ExtractedSurface, SurfaceNetsConfig, extract_graded_surface_nets, extract_surface_nets,
+    ExtractedSurface, SurfaceNetsConfig, extract_graded_surface_nets,
+    extract_graded_surface_nets_within, extract_surface_nets,
 };

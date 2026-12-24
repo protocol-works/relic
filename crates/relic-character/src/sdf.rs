@@ -3,13 +3,14 @@
 //!
 //! Combines exact skeletal sculpting primitives ([`SdfPrimitive`]: [`SdfPrimitive::Capsule`],
 //! [`SdfPrimitive::TaperedCapsule`], [`SdfPrimitive::Ellipsoid`], [`SdfPrimitive::HornArc`],
-//! [`SdfPrimitive::Loft`]) with
+//! [`SdfPrimitive::Loft`], [`SdfPrimitive::Relief`]) with
 //! polynomial `C^1` smooth-minimum blending (Bloomenthal & Shoemake, SIGGRAPH 1991) and
 //! angle-modulated gradient blend attenuation (Gourmel et al., SIGGRAPH 2013, *A Gradient-Based
 //! Implicit Blend*) so parallel limbs across narrow inner-thigh or armpit gaps never web together.
 
 mod field;
 mod loft;
+mod relief;
 
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use relic_core::Aabb;
 
 pub use field::{DetailRegion, SdfBlendOp, SdfEntry, SdfField, SdfGrid};
 pub use loft::{Loft, LoftSection};
+pub use relief::{Relief, Stroke, StrokePoint};
 
 /// Positive far-field sentinel distance outside all primitive influence regions.
 pub(crate) const FAR_SDF: f32 = 10.0;
@@ -115,8 +117,28 @@ pub enum SdfPrimitive {
         /// Cross-section radius at the tip (`> 0.0`).
         tip_radius: f32,
     },
+    /// Prism over the overlap of two circles: the shape of the opening between eyelids.
+    Lens {
+        /// Middle of the line that joins the two corners.
+        center: Vec3,
+        /// Half the distance between the corners, and how far the outline rises above and falls
+        /// below the line between them (all `> 0.0`).
+        half_width_rise_drop: Vec3,
+        /// Half the length of the prism along its local `+Z` (`> 0.0`).
+        half_depth: f32,
+        /// Local-to-model orientation; the corners lie on local `X`.
+        rotation: Quat,
+    },
     /// Volume swept through measured cross-sections (see [`Loft`]).
     Loft(Arc<Loft>),
+    /// Base volume with sculpting strokes on its surface (see [`Relief`]).
+    Relief(Arc<Relief>),
+}
+
+impl From<Relief> for SdfPrimitive {
+    fn from(relief: Relief) -> Self {
+        Self::Relief(Arc::new(relief))
+    }
 }
 
 impl From<Loft> for SdfPrimitive {
@@ -196,6 +218,13 @@ impl SdfPrimitive {
     pub fn eval_with_gradient(&self, p: Vec3) -> (f32, Vec3) {
         match *self {
             Self::Loft(ref loft) => loft.eval_with_gradient(p),
+            Self::Relief(ref relief) => relief.eval_with_gradient(p),
+            Self::Lens {
+                center,
+                half_width_rise_drop,
+                half_depth,
+                rotation,
+            } => eval_lens(p, center, half_width_rise_drop, half_depth, rotation),
             Self::Capsule { a, b, radius } => eval_capsule(p, a, b, radius.max(1e-4)),
             Self::TaperedCapsule {
                 a,
@@ -233,6 +262,24 @@ impl SdfPrimitive {
     pub fn local_aabb(&self) -> Aabb {
         match *self {
             Self::Loft(ref loft) => loft.aabb(),
+            Self::Relief(ref relief) => relief.aabb(),
+            Self::Lens {
+                center,
+                half_width_rise_drop:
+                    Vec3 {
+                        x: w,
+                        y: rise,
+                        z: drop,
+                    },
+                half_depth,
+                rotation,
+            } => {
+                let half = rotation * Vec3::new(w, 0.0, 0.0);
+                let tall = rotation * Vec3::new(0.0, rise.max(drop), 0.0);
+                let deep = rotation * Vec3::new(0.0, 0.0, half_depth);
+                let ext = half.abs() + tall.abs() + deep.abs();
+                Aabb::new(center - ext, center + ext)
+            }
             Self::Capsule { a, b, radius } => {
                 let r = Vec3::splat(radius.max(1e-4));
                 Aabb::new(a.min(b) - r, a.max(b) + r)
@@ -337,6 +384,26 @@ fn eval_ellipsoid(p: Vec3, center: Vec3, radii: Vec3, rotation: Quat) -> (f32, V
     let d = k0 * (k0 - 1.0) / k1;
     let grad_local = (q_r2 / k1).normalize_or(Vec3::Y);
     (d, rotation * grad_local)
+}
+
+/// The outline is where a circle through both corners and the top overlaps one through both
+/// corners and the bottom.
+#[inline]
+fn eval_lens(p: Vec3, center: Vec3, shape: Vec3, half_depth: f32, rotation: Quat) -> (f32, Vec3) {
+    let q = rotation.conjugate() * (p - center);
+    let shape = shape.max(Vec3::splat(1e-5));
+    let arc = |height: f32, sign: f32| {
+        let radius = (shape.x * shape.x + height * height) / (2.0 * height);
+        let from = Vec3::new(q.x, q.y - sign * (height - radius), 0.0);
+        let len = from.length().max(1e-8);
+        (len - radius, from / len)
+    };
+    let cap = (q.z.abs() - half_depth, Vec3::Z * q.z.signum());
+    let (d, g) = [arc(shape.y, 1.0), arc(shape.z, -1.0), cap]
+        .into_iter()
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap_or(cap);
+    (d, rotation * g)
 }
 
 #[inline]

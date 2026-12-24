@@ -247,8 +247,24 @@ impl SdfField {
     /// intervals, and the spacing grades smoothly back to `voxel_size` outside them. One closed
     /// mesh can so carry a face and fingers beside a coarse torso, with no seam to stitch.
     pub fn evaluate_graded_grid(&self, voxel_size: f32, regions: &[DetailRegion]) -> SdfGrid {
+        self.evaluate_graded_grid_within(voxel_size, regions, None)
+    }
+
+    /// Like [`Self::evaluate_graded_grid`] for the part of the field inside `window` only. The
+    /// surface is closed off where it leaves the window.
+    pub fn evaluate_graded_grid_within(
+        &self,
+        voxel_size: f32,
+        regions: &[DetailRegion],
+        window: Option<Aabb>,
+    ) -> SdfGrid {
         let h = voxel_size.max(0.002);
-        let Some(bounds) = self.bounds else {
+        let bounds = match (self.bounds, window) {
+            (Some(b), Some(w)) => Some(Aabb::new(b.min.max(w.min), b.max.min(w.max)))
+                .filter(|b| b.min.cmplt(b.max).all()),
+            (b, _) => b,
+        };
+        let Some(bounds) = bounds else {
             return SdfGrid {
                 axes: std::array::from_fn(|_| vec![0.0, h]),
                 voxel_size: h,
@@ -361,7 +377,7 @@ impl DetailRegion {
     pub fn around(center: Vec3, half_extent: Vec3, voxel_size: f32) -> Self {
         Self {
             bounds: Aabb::new(center - half_extent, center + half_extent),
-            voxel_size: voxel_size.max(0.001),
+            voxel_size: voxel_size.max(0.0005),
         }
     }
 }
@@ -392,6 +408,10 @@ fn graded_axis(
     }
     // Symmetric intervals give symmetric lines, which keeps mirrored anatomy mirrored.
     if (lo + hi).abs() < h * 0.01 {
+        // An even count puts a cell, and with it the vertices, on the plane of symmetry.
+        if lines.len() % 2 == 1 {
+            lines.push(x + spacing(x));
+        }
         let n = lines.len();
         let mirrored: Vec<f32> = (0..n)
             .map(|i| 0.5 * (lines[i] - lines[n - 1 - i]))
