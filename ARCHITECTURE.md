@@ -118,7 +118,9 @@ The frame then records four phases:
    behind `compute`), energy-conserving screen-space reflections, sky-masked light shafts,
    compute froxel volumetric fog (`FroxelFogConfig`, behind `compute`), and depth of field rewrite
    the HDR color between SSAO and bloom; SMAA replaces FXAA; film grain and a vignette run in the
-   tone-mapping pass. Light shafts and froxel fog read the shadow atlas for occluded beams.
+   tone-mapping pass. Light shafts and froxel fog read the shadow atlas for occluded beams. A
+   project's own passes (see [Project hooks](#project-hooks)) run after depth of field and before
+   TAA (`RenderPassStage::BeforeTaa`), or after TAA and before bloom (`BeforeBloom`).
 
 #### Temporal anti-aliasing
 
@@ -147,13 +149,15 @@ at rest so sub-pixel detail and HDR highlights keep their energy.
 | --- | --- |
 | Camera placement and projection (field of view, aspect, clip planes, orthographic size) | motion: reprojected, history kept |
 | A camera cut, resize, render scale, MSAA sample count, TAA toggle or sample count | history reset |
-| Scene time, every light and its shadow settings, fog, background, ambient and hemisphere light, environment map (content id) and its settings, irradiance volume, box bevel, morph weights | compared by value |
+| Scene time, every light and its shadow settings, fog, background, clear color, ambient and hemisphere light, environment map (content id) and its settings, irradiance volume, box bevel, morph weights | compared by value |
 | Meshes, skinned, VAT and LOD meshes: geometry, material, lightmap, custom shader, morph targets and weights, environment probe, shadow and culling flags | compared by value; shared buffers (custom geometry, skin data, geometry videos) by identity |
 | The placement and visibility of every entry's node and of every skeleton joint | compared |
 | Sprites, ribbons (polylines point by point), reflectors, water surfaces, the outlined nodes | compared by value |
 | Line and point vertices | `Scene::primitives_revision`; their other settings by value |
 | `InstancedMesh` and `BatchedMesh` instances | each one's version; their other settings by value |
 | Textures added or replaced | content ids |
+| `Scene::color_hook` values | compared by their bits, only if the renderer has a `ColorHook` |
+| A `RenderPassHook` at `BeforeTaa` | adding, removing, switching with `active()` and `render_pass_mut` count as an edit; what a pass changes by itself does not |
 | Render targets and cube cameras | settings, camera, the identity of a separate scene, refresh requests |
 | Post settings before the resolve: ambient occlusion, contact shadows, Radiance Cascades, SSR, light shafts, depth of field, TAA's own | compared by value |
 | Post settings after the resolve: bloom, tone mapping, exposure, outline, FXAA, SMAA, film grain, vignette | cannot affect what TAA accumulates |
@@ -230,6 +234,34 @@ Each instance carries its transform and material parameters. The fragment shader
 - **Shadows:** IGN-rotated 3×3 hardware PCF across every shadow slot, plus optional spot gobos.
 - **Output:** raw linear HDR when a composer follows, otherwise a built-in filmic rolloff, then
   distance fog.
+
+### Project hooks
+
+A look that only one project needs stays out of the engine and comes in through one of two hooks.
+Without them every shader module, layout and buffer is the same as if they did not exist.
+
+- **`ColorHook`** is WGSL that recolours everything a `Renderer` draws, from its linear colour and
+  world position. The code belongs to the renderer (`Renderer::set_color_hook`), up to 32 `vec4`s of
+  values to the scene (`Scene::set_color_hook_values`), and one without the other does nothing. The
+  engine's shaders carry comment markers: `shader_module::create` drops the `//@hook:` lines when
+  there is no hook, and otherwise activates them and appends the project's code and its uniform
+  block (`@binding(15)` of group 0, or a group of its own in caller-drawn passes). Custom shaders
+  get a wrapper around `fs_main`. Setting other code rebuilds the passes; new values only write the
+  block. Caller-drawn passes (`SplatPass`, `GpuParticleSystem`, `GpuSpringCloth`) take the hook with
+  `set_color_hook(renderer.color_hook_binding())`, and again whenever it changes.
+- **`RenderPassHook`** is a full-screen pass of the project in the HDR chain, with colour and depth
+  to read, added with `add_render_pass` on an `EffectComposer` or `EmbeddedViewport`. It runs only
+  where a composer runs: not in direct output, multiview or a viewport's stereo frames.
+
+What a hook compiles, `Renderer::warm_scene` warms from the renderer's hook alone, so a scene may
+get its values later. A `StereoComposer` has to be warmed by its owner.
+
+Known gaps of the colour hook: light shafts, lens flares, froxel fog, rain, the light spread by
+VBGI, Radiance Cascades and subsurface scattering, and `Scene::clear_color` keep their colour;
+pictures of cube cameras and render targets are recoloured twice, when taken and when shown; a
+`RefreshPolicy::Once` view is not redrawn for new values, and values of a scene inside a render
+target are not noticed by TAA. A scene without values costs one comparison per call while a hook is
+installed.
 
 ### Embedding
 

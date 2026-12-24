@@ -149,7 +149,7 @@ impl EffectComposer {
     /// ([`crate::Renderer::color_hook_binding`]).
     ///
     /// The renderer does this every frame. It is needed only to warm a composer that has drawn
-    /// nothing yet, such as both halves of a [`crate::StereoComposer`]: call it before
+    /// nothing yet, such as both halves of a `StereoComposer`: call it before
     /// [`Self::warm_pipelines`], which then compiles every stage that the hook changes and that
     /// some scene may need. Does nothing to a scene without [`relic_core::Scene::color_hook`].
     pub fn set_color_hook(&mut self, hook: Option<&ColorHookBinding>) {

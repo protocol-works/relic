@@ -1,79 +1,5 @@
 //! A project's own full-screen passes in the HDR chain of an [`EffectComposer`]:
 //! [`RenderPassHook`].
-//!
-//! ```no_run
-//! use relic_render::{
-//!     EffectComposer, RenderPassFrame, RenderPassHook, RenderPassSetup, RenderPassStage,
-//! };
-//!
-//! /// Shows the picture upside down.
-//! #[derive(Default)]
-//! struct Flip {
-//!     pipeline: Option<wgpu::RenderPipeline>,
-//! }
-//!
-//! const FLIP: &str = "
-//! @group(0) @binding(0) var color: texture_2d<f32>;
-//! @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-//!     return vec4<f32>(f32(i / 2u) * 4.0 - 1.0, f32(i % 2u) * 4.0 - 1.0, 0.0, 1.0);
-//! }
-//! @fragment fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
-//!     let px = vec2<u32>(at.xy);
-//!     return textureLoad(color, vec2<u32>(px.x, textureDimensions(color).y - 1u - px.y), 0);
-//! }";
-//!
-//! impl RenderPassHook for Flip {
-//!     fn label(&self) -> &'static str {
-//!         "flip"
-//!     }
-//!     fn build(&mut self, device: &wgpu::Device, setup: &RenderPassSetup<'_>) {
-//!         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-//!             label: Some("flip"),
-//!             source: wgpu::ShaderSource::Wgsl(FLIP.into()),
-//!         });
-//!         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-//!             label: Some("flip"),
-//!             bind_group_layouts: &[Some(setup.input_layout)],
-//!             immediate_size: 0,
-//!         });
-//!         self.pipeline = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-//!             label: Some("flip"),
-//!             layout: Some(&layout),
-//!             vertex: wgpu::VertexState {
-//!                 module: &module,
-//!                 entry_point: Some("vs"),
-//!                 compilation_options: Default::default(),
-//!                 buffers: &[],
-//!             },
-//!             fragment: Some(wgpu::FragmentState {
-//!                 module: &module,
-//!                 entry_point: Some("fs"),
-//!                 compilation_options: Default::default(),
-//!                 targets: &[Some(setup.color_format.into())],
-//!             }),
-//!             primitive: Default::default(),
-//!             depth_stencil: None,
-//!             multisample: Default::default(),
-//!             multiview_mask: None,
-//!             cache: None,
-//!         }));
-//!     }
-//!     fn encode(&mut self, frame: &mut RenderPassFrame<'_>) {
-//!         if let Some(pipeline) = &self.pipeline {
-//!             let mut pass = frame.begin();
-//!             pass.set_pipeline(pipeline);
-//!             pass.draw(0..3, 0..1);
-//!         }
-//!     }
-//!     fn reads_depth(&self) -> bool {
-//!         false
-//!     }
-//! }
-//!
-//! fn install(composer: &mut EffectComposer) {
-//!     composer.add_render_pass(RenderPassStage::BeforeBloom, Flip::default());
-//! }
-//! ```
 
 use std::any::Any;
 use std::fmt;
@@ -123,6 +49,82 @@ pub struct RenderPassSetup<'a> {
 /// It can do what a [`crate::ColorHook`] cannot: read other pixels and the depth, and add light.
 /// It does not run without an [`EffectComposer`], and it sees one depth per pixel: a surface that
 /// writes none (glass, particles) has the depth of what is behind it.
+///
+/// # Example
+///
+/// ```no_run
+/// use relic_render::{
+///     EffectComposer, RenderPassFrame, RenderPassHook, RenderPassSetup, RenderPassStage,
+/// };
+///
+/// /// Shows the picture upside down.
+/// #[derive(Default)]
+/// struct Flip {
+///     pipeline: Option<wgpu::RenderPipeline>,
+/// }
+///
+/// const FLIP: &str = "
+/// @group(0) @binding(0) var color: texture_2d<f32>;
+/// @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+///     return vec4<f32>(f32(i / 2u) * 4.0 - 1.0, f32(i % 2u) * 4.0 - 1.0, 0.0, 1.0);
+/// }
+/// @fragment fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+///     let px = vec2<u32>(at.xy);
+///     return textureLoad(color, vec2<u32>(px.x, textureDimensions(color).y - 1u - px.y), 0);
+/// }";
+///
+/// impl RenderPassHook for Flip {
+///     fn label(&self) -> &'static str {
+///         "flip"
+///     }
+///     fn build(&mut self, device: &wgpu::Device, setup: &RenderPassSetup<'_>) {
+///         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+///             label: Some("flip"),
+///             source: wgpu::ShaderSource::Wgsl(FLIP.into()),
+///         });
+///         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+///             label: Some("flip"),
+///             bind_group_layouts: &[Some(setup.input_layout)],
+///             immediate_size: 0,
+///         });
+///         self.pipeline = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+///             label: Some("flip"),
+///             layout: Some(&layout),
+///             vertex: wgpu::VertexState {
+///                 module: &module,
+///                 entry_point: Some("vs"),
+///                 compilation_options: Default::default(),
+///                 buffers: &[],
+///             },
+///             fragment: Some(wgpu::FragmentState {
+///                 module: &module,
+///                 entry_point: Some("fs"),
+///                 compilation_options: Default::default(),
+///                 targets: &[Some(setup.color_format.into())],
+///             }),
+///             primitive: Default::default(),
+///             depth_stencil: None,
+///             multisample: Default::default(),
+///             multiview_mask: None,
+///             cache: None,
+///         }));
+///     }
+///     fn encode(&mut self, frame: &mut RenderPassFrame<'_>) {
+///         if let Some(pipeline) = &self.pipeline {
+///             let mut pass = frame.begin();
+///             pass.set_pipeline(pipeline);
+///             pass.draw(0..3, 0..1);
+///         }
+///     }
+///     fn reads_depth(&self) -> bool {
+///         false
+///     }
+/// }
+///
+/// fn install(composer: &mut EffectComposer) {
+///     composer.add_render_pass(RenderPassStage::BeforeBloom, Flip::default());
+/// }
+/// ```
 pub trait RenderPassHook: Any + wgpu::WasmNotSendSync {
     /// Debug label of the pass and its name in the GPU timings.
     fn label(&self) -> &'static str;
