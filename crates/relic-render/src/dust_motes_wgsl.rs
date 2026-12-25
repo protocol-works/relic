@@ -89,7 +89,7 @@ fn sample_shadow_slot(slot: ShadowSlot, world_pos: vec3<f32>) -> f32 {
         && tile_uv.y >= 0.002 && tile_uv.y <= 0.998
         && ndc.z >= 0.0 && ndc.z <= 1.0;
     let atlas_uv = slot.atlas_rect_bias.xy + clamp(tile_uv, vec2<f32>(0.0), vec2<f32>(1.0)) * slot.atlas_rect_bias.z;
-    let cmp_depth = clamp(ndc.z - max(slot.atlas_rect_bias.w, 0.0015), 0.0, 1.0);
+    let cmp_depth = clamp(ndc.z - slot.atlas_rect_bias.w, 0.0, 1.0);
     let vis = textureSampleCompareLevel(shadow_atlas, shadow_sampler, atlas_uv, cmp_depth);
     return select(1.0, vis, in_bounds);
 }

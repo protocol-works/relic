@@ -32,6 +32,8 @@ const SHADOW_POISSON_8: array<vec2<f32>, 8> = array<vec2<f32>, 8>(
 
 const CSM_EDGE_MIN: f32 = 0.02;
 const CSM_BLEND_END: f32 = 0.14;
+// Inverse of the default normal offset (0.015 world units).
+const CSM_OFFSET_PER_TEXEL: f32 = 66.6667;
 
 // Index the uniform array directly. A 16-way `switch` returning the 80-byte slot by value is
 // accepted everywhere but makes browser WebGPU (Tint -> MSL) shade shadowed fragments ~6x slower.
@@ -270,6 +272,19 @@ fn sample_shadow_pcf(
     return sample_shadow_slot_at(slot_idx, offset_pos, ndotl, frag_xy);
 }
 
+// Normal offset in cascade `c`, whose light-space box is `slot`: at least a shadow texel at the
+// default setting, so that far cascades, whose texels are larger, do not shadow themselves.
+fn csm_normal_offset(slot: ShadowSlot, normal_offset: f32, c: u32) -> f32 {
+    let across = vec3<f32>(
+        slot.light_view_proj[0].x,
+        slot.light_view_proj[1].x,
+        slot.light_view_proj[2].x,
+    );
+    let tile_texels = slot.atlas_rect_bias.z * max(u.counts.z, 1.0);
+    let texel = 2.0 * inverseSqrt(max(dot(across, across), 1e-12)) / tile_texels;
+    return normal_offset * max(1.0 + 0.5 * f32(c), texel * CSM_OFFSET_PER_TEXEL);
+}
+
 fn sample_csm_shadow_pcf(
     base_slot: u32,
     cascade_count: u32,
@@ -285,7 +300,7 @@ fn sample_csm_shadow_pcf(
     }
     let shadow_count = u32(u.counts.y);
     let ndotl = min(raw_ndotl, 1.0);
-    let base_bias = geom_n * (normal_offset * (1.0 - 0.5 * ndotl));
+    let base_bias = geom_n * (1.0 - 0.5 * ndotl);
     let ndc_xy_max = 1.0 - 2.0 * CSM_EDGE_MIN;
     // The first cascade that holds the receiver decides (cross-fading into the next cascade near
     // its border); failing that, the first one it lies past the far side of.
@@ -301,7 +316,7 @@ fn sample_csm_shadow_pcf(
         if slot.atlas_rect_bias.z <= 0.0 {
             continue;
         }
-        let offset_pos = world_pos + base_bias * (1.0 + 0.5 * f32(c));
+        let offset_pos = world_pos + base_bias * csm_normal_offset(slot, normal_offset, c);
         let clip = slot.light_view_proj * vec4<f32>(offset_pos, 1.0);
         if clip.w > 1e-6 {
             let ndc = clip.xyz * (1.0 / clip.w);
@@ -338,7 +353,7 @@ fn sample_csm_shadow_pcf(
                     if edge_margin < CSM_BLEND_END && c + 1u < cascade_count && next_idx < shadow_count {
                         let next_slot = get_shadow_slot(next_idx);
                         if next_slot.atlas_rect_bias.z > 0.0 {
-                            let next_pos = world_pos + base_bias * (1.0 + 0.5 * f32(c + 1u));
+                            let next_pos = world_pos + base_bias * csm_normal_offset(next_slot, normal_offset, c + 1u);
                             let next_clip = next_slot.light_view_proj * vec4<f32>(next_pos, 1.0);
                             if next_clip.w > 1e-6 {
                                 let next_ndc = next_clip.xyz * (1.0 / next_clip.w);

@@ -7,20 +7,9 @@ use relic_core::{Texture2D, TextureFilter, full_mip_level_count};
 use super::{GpuTexture2D, GpuTextureDesc};
 use crate::context::color_target;
 
-/// Fullscreen-triangle downsample with an area-weighted box filter: every source texel counts by
-/// the share of the destination texel's footprint it takes up. Halving averages `2 × 2` texels;
-/// an odd source size covers three texels along that axis, the outer ones in part. The weights
-/// are integer overlaps, so they match `Texture2D::with_cpu_mipmaps` exactly.
-const MIPGEN_WGSL: &str = r#"
-@group(0) @binding(0) var src: texture_2d<f32>;
-
-@vertex
-fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
-}
-
-// Share of destination texel `i` that source texel `t` covers along an axis on which `s`
+/// The overlap of texels along one axis of a downsample from `s` to `d = max(s / 2, 1)` texels.
+/// Texel `i` overlaps at most three finer ones, from `i * s / d` on.
+pub(crate) const BOX_SHARE_WGSL: &str = r#"// Share of destination texel `i` that source texel `t` covers along an axis on which `s`
 // source texels are reduced to `d`.
 fn share(i: u32, t: u32, s: u32, d: u32) -> f32 {
     let lo = max(i * s, t * d);
@@ -29,6 +18,20 @@ fn share(i: u32, t: u32, s: u32, d: u32) -> f32 {
         return 0.0;
     }
     return f32(hi - lo) / f32(s);
+}
+"#;
+
+/// Fullscreen-triangle downsample with an area-weighted box filter: every source texel counts by
+/// the share of the destination texel's footprint it takes up. Halving averages `2 × 2` texels;
+/// an odd source size covers three texels along that axis, the outer ones in part. The weights
+/// are integer overlaps ([`BOX_SHARE_WGSL`]), so they match `Texture2D::with_cpu_mipmaps` exactly.
+const MIPGEN_WGSL: &str = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
 }
 
 @fragment
@@ -134,7 +137,7 @@ impl MipGenerator {
         self.shared.get_or_init(|| Shared {
             shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("relic-mipgen-shader"),
-                source: wgpu::ShaderSource::Wgsl(MIPGEN_WGSL.into()),
+                source: wgpu::ShaderSource::Wgsl(format!("{BOX_SHARE_WGSL}{MIPGEN_WGSL}").into()),
             }),
             layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("relic-mipgen-bgl"),

@@ -10,6 +10,8 @@
 //!   `Rgba16Float`, [`wgpu::TextureViewDimension::Cube`]).
 //! * **Diffuse irradiance cubemap** (`32 × 32 × 6`, `Rgba16Float`,
 //!   [`wgpu::TextureViewDimension::Cube`]): 128-sample cosine-weighted hemisphere convolution.
+//! * The samples of both convolutions read averages from the mips of a cubemap copy of the
+//!   environment, up to about 13 degrees wide, so small bright lights neither speckle nor vanish.
 //! * **Skybox pass** ([`SkyboxPass`]): fullscreen far-plane (`z = 1.0`, `LessEqual`,
 //!   `depth_write = false`) pass with `+Y` yaw rotation, roughness-mip `background_blur`, and
 //!   optional LDR filmic rolloff.
@@ -49,7 +51,11 @@ pub const TRANSMISSION_GRAB_MIPS: u32 = 5;
 
 const IBL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const CUBE_FACES: u32 = 6;
-const TOTAL_BAKE_SLOTS: usize = ((IBL_SPECULAR_MIPS + 1) * CUBE_FACES) as usize;
+/// Cube passes draw three faces at once, so two passes fill a level. Many small passes would cost
+/// more than the filtering, and three attachments fit every device.
+const CUBE_HALVES: u32 = 2;
+const HALF_FACES: u32 = CUBE_FACES / CUBE_HALVES;
+const TOTAL_BAKE_SLOTS: usize = ((IBL_SPECULAR_MIPS + 1) * CUBE_HALVES) as usize;
 
 /// Converts a finite/non-finite `f32` into IEEE-754 binary16 (`u16` bits), clamping non-negative
 /// HDR values at the maximum finite `f16` value (`65504.0`, `0x7bff`) so `Inf` or `NaN` texels can
@@ -165,7 +171,7 @@ fn create_cube_face_mip_view(
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 struct CubeBakeUniforms {
-    /// `x` = face index (`0.0..=5.0`), `y` = perceptual roughness (`0.0..=1.0`),
+    /// `x` = first of the three faces drawn (`0.0` or `3.0`), `y` = perceptual roughness (`0.0..=1.0`),
     /// `z` = equirectangular width, `w` = equirectangular height.
     face_roughness: [f32; 4],
 }
@@ -190,10 +196,17 @@ struct GrabDownsampleUniforms {
 }
 
 mod convolve;
+mod filter;
+#[cfg(test)]
+mod filter_tests;
+mod latlong;
 mod probe;
 mod shaders;
+use convolve::{HalfCube, create_half_cube_pipeline, cube_halves};
+use filter::{CubeFilter, FilterQuality, SourceCube};
+use latlong::{EquirectMips, PROJECTION_TAPS, projected_levels};
 pub(crate) use probe::{CubeProbe, ProbeBaker};
-use shaders::{CUBE_CONVOLVE_WGSL, GRAB_CHAIN_WGSL, IBL_BAKE_WGSL, SKYBOX_WGSL};
+use shaders::{CUBE_FACE_WGSL, EQUIRECT_TO_CUBE_WGSL, GRAB_CHAIN_WGSL, IBL_BAKE_WGSL, SKYBOX_WGSL};
 
 fn create_fullscreen_ibl_pipeline(
     device: &wgpu::Device,
@@ -202,6 +215,18 @@ fn create_fullscreen_ibl_pipeline(
     shader: &wgpu::ShaderModule,
     fs_entry: &str,
     format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let targets = color_target(format, None);
+    create_fullscreen_targets_pipeline(device, label, layout, shader, fs_entry, &targets)
+}
+
+fn create_fullscreen_targets_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    fs_entry: &str,
+    targets: &[Option<wgpu::ColorTargetState>],
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -216,7 +241,7 @@ fn create_fullscreen_ibl_pipeline(
             module: shader,
             entry_point: Some(fs_entry),
             compilation_options: Default::default(),
-            targets: &color_target(format, None),
+            targets,
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -530,15 +555,18 @@ pub struct IblCache {
     equirect_sampler: wgpu::Sampler,
     slot_bgl: wgpu::BindGroupLayout,
     equirect_bgl: wgpu::BindGroupLayout,
-    prefilter_pipeline: wgpu::RenderPipeline,
-    irradiance_pipeline: wgpu::RenderPipeline,
+    project_pipeline: wgpu::RenderPipeline,
+    filter: CubeFilter,
+    /// Scratch cubemap every environment is filtered from.
+    source: SourceCube,
     slot_buffers: [wgpu::Buffer; TOTAL_BAKE_SLOTS],
     slot_bgs: [wgpu::BindGroup; TOTAL_BAKE_SLOTS],
+    equirect_mips: EquirectMips,
     environments: HashMap<u64, CachedIblEnv>,
 }
 
 impl IblCache {
-    /// Compiles the BRDF LUT, GGX prefilter, and diffuse irradiance WGSL pipelines on `device`
+    /// Compiles the BRDF LUT, projection, GGX prefilter, and diffuse irradiance pipelines on `device`
     /// and schedules the one-time `128 × 128` BRDF LUT GPU generation pass.
     pub fn new(device: &wgpu::Device) -> Self {
         let (brdf_lut_tex, brdf_lut_view, lut_enc) = create_brdf_lut_texture_and_cmd(device);
@@ -550,13 +578,10 @@ impl IblCache {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
 
-        let bake_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-ibl-cube-convolve-shader"),
-            source: wgpu::ShaderSource::Wgsl(CUBE_CONVOLVE_WGSL.into()),
-        });
         let slot_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-ibl-bake-slot-bgl"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::FRAGMENT)],
@@ -578,33 +603,43 @@ impl IblCache {
             bind_group_layouts: &[Some(&slot_bgl), Some(&equirect_bgl)],
             immediate_size: 0,
         });
-        let prefilter_pipeline = create_fullscreen_ibl_pipeline(
+        let project_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-ibl-project-shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!(
+                    "const SOURCE_SIZE: f32 = {IBL_SPECULAR_SIZE}.0;\n\
+                     const TAPS: u32 = {PROJECTION_TAPS}u;\n\
+                     {CUBE_FACE_WGSL}{EQUIRECT_TO_CUBE_WGSL}"
+                )
+                .into(),
+            ),
+        });
+        let project_pipeline = create_half_cube_pipeline(
             device,
-            "relic-ibl-prefilter-pipeline",
+            "relic-ibl-project-pipeline",
             &bake_pl,
-            &bake_shader,
-            "fs_prefilter",
+            &project_shader,
+            "fs_project",
             IBL_FORMAT,
         );
-        let irradiance_pipeline = create_fullscreen_ibl_pipeline(
+        let filter = CubeFilter::new(
             device,
-            "relic-ibl-irradiance-pipeline",
-            &bake_pl,
-            &bake_shader,
-            "fs_irradiance",
+            &slot_bgl,
             IBL_FORMAT,
+            FilterQuality {
+                specular_samples: 64,
+                irradiance_samples: 128,
+                captured_faces: false,
+            },
         );
+        // The narrowest sample of the sharpest filtered level is about one texel of this cube.
+        let source = SourceCube::new(device, &filter, IBL_SPECULAR_SIZE);
 
         let slot_buffers = std::array::from_fn(|idx| {
-            let (face, roughness) = if idx < (IBL_SPECULAR_MIPS * CUBE_FACES) as usize {
-                let mip = (idx as u32) / CUBE_FACES;
-                let face = (idx as u32) % CUBE_FACES;
-                let rough = (mip as f32) / ((IBL_SPECULAR_MIPS - 1) as f32);
-                (face as f32, rough)
-            } else {
-                let face = (idx as u32) - IBL_SPECULAR_MIPS * CUBE_FACES;
-                (face as f32, 1.0)
-            };
+            let (mip, half) = (idx as u32 / CUBE_HALVES, idx as u32 % CUBE_HALVES);
+            // The last two slots are those of the irradiance.
+            let roughness = (mip as f32 / (IBL_SPECULAR_MIPS - 1) as f32).min(1.0);
+            let face = (half * HALF_FACES) as f32;
             let u = CubeBakeUniforms {
                 face_roughness: [face, roughness, 1.0, 1.0],
             };
@@ -637,10 +672,12 @@ impl IblCache {
             equirect_sampler,
             slot_bgl,
             equirect_bgl,
-            prefilter_pipeline,
-            irradiance_pipeline,
+            project_pipeline,
+            filter,
+            source,
             slot_buffers,
             slot_bgs,
+            equirect_mips: EquirectMips::default(),
             environments: HashMap::new(),
         }
     }
@@ -903,6 +940,8 @@ impl IblCache {
             f16_rgba.extend_from_slice(&[0, 0, 0, one_f16]);
         }
 
+        // Only an image much finer than the source cube is read from coarser levels.
+        let mip_level_count = projected_levels(w, h, IBL_SPECULAR_SIZE);
         let equirect_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("relic-ibl-equirect-src"),
             size: wgpu::Extent3d {
@@ -910,11 +949,13 @@ impl IblCache {
                 height: h,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: IBL_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         queue.write_texture(
@@ -936,6 +977,7 @@ impl IblCache {
                 depth_or_array_layers: 1,
             },
         );
+        self.equirect_mips.encode(device, encoder, &equirect_tex);
         let equirect_view = equirect_tex.create_view(&wgpu::TextureViewDescriptor {
             label: Some("relic-ibl-equirect-src-view"),
             ..Default::default()

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — Lighting Fidelity: Sun Shadows, Environment Light & Terrain Slopes (`relic-render`)
+
+- **Cascaded sun shadows** start where objects touch the ground: the depth bias follows the texel
+  size of each cascade instead of being fixed. Soft suns keep a larger bias and gain little.
+  Cascade edges move by whole texels with 5 to 9 shadow maps too.
+- **Environment light** no longer applies the Fresnel term twice, which made a default dielectric
+  return up to 14% more light than it receives. A clearcoat now takes from the layer below exactly
+  what it reflects itself. The base layer and the clearcoat no longer add light; sheen still adds
+  its own on top. Scenes lit by an environment look slightly darker, mostly on floors and at
+  grazing angles.
+- **Environment maps and reflection probes** are averaged down by solid angle before filtering, and
+  rough reflections and diffuse light read those averages. Small bright lamps no longer speckle or
+  vanish, and keep their light to within about 15%, also at the poles of a map, at cube corners and
+  in probes whose size is not a power of two. At the roughest level a single small lamp can still
+  be further off.
+- **Terrain slopes** are stored in half floats, which removes steps in the shading of gentle hills
+  for 6 instead of 4 bytes per height sample.
+
 ### Performance — Wave 19: Resting Worlds, Wide Colliders, Joints & Motion Search (`relic-physics`, `relic-anim`)
 
 - `PhysicsWorld::step` returns at once while every dynamic body sleeps, no body is kinematic and
