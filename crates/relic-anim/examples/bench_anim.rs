@@ -8,6 +8,10 @@
 //! 6. Distributed Look-At IK (3-bone spine → neck → head chain)
 //! 7. Deterministic Spring Bones (2 × 5-bone cape/hair chains against sphere + capsule colliders)
 //! 8. Skinning palette output (`ModelPose::write_joint_matrices` for 64 `Mat4`s)
+//!
+//! Then the motion-matching search and `MotionDatabase::frame_at` on their own, over databases of
+//! 900, 9,000 and 36,000 frames and a fixed sequence of queries from a character that is steered
+//! through them.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -212,6 +216,131 @@ fn build_locomotion_clips(h: &Humanoid64) -> Vec<PoseClip> {
     clips
 }
 
+/// The ten clips of the full-character row, then variations of them in speed, turn rate, stride
+/// frequency and step length.
+fn build_varied_clips(h: &Humanoid64, count: usize) -> Vec<PoseClip> {
+    let mut clips = build_locomotion_clips(h);
+    let keys = 31_usize;
+    let duration = 3.0_f32;
+    for ci in clips.len()..count {
+        let f = ci as f32;
+        let speed = (f * 0.618_034).fract() * 7.0 - 1.5;
+        let yaw_rate = (f * 0.414_214).fract() * 2.4 - 1.2;
+        let cycles = 2.0 + (f * 0.732_051).fract() * 3.0;
+        let stride = 0.3 + (f * 0.236_068).fract() * 0.5;
+        let (mut times, mut hip_pos, mut hip_rot) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        let (mut x, mut z, mut yaw) = (0.0_f32, 0.0_f32, 0.0_f32);
+        let dt = duration / ((keys - 1) as f32);
+        for k in 0..keys {
+            let t = (k as f32) * dt;
+            let phase = t / duration * cycles.round() * std::f32::consts::TAU;
+            times.push(t);
+            hip_pos.push(Vec3::new(x, 0.95 + 0.02 * (2.0 * phase).sin(), z));
+            hip_rot.push(Quat::from_rotation_y(yaw));
+            let swing = stride * phase.sin() * (speed / 4.0).clamp(-1.0, 1.2);
+            left.push(Quat::from_rotation_x(swing));
+            right.push(Quat::from_rotation_x(-swing));
+            yaw += yaw_rate * dt;
+            x += yaw.sin() * speed * dt;
+            z += yaw.cos() * speed * dt;
+        }
+        let mut clip = PoseClip::new(format!("varied_{ci}"), duration);
+        clip.add_track(
+            BoneTrack::new(h.hips)
+                .with_translations(times.clone(), hip_pos)
+                .with_rotations(times.clone(), hip_rot),
+        );
+        clip.add_track(BoneTrack::new(h.left_leg[0]).with_rotations(times.clone(), left));
+        clip.add_track(BoneTrack::new(h.right_leg[0]).with_rotations(times, right));
+        clips.push(clip);
+    }
+    clips
+}
+
+/// Times [`search_best_frame`] and [`MotionDatabase::frame_at`] alone over `clip_count` clips.
+fn bench_search(h: &Humanoid64, clip_count: usize) {
+    let clips = build_varied_clips(h, clip_count);
+    let mut builder =
+        MotionDatabase::builder(h.hips, h.left_leg[2], h.right_leg[2]).with_sample_fps(30.0);
+    for (ci, clip) in clips.iter().enumerate() {
+        builder.add_clip(ci, clip, LoopMode::Loop, &h.rig);
+    }
+    let db = builder.build();
+
+    // Steer a character that plays whatever the search picks, and keep its queries.
+    let dt = 1.0_f32 / 30.0;
+    let mut predictor = TrajectoryPredictor::new();
+    let mut local = LocalPose::from_rig(&h.rig);
+    let mut model = ModelPose::from_rig(&h.rig);
+    let mut prev_model = ModelPose::from_rig(&h.rig);
+    let mut playing: Option<(usize, usize, f32)> = None;
+    let mut queries = Vec::with_capacity(512);
+    let mut checksum = 0xcbf2_9ce4_8422_2325_u64;
+    let mut fold = |v: u64| checksum = (checksum ^ v).wrapping_mul(0x0100_0000_01b3);
+    for step in 0..512 {
+        let phase = step as f32 * 0.03;
+        let velocity = Vec2::new(1.4 * phase.sin(), 3.2 * phase.cos());
+        let yaw = velocity.x.atan2(velocity.y.max(0.1));
+        predictor.step(dt, velocity, yaw);
+        let mut query = MotionQuery::from_poses_and_predictor(
+            &db,
+            &h.rig,
+            &prev_model,
+            &model,
+            dt,
+            &predictor,
+            velocity,
+            yaw,
+        );
+        if let Some((frame, _, _)) = playing {
+            query = query.with_current_frame(frame);
+        }
+        if let Some(found) = search_best_frame(&db, &query) {
+            playing = Some((found.frame_index, found.clip_index, found.time));
+            fold(found.frame_index as u64);
+            fold(u64::from(found.cost.to_bits()));
+            fold(u64::from(found.switched));
+            clips[found.clip_index].sample_into(&h.rig, found.time, LoopMode::Loop, &mut local);
+            prev_model.copy_from(&model);
+            model.compute_from(&h.rig, &local);
+        }
+        queries.push((query, playing));
+    }
+
+    let passes = (900 * 40 / db.frame_count()).max(1) * 5;
+    let mut search_ns = Vec::with_capacity(passes);
+    let mut frame_at_ns = Vec::with_capacity(passes);
+    for _ in 0..passes {
+        let t0 = Instant::now();
+        for (query, _) in &queries {
+            black_box(search_best_frame(&db, black_box(query)));
+        }
+        search_ns.push(t0.elapsed().as_nanos() / queries.len() as u128);
+        let t0 = Instant::now();
+        for &(_, playing) in &queries {
+            if let Some((_, clip, time)) = playing {
+                black_box(db.frame_at(black_box(clip), black_box(time + 0.011)));
+            }
+        }
+        frame_at_ns.push(t0.elapsed().as_nanos() / queries.len() as u128);
+    }
+    for (_, playing) in &queries {
+        if let Some((_, clip, time)) = playing {
+            fold(db.frame_at(*clip, time + 0.011).map_or(0, |f| f as u64 + 1));
+        }
+    }
+    search_ns.sort_unstable();
+    frame_at_ns.sort_unstable();
+    println!(
+        "  search only, {:6} frames: median = {:8.3} us/search | p90 = {:8.3} us/search | frame_at median = {:7.3} us (checksum={checksum:#018x})",
+        db.frame_count(),
+        percentile_us(&search_ns, 0.50),
+        percentile_us(&search_ns, 0.90),
+        percentile_us(&frame_at_ns, 0.50),
+    );
+}
+
 fn percentile_us(sorted_ns: &[u128], p: f64) -> f64 {
     if sorted_ns.is_empty() {
         return 0.0;
@@ -411,5 +540,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "  full character eval: median = {:.2} us/character | p90 = {:.2} us/character | p99 = {:.2} us/character",
         median_us, p90_us, p99_us
     );
+    for clip_count in [10, 100, 400] {
+        bench_search(&h, clip_count);
+    }
     Ok(())
 }
