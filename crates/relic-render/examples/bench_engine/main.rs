@@ -985,6 +985,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if has_flag("--physics-only") {
         let mut rows = report::BenchReport::new(report::TimingFlags::default());
         physics::bench_physics(&mut rows);
+        if let Some(path) = parse_json_arg() {
+            rows.write_to(&path)?;
+        }
         return Ok(());
     }
     // `--skinned-vat-only` runs benchmark 10 alone.

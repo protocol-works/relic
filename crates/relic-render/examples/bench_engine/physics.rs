@@ -363,10 +363,12 @@ pub(super) fn bench_physics(bench_report: &mut report::BenchReport) {
     let filter = std::env::args()
         .find_map(|arg| arg.strip_prefix("--row=").map(str::to_owned))
         .unwrap_or_default();
+    let mut matched = false;
     let mut print_row = |label: &str, bench: &dyn Fn() -> (Stats, usize, u64)| {
         if !label.starts_with(&filter) {
             return;
         }
+        matched = true;
         let (us, body_count, checksum) = bench();
         bench_report.push(report::BenchRow::scalar(label, "us/step", us));
         println!(
@@ -394,4 +396,7 @@ pub(super) fn bench_physics(bench_report: &mut report::BenchReport) {
     print_row("5f. ..1,400 joints in 100 chains", &|| {
         bench_steps(hanging_chains, PHYSICS_STEPS_PER_TRIAL)
     });
+    if !matched {
+        println!("no row of benchmark 5 starts with --row={filter}");
+    }
 }

@@ -42,11 +42,15 @@ impl PhysicsWorld {
         self.scratch.pair_spans.clear();
         self.scratch.contact_pairs.clear();
         let mut settled = true;
-        for slot in self
-            .slots
-            .iter_mut()
-            .filter_map(|entry| entry.slot.as_mut())
-        {
+        for (i, entry) in self.slots.iter_mut().enumerate() {
+            let Some(slot) = &mut entry.slot else {
+                continue;
+            };
+            // A body stopped in flight no longer travels. The entry outlives the body, so it must
+            // not keep the old distance if the body is removed next.
+            if let Some(expected) = self.scratch.expected_travel.get_mut(i) {
+                *expected = 0.0;
+            }
             // Every substep normalizes every orientation. That usually changes nothing after the
             // first time, but it may still move the last bit.
             let mut normal = false;
@@ -102,7 +106,8 @@ mod tests {
 
     use super::{quat_bits, vec3_bits};
     use crate::{
-        DistanceJoint, HingeJoint, JointId, PhysicsShape, PhysicsWorld, RigidBody, RigidBodyId,
+        BodyType, DistanceJoint, HingeJoint, JointId, PhysicsShape, PhysicsWorld, RigidBody,
+        RigidBodyId,
     };
 
     const FRAME: f32 = 1.0 / 60.0;
@@ -265,6 +270,57 @@ mod tests {
             // The hinge between boxes of the third stack, which holds them a centimetre apart.
             assert!(world.remove_joint(JointId::from_parts(1, 0)));
         });
+    }
+
+    #[test]
+    fn a_body_stopped_in_flight_and_removed_at_rest_leaves_no_trace() {
+        let random = relic_core::math::hash;
+        for seed in 0..6 {
+            let run = |always_simulate: bool| {
+                let mut world = PhysicsWorld::new();
+                world.scratch.always_simulate = always_simulate;
+                world.add_body(
+                    RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(20.0, 0.5, 20.0)))
+                        .with_xyz(0.0, -0.5, 0.0),
+                );
+                let ids: Vec<_> = (0..14)
+                    .map(|i| {
+                        let r = |k| random(seed, i * 16 + k);
+                        let half = Vec3::new(r(0), r(1), r(2)) * 0.3 + Vec3::splat(0.1);
+                        world.add_body(
+                            RigidBody::dynamic(PhysicsShape::box_shape(half), 0.5 + r(3))
+                                .with_xyz(1.2 * r(4), 0.4 + 2.0 * r(5), 1.2 * r(6))
+                                .with_rotation(Quat::from_rotation_x(6.0 * r(7))),
+                        )
+                    })
+                    .collect();
+                for _ in 0..200 {
+                    world.step(FRAME);
+                }
+                let bullet = world.add_body(
+                    RigidBody::dynamic(PhysicsShape::sphere(0.2), 1.0)
+                        .with_xyz(0.0, 30.0, 9.0)
+                        .with_velocity(Vec3::new(0.0, 0.0, 12.0)),
+                );
+                world.step(FRAME);
+                for (_, body) in world.bodies_mut() {
+                    body.sleeping = body.body_type == BodyType::Dynamic;
+                }
+                world.step(FRAME);
+                world.remove_body(bullet);
+                for &id in ids.iter().step_by(3) {
+                    let body = world.body_mut(id).expect("body");
+                    body.apply_impulse(Vec3::new(0.3, 0.4, 0.2));
+                }
+                world
+            };
+            let (mut skipping, mut full) = (run(false), run(true));
+            for i in 0..60 {
+                skipping.step(FRAME);
+                full.step(FRAME);
+                assert_same_bodies(&skipping, &full, &format!("pile {seed}, step {i}"));
+            }
+        }
     }
 
     #[test]
