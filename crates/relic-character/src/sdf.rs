@@ -9,17 +9,23 @@
 //! Implicit Blend*) so parallel limbs across narrow inner-thigh or armpit gaps never web together.
 
 mod field;
+mod grid;
+mod lanes;
 mod loft;
 mod relief;
+mod signs;
+mod strokes;
 
 use std::sync::Arc;
 
 use glam::{Quat, Vec3};
 use relic_core::Aabb;
 
-pub use field::{DetailRegion, SdfBlendOp, SdfEntry, SdfField, SdfGrid};
+pub use field::{SdfBlendOp, SdfEntry, SdfField};
+pub use grid::{DetailRegion, SdfGrid};
 pub use loft::{Loft, LoftSection};
 pub use relief::{Relief, Stroke, StrokePoint};
+pub(crate) use signs::{SignRows, positions, within};
 
 /// Positive far-field sentinel distance outside all primitive influence regions.
 pub(crate) const FAR_SDF: f32 = 10.0;

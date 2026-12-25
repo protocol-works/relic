@@ -1,8 +1,10 @@
 //! Lofted anatomical volumes ([`Loft`], [`LoftSection`]): a straight axis carrying measured
 //! cross-sections, which is how anthropometric tables describe a limb or a torso.
 
-use glam::Vec3;
+use glam::{Vec3, Vec4};
 use relic_core::Aabb;
+
+use super::lanes::{Sample4, Vec3x4};
 
 /// Channels of a section that are interpolated along the axis.
 const CHANNELS: usize = 7;
@@ -219,16 +221,7 @@ impl Loft {
             let inv = 1.0 / k.max(1e-6);
             (k, qs * inv / ws, qf * inv / wf)
         } else {
-            // `q^(e - 1)` is `q^e / q`, which saves half of the powers.
-            let (ps, pf) = (qs.powf(exponent), qf.powf(exponent));
-            let sum = ps + pf;
-            let k = sum.powf(1.0 / exponent);
-            let scale = if k > 1e-6 { k / sum.max(1e-20) } else { 0.0 };
-            (
-                k,
-                scale * ps / (qs.max(1e-9) * ws),
-                scale * pf / (qf.max(1e-9) * wf),
-            )
+            superellipse(exponent, [qs, qf], [ws, wf])
         };
         let mut grad = self.side_axis * (gs * ds.signum()) + self.front_axis * (gf * df.signum());
 
@@ -251,6 +244,59 @@ impl Loft {
             return (-thinnest, self.front_axis);
         }
         (((gauge - 1.0) / slope).max(-thinnest), grad / slope)
+    }
+
+    /// [`Self::eval_with_gradient`] at four points.
+    pub(super) fn eval_lanes(&self, p: Vec3x4) -> Sample4 {
+        let [axis, side_axis, front_axis] =
+            [self.axis, self.side_axis, self.front_axis].map(Vec3x4::splat);
+        let rel = p - Vec3x4::splat(self.start);
+        let along = rel.dot(axis);
+        let on_axis = along.clamp(Vec4::ZERO, Vec4::splat(self.length));
+        let sections = (on_axis / self.length).to_array().map(|t| self.sample(t));
+        let channel = |c: usize| Vec4::from_array(sections.map(|s| s[c]));
+
+        let ds = rel.dot(side_axis) - channel(0);
+        let df = rel.dot(front_axis) - channel(1);
+        let [side, anti_side, front, back] = [2, 3, 4, 5].map(channel);
+        let ws = Vec4::select(ds.cmpge(Vec4::ZERO), side, anti_side);
+        let wf = Vec4::select(df.cmpge(Vec4::ZERO), front, back);
+        let (qs, qf) = ((ds / ws).abs(), (df / wf).abs());
+
+        let round = (qs * qs + qf * qf).sqrt();
+        let inv = 1.0 / round.max(Vec4::splat(1e-6));
+        let (mut radial, mut gs, mut gf) = (round, qs * inv / ws, qf * inv / wf);
+        for (i, section) in sections.iter().enumerate() {
+            if section[6] > 2.001 {
+                (radial[i], gs[i], gf[i]) =
+                    superellipse(section[6], [qs[i], qf[i]], [ws[i], wf[i]]);
+            }
+        }
+        let mut grad = side_axis * (gs * ds.signum()) + front_axis * (gf * df.signum());
+
+        let beyond = along - on_axis;
+        let mut gauge = radial;
+        let capped = beyond.cmpne(Vec4::ZERO);
+        if capped.any() {
+            let ahead = beyond.cmpgt(Vec4::ZERO);
+            let cap = Vec4::select(
+                ahead,
+                Vec4::splat(self.cap_end),
+                Vec4::splat(self.cap_start),
+            );
+            let qa = beyond / cap;
+            let over = (radial * radial + qa * qa).sqrt().max(Vec4::splat(1e-6));
+            gauge = Vec4::select(capped, over, gauge);
+            grad = Vec3x4::select(capped, (grad * radial + axis * (qa / cap)) / over, grad);
+        }
+
+        let slope = grad.length();
+        let thinnest = side.min(anti_side).min(front).min(back);
+        let flat = slope.cmple(Vec4::splat(1e-6));
+        (
+            Vec4::select(flat, -thinnest, ((gauge - 1.0) / slope).max(-thinnest)),
+            Vec3x4::select(flat, front_axis, grad / slope),
+        )
     }
 
     pub(super) fn aabb(&self) -> Aabb {
@@ -293,6 +339,21 @@ impl Loft {
         }
         Aabb::new(lo, hi)
     }
+}
+
+/// Gauge of a superellipse at `q` half-widths `w` from its center, and the gradient along both.
+#[inline]
+fn superellipse(exponent: f32, [qs, qf]: [f32; 2], [ws, wf]: [f32; 2]) -> (f32, f32, f32) {
+    // `q^(e - 1)` is `q^e / q`, which saves half of the powers.
+    let (ps, pf) = (qs.powf(exponent), qf.powf(exponent));
+    let sum = ps + pf;
+    let k = sum.powf(1.0 / exponent);
+    let scale = if k > 1e-6 { k / sum.max(1e-20) } else { 0.0 };
+    (
+        k,
+        scale * ps / (qs.max(1e-9) * ws),
+        scale * pf / (qf.max(1e-9) * wf),
+    )
 }
 
 /// Steffen (1990) tangents: no overshoot between knots.
