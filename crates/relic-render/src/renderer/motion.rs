@@ -31,15 +31,28 @@ struct BatchMotion {
     used: bool,
 }
 
-/// Dense per-node placement recorded for a single frame stamp.
+/// Dense per-node placement recorded for a single frame stamp (one cache line).
 #[derive(Clone, Copy, Debug)]
 struct RecordedPlacement {
+    /// `0` where nothing was ever recorded.
     stamp: u64,
     node: NodeId,
-    pos_bits: [u32; 3],
-    scale_bits: [u32; 3],
-    rot_bits: [u32; 4],
-    prev_inst: TaaPrevInstance,
+    placement: TaaPrevInstance,
+}
+
+/// Whether two instances are placed differently. Only the placement counts: the content
+/// signature sees every other edit, including what the fourth position and scale lanes pack.
+#[inline]
+fn placed_differently(a: &TaaPrevInstance, b: &TaaPrevInstance) -> bool {
+    let a: &[f32; 12] = bytemuck::cast_ref(a);
+    let b: &[f32; 12] = bytemuck::cast_ref(b);
+    let mut diff = 0;
+    for lane in 0..12 {
+        // Adding zero turns -0.0 into 0.0 and changes nothing else.
+        let lanes = (a[lane] + 0.0).to_bits() ^ (b[lane] + 0.0).to_bits();
+        diff |= if lane == 3 || lane == 7 { 0 } else { lanes };
+    }
+    diff != 0
 }
 
 /// Per-node instances of the last two frames and the per-batch upload buffers.
@@ -53,9 +66,9 @@ pub(super) struct MotionHistory {
     /// Next monotonic non-zero stamp.
     next_stamp: u64,
     /// Placements drawn last frame, densely indexed by `NodeId::index()`.
-    prev: Vec<Option<RecordedPlacement>>,
+    prev: Vec<RecordedPlacement>,
     /// Placements drawn this frame, densely indexed by `NodeId::index()`.
-    cur: Vec<Option<RecordedPlacement>>,
+    cur: Vec<RecordedPlacement>,
     batches: super::FastHashMap<GeoKey, BatchMotion>,
     /// Batch keys that recorded at least one moved instance in the current view.
     dirty_batches: Vec<GeoKey>,
@@ -137,6 +150,29 @@ impl MotionHistory {
         }
     }
 
+    /// Names the placements recorded in the current view, for [`Self::carry_view`]: `Some(None)`
+    /// while TAA is off, and `None` if a mesh moved, because the next view must record it again.
+    pub(super) fn still_view(&self) -> Option<Option<u64>> {
+        (!(self.enabled && self.moved)).then_some(self.enabled.then_some(self.cur_stamp))
+    }
+
+    /// Lets the placements of view `stamp` stand for the current view, instead of recording equal
+    /// ones again: nothing may be recorded in the current view before or after. Works only if
+    /// `stamp` was the last frame's view; otherwise returns `false` and changes nothing.
+    pub(super) fn carry_view(&mut self, stamp: Option<u64>) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        if stamp != Some(self.prev_stamp) {
+            return false;
+        }
+        std::mem::swap(&mut self.prev, &mut self.cur);
+        self.cur_stamp = self.prev_stamp;
+        // The placements before those are gone. No view has stamp zero.
+        self.prev_stamp = 0;
+        true
+    }
+
     /// Notes a change that motion vectors do not carry, such as an updated `InstancedMesh`.
     pub(super) fn note_change(&mut self) {
         self.changed |= self.enabled;
@@ -163,49 +199,33 @@ impl MotionHistory {
         if !self.enabled {
             return;
         }
-        let norm_bits = |v: f32| if v == 0.0 { 0 } else { v.to_bits() };
-        let pos_bits = [
-            norm_bits(instance.pos_emissive[0]),
-            norm_bits(instance.pos_emissive[1]),
-            norm_bits(instance.pos_emissive[2]),
-        ];
-        let scale_bits = [
-            norm_bits(instance.scale_fog[0]),
-            norm_bits(instance.scale_fog[1]),
-            norm_bits(instance.scale_fog[2]),
-        ];
-        let rot_bits = instance.rotation.map(norm_bits);
+        let now = TaaPrevInstance::of(instance);
         let node_idx = node.index();
-        let (prev, cur_inst, moved) = match self.prev.get(node_idx).and_then(|o| o.as_ref()) {
-            // Only the placement counts: the content signature sees every other edit.
+        let (prev, cur_inst, moved) = match self.prev.get(node_idx) {
             Some(last) if last.stamp == self.prev_stamp && last.node == node => {
-                let moved = last.pos_bits != pos_bits
-                    || last.scale_bits != scale_bits
-                    || last.rot_bits != rot_bits;
-                let cur = if moved {
-                    TaaPrevInstance::of(instance)
-                } else {
-                    last.prev_inst
-                };
-                (last.prev_inst, cur, moved)
+                let moved = placed_differently(&last.placement, &now);
+                (
+                    last.placement,
+                    if moved { now } else { last.placement },
+                    moved,
+                )
             }
-            _ => {
-                let cur = TaaPrevInstance::of(instance);
-                (cur, cur, false)
-            }
+            _ => (now, now, false),
         };
         self.moved |= moved;
         if self.cur.len() <= node_idx {
-            self.cur.resize(node_idx + 1, None);
+            let nothing = RecordedPlacement {
+                stamp: 0,
+                node,
+                placement: now,
+            };
+            self.cur.resize(node_idx + 1, nothing);
         }
-        self.cur[node_idx] = Some(RecordedPlacement {
+        self.cur[node_idx] = RecordedPlacement {
             stamp: self.cur_stamp,
             node,
-            pos_bits,
-            scale_bits,
-            rot_bits,
-            prev_inst: cur_inst,
-        });
+            placement: cur_inst,
+        };
         if moved {
             let batch = self.batches.entry(key).or_default();
             if !batch.used {

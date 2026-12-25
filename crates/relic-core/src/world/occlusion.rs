@@ -242,7 +242,7 @@ impl Scene {
         cutoff: f32,
         ignore_node: Option<NodeId>,
     ) -> bool {
-        for entry in &self.meshes {
+        for entry in self.meshes.iter() {
             if !entry.pickable
                 || !is_mesh_entry_opaque(entry)
                 || !self.graph.world_visible(entry.node)

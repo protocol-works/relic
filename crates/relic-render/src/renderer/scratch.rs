@@ -510,6 +510,13 @@ pub(super) struct MeshPrepCache {
     pub(super) geo_slots: Vec<CachedGeoSlot>,
     pub(super) mat_slots: Vec<CachedMaterialSlot>,
     pub(super) entries: Vec<CachedEntryMeta>,
+    /// [`relic_core::SceneGraph::placement_stamp`] of the placements held here.
+    pub(super) placement_stamp: u64,
+    /// [`relic_core::Scene::meshes_stamp`] of the entries held here, once every one of them was
+    /// compared in full. `0`, which names nothing, before that.
+    pub(super) entries_stamp: u64,
+    /// The stamp of the entries last compared, in full or not.
+    pub(super) compared_stamp: u64,
     pub(super) fallback_indices: Vec<u32>,
     pub(super) non_default_indices: Vec<u32>,
     pub(super) active_count: u32,
@@ -772,6 +779,8 @@ pub(super) struct PrepareScratch {
     pub(super) opaque: Vec<MeshItem>,
     pub(super) opaque_cached: Vec<CachedOpaqueRef>,
     pub(super) has_textured_opaque: bool,
+    /// Visible cached entries that are transparent or transmissive, ascending.
+    pub(super) blended: Vec<u32>,
     /// Compact `(packed_key, opaque_index)` sort buffer for untextured opaque items (16 bytes/item).
     pub(super) opaque_order_fast: Vec<(u64, u32)>,
     /// Ping-pong buffer for 2-pass 11-bit `O(N)` radix sort over `opaque_order_fast`.
@@ -808,6 +817,7 @@ impl PrepareScratch {
         self.opaque.clear();
         self.opaque_cached.clear();
         self.has_textured_opaque = false;
+        self.blended.clear();
         self.opaque_order_fast.clear();
         self.opaque_order_fast_alt.clear();
         self.opaque_order_tex.clear();

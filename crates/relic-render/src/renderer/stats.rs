@@ -190,8 +190,15 @@ pub struct RenderStats {
     pub bind_group_switches: u32,
     /// Distinct GPU vertex-buffer bindings across shadow and main camera passes this frame.
     pub vertex_buffer_switches: u32,
+    /// Opaque mesh instances of the main view whose prepared draws were carried over from the last
+    /// frame, because neither the meshes nor the camera changed. Included in [`Self::instances`].
+    pub reused_instances: u32,
     /// Per-frame dynamic GPU buffer upload volume in bytes (scene uniforms, lighting/shadow
     /// buffers, dynamic instance/primitive buffers, and dirty retained chunks).
+    ///
+    /// Mesh instance buffers count what was written to them: one span per geometry batch, from the
+    /// first instance data that changed to the last. A still frame counts nothing for them, and
+    /// two nodes moved far apart in one batch count everything drawn between them.
     pub bytes_uploaded: u64,
     /// Zero-allocation CPU frame-phase timings and render-bundle / pipeline telemetry.
     pub cpu: CpuFrameTimings,
@@ -759,11 +766,10 @@ impl Renderer {
                 (self.shadow_count as u64).saturating_mul(std::mem::size_of::<glam::Mat4>() as u64),
             );
         for &batch_id in &self.batch_order {
-            if let Some(batch) = self.batches.get_id(batch_id) {
-                bytes_uploaded = bytes_uploaded.saturating_add(
-                    (batch.instances.len() as u64)
-                        .saturating_mul(std::mem::size_of::<InstanceData>() as u64),
-                );
+            // Taken, so that a second eye sharing the upload does not count it again.
+            if let Some(batch) = self.batches.get_id_mut(batch_id) {
+                bytes_uploaded =
+                    bytes_uploaded.saturating_add(std::mem::take(&mut batch.written_bytes));
             }
         }
         bytes_uploaded = bytes_uploaded

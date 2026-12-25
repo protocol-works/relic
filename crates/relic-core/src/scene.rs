@@ -6,6 +6,8 @@ use std::sync::{Mutex, OnceLock};
 
 use glam::{Mat4, Quat, Vec3};
 
+pub(crate) mod stamp;
+
 /// Local translation / rotation / scale plus a visibility flag.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transform {
@@ -189,6 +191,8 @@ pub struct SceneGraph {
     base_generation: u32,
     max_generation: u32,
     version: u64,
+    /// Names the nodes, their parents and local transforms: see [`Self::placement_stamp`].
+    stamp: stamp::Stamp,
     dirty_roots: Vec<u32>,
     full_dirty: bool,
     dirty_vis_roots: Vec<u32>,
@@ -216,6 +220,7 @@ impl Default for SceneGraph {
             base_generation: 0,
             max_generation: 0,
             version: 0,
+            stamp: stamp::Stamp::default(),
             dirty_roots: Vec::new(),
             full_dirty: true,
             dirty_vis_roots: Vec::new(),
@@ -253,6 +258,7 @@ impl Clone for SceneGraph {
             base_generation: self.base_generation,
             max_generation: self.max_generation,
             version: self.version,
+            stamp: self.stamp.clone(),
             dirty_roots: Vec::new(),
             full_dirty,
             dirty_vis_roots: Vec::new(),
@@ -294,6 +300,14 @@ impl SceneGraph {
     #[inline]
     pub(crate) fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Names the world matrices and visibility of every node. Equal stamps, of any two graphs,
+    /// mean equal placements; different stamps only mean that they may differ.
+    #[doc(hidden)]
+    #[inline]
+    pub fn placement_stamp(&self) -> u64 {
+        self.stamp.get()
     }
 
     /// Returns the sparse list of mutated subtree root slot indices since `since_version`, or
@@ -346,6 +360,7 @@ impl SceneGraph {
 
     #[inline]
     fn mark_node_visible_dirty(&mut self, idx: usize) {
+        self.stamp.touch();
         if self.stash_cached_visible() {
             self.dirty_vis_roots.clear();
             self.full_vis_dirty = false;
@@ -365,6 +380,7 @@ impl SceneGraph {
 
     #[inline]
     fn invalidate_worlds(&mut self) {
+        self.stamp.touch();
         self.version = self.version.wrapping_add(1);
         let _ = self.stash_cached_worlds();
         let _ = self.stash_cached_visible();
@@ -378,6 +394,7 @@ impl SceneGraph {
 
     #[inline]
     fn mark_node_dirty(&mut self, idx: usize, invalidate_vis: bool, log_for_tlas: bool) {
+        self.stamp.touch();
         self.version = self.version.wrapping_add(1);
         if invalidate_vis {
             self.mark_node_visible_dirty(idx);

@@ -27,6 +27,7 @@ use crate::material::{
     StandardMaterial,
 };
 use crate::raycast::{Collider, ColliderShape, RayHit, Raycaster};
+use crate::scene::stamp::Stamped;
 use crate::scene::{NodeId, SceneGraph, Transform};
 use crate::skin::{
     SkinnedMesh, SkinnedMeshEntry, compute_morph_max_deltas, first_morph_generation,
@@ -81,7 +82,7 @@ pub struct Scene {
     /// See [`Self::id`].
     id: u64,
     graph: SceneGraph,
-    meshes: Vec<MeshEntry>,
+    meshes: Stamped<Vec<MeshEntry>>,
     pub(crate) instanced_meshes: Vec<InstancedMeshEntry>,
     pub(crate) batched_meshes: Vec<BatchedMeshEntry>,
     skinned_meshes: Vec<SkinnedMeshEntry>,
@@ -181,7 +182,7 @@ impl Scene {
         Self {
             id: identity::next_scene_id(),
             graph: SceneGraph::new(),
-            meshes: Vec::new(),
+            meshes: Stamped::default(),
             instanced_meshes: Vec::new(),
             batched_meshes: Vec::new(),
             skinned_meshes: Vec::new(),
@@ -891,6 +892,14 @@ impl Scene {
         &self.meshes
     }
 
+    /// Names the contents of [`Self::meshes`]. Equal stamps, of any two scenes, mean equal
+    /// entries; different stamps only mean that they may differ.
+    #[doc(hidden)]
+    #[inline]
+    pub fn meshes_stamp(&self) -> u64 {
+        self.meshes.stamp()
+    }
+
     /// Returns `true` if any registered [`MeshEntry`], [`InstancedMeshEntry`],
     /// [`BatchedMeshEntry`], [`SkinnedMeshEntry`], or [`LodEntry`] has
     /// `material.transmission > 0.0`.
@@ -1070,7 +1079,7 @@ impl Scene {
         let worlds = self.graph.world_matrices_slice();
         let _ = self.graph.world_visibility_slice();
         let mut caster = Raycaster::new();
-        for entry in &self.meshes {
+        for entry in self.meshes.iter() {
             if !entry.pickable || !self.graph.world_visible(entry.node) {
                 continue;
             }
