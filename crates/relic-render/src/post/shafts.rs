@@ -595,6 +595,10 @@ impl ShaftStage {
 }
 
 #[cfg(test)]
+#[cfg(feature = "postfx-extended")]
+mod spot_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesh::SceneLighting;
