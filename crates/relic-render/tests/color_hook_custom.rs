@@ -664,3 +664,57 @@ mod multiview {
         }
     }
 }
+
+#[test]
+fn a_hook_beyond_half_float_range_leaves_the_pixels_around_a_splat_alone() {
+    let Some(gpu) = gpu() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let formats = TargetFormats {
+        samples: 4,
+        ..TargetFormats::default()
+    };
+    let mut renderer = Renderer::new(device, formats);
+    renderer.set_color_hook(hook(
+        "fn color_hook(rgb: vec3<f32>, at: vec4<f32>) -> vec3<f32> { return rgb * 1.0e9; }",
+    ));
+    let mut scene = Scene::new();
+    // A scene without values has no hook.
+    scene.set_color_hook_values(Some(ColorHookValues::new([[0.0; 4]])));
+    let target = OffscreenTarget::new(device, SIZE, SIZE, formats);
+    let camera = camera();
+    let sigma = 0.2;
+    let cloud = GaussianSplatCloud::from_splats(vec![
+        GaussianSplat::new(Vec3::ZERO, Vec3::splat(sigma), Quat::IDENTITY)
+            .with_color([1.0e-4; 3])
+            .with_opacity(1.0),
+    ]);
+    let mut splats = SplatPass::new(device, formats);
+    let mut mesh = splats.upload(device, queue, &cloud).expect("upload splats");
+    // Encoding a frame uploads the hook's block.
+    queue.submit([renderer.encode(device, queue, &scene, &camera, &target)]);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    splats.set_color_hook(device, renderer.color_hook_binding());
+    splats.prepare(queue, &mut encoder, &mut mesh, &camera, [SIZE as f32; 2]);
+    let backdrop = relic_render::wgpu::Color {
+        r: 0.1,
+        g: 0.3,
+        b: 0.6,
+        a: 1.0,
+    };
+    splats.draw(&mut target.begin(&mut encoder, backdrop), &mesh);
+    queue.submit([encoder.finish()]);
+    let frame = Frame::read(&gpu, &target);
+    let corner = frame.pixels()[0];
+    assert!(corner[2] > corner[0], "the backdrop shows: {corner:?}");
+    let center = frame.pixels()[((SIZE / 2) * SIZE + SIZE / 2) as usize];
+    assert_eq!(center, [255; 4], "the hook brightens the splat");
+    // The view is two units wide, and a splat ends at three standard deviations.
+    let reach = 3.0 * sigma * SIZE as f32 / 2.0 + 1.5;
+    for (i, pixel) in frame.pixels().iter().enumerate() {
+        let (x, y) = (i as u32 % SIZE, i as u32 / SIZE);
+        let from_center = |v: u32| v as f32 + 0.5 - SIZE as f32 / 2.0;
+        if from_center(x).hypot(from_center(y)) > reach {
+            assert_eq!(*pixel, corner, "pixel {x}, {y} outside the splat");
+        }
+    }
+}

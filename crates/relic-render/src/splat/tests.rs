@@ -7,6 +7,8 @@ use relic_core::{
 use super::*;
 use crate::{GpuContext, OffscreenTarget, PointInstance, PointsPass};
 
+mod cutoff;
+
 const SIZE: (u32, u32) = (256, 192);
 const VIEWPORT: Vec2 = Vec2::new(256.0, 192.0);
 
@@ -474,7 +476,10 @@ fn a_splat_smaller_than_a_pixel_is_blurred_to_the_low_pass_width() {
         return;
     };
     // The CPU footprint and the shader must add the same blur.
-    assert!(wgsl::splat_wgsl(false).contains(&format!("const LOW_PASS: f32 = {LOW_PASS:?};")));
+    assert!(
+        wgsl::splat_wgsl(false, SplatCutoff::Discard)
+            .contains(&format!("const LOW_PASS: f32 = {LOW_PASS:?};"))
+    );
 
     let (rgba, expected) = round_splat(&gpu, Vec3::ZERO, 1e-4, 1.0);
     let sigma = expected.major.length();
