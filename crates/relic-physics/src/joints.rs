@@ -6,6 +6,10 @@ use glam::{Mat3, Quat, Vec2, Vec3};
 use crate::body::{RigidBody, RigidBodyId, normalize_quat_safe};
 use crate::collide::any_perpendicular_unit;
 
+mod velocity;
+
+pub(crate) use velocity::PreparedJoint;
+
 /// Stable generational handle identifying a joint added to a [`crate::PhysicsWorld`].
 ///
 /// Recycled joint slots increment their generation counter so stale handles never alias newly
@@ -263,25 +267,18 @@ impl HingeJoint {
 pub(crate) enum StoredJoint {
     Distance {
         spec: DistanceJoint,
-        impulse_accum: f32,
     },
     Hinge {
         spec: HingeJoint,
         ref_perp_a1: Vec3,
         ref_perp_a2: Vec3,
         ref_perp_b1: Vec3,
-        motor_impulse_accum: f32,
-        limit_impulse_accum: f32,
-        limit_state: i8,
     },
 }
 
 impl StoredJoint {
     pub(crate) fn new_distance(spec: DistanceJoint) -> Self {
-        Self::Distance {
-            spec,
-            impulse_accum: 0.0,
-        }
+        Self::Distance { spec }
     }
 
     pub(crate) fn new_hinge(spec: HingeJoint, rot_a: Quat, rot_b: Quat) -> Self {
@@ -298,16 +295,13 @@ impl StoredJoint {
             ref_perp_a1,
             ref_perp_a2,
             ref_perp_b1,
-            motor_impulse_accum: 0.0,
-            limit_impulse_accum: 0.0,
-            limit_state: 0,
         }
     }
 
     #[inline]
     pub(crate) fn bodies(&self) -> (RigidBodyId, RigidBodyId) {
         match self {
-            Self::Distance { spec, .. } => (spec.body_a, spec.body_b),
+            Self::Distance { spec } => (spec.body_a, spec.body_b),
             Self::Hinge { spec, .. } => (spec.body_a, spec.body_b),
         }
     }
@@ -315,86 +309,19 @@ impl StoredJoint {
     #[inline]
     pub(crate) fn disables_collision(&self) -> bool {
         match self {
-            Self::Distance { spec, .. } => !spec.collide_connected,
+            Self::Distance { spec } => !spec.collide_connected,
             Self::Hinge { spec, .. } => !spec.collide_connected,
-        }
-    }
-
-    pub(crate) fn pre_step(&mut self, ba: &RigidBody, bb: &RigidBody) {
-        match self {
-            Self::Distance { impulse_accum, .. } => {
-                *impulse_accum = 0.0;
-            }
-            Self::Hinge {
-                spec,
-                ref_perp_a1,
-                ref_perp_a2,
-                ref_perp_b1,
-                motor_impulse_accum,
-                limit_impulse_accum,
-                limit_state,
-            } => {
-                *motor_impulse_accum = 0.0;
-                *limit_impulse_accum = 0.0;
-                *limit_state = 0;
-                if let Some((lo, hi)) = spec.limits {
-                    let angle = hinge_twist_angle(
-                        ba.rotation,
-                        bb.rotation,
-                        *ref_perp_a1,
-                        *ref_perp_a2,
-                        *ref_perp_b1,
-                    );
-                    if angle <= lo {
-                        *limit_state = -1;
-                    } else if angle >= hi {
-                        *limit_state = 1;
-                    }
-                }
-            }
-        }
-    }
-
-    pub(crate) fn solve_velocity(&mut self, ba: &mut RigidBody, bb: &mut RigidBody, h: f32) {
-        match self {
-            Self::Distance {
-                spec,
-                impulse_accum,
-            } => solve_distance_velocity(spec, impulse_accum, ba, bb, h),
-            Self::Hinge {
-                spec,
-                ref_perp_a1,
-                ref_perp_a2,
-                ref_perp_b1,
-                motor_impulse_accum,
-                limit_impulse_accum,
-                limit_state,
-            } => solve_hinge_velocity(
-                spec,
-                HingeRefBasis {
-                    perp_a1: *ref_perp_a1,
-                    perp_a2: *ref_perp_a2,
-                    perp_b1: *ref_perp_b1,
-                },
-                motor_impulse_accum,
-                limit_impulse_accum,
-                *limit_state,
-                ba,
-                bb,
-                h,
-            ),
         }
     }
 
     pub(crate) fn solve_position(&self, ba: &mut RigidBody, bb: &mut RigidBody) {
         match self {
-            Self::Distance { spec, .. } => solve_distance_position(spec, ba, bb),
+            Self::Distance { spec } => solve_distance_position(spec, ba, bb),
             Self::Hinge {
                 spec,
                 ref_perp_a1,
                 ref_perp_a2,
                 ref_perp_b1,
-                ..
             } => solve_hinge_position(spec, *ref_perp_a1, *ref_perp_a2, *ref_perp_b1, ba, bb),
         }
     }
@@ -440,96 +367,6 @@ fn effective_inv_mass_along(
     inv_ma + inv_mb + rna.dot(inv_ia * rna) + rnb.dot(inv_ib * rnb)
 }
 
-fn solve_distance_velocity(
-    spec: &DistanceJoint,
-    impulse_accum: &mut f32,
-    ba: &mut RigidBody,
-    bb: &mut RigidBody,
-    h: f32,
-) {
-    let inv_ma = ba.solver_inv_mass();
-    let inv_mb = bb.solver_inv_mass();
-    if inv_ma + inv_mb <= 0.0 {
-        return;
-    }
-    let inv_ia = ba.solver_world_inv_inertia();
-    let inv_ib = bb.solver_world_inv_inertia();
-
-    let ra = ba.rotation * spec.local_anchor_a;
-    let rb = bb.rotation * spec.local_anchor_b;
-    let wa = ba.position + ra;
-    let wb = bb.position + rb;
-    let d = wb - wa;
-    let dist = d.length();
-    let u = if dist > 1e-6 { d / dist } else { Vec3::Y };
-
-    let k = effective_inv_mass_along(inv_ma, inv_ia, ra, inv_mb, inv_ib, rb, u);
-    if k <= 1e-12 {
-        return;
-    }
-
-    let v_rel = (bb.linear_velocity + bb.angular_velocity.cross(rb))
-        - (ba.linear_velocity + ba.angular_velocity.cross(ra));
-    let vn = v_rel.dot(u);
-
-    if spec.stiffness > 0.0 {
-        // Unconditionally stable implicit soft constraint (Erin Catto formulation).
-        let c = if dist < spec.min_distance {
-            dist - spec.min_distance
-        } else if dist > spec.max_distance {
-            dist - spec.max_distance
-        } else {
-            0.0
-        };
-        let denom = h * (spec.damping + h * spec.stiffness);
-        if denom <= 1e-12 {
-            return;
-        }
-        let gamma = 1.0 / denom;
-        let beta = (h * h * spec.stiffness) * gamma;
-        let eff_mass = 1.0 / (k + gamma);
-        let bias = if h > 1e-8 { (beta / h) * c } else { 0.0 };
-        let delta = -(vn + bias + gamma * (*impulse_accum)) * eff_mass;
-        *impulse_accum += delta;
-        let p = u * delta;
-        apply_linear_angular_impulse(ba, inv_ma, inv_ia, ra, bb, inv_mb, inv_ib, rb, p);
-        return;
-    }
-
-    let eff_mass = 1.0 / k;
-    let is_rod = (spec.max_distance - spec.min_distance).abs() <= 1e-6;
-    if is_rod {
-        let delta = -vn * eff_mass;
-        *impulse_accum += delta;
-        let p = u * delta;
-        apply_linear_angular_impulse(ba, inv_ma, inv_ia, ra, bb, inv_mb, inv_ib, rb, p);
-    } else if dist >= spec.max_distance {
-        // Upper limit active: pull together (`impulse <= 0`).
-        let bias = if h > 1e-8 {
-            ((dist - spec.max_distance) / h) * 0.2
-        } else {
-            0.0
-        };
-        let delta = -(vn + bias) * eff_mass;
-        let next = (*impulse_accum + delta).min(0.0);
-        let applied = next - *impulse_accum;
-        *impulse_accum = next;
-        apply_linear_angular_impulse(ba, inv_ma, inv_ia, ra, bb, inv_mb, inv_ib, rb, u * applied);
-    } else if dist <= spec.min_distance {
-        // Lower limit active: push apart (`impulse >= 0`).
-        let bias = if h > 1e-8 {
-            ((dist - spec.min_distance) / h) * 0.2
-        } else {
-            0.0
-        };
-        let delta = -(vn + bias) * eff_mass;
-        let next = (*impulse_accum + delta).max(0.0);
-        let applied = next - *impulse_accum;
-        *impulse_accum = next;
-        apply_linear_angular_impulse(ba, inv_ma, inv_ia, ra, bb, inv_mb, inv_ib, rb, u * applied);
-    }
-}
-
 fn solve_distance_position(spec: &DistanceJoint, ba: &mut RigidBody, bb: &mut RigidBody) {
     if spec.stiffness > 0.0 {
         return;
@@ -566,112 +403,6 @@ fn solve_distance_position(spec: &DistanceJoint, ba: &mut RigidBody, bb: &mut Ri
     apply_position_impulse(ba, inv_ma, inv_ia, ra, bb, inv_mb, inv_ib, rb, p);
 }
 
-#[derive(Clone, Copy)]
-struct HingeRefBasis {
-    perp_a1: Vec3,
-    perp_a2: Vec3,
-    perp_b1: Vec3,
-}
-
-fn solve_hinge_velocity(
-    spec: &HingeJoint,
-    basis: HingeRefBasis,
-    motor_accum: &mut f32,
-    limit_accum: &mut f32,
-    limit_state: i8,
-    ba: &mut RigidBody,
-    bb: &mut RigidBody,
-    h: f32,
-) {
-    let ref_perp_a1 = basis.perp_a1;
-    let ref_perp_a2 = basis.perp_a2;
-    let ref_perp_b1 = basis.perp_b1;
-    let inv_ma = ba.solver_inv_mass();
-    let inv_mb = bb.solver_inv_mass();
-    if inv_ma + inv_mb <= 0.0 {
-        return;
-    }
-    let inv_ia = ba.solver_world_inv_inertia();
-    let inv_ib = bb.solver_world_inv_inertia();
-    let sum_inv_i = inv_ia + inv_ib;
-
-    // 1. 2-DOF angular axis lock perpendicular to world hinge axis `a1` (solved before 3-DOF anchor
-    // so the final point-to-point solve compensates any linear anchor shift from angular impulses).
-    let a1 = (ba.rotation * spec.local_axis_a).normalize_or(Vec3::Y);
-    let t1 = any_perpendicular_unit(a1);
-    let t2 = a1.cross(t1).normalize_or(Vec3::Z);
-    let w_rel = bb.angular_velocity - ba.angular_velocity;
-    let rhs2 = Vec2::new(-w_rel.dot(t1), -w_rel.dot(t2));
-    let k11 = t1.dot(sum_inv_i * t1);
-    let k12 = t1.dot(sum_inv_i * t2);
-    let k22 = t2.dot(sum_inv_i * t2);
-    let lam2 = solve_sym_2x2(k11, k12, k22, rhs2);
-    let p_ang_perp = t1 * lam2.x + t2 * lam2.y;
-    ba.angular_velocity -= inv_ia * p_ang_perp;
-    bb.angular_velocity += inv_ib * p_ang_perp;
-
-    // 2. 1-DOF axial angular motor & limits around `a1`.
-    let k_ax = a1.dot(sum_inv_i * a1);
-    if k_ax > 1e-12 {
-        let m_ax = 1.0 / k_ax;
-
-        if spec.motor_max_impulse > 0.0 {
-            let w_ax = (bb.angular_velocity - ba.angular_velocity).dot(a1);
-            let delta = (spec.motor_target_vel - w_ax) * m_ax;
-            let next =
-                (*motor_accum + delta).clamp(-spec.motor_max_impulse, spec.motor_max_impulse);
-            let applied = next - *motor_accum;
-            *motor_accum = next;
-            let p = a1 * applied;
-            ba.angular_velocity -= inv_ia * p;
-            bb.angular_velocity += inv_ib * p;
-        }
-
-        if let Some((lo, hi)) = spec.limits
-            && limit_state != 0
-        {
-            let angle = hinge_twist_angle(
-                ba.rotation,
-                bb.rotation,
-                ref_perp_a1,
-                ref_perp_a2,
-                ref_perp_b1,
-            );
-            let w_ax = (bb.angular_velocity - ba.angular_velocity).dot(a1);
-            if limit_state < 0 {
-                let err = (angle - lo).min(0.0);
-                let bias = if h > 1e-8 { (err / h) * 0.2 } else { 0.0 };
-                let delta = -(w_ax + bias) * m_ax;
-                let next = (*limit_accum + delta).max(0.0);
-                let applied = next - *limit_accum;
-                *limit_accum = next;
-                let p = a1 * applied;
-                ba.angular_velocity -= inv_ia * p;
-                bb.angular_velocity += inv_ib * p;
-            } else {
-                let err = (angle - hi).max(0.0);
-                let bias = if h > 1e-8 { (err / h) * 0.2 } else { 0.0 };
-                let delta = -(w_ax + bias) * m_ax;
-                let next = (*limit_accum + delta).min(0.0);
-                let applied = next - *limit_accum;
-                *limit_accum = next;
-                let p = a1 * applied;
-                ba.angular_velocity -= inv_ia * p;
-                bb.angular_velocity += inv_ib * p;
-            }
-        }
-    }
-
-    // 3. 3-DOF point-to-point anchor velocity lock (`wb_vel == wa_vel`) solved last in each sweep.
-    let ra = ba.rotation * spec.local_anchor_a;
-    let rb = bb.rotation * spec.local_anchor_b;
-    let k3 = point_to_point_mass_matrix(inv_ma, inv_ia, ra, inv_mb, inv_ib, rb);
-    let v_rel = (bb.linear_velocity + bb.angular_velocity.cross(rb))
-        - (ba.linear_velocity + ba.angular_velocity.cross(ra));
-    let p_lin = solve_mat3_linear(k3, -v_rel);
-    apply_linear_angular_impulse(ba, inv_ma, inv_ia, ra, bb, inv_mb, inv_ib, rb, p_lin);
-}
-
 fn solve_hinge_position(
     spec: &HingeJoint,
     ref_perp_a1: Vec3,
@@ -700,7 +431,7 @@ fn solve_hinge_position(
         let k11 = t1.dot(sum_inv_i * t1);
         let k12 = t1.dot(sum_inv_i * t2);
         let k22 = t2.dot(sum_inv_i * t2);
-        let lam2 = solve_sym_2x2(k11, k12, k22, -0.75 * err2);
+        let lam2 = Symmetric2::new(k11, k12, k22).solve(-0.75 * err2);
         let p_ang = t1 * lam2.x + t2 * lam2.y;
         if inv_ma > 0.0 {
             ba.rotation = integrate_quat_delta(ba.rotation, -(inv_ia * p_ang));
@@ -753,7 +484,7 @@ fn solve_hinge_position(
     if err_pos.length_squared() > 1e-12 {
         let k3 = point_to_point_mass_matrix(inv_ma, inv_ia, ra, inv_mb, inv_ib, rb);
         let target = (-0.8 * err_pos).clamp(Vec3::splat(-0.35), Vec3::splat(0.35));
-        let p_pos = solve_mat3_linear(k3, target);
+        let p_pos = Linear3::new(k3).solve(target);
         apply_position_impulse(ba, inv_ma, inv_ia, ra, bb, inv_mb, inv_ib, rb, p_pos);
     }
 }
@@ -787,63 +518,73 @@ fn point_to_point_mass_matrix(
     Mat3::from_cols(cols[0], cols[1], cols[2])
 }
 
-fn solve_mat3_linear(k: Mat3, rhs: Vec3) -> Vec3 {
-    let det = k.determinant();
-    if det.is_finite() && det.abs() > 1e-10 {
-        k.inverse() * rhs
-    } else {
-        Vec3::new(
-            if k.x_axis.x > 1e-10 {
-                rhs.x / k.x_axis.x
-            } else {
-                0.0
-            },
-            if k.y_axis.y > 1e-10 {
-                rhs.y / k.y_axis.y
-            } else {
-                0.0
-            },
-            if k.z_axis.z > 1e-10 {
-                rhs.z / k.z_axis.z
-            } else {
-                0.0
-            },
-        )
+/// Solves `k * x = rhs` for a symmetric 2x2 `k`, or row by row on its diagonal if it is singular.
+#[derive(Clone, Copy, Debug)]
+struct Symmetric2 {
+    k11: f32,
+    k12: f32,
+    k22: f32,
+    /// `None` for a singular matrix.
+    inv_det: Option<f32>,
+}
+
+impl Symmetric2 {
+    #[inline]
+    fn new(k11: f32, k12: f32, k22: f32) -> Self {
+        let det = k11 * k22 - k12 * k12;
+        Self {
+            k11,
+            k12,
+            k22,
+            inv_det: (det.is_finite() && det.abs() > 1e-12).then(|| 1.0 / det),
+        }
+    }
+
+    #[inline]
+    fn solve(&self, rhs: Vec2) -> Vec2 {
+        let (k11, k12, k22) = (self.k11, self.k12, self.k22);
+        if let Some(inv) = self.inv_det {
+            Vec2::new(
+                (k22 * rhs.x - k12 * rhs.y) * inv,
+                (k11 * rhs.y - k12 * rhs.x) * inv,
+            )
+        } else {
+            Vec2::new(
+                if k11 > 1e-10 { rhs.x / k11 } else { 0.0 },
+                if k22 > 1e-10 { rhs.y / k22 } else { 0.0 },
+            )
+        }
     }
 }
 
-fn solve_sym_2x2(k11: f32, k12: f32, k22: f32, rhs: Vec2) -> Vec2 {
-    let det = k11 * k22 - k12 * k12;
-    if det.is_finite() && det.abs() > 1e-12 {
-        let inv = 1.0 / det;
-        Vec2::new(
-            (k22 * rhs.x - k12 * rhs.y) * inv,
-            (k11 * rhs.y - k12 * rhs.x) * inv,
-        )
-    } else {
-        Vec2::new(
-            if k11 > 1e-10 { rhs.x / k11 } else { 0.0 },
-            if k22 > 1e-10 { rhs.y / k22 } else { 0.0 },
-        )
-    }
+/// Solves `k * x = rhs` for a 3x3 `k`, or row by row on its diagonal if it is singular.
+#[derive(Clone, Copy, Debug)]
+enum Linear3 {
+    Inverse(Mat3),
+    Diagonal(Vec3),
 }
 
-#[inline]
-fn apply_linear_angular_impulse(
-    ba: &mut RigidBody,
-    inv_ma: f32,
-    inv_ia: Mat3,
-    ra: Vec3,
-    bb: &mut RigidBody,
-    inv_mb: f32,
-    inv_ib: Mat3,
-    rb: Vec3,
-    p: Vec3,
-) {
-    ba.linear_velocity -= p * inv_ma;
-    ba.angular_velocity -= inv_ia * ra.cross(p);
-    bb.linear_velocity += p * inv_mb;
-    bb.angular_velocity += inv_ib * rb.cross(p);
+impl Linear3 {
+    #[inline]
+    fn new(k: Mat3) -> Self {
+        let det = k.determinant();
+        if det.is_finite() && det.abs() > 1e-10 {
+            Self::Inverse(k.inverse())
+        } else {
+            Self::Diagonal(Vec3::new(k.x_axis.x, k.y_axis.y, k.z_axis.z))
+        }
+    }
+
+    #[inline]
+    fn solve(&self, rhs: Vec3) -> Vec3 {
+        let divide = |rhs: f32, k: f32| if k > 1e-10 { rhs / k } else { 0.0 };
+        match self {
+            Self::Inverse(inverse) => *inverse * rhs,
+            Self::Diagonal(k) => {
+                Vec3::new(divide(rhs.x, k.x), divide(rhs.y, k.y), divide(rhs.z, k.z))
+            }
+        }
+    }
 }
 
 #[inline]
