@@ -2,12 +2,10 @@
 //! *Position Based Dynamics*, 2007) with a pattern cut a little larger than the body, so that the
 //! excess buckles into folds.
 
-use std::collections::HashMap;
-
 use glam::Vec3;
 use relic_core::math::hash;
 
-use super::sheet::{Sheet, SheetPoint};
+use super::sheet::{PointMap, Sheet, SheetPoint, point_map};
 
 const STEPS: usize = 36;
 const SWEEPS: usize = 7;
@@ -31,6 +29,7 @@ pub(super) struct Cloth<F, G, H> {
     pub(super) stiffness: f32,
 }
 
+#[derive(Clone, Copy)]
 struct Link {
     a: u16,
     b: u16,
@@ -55,7 +54,7 @@ impl Sheet {
             .collect();
 
         // Edges keep the length of the pattern; the far corners of two triangles resist folding.
-        let mut corners: HashMap<(u16, u16), u16> = HashMap::with_capacity(points.len() * 3);
+        let mut corners: PointMap<(u16, u16), u16> = point_map(points.len() * 3);
         let mut edges = Vec::with_capacity(points.len() * 3);
         let mut bends = Vec::with_capacity(points.len() * 3);
         for &[a, b, c] in &self.triangles {
@@ -77,6 +76,9 @@ impl Sheet {
                 edges.push(Link { a, b, rest });
             }
         }
+
+        let edges = in_waves(&edges, points.len());
+        let bends = in_waves(&bends, points.len());
 
         let mut x: Vec<Vec3> = points.iter().map(|p| p.pos).collect();
         // Something has to decide which way the cloth buckles first.
@@ -127,6 +129,28 @@ impl Sheet {
     }
 }
 
+/// Sorts `links` between `points` into waves: each link comes right after the last one that shares
+/// a point with it.
+///
+/// Links that share no point can swap places without any change to the outcome, down to the last
+/// bit. In the order of a mesh most links share a point with the one just before, and the
+/// processor waits for the outcome of one pull to begin the next; those of a wave overlap.
+fn in_waves(links: &[Link], points: usize) -> Vec<Link> {
+    let mut next = vec![0_u32; points];
+    let mut waves: Vec<(u32, Link)> = links
+        .iter()
+        .map(|link| {
+            let (a, b) = (usize::from(link.a), usize::from(link.b));
+            let wave = next[a].max(next[b]);
+            next[a] = wave + 1;
+            next[b] = wave + 1;
+            (wave, *link)
+        })
+        .collect();
+    waves.sort_by_key(|(wave, _)| *wave);
+    waves.into_iter().map(|(_, link)| link).collect()
+}
+
 fn pull(x: &mut [Vec3], free: &[f32], link: &Link, stiffness: f32) {
     let (a, b) = (usize::from(link.a), usize::from(link.b));
     let share = free[a] + free[b];
@@ -138,4 +162,46 @@ fn pull(x: &mut [Vec3], free: &[f32], link: &Link, stiffness: f32) {
     let step = d * (stiffness * (length - link.rest) / (length * share));
     x[a] += step * free[a];
     x[b] -= step * free[b];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waves_pull_like_the_links_in_turn() {
+        const POINTS: usize = 80;
+        let r = |i: usize, k: i32| hash(i as i32, 7000 + k);
+        let point = |i: usize, k: i32| (r(i, k) * POINTS as f32) as u16;
+        let links: Vec<Link> = (0..900)
+            .map(|i| Link {
+                a: point(i, 0),
+                b: point(i, 1),
+                rest: r(i, 2),
+            })
+            .filter(|link| link.a != link.b)
+            .collect();
+        let free: Vec<f32> = (0..POINTS)
+            .map(|i| (1.6 * r(i, 3) - 0.3).clamp(0.0, 1.0))
+            .collect();
+        let start: Vec<Vec3> = (0..POINTS)
+            .map(|i| Vec3::new(r(i, 4), r(i, 5), r(i, 6)))
+            .collect();
+        let run = |links: &[Link]| {
+            let mut x = start.clone();
+            for link in links {
+                pull(&mut x, &free, link, 0.7);
+            }
+            x
+        };
+        let waves = in_waves(&links, POINTS);
+        assert_eq!(run(&waves), run(&links));
+        // Every wave holds several links, or there would be no point in them.
+        let shared = |pair: &[Link]| {
+            let [p, q] = [pair[0], pair[1]].map(|l| [l.a, l.b]);
+            p.iter().any(|i| q.contains(i))
+        };
+        let waits = waves.windows(2).filter(|pair| shared(pair)).count();
+        assert!(waits * 10 < waves.len(), "{waits} of {}", waves.len());
+    }
 }

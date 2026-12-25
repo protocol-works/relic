@@ -1,5 +1,7 @@
 //! Deterministic fan-out of independent work over a few threads.
 
+use std::sync::{Mutex, PoisonError};
+
 /// More threads than this gain nothing on the grids of one character.
 const MAX_WORKERS: usize = 8;
 
@@ -23,20 +25,19 @@ pub(crate) fn for_each_chunk<T: Send>(
         }
         return;
     }
-    // Neighboring chunks cost about the same, so dealing them out in turn balances the load.
-    let mut hands: Vec<Vec<(usize, &mut [T])>> = (0..workers).map(|_| Vec::new()).collect();
-    for (i, chunk) in data.chunks_mut(chunk_len).enumerate() {
-        hands[i % workers].push((i, chunk));
-    }
-    let work = &work;
-    std::thread::scope(|scope| {
-        for hand in hands {
-            scope.spawn(move || {
-                for (i, chunk) in hand {
-                    work(i, chunk);
-                }
-            });
+    // Chunks may cost very different amounts, so every thread takes the next one when it is done.
+    let chunks = Mutex::new(data.chunks_mut(chunk_len).enumerate());
+    let next = || chunks.lock().unwrap_or_else(PoisonError::into_inner).next();
+    let run = || {
+        while let Some((i, chunk)) = next() {
+            work(i, chunk);
         }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            scope.spawn(run);
+        }
+        run();
     });
 }
 

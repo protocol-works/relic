@@ -1,20 +1,56 @@
 //! WGSL for the Gaussian splat pass and its optional GPU depth sort.
 
+/// How the fragment stage of sorted splats drops what lies outside the ellipse or below the
+/// visible opacity. The picture is the same either way; the cost is not. (The order-independent
+/// shader always discards: blending a zero into its two targets is no faster.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SplatCutoff {
+    /// `discard`: cheapest at one sample per pixel.
+    Discard,
+    /// Blend a zero, which leaves the target as it is. On Apple GPUs the mere presence of a
+    /// `discard` in the shader costs more than the blends it saves once a pixel has several
+    /// samples: about a quarter of the frame for a million small splats at 4x MSAA.
+    BlendZero,
+}
+
+impl SplatCutoff {
+    /// The faster cutoff for a target with `samples` samples per pixel.
+    pub(super) fn for_samples(samples: u32) -> Self {
+        if samples > 1 {
+            Self::BlendZero
+        } else {
+            Self::Discard
+        }
+    }
+
+    /// WGSL that turns the raw `falloff` of a fragment into its `alpha`.
+    fn wgsl(self) -> &'static str {
+        match self {
+            Self::Discard => {
+                "if e2 > MAX_E2 || falloff < MIN_ALPHA { discard; }
+    let alpha = f32(falloff);"
+            }
+            Self::BlendZero => {
+                "let alpha = f32(select(falloff, __F__(0.0), e2 > MAX_E2 || falloff < MIN_ALPHA));"
+            }
+        }
+    }
+}
+
 /// Builds the instanced elliptical splat WGSL shader, optionally enabling `enable f16;`
 /// half-precision fragment varyings and math when the device supports `SHADER_F16`.
-pub(super) fn splat_wgsl(shader_f16: bool) -> String {
+pub(super) fn splat_wgsl(shader_f16: bool, cutoff: SplatCutoff) -> String {
+    let source = SPLAT_WGSL_TEMPLATE.replace("__CUTOFF__", cutoff.wgsl());
     if shader_f16 {
         format!(
             "enable f16;\n{}",
-            SPLAT_WGSL_TEMPLATE
+            source
                 .replace("__V2__", "vec2<f16>")
-                .replace("__V4__", "vec4<f16>")
                 .replace("__F__", "f16")
         )
     } else {
-        SPLAT_WGSL_TEMPLATE
+        source
             .replace("__V2__", "vec2<f32>")
-            .replace("__V4__", "vec4<f32>")
             .replace("__F__", "f32")
     }
 }
@@ -51,7 +87,8 @@ const MIN_ALPHA: __F__ = __F__(0.00392);
 
 struct VertOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) local: __V2__,
+    // The billboard has w = 1 everywhere, so there is no perspective to correct for.
+    @location(0) @interpolate(linear) local: __V2__,
     @location(1) @interpolate(flat) color_packed: vec2<u32>,
 };
 
@@ -212,10 +249,9 @@ fn vs_main(@location(0) corner: vec2<f32>, @location(1) index: u32) -> VertOut {
     var out: VertOut;
     out.clip_pos = p.clip_pos;
     out.local = __V2__(p.local);
-    out.color_packed = vec2<u32>(
-        pack2x16float(p.color.xy),
-        pack2x16float(p.color.zw),
-    );
+    // Finite: a colour hook may exceed a half float, and infinity times zero is not a number.
+    let color = min(p.color, vec4<f32>(65504.0));
+    out.color_packed = vec2<u32>(pack2x16float(color.xy), pack2x16float(color.zw));
     return out;
 }
 
@@ -236,19 +272,12 @@ fn vs_oit(@location(0) corner: vec2<f32>, @location(1) index: u32) -> OitVertOut
 @fragment
 fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let e2 = dot(in.local, in.local);
-    if e2 > MAX_E2 {
-        discard;
-    }
     let c0 = unpack2x16float(in.color_packed.x);
     let c1 = unpack2x16float(in.color_packed.y);
-    let alpha = __F__(c1.y) * exp2(-e2);
-    if alpha < MIN_ALPHA {
-        discard;
-    }
-    let rgb = vec3<f32>(c0.x, c0.y, c1.x);
-    let af = f32(alpha);
+    let falloff = __F__(c1.y) * exp2(-e2);
+    __CUTOFF__
     // Premultiplied, for back-to-front "over" blending.
-    return vec4<f32>(rgb * af, af);
+    return vec4<f32>(vec3<f32>(c0.x, c0.y, c1.x) * alpha, alpha);
 }
 
 struct OitOut {

@@ -14,14 +14,14 @@ use super::{RETINA_HEIGHT, RETINA_WIDTH, bench_scene_frame};
 
 /// Which deforming-mesh pass fills the frame of benchmark 10.
 #[derive(Clone, Copy)]
-enum Deforming {
+pub(super) enum Deforming {
     Skinned,
     Vat,
 }
 
 /// A `6 × 4` wall of skinned spheres or VAT sheets that fills the view, under an ambient light
 /// and one shadowed sun.
-fn deforming_scene(kind: Deforming) -> (Scene, Camera) {
+pub(super) fn deforming_scene(kind: Deforming) -> (Scene, Camera) {
     let mut scene = Scene::new()
         .with_background(0x0b1020)
         .with_ambient_light(AmbientLight::new(0xb8c8ff, 0.2))

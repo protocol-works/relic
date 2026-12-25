@@ -318,6 +318,7 @@ pub struct Renderer {
     ribbon_verts: Vec<RibbonVertex>,
     offscreen: offscreen::OffscreenViews,
     motion: motion::MotionHistory,
+    opaque_reuse: opaque_reuse::OpaqueReuse,
     gpu_cull: gpu_cull::RendererGpuCull,
     gpu_timer: Option<crate::timing::GpuTimer>,
     gpu_timing_detail: crate::timing::GpuTimingDetail,
@@ -465,6 +466,7 @@ impl Renderer {
             ribbon_verts: Vec::with_capacity(1024),
             offscreen: offscreen::OffscreenViews::default(),
             motion: motion::MotionHistory::default(),
+            opaque_reuse: opaque_reuse::OpaqueReuse::default(),
             gpu_cull: gpu_cull::RendererGpuCull::new(device),
             gpu_timer: None,
             gpu_timing_detail: crate::timing::GpuTimingDetail::Coarse,
@@ -694,6 +696,8 @@ impl Renderer {
         }
 
         let saved_shadow_count = self.shadow_count;
+        let single_eye = matches!(eye_mode, PrepareEyeMode::Monocular);
+        self.begin_opaque_reuse_view(single_eye && self.offscreen.pass.is_none());
         self.reset_frame_state();
         if is_secondary_eye {
             self.shadow_count = saved_shadow_count;
@@ -1299,9 +1303,7 @@ impl Renderer {
                         shared_scene_prepared = true;
                     }
                     batch.uses_shared_scene_bg = true;
-                    batch
-                        .pass
-                        .upload_instances_only(device, &mut uploader, &batch.instances);
+                    batch.upload_instances(device, &mut uploader);
                 } else {
                     batch.uses_shared_scene_bg = false;
                     let mut batch_lighting = lighting.clone();
@@ -1312,18 +1314,20 @@ impl Renderer {
                             batch_lighting.with_ibl(scene.environment_intensity.max(0.0), 0.0);
                     }
                     batch.pass.set_frame_bindings(&lit);
-                    batch.pass.upload_lit_ibl_with_right(
-                        device,
-                        &mut uploader,
-                        camera,
-                        right_camera,
-                        &batch_lighting,
-                        shadow_view,
-                        shadow_sampler,
-                        probe_env.or(ibl_env),
-                        grab_view,
-                        &batch.instances,
-                    );
+                    batch.track_instance_writes(|batch| {
+                        batch.pass.upload_lit_ibl_with_right(
+                            device,
+                            &mut uploader,
+                            camera,
+                            right_camera,
+                            &batch_lighting,
+                            shadow_view,
+                            shadow_sampler,
+                            probe_env.or(ibl_env),
+                            grab_view,
+                            &batch.instances,
+                        );
+                    });
                 }
             }
             #[cfg(feature = "vat")]
@@ -1608,6 +1612,8 @@ impl Renderer {
             if let Some(batch) = self.batches.get_id_mut(batch_id) {
                 batch.instances.clear();
                 batch.camera_instance_len = 0;
+                batch.carried_len = None;
+                batch.written_bytes = 0;
                 batch.order = usize::MAX;
             }
         }
@@ -2137,6 +2143,7 @@ mod material_cache;
 mod motion;
 mod offscreen;
 mod opaque;
+mod opaque_reuse;
 mod pipeline_key;
 mod postfx;
 mod prims;

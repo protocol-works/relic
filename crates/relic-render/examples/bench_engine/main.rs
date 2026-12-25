@@ -33,6 +33,8 @@
 //!    against one `Mesh` node per prop.
 //! 10. **Skinned and VAT meshes**: a frame filled by skinned spheres, and one filled by bicubic
 //!     VAT sheets, each under one shadowed sun. `--skinned-vat-only` runs just these.
+//!     `--scenes-only [--scene=<text>]` runs the heavy scenes of 2, 8, 9 and 10 with the GPU time
+//!     of every pass, and `--splats-only` runs 7 alone.
 //! 11. **Surface detail**: a close-up of a stone floor and a brick wall filling the frame, with
 //!     plain materials and with detail maps and parallax occlusion.
 
@@ -41,6 +43,7 @@
 mod clouds;
 mod report;
 mod scatter;
+mod scene_passes;
 mod ssr;
 mod upscale;
 
@@ -1073,6 +1076,35 @@ fn bench_surface_detail(gpu: &GpuContext, target: &OffscreenTarget) -> Result<()
     Ok(())
 }
 
+fn has_flag(flag: &str) -> bool {
+    std::env::args().any(|arg| arg == flag)
+}
+
+fn target_for(gpu: &GpuContext) -> OffscreenTarget {
+    let formats = TargetFormats::default();
+    OffscreenTarget::new(&gpu.device, RETINA_WIDTH, RETINA_HEIGHT, formats)
+}
+
+fn print_splat_report(splats: &SplatReport) {
+    println!(
+        "7. 1M SplatPass anisotropic splats, still camera   : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
+        splats.still_frame.median, splats.still_frame.mean, splats.still_frame.p90
+    );
+    println!(
+        "   ├─ Re-sort on the CPU (radix sort + upload)     : median {:8.3} ms/sort  | mean {:8.3} ms/sort  | p90 {:8.3} ms/sort",
+        splats.cpu_sort.median, splats.cpu_sort.mean, splats.cpu_sort.p90
+    );
+    match splats.gpu_sort {
+        Some(sort) => println!(
+            "   └─ Re-sort on the GPU (16-bit counting sort)    : median {:8.3} ms/sort  | mean {:8.3} ms/sort  | p90 {:8.3} ms/sort",
+            sort.median, sort.mean, sort.p90
+        ),
+        None => println!(
+            "   └─ Re-sort on the GPU                           : skipped (needs --features compute and a device that supports it)"
+        ),
+    }
+}
+
 fn parse_json_arg() -> Option<std::path::PathBuf> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1093,9 +1125,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     // `--cpu-only` skips every GPU workload, for quick physics and raycast iterations.
-    let cpu_only = std::env::args().any(|arg| arg == "--cpu-only");
+    let cpu_only = has_flag("--cpu-only");
     // `--skinned-vat-only` runs benchmark 10 alone.
-    if std::env::args().any(|arg| arg == "--skinned-vat-only") {
+    if has_flag("--skinned-vat-only") {
         let gpu = GpuContext::headless()?;
         let formats = TargetFormats::default();
         let target = OffscreenTarget::new(&gpu.device, RETINA_WIDTH, RETINA_HEIGHT, formats);
@@ -1103,9 +1135,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // `--detailed-timings` enables fine-grained sub-pass GPU timings (implies `--gpu-timings`).
-    let detailed_timings = std::env::args().any(|arg| arg == "--detailed-timings");
+    let detailed_timings = has_flag("--detailed-timings");
     // `--gpu-timings` adds the median GPU time of each pass to the temporal upscaling rows.
-    let gpu_timings = detailed_timings || std::env::args().any(|arg| arg == "--gpu-timings");
+    let gpu_timings = detailed_timings || has_flag("--gpu-timings");
     let timing = report::TimingFlags {
         gpu_timings,
         detailed_timings,
@@ -1114,13 +1146,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut bench_report = report::BenchReport::new(timing);
 
     // `--upscale-only` runs just the temporal upscaling rows of benchmark 2.
-    let upscale_only = std::env::args().any(|arg| arg == "--upscale-only");
+    let upscale_only = has_flag("--upscale-only");
     // `--ssr-only` runs just the dedicated SSR benchmark matrix.
-    let ssr_only = std::env::args().any(|arg| arg == "--ssr-only");
+    let ssr_only = has_flag("--ssr-only");
     // `--shader-f16` opts into adapter-masked `wgpu::Features::SHADER_F16` (`enable f16;`).
-    let shader_f16 = std::env::args().any(|arg| arg == "--shader-f16");
+    let shader_f16 = has_flag("--shader-f16");
     // `--subgroups` opts into adapter-masked `wgpu::Features::SUBGROUP` (`subgroupOr`).
-    let subgroups = std::env::args().any(|arg| arg == "--subgroups");
+    let subgroups = has_flag("--subgroups");
     let options = GpuContextOptions::new()
         .with_gpu_timings(gpu_timings)
         .with_hdr_compact(true)
@@ -1151,6 +1183,27 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 return Ok(());
             }
+            if has_flag("--splats-only") {
+                print_splat_report(&bench_1m_splat_pass(&gpu, &target_for(&gpu))?);
+                return Ok(());
+            }
+            if has_flag("--scenes-only") {
+                let filter = std::env::args()
+                    .find_map(|arg| arg.strip_prefix("--scene=").map(str::to_owned))
+                    .unwrap_or_default();
+                let target = target_for(&gpu);
+                scene_passes::bench_scene_passes(
+                    &gpu,
+                    &target,
+                    timing,
+                    &filter,
+                    &mut bench_report,
+                )?;
+                if let Some(path) = &json_path {
+                    bench_report.write_to(path)?;
+                }
+                return Ok(());
+            }
             if ssr_only {
                 ssr::bench_ssr(&gpu, timing, &mut bench_report)?;
                 if let Some(path) = &json_path {
@@ -1158,12 +1211,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 return Ok(());
             }
-            let target = OffscreenTarget::new(
-                &gpu.device,
-                RETINA_WIDTH,
-                RETINA_HEIGHT,
-                TargetFormats::default(),
-            );
+            let target = target_for(&gpu);
 
             let (post_ms, pbr_ms) = bench_postfx_and_128_light_pbr(&gpu, &target)?;
             bench_report.push(report::BenchRow::scalar(
@@ -1362,12 +1410,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             pick_us.median, pick_us.mean, pick_us.p90
         );
         if let (Ok(gpu), false) = (GpuContext::headless(), cpu_only) {
-            let target = OffscreenTarget::new(
-                &gpu.device,
-                RETINA_WIDTH,
-                RETINA_HEIGHT,
-                TargetFormats::default(),
-            );
+            let target = target_for(&gpu);
             for (what, motion) in [
                 ("├─ full PBR + shadow frame, still  ", ScatterMotion::Still),
                 (
@@ -1394,24 +1437,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    if let Some(splats) = splat_report {
-        println!(
-            "7. 1M SplatPass anisotropic splats, still camera   : median {:8.3} ms/frame | mean {:8.3} ms/frame | p90 {:8.3} ms/frame",
-            splats.still_frame.median, splats.still_frame.mean, splats.still_frame.p90
-        );
-        println!(
-            "   ├─ Re-sort on the CPU (radix sort + upload)     : median {:8.3} ms/sort  | mean {:8.3} ms/sort  | p90 {:8.3} ms/sort",
-            splats.cpu_sort.median, splats.cpu_sort.mean, splats.cpu_sort.p90
-        );
-        match splats.gpu_sort {
-            Some(sort) => println!(
-                "   └─ Re-sort on the GPU (16-bit counting sort)    : median {:8.3} ms/sort  | mean {:8.3} ms/sort  | p90 {:8.3} ms/sort",
-                sort.median, sort.mean, sort.p90
-            ),
-            None => println!(
-                "   └─ Re-sort on the GPU                           : skipped (needs --features compute and a device that supports it)"
-            ),
-        }
+    if let Some(splats) = &splat_report {
+        print_splat_report(splats);
     }
 
     if let Some(path) = &json_path {

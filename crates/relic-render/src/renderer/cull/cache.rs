@@ -174,6 +174,9 @@ pub(super) fn rebuild_mesh_cache(
     let meshes = scene.meshes();
     let n = meshes.len();
     cache.valid = true;
+    cache.placement_stamp = scene.graph().placement_stamp();
+    cache.entries_stamp = scene.meshes_stamp();
+    cache.compared_stamp = cache.entries_stamp;
     cache.unchanged_this_view = false;
     cache.has_no_uncached_casters = true;
     cache.scene_id = scene.id();
@@ -272,12 +275,15 @@ pub(super) fn rebuild_mesh_cache(
 /// `scene.meshes()` is streamed sequentially at most once per frame and off-camera culled meshes
 /// skip 47-field [`StandardMaterial`] equality checks unless their shadow-caster or cutout state
 /// changed.
+///
+/// `carried` entries stay visible while no node changed (see
+/// [`OpaqueReuse::carried_visibility`](crate::renderer::opaque_reuse::OpaqueReuse)).
 pub(super) fn sync_and_cull_mesh_cache(
     cache: &mut MeshPrepCache,
     scene: &Scene,
     worlds: &[Mat4],
     visible_nodes: &[bool],
-    camera_frustum: &Frustum,
+    (camera_frustum, carried): (&Frustum, Option<&[bool]>),
     formats_generation: u64,
     samples: u32,
     batch_eviction_gen: u64,
@@ -336,8 +342,16 @@ pub(super) fn sync_and_cull_mesh_cache(
     }
 
     // 1. Update visibility & world AABBs FIRST so camera frustum culling runs on current bounds.
-    let vis_unchanged = cache.sync_graph_visibility(visible_nodes);
-    let xform_unchanged = cache.sync_graph_transforms(worlds);
+    let placement_stamp = scene.graph().placement_stamp();
+    let (vis_unchanged, xform_unchanged) = if placement_stamp == cache.placement_stamp {
+        (true, true)
+    } else {
+        cache.placement_stamp = placement_stamp;
+        (
+            cache.sync_graph_visibility(visible_nodes),
+            cache.sync_graph_transforms(worlds),
+        )
+    };
     if !cache.valid {
         rebuild_mesh_cache(
             cache,
@@ -371,8 +385,26 @@ pub(super) fn sync_and_cull_mesh_cache(
         cache.in_camera[idx] = cache.entries[idx].is_active();
     }
 
+    if vis_unchanged
+        && xform_unchanged
+        && let Some(carried) = carried
+    {
+        for (visible, &before) in cache.in_camera.iter_mut().zip(carried) {
+            *visible |= before;
+        }
+    }
+
     // 3. Single sequential verification pass over `meshes`: full `StandardMaterial` equality only
-    //    for camera-visible or cutout/state-changed entries.
+    //    for camera-visible or cutout/state-changed entries. Entries that were not written to
+    //    since the last pass are compared in full once, and from then on not at all.
+    let entries_stamp = scene.meshes_stamp();
+    if entries_stamp == cache.entries_stamp {
+        cache.unchanged_this_view = vis_unchanged && xform_unchanged && textures_match;
+        return;
+    }
+    let settle = entries_stamp == cache.compared_stamp;
+    cache.entries_stamp = 0;
+    cache.compared_stamp = entries_stamp;
     let mut need_full_rebuild = false;
     let mut entries_unchanged = true;
     let mut flags_dirty = false;
@@ -401,12 +433,14 @@ pub(super) fn sync_and_cull_mesh_cache(
             && !entry.material.is_transmissive();
         let entry_alpha_masked = entry.material.is_alpha_masked();
         let ms = &cache.mat_slots[meta.mat_slot as usize];
-        let need_full_mat_check = cache.in_camera[i]
+        let need_full_mat_check = settle
+            || cache.in_camera[i]
             || entry.receive_shadow != ms.receive_shadow
             || entry_opaque_caster != ms.is_opaque_caster_mat
             || entry_alpha_masked != ms.is_alpha_masked
             || entry_alpha_masked;
-        let mat_ok = !need_full_mat_check || entry.material == ms.material;
+        let mat_ok = !need_full_mat_check
+            || (entry.receive_shadow == ms.receive_shadow && entry.material == ms.material);
         let cur_vis = visible_nodes
             .get(entry.node.index())
             .copied()
@@ -506,6 +540,9 @@ pub(super) fn sync_and_cull_mesh_cache(
     }
     if flags_dirty {
         cache.rebuild_non_default_indices();
+    }
+    if settle {
+        cache.entries_stamp = entries_stamp;
     }
     cache.unchanged_this_view =
         entries_unchanged && vis_unchanged && xform_unchanged && textures_match;

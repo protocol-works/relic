@@ -124,6 +124,9 @@ fn combine_stereo_stats(left_with_shared: RenderStats, right_eye_only: RenderSta
         vertex_buffer_switches: left_with_shared
             .vertex_buffer_switches
             .saturating_add(right_eye_only.vertex_buffer_switches),
+        reused_instances: left_with_shared
+            .reused_instances
+            .saturating_add(right_eye_only.reused_instances),
         bytes_uploaded: left_with_shared
             .bytes_uploaded
             .saturating_add(right_eye_only.bytes_uploaded),
@@ -1010,17 +1013,19 @@ impl Renderer {
                             batch_lighting.with_ibl(scene.environment_intensity.max(0.0), 0.0);
                     }
                     batch.pass.set_frame_bindings(&lit);
-                    batch.pass.upload_lit_ibl_with(
-                        device,
-                        &mut uploader,
-                        camera,
-                        &batch_lighting,
-                        shadow_view,
-                        shadow_sampler,
-                        probe_env.or(ibl_env),
-                        grab_view,
-                        &batch.instances,
-                    );
+                    batch.track_instance_writes(|batch| {
+                        batch.pass.upload_lit_ibl_with(
+                            device,
+                            &mut uploader,
+                            camera,
+                            &batch_lighting,
+                            shadow_view,
+                            shadow_sampler,
+                            probe_env.or(ibl_env),
+                            grab_view,
+                            &batch.instances,
+                        );
+                    });
                 }
             }
         }

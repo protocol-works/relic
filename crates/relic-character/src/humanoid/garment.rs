@@ -218,10 +218,17 @@ pub(super) fn dress(
         let maps = [Fabric::Jersey.panel(), Fabric::Jersey.trim()];
         Some(meshes.into_iter().zip(maps).collect::<Vec<_>>())
     };
-    let (bottoms, tops) = join(make_bottom, make_top);
+    let shod = p.outfit.footwear == Footwear::Sneakers;
+    let make_shoes = || {
+        if shod {
+            sneakers(p, lm, skeleton)
+        } else {
+            Vec::new()
+        }
+    };
+    let (bottoms, (shoes, tops)) = join(make_bottom, || join(make_shoes, make_top));
     let mut out: Vec<_> = bottoms.into_iter().chain(tops).flatten().collect();
 
-    let shod = p.outfit.footwear == Footwear::Sneakers;
     // Skin well inside the clothes is never seen, and could only show through in a deep bend.
     const HIDDEN: f32 = 0.050;
     let hidden: Vec<bool> = body
@@ -253,10 +260,7 @@ pub(super) fn dress(
         }
         v.pos = q.to_array();
     }
-    if shod {
-        let plain = |mesh| (mesh, SurfaceMaps::default());
-        out.extend(sneakers(p, lm, skeleton).into_iter().map(plain));
-    }
+    out.extend(shoes.into_iter().map(|mesh| (mesh, SurfaceMaps::default())));
     out
 }
 

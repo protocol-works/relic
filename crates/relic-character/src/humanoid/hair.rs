@@ -15,6 +15,7 @@ use super::landmarks::Landmarks;
 use super::params::{HairStyle, HumanoidBodyParams};
 use super::rig::B_HEAD;
 use crate::character::{SurfaceMaps, hex_to_linear};
+use crate::parallel::for_each_chunk;
 use crate::sdf::SdfField;
 
 /// Hair color after graying with age, as sRGB hex.
@@ -82,6 +83,40 @@ fn hair_material(hex: u32) -> StandardMaterial {
     material.sheen_roughness = 0.45;
     material.sheen_color = mix_rgb(hex_to_linear(hex), [1.0, 0.92, 0.82], 0.15);
     material
+}
+
+/// Applies `step` to `x` `times` times over.
+///
+/// Stops as soon as the outcome is certain, which marching onto a surface reaches long before a
+/// safe number of steps: when nothing changes anymore, or when rounding makes `x` alternate
+/// between two values.
+fn repeat(times: usize, mut x: f32, step: impl Fn(f32) -> f32) -> f32 {
+    let mut before = x;
+    for left in (0..times).rev() {
+        let next = step(x);
+        if next.to_bits() == x.to_bits() {
+            return next;
+        }
+        if next.to_bits() == before.to_bits() {
+            return if left % 2 == 0 { next } else { x };
+        }
+        (before, x) = (x, next);
+    }
+    x
+}
+
+/// The locks that `grow` returns for the roots `0..count`, in that order.
+fn grow_each(count: usize, grow: impl Fn(usize) -> Option<Lock> + Sync) -> Vec<Lock> {
+    /// Roots that one thread grows at a time.
+    const PATCH: usize = 32;
+    let mut locks = Vec::new();
+    locks.resize_with(count, || None);
+    for_each_chunk(&mut locks, PATCH, |patch, locks| {
+        for (i, lock) in locks.iter_mut().enumerate() {
+            *lock = grow(patch * PATCH + i);
+        }
+    });
+    locks.into_iter().flatten().collect()
 }
 
 /// One point along a [`Lock`].
@@ -165,5 +200,27 @@ impl Cards {
         .with_name(name)
         .with_skinning_mode(SkinningMode::DualQuaternion);
         Some(mesh)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeating_stops_early_only_where_the_outcome_is_certain() {
+        // Converges, settles into a pair of values, and never settles.
+        let steps: [fn(f32) -> f32; 4] = [
+            |x| x - 0.9 * (x - 0.3),
+            |x| if x > 0.5 { 0.25 } else { 0.75 },
+            |x| 3.7 * x * (1.0 - x),
+            |x| x - 0.013,
+        ];
+        for step in steps {
+            for times in 0..40 {
+                let direct = (0..times).fold(0.16, |x, _| step(x));
+                assert_eq!(repeat(times, 0.16, step).to_bits(), direct.to_bits());
+            }
+        }
     }
 }

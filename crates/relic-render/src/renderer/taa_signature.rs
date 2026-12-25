@@ -23,7 +23,7 @@ use glam::Mat4;
 use relic_core::{
     Camera, CubeCamera, CubeCameraId, Geometry, InstanceDraw, LineEntry, LodEntry, MeshEntry,
     NodeId, PointsEntry, ReflectorEntry, RefreshPolicy, RenderTargetId, RibbonCurve, Scene,
-    SkinnedMeshEntry, SpriteEntry, StandardMaterial, VatMeshEntry, WaterEntry,
+    SceneGraph, SkinnedMeshEntry, SpriteEntry, StandardMaterial, VatMeshEntry, WaterEntry,
 };
 
 /// A geometry as the renderer tells it apart: shared custom data by identity, shapes by value.
@@ -194,6 +194,8 @@ pub(super) struct ContentWatch {
     /// Frames compared since TAA was turned on, for tests.
     observed: u64,
     meshes: Vec<MeshEntry>,
+    /// [`Scene::meshes_stamp`] of `meshes`.
+    meshes_stamp: u64,
     skinned: Vec<SkinnedMeshEntry>,
     vats: Vec<VatMeshEntry>,
     lods: Vec<LodEntry>,
@@ -210,6 +212,11 @@ pub(super) struct ContentWatch {
     textures: Vec<u64>,
     outlined: Vec<NodeId>,
     primitives: u64,
+    /// Placements of `meshes`, and [`relic_core::SceneGraph::placement_stamp`] of the graph they
+    /// were read from.
+    mesh_placements: Vec<(NodeId, Mat4, bool)>,
+    placement_stamp: u64,
+    /// Placements of every other drawable node and joint.
     placements: Vec<(NodeId, Mat4, bool)>,
 }
 
@@ -219,7 +226,12 @@ impl ContentWatch {
     pub(super) fn observe(&mut self, scene: &Scene) -> bool {
         self.observed += 1;
         let mut changed = false;
-        changed |= sync_entries(&mut self.meshes, scene.meshes());
+        let meshes_stamp = scene.meshes_stamp();
+        let same_meshes = self.seen && meshes_stamp == self.meshes_stamp;
+        if !same_meshes {
+            self.meshes_stamp = meshes_stamp;
+            changed |= sync_entries(&mut self.meshes, scene.meshes());
+        }
         changed |= sync_entries(&mut self.skinned, scene.skinned_meshes());
         changed |= sync_entries(&mut self.vats, scene.vat_meshes());
         changed |= sync_entries(&mut self.lods, scene.lods());
@@ -271,7 +283,16 @@ impl ContentWatch {
         changed |= sync_keys(&mut self.outlined, scene.outlined_nodes().iter().copied());
         let primitives = scene.primitives_revision();
         changed |= std::mem::replace(&mut self.primitives, primitives) != primitives;
-        changed |= sync_placements(&mut self.placements, scene);
+        let placement_stamp = scene.graph().placement_stamp();
+        if !(same_meshes && placement_stamp == self.placement_stamp) {
+            self.placement_stamp = placement_stamp;
+            let mut sync = PlacementSync::new(&mut self.mesh_placements, scene);
+            for entry in scene.meshes() {
+                sync.push(entry.node);
+            }
+            changed |= sync.finish();
+        }
+        changed |= sync_other_placements(&mut self.placements, scene);
         let first = !std::mem::replace(&mut self.seen, true);
         changed && !first
     }
@@ -283,85 +304,106 @@ impl ContentWatch {
     }
 }
 
-/// Synchronizes the world placement and visibility of every drawable entry's node and every
-/// skeleton joint in flat per-slice loops (avoiding a 13-deep `Iterator::chain` state machine on
-/// 50,000-node scenes).
-fn sync_placements(kept: &mut Vec<(NodeId, Mat4, bool)>, scene: &Scene) -> bool {
-    let graph = scene.graph();
-    let worlds = graph.world_matrices_slice();
-    let visible = graph.world_visibility_slice();
-    let mut changed = false;
-    let mut len = 0_usize;
-    let mut push = |node: NodeId| {
-        let entry = if graph.is_live(node) {
+/// Keeps a list equal to the world placement and visibility of the nodes pushed to it.
+struct PlacementSync<'a> {
+    kept: &'a mut Vec<(NodeId, Mat4, bool)>,
+    graph: &'a SceneGraph,
+    worlds: &'a [Mat4],
+    visible: &'a [bool],
+    len: usize,
+    changed: bool,
+}
+
+impl<'a> PlacementSync<'a> {
+    fn new(kept: &'a mut Vec<(NodeId, Mat4, bool)>, scene: &'a Scene) -> Self {
+        let graph = scene.graph();
+        Self {
+            kept,
+            graph,
+            worlds: graph.world_matrices_slice(),
+            visible: graph.world_visibility_slice(),
+            len: 0,
+            changed: false,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, node: NodeId) {
+        let entry = if self.graph.is_live(node) {
             let idx = node.index();
             (
                 node,
-                worlds.get(idx).copied().unwrap_or(Mat4::IDENTITY),
-                visible.get(idx).copied().unwrap_or(false),
+                self.worlds.get(idx).copied().unwrap_or(Mat4::IDENTITY),
+                self.visible.get(idx).copied().unwrap_or(false),
             )
         } else {
             (node, Mat4::IDENTITY, false)
         };
-        match kept.get_mut(len) {
+        match self.kept.get_mut(self.len) {
             Some(old) if *old == entry => {}
             Some(old) => {
                 *old = entry;
-                changed = true;
+                self.changed = true;
             }
             None => {
-                kept.push(entry);
-                changed = true;
+                self.kept.push(entry);
+                self.changed = true;
             }
         }
-        len += 1;
-    };
-
-    for e in scene.meshes() {
-        push(e.node);
+        self.len += 1;
     }
+
+    /// Drops what was not pushed again; returns whether anything differed.
+    fn finish(self) -> bool {
+        let changed = self.changed || self.kept.len() != self.len;
+        self.kept.truncate(self.len);
+        changed
+    }
+}
+
+/// Synchronizes the placement of every drawable entry's node that is not a [`MeshEntry`], and of
+/// every skeleton joint, in flat per-slice loops.
+fn sync_other_placements(kept: &mut Vec<(NodeId, Mat4, bool)>, scene: &Scene) -> bool {
+    let mut sync = PlacementSync::new(kept, scene);
     for e in scene.skinned_meshes() {
-        push(e.node);
+        sync.push(e.node);
     }
     for s in scene.skinned_meshes() {
         for &joint in &s.skeleton.joints {
-            push(joint);
+            sync.push(joint);
         }
     }
     for e in scene.vat_meshes() {
-        push(e.node);
+        sync.push(e.node);
     }
     for e in scene.lods() {
-        push(e.node);
+        sync.push(e.node);
     }
     for e in scene.sprites() {
-        push(e.node);
+        sync.push(e.node);
     }
     for e in scene.lines() {
-        push(e.node);
+        sync.push(e.node);
     }
     for e in scene.points() {
-        push(e.node);
+        sync.push(e.node);
     }
     for e in scene.instanced_meshes() {
-        push(e.node);
+        sync.push(e.node);
     }
     for e in scene.batched_meshes() {
-        push(e.node);
+        sync.push(e.node);
     }
     for e in scene.reflectors() {
-        push(e.node);
+        sync.push(e.node);
     }
     for e in scene.waters() {
-        push(e.node);
+        sync.push(e.node);
     }
     for e in scene.decals() {
-        push(e.node);
+        sync.push(e.node);
     }
-
-    changed |= kept.len() != len;
-    kept.truncate(len);
-    changed
+    sync.finish()
 }
 
 #[cfg(test)]

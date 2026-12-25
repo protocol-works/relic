@@ -17,6 +17,8 @@ mod sculpt;
 mod seam;
 mod sheet;
 mod skin;
+mod srgb;
+mod timings;
 
 use crate::parallel::join;
 use glam::Vec3;
@@ -33,12 +35,29 @@ use crate::surface_nets::{
 };
 
 pub use params::{BottomStyle, Footwear, HairStyle, HumanoidBodyParams, Outfit, TopStyle};
+pub use timings::HumanoidBuildTimings;
 
 use landmarks::Landmarks;
 use rig::B_LEG;
+use timings::Stopwatch;
 
 /// Builds the body, face, hair and clothes described by `params`, rigged and ready to animate.
 pub fn build_humanoid(params: &HumanoidBodyParams) -> GeneratedCharacter {
+    build(params, Stopwatch::off()).0
+}
+
+/// [`build_humanoid`] that also measures its phases, which all read `0.0` on `wasm32`.
+pub fn build_humanoid_timed(
+    params: &HumanoidBodyParams,
+) -> (GeneratedCharacter, HumanoidBuildTimings) {
+    build(params, Stopwatch::on())
+}
+
+fn build(
+    params: &HumanoidBodyParams,
+    watch: Stopwatch,
+) -> (GeneratedCharacter, HumanoidBuildTimings) {
+    let mut timings = HumanoidBuildTimings::default();
     let params = &params.clamped();
     let lm = Landmarks::new(params);
     let rig = rig::build_rig(&lm);
@@ -47,6 +66,7 @@ pub fn build_humanoid(params: &HumanoidBodyParams) -> GeneratedCharacter {
 
     let field = sculpt::sculpt_body(params, &lm);
     let voxel = params.voxel_size.unwrap_or(sculpt::DEFAULT_VOXEL * lm.s);
+    let start = watch.start();
     let extracted = extract_graded_surface_nets(
         &field,
         &SurfaceNetsConfig::new()
@@ -56,6 +76,8 @@ pub fn build_humanoid(params: &HumanoidBodyParams) -> GeneratedCharacter {
             .with_max_vertices(21_000),
         &sculpt::detail_regions(params, &lm, voxel),
     );
+    timings.body_surface_ms = start.ms();
+    let start = watch.start();
     let (head_voxel, head_regions) = sculpt::head_detail(&lm, voxel);
     let head = extract_graded_surface_nets_within(
         &field,
@@ -68,9 +90,13 @@ pub fn build_humanoid(params: &HumanoidBodyParams) -> GeneratedCharacter {
         Some(sculpt::head_window(&lm)),
     )
     .mesh;
+    timings.head_surface_ms = start.ms();
+    let start = watch.start();
     let cut = sculpt::neck_cut(&lm);
     let mut body =
         seam::join_at(cut.y, cut, &field, &extracted.mesh, &head).unwrap_or(extracted.mesh);
+    timings.seam_ms = start.ms();
+    let start = watch.start();
     let mut binding = compute_geodesic_skin_weights(
         // Distances through the body need less detail than its surface.
         &extracted.grid.thinned(0.45 * voxel),
@@ -83,20 +109,37 @@ pub fn build_humanoid(params: &HumanoidBodyParams) -> GeneratedCharacter {
     );
     smooth_skin_weights(&mut binding, &body.indices, 6);
 
+    timings.skin_weights_ms = start.ms();
+
     skin::unwrap_skin(&lm, &mut body);
-    let (body_maps, (hair, garments)) = join(
-        || skin::paint_skin(params, &lm, &field),
+    let start = watch.start();
+    let head_field = skin::head_field(&lm, &field);
+    let ((body_maps, paint_ms), ((hair, hair_ms), (garments, dress_ms))) = join(
+        || {
+            let start = watch.start();
+            (skin::paint_skin(params, &lm, &head_field), start.ms())
+        },
         || {
             join(
                 || {
+                    let start = watch.start();
                     let hair = hair::build_hair(params, &lm, &skeleton);
-                    let lashes = hair::build_lashes(params, &lm, &field, &skeleton);
-                    hair.into_iter().chain(lashes).collect::<Vec<_>>()
+                    let lashes = hair::build_lashes(params, &lm, &head_field, &skeleton);
+                    let hair: Vec<_> = hair.into_iter().chain(lashes).collect();
+                    (hair, start.ms())
                 },
-                || garment::dress(params, &lm, &mut body, &binding, &skeleton),
+                || {
+                    let start = watch.start();
+                    let garments = garment::dress(params, &lm, &mut body, &binding, &skeleton);
+                    (garments, start.ms())
+                },
             )
         },
     );
+    timings.surface_detail_ms = start.ms();
+    timings.paint_skin_ms = paint_ms;
+    timings.hair_ms = hair_ms;
+    timings.garments_ms = dress_ms;
 
     let mut accent_meshes = Vec::new();
     let mut accent_maps = Vec::new();
@@ -148,7 +191,7 @@ pub fn build_humanoid(params: &HumanoidBodyParams) -> GeneratedCharacter {
     .filter_map(|hb| humanoid_rig.bone(hb))
     .collect();
 
-    GeneratedCharacter {
+    let character = GeneratedCharacter {
         rig,
         skeleton,
         body_mesh,
@@ -161,5 +204,6 @@ pub fn build_humanoid(params: &HumanoidBodyParams) -> GeneratedCharacter {
         humanoid_rig: Some(humanoid_rig),
         voxel_size: extracted.grid.voxel_size,
         interior_voxel_count: binding.interior_voxel_count,
-    }
+    };
+    (character, timings)
 }

@@ -7,7 +7,7 @@ use glam::Vec3;
 use relic_core::{Aabb, MAX_SUBMESH_VERTICES, MeshData, Vertex};
 
 use crate::parallel::for_each_chunk;
-use crate::sdf::{DetailRegion, SdfField, SdfGrid};
+use crate::sdf::{DetailRegion, SdfField, SdfGrid, SignRows, positions, within};
 
 /// 12 cube edges as pairs of corner indices `0..8` (`corner = (dz << 2) | (dy << 1) | dx`).
 const CUBE_EDGES: [(usize, usize); 12] = [
@@ -180,8 +180,8 @@ pub fn extract_graded_surface_nets_within(
 
     let mut regions = regions.to_vec();
     let (grid, mut positions, vertex_cells, quads) = loop {
-        let grid = field.evaluate_graded_grid_within(h, &regions, window);
-        match place_dual_vertices_and_quads(&grid, cap) {
+        let (grid, signs) = field.sample_grid_within(h, &regions, window);
+        match place_dual_vertices_and_quads(&grid, &signs, cap) {
             Ok(res) => break (grid, res.0, res.1, res.2),
             Err(needed) => {
                 let ratio = ((needed as f32) / (cap as f32 * 0.94)).sqrt().max(1.03);
@@ -302,6 +302,7 @@ type RawDualMesh = (Vec<Vec3>, Vec<[u16; 3]>, Vec<[u16; 4]>);
 
 fn place_dual_vertices_and_quads(
     grid: &SdfGrid,
+    signs: &SignRows,
     max_vertices: usize,
 ) -> Result<RawDualMesh, usize> {
     let [nx, ny, nz] = grid.dims;
@@ -313,97 +314,68 @@ fn place_dual_vertices_and_quads(
     let cz_n = nz - 1;
     let cell_index = |cx: usize, cy: usize, cz: usize| -> usize { (cz * cy_n + cy) * cx_n + cx };
 
-    let mut cell_to_vert = vec![u16::MAX; cx_n * cy_n * cz_n];
-    let mut positions: Vec<Vec3> = Vec::new();
-    let mut vertex_cells: Vec<[u16; 3]> = Vec::new();
-    let mut total_active = 0_usize;
+    let words = signs.words();
 
+    // The surface passes through the cells whose corners differ in sign.
+    let mut mixed = Vec::new();
+    let mut total_active = 0_usize;
     for cz in 0..cz_n {
         for cy in 0..cy_n {
-            for cx in 0..cx_n {
-                let c_vals = [
-                    grid.values[grid.linear_index(cx, cy, cz)],
-                    grid.values[grid.linear_index(cx + 1, cy, cz)],
-                    grid.values[grid.linear_index(cx, cy + 1, cz)],
-                    grid.values[grid.linear_index(cx + 1, cy + 1, cz)],
-                    grid.values[grid.linear_index(cx, cy, cz + 1)],
-                    grid.values[grid.linear_index(cx + 1, cy, cz + 1)],
-                    grid.values[grid.linear_index(cx, cy + 1, cz + 1)],
-                    grid.values[grid.linear_index(cx + 1, cy + 1, cz + 1)],
-                ];
-
-                let mut mask = 0_u8;
-                for (bit, &val) in c_vals.iter().enumerate() {
-                    if val <= 0.0 {
-                        mask |= 1 << bit;
-                    }
+            for w in 0..words {
+                let (mut any, mut all) = (0, u64::MAX);
+                for (iy, iz) in [(cy, cz), (cy + 1, cz), (cy, cz + 1), (cy + 1, cz + 1)] {
+                    let (here, next) = (signs.word(w, iy, iz), signs.next(w, iy, iz));
+                    any |= here | next;
+                    all &= here & next;
                 }
-                if mask == 0 || mask == 0xFF {
-                    continue;
+                let cells = any & !all & within(w, &(0..cx_n));
+                if cells != 0 {
+                    total_active += cells.count_ones() as usize;
+                    mixed.push((w, cy, cz, cells));
                 }
-
-                total_active += 1;
-                if total_active > max_vertices {
-                    continue;
-                }
-
-                let mut sum = Vec3::ZERO;
-                let mut crossings = 0_u32;
-                for &(a, b) in &CUBE_EDGES {
-                    let in_a = (mask & (1 << a)) != 0;
-                    let in_b = (mask & (1 << b)) != 0;
-                    if in_a != in_b {
-                        let da = c_vals[a];
-                        let db = c_vals[b];
-                        let denom = da - db;
-                        let t = if denom.abs() > 1e-8 {
-                            (da / denom).clamp(0.0, 1.0)
-                        } else {
-                            0.5
-                        };
-                        sum += CORNER_OFFSETS[a].lerp(CORNER_OFFSETS[b], t);
-                        crossings += 1;
-                    }
-                }
-                let local_p = if crossings > 0 {
-                    sum / (crossings as f32)
-                } else {
-                    Vec3::splat(0.5)
-                };
-                let world_p = grid.voxel_pos(cx, cy, cz) + local_p * grid.cell_size(cx, cy, cz);
-                let vid = positions.len() as u16;
-                cell_to_vert[cell_index(cx, cy, cz)] = vid;
-                positions.push(world_p);
-                vertex_cells.push([cx as u16, cy as u16, cz as u16]);
             }
         }
     }
-
     if total_active > max_vertices {
         return Err(total_active);
     }
 
-    let mut quads: Vec<[u16; 4]> = Vec::with_capacity(positions.len());
+    let mut cell_to_vert = vec![u16::MAX; cx_n * cy_n * cz_n];
+    let mut vertex_cells: Vec<[u16; 3]> = Vec::with_capacity(total_active);
+    for (w, cy, cz, cells) in mixed {
+        for cx in positions(w, cells) {
+            cell_to_vert[cell_index(cx, cy, cz)] = vertex_cells.len() as u16;
+            vertex_cells.push([cx as u16, cy as u16, cz as u16]);
+        }
+    }
+    let mut vertices = vec![Vec3::ZERO; total_active];
+    const CHUNK: usize = 2048;
+    for_each_chunk(&mut vertices, CHUNK, |at, vertices| {
+        for (vertex, cell) in vertices.iter_mut().zip(&vertex_cells[at * CHUNK..]) {
+            *vertex = dual_vertex(grid, cell.map(usize::from));
+        }
+    });
+
+    let mut quads: Vec<[u16; 4]> = Vec::with_capacity(vertices.len());
 
     // Emit dual quads across interior X, Y, and Z grid edges with exact outward CCW winding.
     // 1. +X edges from (ix, iy, iz) -> (ix + 1, iy, iz), iy in 1..ny-1, iz in 1..nz-1:
     for iz in 1..cz_n {
         for iy in 1..cy_n {
-            for ix in 0..cx_n {
-                let d0 = grid.values[grid.linear_index(ix, iy, iz)];
-                let d1 = grid.values[grid.linear_index(ix + 1, iy, iz)];
-                if (d0 <= 0.0) == (d1 <= 0.0) {
-                    continue;
-                }
-                let c00 = cell_to_vert[cell_index(ix, iy - 1, iz - 1)];
-                let c10 = cell_to_vert[cell_index(ix, iy, iz - 1)];
-                let c11 = cell_to_vert[cell_index(ix, iy, iz)];
-                let c01 = cell_to_vert[cell_index(ix, iy - 1, iz)];
-                if c00 != u16::MAX && c10 != u16::MAX && c11 != u16::MAX && c01 != u16::MAX {
-                    if d0 <= 0.0 {
-                        quads.push([c00, c10, c11, c01]);
-                    } else {
-                        quads.push([c00, c01, c11, c10]);
+            for w in 0..words {
+                let inside = signs.word(w, iy, iz);
+                let crossed = (inside ^ signs.next(w, iy, iz)) & within(w, &(0..cx_n));
+                for ix in positions(w, crossed) {
+                    let c00 = cell_to_vert[cell_index(ix, iy - 1, iz - 1)];
+                    let c10 = cell_to_vert[cell_index(ix, iy, iz - 1)];
+                    let c11 = cell_to_vert[cell_index(ix, iy, iz)];
+                    let c01 = cell_to_vert[cell_index(ix, iy - 1, iz)];
+                    if c00 != u16::MAX && c10 != u16::MAX && c11 != u16::MAX && c01 != u16::MAX {
+                        if inside & 1 << (ix % 64) != 0 {
+                            quads.push([c00, c10, c11, c01]);
+                        } else {
+                            quads.push([c00, c01, c11, c10]);
+                        }
                     }
                 }
             }
@@ -413,21 +385,20 @@ fn place_dual_vertices_and_quads(
     // 2. +Y edges from (ix, iy, iz) -> (ix, iy + 1, iz), ix in 1..nx-1, iz in 1..nz-1:
     for iz in 1..cz_n {
         for iy in 0..cy_n {
-            for ix in 1..cx_n {
-                let d0 = grid.values[grid.linear_index(ix, iy, iz)];
-                let d1 = grid.values[grid.linear_index(ix, iy + 1, iz)];
-                if (d0 <= 0.0) == (d1 <= 0.0) {
-                    continue;
-                }
-                let c00 = cell_to_vert[cell_index(ix - 1, iy, iz - 1)];
-                let c10 = cell_to_vert[cell_index(ix, iy, iz - 1)];
-                let c11 = cell_to_vert[cell_index(ix, iy, iz)];
-                let c01 = cell_to_vert[cell_index(ix - 1, iy, iz)];
-                if c00 != u16::MAX && c10 != u16::MAX && c11 != u16::MAX && c01 != u16::MAX {
-                    if d0 <= 0.0 {
-                        quads.push([c00, c01, c11, c10]);
-                    } else {
-                        quads.push([c00, c10, c11, c01]);
+            for w in 0..words {
+                let inside = signs.word(w, iy, iz);
+                let crossed = (inside ^ signs.word(w, iy + 1, iz)) & within(w, &(1..cx_n));
+                for ix in positions(w, crossed) {
+                    let c00 = cell_to_vert[cell_index(ix - 1, iy, iz - 1)];
+                    let c10 = cell_to_vert[cell_index(ix, iy, iz - 1)];
+                    let c11 = cell_to_vert[cell_index(ix, iy, iz)];
+                    let c01 = cell_to_vert[cell_index(ix - 1, iy, iz)];
+                    if c00 != u16::MAX && c10 != u16::MAX && c11 != u16::MAX && c01 != u16::MAX {
+                        if inside & 1 << (ix % 64) != 0 {
+                            quads.push([c00, c01, c11, c10]);
+                        } else {
+                            quads.push([c00, c10, c11, c01]);
+                        }
                     }
                 }
             }
@@ -437,28 +408,55 @@ fn place_dual_vertices_and_quads(
     // 3. +Z edges from (ix, iy, iz) -> (ix, iy, iz + 1), ix in 1..nx-1, iy in 1..ny-1:
     for iz in 0..cz_n {
         for iy in 1..cy_n {
-            for ix in 1..cx_n {
-                let d0 = grid.values[grid.linear_index(ix, iy, iz)];
-                let d1 = grid.values[grid.linear_index(ix, iy, iz + 1)];
-                if (d0 <= 0.0) == (d1 <= 0.0) {
-                    continue;
-                }
-                let c00 = cell_to_vert[cell_index(ix - 1, iy - 1, iz)];
-                let c10 = cell_to_vert[cell_index(ix, iy - 1, iz)];
-                let c11 = cell_to_vert[cell_index(ix, iy, iz)];
-                let c01 = cell_to_vert[cell_index(ix - 1, iy, iz)];
-                if c00 != u16::MAX && c10 != u16::MAX && c11 != u16::MAX && c01 != u16::MAX {
-                    if d0 <= 0.0 {
-                        quads.push([c00, c10, c11, c01]);
-                    } else {
-                        quads.push([c00, c01, c11, c10]);
+            for w in 0..words {
+                let inside = signs.word(w, iy, iz);
+                let crossed = (inside ^ signs.word(w, iy, iz + 1)) & within(w, &(1..cx_n));
+                for ix in positions(w, crossed) {
+                    let c00 = cell_to_vert[cell_index(ix - 1, iy - 1, iz)];
+                    let c10 = cell_to_vert[cell_index(ix, iy - 1, iz)];
+                    let c11 = cell_to_vert[cell_index(ix, iy, iz)];
+                    let c01 = cell_to_vert[cell_index(ix - 1, iy, iz)];
+                    if c00 != u16::MAX && c10 != u16::MAX && c11 != u16::MAX && c01 != u16::MAX {
+                        if inside & 1 << (ix % 64) != 0 {
+                            quads.push([c00, c10, c11, c01]);
+                        } else {
+                            quads.push([c00, c01, c11, c10]);
+                        }
                     }
                 }
             }
         }
     }
 
-    Ok((positions, vertex_cells, quads))
+    Ok((vertices, vertex_cells, quads))
+}
+
+/// Middle of the points where the surface crosses the edges of `cell`.
+fn dual_vertex(grid: &SdfGrid, [cx, cy, cz]: [usize; 3]) -> Vec3 {
+    let corners: [f32; 8] = std::array::from_fn(|i| {
+        grid.values[grid.linear_index(cx + (i & 1), cy + (i >> 1 & 1), cz + (i >> 2))]
+    });
+    let mut sum = Vec3::ZERO;
+    let mut crossings = 0_u32;
+    for &(a, b) in &CUBE_EDGES {
+        let (da, db) = (corners[a], corners[b]);
+        if (da <= 0.0) != (db <= 0.0) {
+            let denom = da - db;
+            let t = if denom.abs() > 1e-8 {
+                (da / denom).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            sum += CORNER_OFFSETS[a].lerp(CORNER_OFFSETS[b], t);
+            crossings += 1;
+        }
+    }
+    let local = if crossings > 0 {
+        sum / (crossings as f32)
+    } else {
+        Vec3::splat(0.5)
+    };
+    grid.voxel_pos(cx, cy, cz) + local * grid.cell_size(cx, cy, cz)
 }
 
 /// Fast allocation-lean umbrella Laplacian / Taubin `(λ, μ)` smoother accumulating directly over

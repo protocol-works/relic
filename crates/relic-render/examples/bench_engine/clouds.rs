@@ -9,7 +9,7 @@ const CLOUD_POINTS: usize = 1_000_000;
 const CLOUD_SEGMENTS: usize = 500_000;
 
 /// A still scene of a million points and half a million line segments in a box.
-fn cloud_scene() -> (Scene, Camera) {
+pub(super) fn cloud_scene() -> (Scene, Camera) {
     let mut scene = Scene::new().with_background(0x000000);
     let at = |i: usize, salt: i32| {
         let h = |k: i32| hash(i as i32, salt + k) - 0.5;

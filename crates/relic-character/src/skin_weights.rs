@@ -9,6 +9,7 @@ use glam::Vec3;
 use relic_anim::Rig;
 use relic_core::{Vertex, normalize_skin_weights};
 
+use crate::parallel::for_each_chunk;
 use crate::sdf::SdfGrid;
 
 /// Fixed-point distance quantization (`1 / 65536 m` ≈ `15.3 µm`) for integer-exact Dijkstra ordering.
@@ -184,37 +185,52 @@ pub fn smooth_skin_weights(binding: &mut SkinBinding, indices: &[u16], passes: u
         *slot += 1;
     }
 
-    let mut mix: Vec<(u16, f32)> = Vec::with_capacity(64);
+    let mut now: Vec<Influences> = binding
+        .joints
+        .iter()
+        .copied()
+        .zip(binding.weights.iter().copied())
+        .collect();
+    let mut next = now.clone();
+    const CHUNK: usize = 1024;
     for _ in 0..passes {
-        let (joints, weights) = (binding.joints.clone(), binding.weights.clone());
-        for v in 0..n {
-            let around = &neighbours[first[v] as usize..first[v + 1] as usize];
-            if around.is_empty() {
-                continue;
-            }
-            mix.clear();
-            let mut add = |from: usize, share: f32| {
-                for (&bone, &w) in joints[from].iter().zip(&weights[from]) {
-                    if w <= 0.0 {
-                        continue;
-                    }
-                    match mix.iter_mut().find(|(b, _)| *b == bone) {
-                        Some((_, sum)) => *sum += w * share,
-                        None => mix.push((bone, w * share)),
-                    }
+        for_each_chunk(&mut next, CHUNK, |at, next| {
+            let mut mix: Vec<(u16, f32)> = Vec::with_capacity(64);
+            for (v, slot) in (at * CHUNK..).zip(next) {
+                let around = &neighbours[first[v] as usize..first[v + 1] as usize];
+                if around.is_empty() {
+                    *slot = now[v];
+                    continue;
                 }
-            };
-            add(v, 0.5);
-            for &u in around {
-                add(usize::from(u), 0.5 / around.len() as f32);
+                mix.clear();
+                let mut add = |(joints, weights): &Influences, share: f32| {
+                    for (&bone, &w) in joints.iter().zip(weights) {
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        match mix.iter_mut().find(|(b, _)| *b == bone) {
+                            Some((_, sum)) => *sum += w * share,
+                            None => mix.push((bone, w * share)),
+                        }
+                    }
+                };
+                add(&now[v], 0.5);
+                for &u in around {
+                    add(&now[usize::from(u)], 0.5 / around.len() as f32);
+                }
+                *slot = strongest_four(&mut mix);
             }
-            (binding.joints[v], binding.weights[v]) = strongest_four(&mut mix);
-        }
+        });
+        std::mem::swap(&mut now, &mut next);
     }
+    (binding.joints, binding.weights) = now.into_iter().unzip();
 }
 
+/// Joints of a vertex and their weights.
+type Influences = ([u16; 4], [f32; 4]);
+
 /// The four largest entries of `mix`, normalized; unused slots repeat the first bone.
-pub(crate) fn strongest_four(mix: &mut [(u16, f32)]) -> ([u16; 4], [f32; 4]) {
+pub(crate) fn strongest_four(mix: &mut [(u16, f32)]) -> Influences {
     mix.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let lead = mix.first().map_or(0, |m| m.0);
     let mut joints = [lead; 4];
@@ -468,30 +484,31 @@ pub fn compute_geodesic_skin_weights(
         }
     }
 
-    // 18-connected interior step costs (6 axial + 12 face-diagonal gated on axial interiority so
-    // diagonal moves can NEVER jump across a 1-voxel air gap).
-    const AXIAL: [(isize, isize, isize); 6] = [
-        (-1, 0, 0),
-        (1, 0, 0),
-        (0, -1, 0),
-        (0, 1, 0),
-        (0, 0, -1),
-        (0, 0, 1),
+    // 18-connected interior steps: 6 axial, and 12 face-diagonal ones gated on axial interiority,
+    // so diagonal moves can NEVER jump across a 1-voxel air gap.
+    const FACE_DIAGONALS: [[usize; 2]; 12] = [
+        [0, 2],
+        [0, 3],
+        [1, 2],
+        [1, 3],
+        [0, 4],
+        [0, 5],
+        [1, 4],
+        [1, 5],
+        [2, 4],
+        [2, 5],
+        [3, 4],
+        [3, 5],
     ];
-    const FACE_DIAG: [(isize, isize, isize); 12] = [
-        (-1, -1, 0),
-        (-1, 1, 0),
-        (1, -1, 0),
-        (1, 1, 0),
-        (-1, 0, -1),
-        (-1, 0, 1),
-        (1, 0, -1),
-        (1, 0, 1),
-        (0, -1, -1),
-        (0, -1, 1),
-        (0, 1, -1),
-        (0, 1, 1),
-    ];
+    let strides = [1, nx as isize, (nx * ny) as isize];
+    // Squared distance from each grid line to the next.
+    let gaps2: [Vec<f32>; 3] = std::array::from_fn(|axis| {
+        let lines = &grid.axes[axis];
+        lines
+            .windows(2)
+            .map(|pair| (pair[0] - pair[1]) * (pair[0] - pair[1]))
+            .collect()
+    });
 
     while let Some((d_cur, u_id, bone)) = frontier.pop() {
         if top4[u_id as usize]
@@ -501,70 +518,42 @@ pub fn compute_geodesic_skin_weights(
         {
             continue;
         }
-        let [ux, uy, uz] = in_coords[u_id as usize];
-        let (ix, iy, iz) = (ux as isize, uy as isize, uz as isize);
-        let here = grid.voxel_pos(ux.into(), uy.into(), uz.into());
-        let step_to = |x: isize, y: isize, z: isize| {
-            let there = grid.voxel_pos(x as usize, y as usize, z as usize);
-            quantize_dist(here.distance(there)).max(1)
-        };
-
-        for &(dx, dy, dz) in &AXIAL {
-            let (nx_i, ny_i, nz_i) = (ix + dx, iy + dy, iz + dz);
-            if nx_i < 0
-                || ny_i < 0
-                || nz_i < 0
-                || nx_i >= nx as isize
-                || ny_i >= ny as isize
-                || nz_i >= nz as isize
-            {
+        let at = in_coords[u_id as usize].map(usize::from);
+        let here = grid.linear_index(at[0], at[1], at[2]);
+        // Interior neighbors to the lower and upper side of each axis: offset, squared distance.
+        let mut sides = [None; 6];
+        for (k, side) in sides.iter_mut().enumerate() {
+            let (axis, up) = (k / 2, k % 2 == 1);
+            let (gap, offset) = if up {
+                (at[axis], strides[axis])
+            } else {
+                (at[axis].wrapping_sub(1), -strides[axis])
+            };
+            // There is no gap beyond the border.
+            let Some(&gap2) = gaps2[axis].get(gap) else {
                 continue;
-            }
-            let v_id = voxel_to_in[grid.linear_index(nx_i as usize, ny_i as usize, nz_i as usize)];
-            if v_id != NO_INTERIOR {
-                let nd = d_cur.saturating_add(step_to(nx_i, ny_i, nz_i));
-                if top4[v_id as usize].try_reach(bone, nd, reach) {
-                    frontier.push(nd, v_id, bone);
-                }
-            }
-        }
-
-        for &(dx, dy, dz) in &FACE_DIAG {
-            let (nx_i, ny_i, nz_i) = (ix + dx, iy + dy, iz + dz);
-            if nx_i < 0
-                || ny_i < 0
-                || nz_i < 0
-                || nx_i >= nx as isize
-                || ny_i >= ny as isize
-                || nz_i >= nz as isize
-            {
-                continue;
-            }
-            let v_id = voxel_to_in[grid.linear_index(nx_i as usize, ny_i as usize, nz_i as usize)];
+            };
+            let v_id = voxel_to_in[here.wrapping_add_signed(offset)];
             if v_id == NO_INTERIOR {
                 continue;
             }
+            *side = Some((offset, gap2));
+            let nd = d_cur.saturating_add(quantize_dist(gap2.sqrt()).max(1));
+            if top4[v_id as usize].try_reach(bone, nd, reach) {
+                frontier.push(nd, v_id, bone);
+            }
+        }
+
+        for [a, b] in FACE_DIAGONALS {
             // Require BOTH axial intermediate neighbors to be interior so diagonals never bridge gaps!
-            let (ax1, ax2) = if dz == 0 {
-                (
-                    grid.linear_index(nx_i as usize, iy as usize, iz as usize),
-                    grid.linear_index(ix as usize, ny_i as usize, iz as usize),
-                )
-            } else if dy == 0 {
-                (
-                    grid.linear_index(nx_i as usize, iy as usize, iz as usize),
-                    grid.linear_index(ix as usize, iy as usize, nz_i as usize),
-                )
-            } else {
-                (
-                    grid.linear_index(ix as usize, ny_i as usize, iz as usize),
-                    grid.linear_index(ix as usize, iy as usize, nz_i as usize),
-                )
+            let (Some((offset_a, gap2_a)), Some((offset_b, gap2_b))) = (sides[a], sides[b]) else {
+                continue;
             };
-            if voxel_to_in[ax1] == NO_INTERIOR || voxel_to_in[ax2] == NO_INTERIOR {
+            let v_id = voxel_to_in[here.wrapping_add_signed(offset_a + offset_b)];
+            if v_id == NO_INTERIOR {
                 continue;
             }
-            let nd = d_cur.saturating_add(step_to(nx_i, ny_i, nz_i));
+            let nd = d_cur.saturating_add(quantize_dist((gap2_a + gap2_b).sqrt()).max(1));
             if top4[v_id as usize].try_reach(bone, nd, reach) {
                 frontier.push(nd, v_id, bone);
             }
@@ -572,13 +561,10 @@ pub fn compute_geodesic_skin_weights(
     }
 
     // Reconstruct sub-voxel geodesic distances & C^inf softmax weights per surface vertex.
-    let mut joints = Vec::with_capacity(vert_count);
-    let mut weights = Vec::with_capacity(vert_count);
-    let mut cand_bones = [NO_BONE; 16];
-    let mut cand_dists = [f32::INFINITY; 16];
-
-    for (vi, vert) in vertices.iter().enumerate() {
+    let influences = |vi: usize, vert: &Vertex| -> Influences {
         let p = Vec3::from_array(vert.pos);
+        let mut cand_bones = [NO_BONE; 16];
+        let mut cand_dists = [f32::INFINITY; 16];
         let mut cand_len = 0_usize;
 
         let mut cells_to_probe = [[0_usize; 3]; 2];
@@ -639,9 +625,7 @@ pub fn compute_geodesic_skin_weights(
                     best_b = seg.bone;
                 }
             }
-            joints.push([best_b, 0, 0, 0]);
-            weights.push([1.0, 0.0, 0.0, 0.0]);
-            continue;
+            return ([best_b, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]);
         }
 
         // Sort candidates ascending by geodesic distance and pick top 4.
@@ -670,9 +654,16 @@ pub fn compute_geodesic_skin_weights(
                 vj[k] = vj[0];
             }
         }
-        joints.push(vj);
-        weights.push(norm_w);
-    }
+        (vj, norm_w)
+    };
+    const CHUNK: usize = 1024;
+    let mut bound: Vec<Influences> = vec![([0; 4], [0.0; 4]); vert_count];
+    for_each_chunk(&mut bound, CHUNK, |at, bound| {
+        for ((vi, vert), slot) in (at * CHUNK..).zip(&vertices[at * CHUNK..]).zip(bound) {
+            *slot = influences(vi, vert);
+        }
+    });
+    let (joints, weights) = bound.into_iter().unzip();
 
     SkinBinding {
         joints,

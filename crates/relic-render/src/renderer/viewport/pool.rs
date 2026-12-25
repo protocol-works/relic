@@ -636,6 +636,7 @@ impl ViewportPool {
             total.vertex_buffer_switches = total
                 .vertex_buffer_switches
                 .saturating_add(s.vertex_buffer_switches);
+            total.reused_instances = total.reused_instances.saturating_add(s.reused_instances);
             total.bytes_uploaded = total.bytes_uploaded.saturating_add(s.bytes_uploaded);
             total.cpu.prepare_us = total.cpu.prepare_us.saturating_add(s.cpu.prepare_us);
             total.cpu.graph_us = total.cpu.graph_us.saturating_add(s.cpu.graph_us);

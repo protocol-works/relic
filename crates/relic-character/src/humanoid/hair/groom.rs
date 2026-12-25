@@ -9,7 +9,7 @@ use glam::{Quat, Vec3};
 use relic_core::math::{hash, smoothstep};
 
 use super::atlas::{OUTER, STRAY, TILES};
-use super::{Lock, LockPoint};
+use super::{Lock, LockPoint, grow_each, repeat};
 use crate::humanoid::head::scalp;
 use crate::humanoid::landmarks::Landmarks;
 use crate::humanoid::params::{HairStyle, HumanoidBodyParams};
@@ -50,11 +50,8 @@ impl Scalp<'_> {
 
     /// The skin in direction `d` from the middle of the cranium.
     fn surface(&self, d: Vec3) -> Vec3 {
-        let mut r = 0.16;
-        for _ in 0..24 {
-            r -= self.over(CRANIUM + d * r).0 * 0.9;
-        }
-        CRANIUM + d * r
+        let step = |r: f32| r - self.over(CRANIUM + d * r).0 * 0.9;
+        CRANIUM + d * repeat(24, 0.16, step)
     }
 }
 
@@ -85,9 +82,8 @@ pub(super) fn grow(p: &HumanoidBodyParams, lm: &Landmarks) -> Vec<Lock> {
             width: 0.0110,
         },
     };
-    let mut locks = Vec::new();
     let golden = PI * (3.0 - 5.0_f32.sqrt());
-    for i in 0..comb.roots {
+    let mut locks = grow_each(comb.roots, |i| {
         let r = |k: i32| hash(i as i32, 700 + k);
         let y = 1.0 - 2.0 * (i as f32 + r(0)) / comb.roots as f32;
         let turn = golden * i as f32 + 0.5 * r(1);
@@ -95,14 +91,14 @@ pub(super) fn grow(p: &HumanoidBodyParams, lm: &Landmarks) -> Vec<Lock> {
         let root = scalp.surface(Vec3::new(ring * turn.sin(), y, ring * turn.cos()));
         // An uneven hairline, thinner towards its edge.
         if above_hairline(root) < 0.012 * r(2) * r(2) - 0.001 {
-            continue;
+            return None;
         }
         // Tucked behind the ear, a bob leaves only roots in front of it.
         if p.hair == HairStyle::Bob && root.x > 0.0 && root.y < 0.130 && root.z > -0.020 {
-            continue;
+            return None;
         }
-        locks.extend(comb.lock(&scalp, root, &r));
-    }
+        comb.lock(&scalp, root, &r)
+    });
     match p.hair {
         HairStyle::Ponytail => tail(&mut locks),
         HairStyle::Bun => bun(&mut locks),

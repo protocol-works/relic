@@ -43,6 +43,13 @@ pub(crate) struct GeoBatch {
     /// its own uniform buffer.
     pub(super) uses_shared_scene_bg: bool,
     pub(super) last_used: u64,
+    /// How many `instances` are the ones [`super::opaque_reuse`] recorded, when the current view
+    /// starts with them.
+    pub(super) carried_len: Option<usize>,
+    /// `(buffer, content)` generations of `pass` that hold exactly the recorded instances.
+    pub(super) resident: Option<(u64, u64)>,
+    /// Bytes written to the instance buffer for the current view, until they are counted.
+    pub(super) written_bytes: u64,
 }
 
 impl GeoBatch {
@@ -67,7 +74,51 @@ impl GeoBatch {
             order: usize::MAX,
             uses_shared_scene_bg: false,
             last_used,
+            carried_len: None,
+            resident: None,
+            written_bytes: 0,
         }
+    }
+
+    /// Generations that tell what the instance buffer holds, and in which buffer.
+    #[inline]
+    fn instance_generations(&self) -> (u64, u64) {
+        (
+            self.pass.buffer_generation(),
+            self.pass.instance_content_generation(),
+        )
+    }
+
+    /// Uploads `instances` for a batch drawn with the shared scene bindings. Recorded instances
+    /// the buffer still holds are not even compared with it.
+    pub(super) fn upload_instances(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+    ) {
+        let recorded = self.carried_len == Some(self.instances.len());
+        if recorded
+            && self.resident == Some(self.instance_generations())
+            && self.pass.count() as usize == self.instances.len()
+        {
+            return;
+        }
+        self.track_instance_writes(|batch| {
+            batch
+                .pass
+                .upload_instances_only(device, uploader, &batch.instances);
+        });
+        if recorded {
+            self.resident = Some(self.instance_generations());
+        }
+    }
+
+    /// Runs `upload` and notes how much it wrote to the instance buffer.
+    #[inline]
+    pub(super) fn track_instance_writes(&mut self, upload: impl FnOnce(&mut Self)) {
+        let before = self.pass.instance_bytes_written();
+        upload(self);
+        self.written_bytes += self.pass.instance_bytes_written() - before;
     }
 
     #[inline]

@@ -57,7 +57,8 @@ pub use character::{
 };
 pub use creature::{CreatureBlueprint, build_creature};
 pub use humanoid::{
-    BottomStyle, Footwear, HairStyle, HumanoidBodyParams, Outfit, TopStyle, build_humanoid,
+    BottomStyle, Footwear, HairStyle, HumanoidBodyParams, HumanoidBuildTimings, Outfit, TopStyle,
+    build_humanoid, build_humanoid_timed,
 };
 pub use locomotion::CreatureAnimator;
 pub use sdf::{

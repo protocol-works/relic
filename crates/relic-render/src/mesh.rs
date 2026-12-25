@@ -702,6 +702,8 @@ pub struct InstancedMeshPass {
     scene_bg_generation: u64,
     buffer_generation: u64,
     instance_content_generation: u64,
+    /// Bytes written to the instance buffer by dynamic uploads since this pass was created.
+    instance_bytes_written: u64,
     uploaded_words: Vec<u32>,
     use_lit_scene_bg: bool,
     frame: LitFrameBindings,
@@ -786,6 +788,7 @@ impl InstancedMeshPass {
             scene_bg_generation: 0,
             buffer_generation: next_buffer_generation(),
             instance_content_generation: 1,
+            instance_bytes_written: 0,
             uploaded_words: Vec::new(),
             use_lit_scene_bg: false,
             frame: LitFrameBindings::default(),
@@ -984,13 +987,15 @@ impl InstancedMeshPass {
     }
 
     /// Monotonic generation incremented whenever the contents of [`Self::instance_buffer`] change.
-    #[cfg_attr(
-        not(feature = "compute"),
-        expect(dead_code, reason = "read by GPU culling static-scene signatures")
-    )]
     #[inline]
     pub(crate) fn instance_content_generation(&self) -> u64 {
         self.instance_content_generation
+    }
+
+    /// Bytes written to the instance buffer by dynamic uploads since this pass was created.
+    #[inline]
+    pub(crate) fn instance_bytes_written(&self) -> u64 {
+        self.instance_bytes_written
     }
 
     pub(super) fn invalidate_uploaded_cache(&mut self) {
@@ -1040,6 +1045,7 @@ impl InstancedMeshPass {
             (first_word * std::mem::size_of::<u32>()) as u64,
             bytemuck::cast_slice(&words[first_word..end_word]),
         );
+        self.instance_bytes_written += std::mem::size_of_val(&words[first_word..end_word]) as u64;
         self.instance_content_generation = self.instance_content_generation.wrapping_add(1);
         self.count
     }
@@ -1102,6 +1108,7 @@ impl InstancedMeshPass {
         let n = instances.len().min(self.capacity);
         if n > 0 {
             queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&instances[..n]));
+            self.instance_bytes_written += std::mem::size_of_val(&instances[..n]) as u64;
         }
         self.uploaded_words.clear();
         self.instance_content_generation = self.instance_content_generation.wrapping_add(1);

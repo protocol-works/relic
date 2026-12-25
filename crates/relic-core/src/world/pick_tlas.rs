@@ -771,7 +771,7 @@ impl Scene {
         }
 
         let mut limit = initial_limit;
-        for entry in &self.meshes {
+        for entry in self.meshes.iter() {
             if !entry.pickable || !self.graph.world_visible(entry.node) {
                 continue;
             }
@@ -895,7 +895,7 @@ impl Scene {
         }
         if !used_tlas {
             let mut limit = max_distance;
-            for entry in &self.meshes {
+            for entry in self.meshes.iter() {
                 if !super::is_mesh_entry_opaque(entry)
                     || entry.material.shadow_catcher
                     || !self.graph.world_visible(entry.node)

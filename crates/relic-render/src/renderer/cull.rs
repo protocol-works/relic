@@ -250,7 +250,10 @@ impl Renderer {
             scene,
             worlds,
             visible_nodes,
-            camera_frustum,
+            (
+                camera_frustum,
+                self.opaque_reuse.carried_visibility(scene, camera),
+            ),
             self.formats_generation,
             self.formats.samples,
             self.batches.eviction_generation(),
@@ -267,6 +270,13 @@ impl Renderer {
             plane_bounds.merge(scratch.mesh_cache.plane_bounds);
         }
 
+        self.begin_mesh_collection(
+            (device, queue),
+            (scene, camera),
+            collect_shadow_casters,
+            frame,
+            scratch,
+        );
         let n = scratch.mesh_cache.entries.len();
 
         let eye = camera.eye;
@@ -361,6 +371,7 @@ impl Renderer {
                         outlined,
                     });
                 } else {
+                    scratch.blended.push(ei as u32);
                     let key = scratch.mesh_cache.geo_slots[meta.geo_slot as usize].raw_key;
                     let pos = worlds
                         .get(meta.node.index())
@@ -412,7 +423,8 @@ impl Renderer {
             }
         };
 
-        if scratch.mesh_cache.fallback_indices.is_empty() {
+        let carried = self.opaque_reuse.carries();
+        if !carried && scratch.mesh_cache.fallback_indices.is_empty() {
             let mut i = 0;
             while i + 8 <= n {
                 if scratch.mesh_cache.in_camera[i..i + 8] == [false; 8] {
@@ -448,7 +460,24 @@ impl Renderer {
                 flush_vis(self, scratch, &mut parent_cache, &vis_buf[..vis_len]);
             }
         } else {
-            for i in 0..n {
+            // A carried view still visits what is sorted by depth or prepared outside the cache.
+            let mut next = 0;
+            let mut next_fallback = 0;
+            loop {
+                let i = if carried {
+                    let Some(i) = next_ascending(
+                        (self.opaque_reuse.blended(), &mut next),
+                        (&scratch.mesh_cache.fallback_indices, &mut next_fallback),
+                    ) else {
+                        break;
+                    };
+                    i as usize
+                } else if next < n {
+                    next += 1;
+                    next - 1
+                } else {
+                    break;
+                };
                 if scratch.mesh_cache.entries[i].is_fallback() {
                     if vis_len > 0 {
                         flush_vis(self, scratch, &mut parent_cache, &vis_buf[..vis_len]);
@@ -486,12 +515,29 @@ impl Renderer {
             }
         }
 
+        if carried {
+            visible_cached = self.opaque_reuse.visible();
+        } else {
+            self.end_mesh_collection(visible_cached, scratch);
+        }
         self.stats.instances += visible_cached;
         self.stats.culled_meshes += scratch
             .mesh_cache
             .active_count
             .saturating_sub(visible_cached);
     }
+}
+
+/// The lowest index not visited yet in either of two ascending lists without common indices.
+fn next_ascending(a: (&[u32], &mut usize), b: (&[u32], &mut usize)) -> Option<u32> {
+    let (from, at) = match (a.0.get(*a.1), b.0.get(*b.1)) {
+        (Some(x), Some(y)) if y < x => b,
+        (None, _) => b,
+        _ => a,
+    };
+    let index = from.get(*at).copied()?;
+    *at += 1;
+    Some(index)
 }
 
 /// Evaluates shadow-slot visibility bitmasks for `candidate_mask` slots in SIMD across up to

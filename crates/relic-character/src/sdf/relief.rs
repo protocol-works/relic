@@ -1,14 +1,15 @@
 //! Sculpting strokes on a base volume ([`Relief`], [`Stroke`]): the implicit counterpart of
 //! pushing and pulling clay.
 
-use glam::Vec3;
+use glam::{Vec3, Vec4};
 use relic_core::Aabb;
-use relic_core::math::smoothstep;
 
 use super::SdfPrimitive;
+use super::lanes::{Sample4, Vec3x4, eval_primitive};
+use super::strokes::StrokeSet;
 
 /// Beyond this many widths a stroke has faded to nothing.
-const FADE: f32 = 2.6;
+pub(super) const FADE: f32 = 2.6;
 
 /// One point along a [`Stroke`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,11 +42,11 @@ const RESAMPLE: usize = 3;
 /// so the points need not lie exactly on the surface.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stroke {
-    points: Vec<StrokePoint>,
-    power: f32,
-    direction: Vec3,
-    bounds: Aabb,
-    reach: f32,
+    pub(super) points: Vec<StrokePoint>,
+    pub(super) power: f32,
+    pub(super) direction: Vec3,
+    pub(super) bounds: Aabb,
+    pub(super) reach: f32,
 }
 
 impl Stroke {
@@ -84,64 +85,6 @@ impl Stroke {
     /// Greatest amount this stroke raises the surface.
     fn highest(&self) -> f32 {
         self.points.iter().fold(0.0, |m, p| m.max(p.height))
-    }
-
-    /// Height added at `p` and its gradient.
-    #[inline]
-    fn eval(&self, p: Vec3) -> (f32, Vec3) {
-        if !self.bounds.contains(p) {
-            return (0.0, Vec3::ZERO);
-        }
-        let across = |v: Vec3| v - self.direction * v.dot(self.direction);
-        // The closest segments share the result. Taking only the closest one would tear the
-        // surface open where a curved stroke is equally far on two sides.
-        const SHARE: f32 = 0.12;
-        let half = 0.5 * self.power;
-        // Shifted so that the bell reaches zero exactly where it is cut off.
-        let floor = (-(FADE * FADE).powf(half)).exp();
-        let mut sum = (0.0_f32, 0.0_f32, Vec3::ZERO);
-        let mut nearest = f32::INFINITY;
-        let mut add = |a: &StrokePoint, b: &StrokePoint| {
-            let rel = p - a.position;
-            let (ap, ab) = (across(rel), across(b.position - a.position));
-            let t = (ap.dot(ab) / ab.length_squared().max(1e-12)).clamp(0.0, 1.0);
-            let away = ap - ab * t;
-            let width = (a.width + (b.width - a.width) * t).max(1e-5);
-            let q2 = away.length_squared() / (width * width);
-            if q2 > nearest + 12.0 * SHARE {
-                return;
-            }
-            // Shares are relative to the closest segment so far, which keeps them representable.
-            if q2 < nearest {
-                if nearest.is_finite() {
-                    let fade = ((q2 - nearest) / SHARE).exp();
-                    sum = (sum.0 * fade, sum.1 * fade, sum.2 * fade);
-                }
-                nearest = q2;
-            }
-            let share = ((nearest - q2) / SHARE).exp();
-            sum.0 += share;
-            if q2 >= FADE * FADE {
-                return;
-            }
-            let depth = (rel - (b.position - a.position) * t).dot(self.direction);
-            let height = (a.height + (b.height - a.height) * t)
-                * smoothstep(-2.0 * self.reach, -self.reach, depth);
-            let q = q2.powf(half);
-            let bell = (-q).exp();
-            sum.1 += share * height * (bell - floor).max(0.0);
-            if q2 > 1e-10 {
-                let slope = -height * bell * self.power * q / (q2 * width * width);
-                sum.2 += away * (share * slope);
-            }
-        };
-        match self.points.as_slice() {
-            [] => return (0.0, Vec3::ZERO),
-            [only] => add(only, only),
-            points => points.windows(2).for_each(|pair| add(&pair[0], &pair[1])),
-        }
-        let inv = 1.0 / sum.0.max(1e-20);
-        (sum.1 * inv, sum.2 * inv)
     }
 }
 
@@ -193,7 +136,9 @@ fn smooth_curve(points: &[StrokePoint]) -> Vec<StrokePoint> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Relief {
     base: SdfPrimitive,
-    strokes: Vec<Stroke>,
+    strokes: StrokeSet,
+    /// Greatest amount all strokes together raise the surface.
+    highest: f32,
 }
 
 impl Relief {
@@ -201,34 +146,43 @@ impl Relief {
     pub fn new(base: impl Into<SdfPrimitive>, strokes: Vec<Stroke>) -> Self {
         Self {
             base: base.into(),
-            strokes,
+            strokes: StrokeSet::new(&strokes),
+            highest: strokes.iter().map(Stroke::highest).sum(),
         }
     }
 
     /// First-order signed distance and unit gradient at `p`. The zero level is exact.
     pub(super) fn eval_with_gradient(&self, p: Vec3) -> (f32, Vec3) {
-        let (mut d, mut g) = self.base.eval_with_gradient(p);
-        let facing = g;
-        for stroke in &self.strokes {
-            // A tool only bites where the surface faces it; on a flank it would smear.
-            let share = smoothstep(0.05, 0.50, facing.dot(stroke.direction));
-            if share <= 0.0 {
-                continue;
-            }
-            let (height, slope) = stroke.eval(p);
-            d -= height * share;
-            g -= slope * share;
-        }
-        // Steep flanks make the raw value change faster than the distance does.
-        let steepness = g.length().max(1.0);
-        (d / steepness, g.normalize_or(Vec3::Y))
+        let (d, g) = self.strokes.raise(p, self.base.eval_with_gradient(p));
+        flatten(d, g)
+    }
+
+    /// [`Self::eval_with_gradient`] at four points.
+    pub(super) fn eval_lanes(&self, p: Vec3x4) -> Sample4 {
+        let (d, g) = eval_primitive(&self.base, p);
+        let (points, grads) = (p.to_vecs(), g.to_vecs());
+        let raised: [(f32, Vec3); 4] = std::array::from_fn(|i| {
+            let (d, g) = self.strokes.raise(points[i], (d[i], grads[i]));
+            flatten(d, g)
+        });
+        (
+            Vec4::from_array(raised.map(|r| r.0)),
+            Vec3x4::new(raised.map(|r| r.1)),
+        )
     }
 
     pub(super) fn aabb(&self) -> Aabb {
         let b = self.base.local_aabb();
-        let pad = Vec3::splat(self.strokes.iter().map(Stroke::highest).sum());
+        let pad = Vec3::splat(self.highest);
         Aabb::new(b.min - pad, b.max + pad)
     }
+}
+
+/// Distance and unit gradient from a raw value and its gradient. Steep flanks make the raw value
+/// change faster than the distance does.
+#[inline]
+fn flatten(d: f32, g: Vec3) -> (f32, Vec3) {
+    (d / g.length().max(1.0), g.normalize_or(Vec3::Y))
 }
 
 #[cfg(test)]
@@ -256,6 +210,12 @@ mod tests {
         assert!(back.abs() < 1e-6, "back is {back} off");
     }
 
+    /// Height of `strokes` at `p` and its gradient, seen from the front.
+    fn height(strokes: &StrokeSet, p: Vec3) -> (f32, Vec3) {
+        let (d, g) = strokes.raise(p, (0.0, Vec3::Z));
+        (-d, Vec3::Z - g)
+    }
+
     /// A jump in height would tear the surface open.
     #[test]
     fn a_bent_stroke_of_varying_width_is_continuous() {
@@ -271,12 +231,13 @@ mod tests {
             Vec3::Z,
             0.05,
         );
+        let fold = StrokeSet::new(&[fold]);
         let step = 1e-4;
         for row in 0..60 {
             let mut before: Option<f32> = None;
             for col in 0..800 {
                 let p = Vec3::new(col as f32 * step - 0.02, row as f32 * 1e-3 - 0.03, 0.0);
-                let (h, _) = fold.eval(p);
+                let (h, _) = height(&fold, p);
                 if let Some(last) = before {
                     assert!((h - last).abs() < 2.5 * step, "jump at {p}: {last} to {h}");
                 }
@@ -296,7 +257,7 @@ mod tests {
         let head = Relief::new(ball(), vec![dent]);
         let raw = |p: Vec3| {
             let (d, g) = head.base.eval_with_gradient(p);
-            let (h, s) = head.strokes[0].eval(p);
+            let (h, s) = height(&head.strokes, p);
             (d - h, g - s)
         };
         let p = Vec3::new(0.018, 0.012, 0.096);
