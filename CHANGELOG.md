@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Wave 19: Resting Worlds, Wide Colliders, Joints & Motion Search (`relic-physics`, `relic-anim`)
+
+- `PhysicsWorld::step` returns at once while every dynamic body sleeps, no body is kinematic and
+  nothing was edited. `sync_to_scene` leaves nodes alone that already hold their body's pose, so a
+  resting world no longer invalidates the scene's world matrices.
+- Very wide sleeping or static colliders, such as floors, are swept as a list of their own in the
+  broadphase, so they no longer pair every body with every prop.
+- Joints are prepared once per substep instead of in every solver iteration.
+- Motion matching skips blocks of frames by their feature bounds, and `frame_at` finds its clip
+  by binary search. All results are bit-identical.
+- `bench_engine` has physics rows for these cases (`--physics-only`, `--row=<label>`).
+
 ### Performance — Wave 19: Keyed Meshes, Bakes, Font Atlases & Heightfields (`relic-core`)
 
 - Re-stating an unchanged shared custom mesh in a keyed scene no longer reads its vertices, so the

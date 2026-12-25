@@ -22,6 +22,8 @@
 //!    isolated 6-substep `GpuSpringCloth::step` dispatch cost and full compute + HDR PostFX frame.
 //! 5. **CPU `PhysicsWorld` (`200` bodies: box stacks, spheres, capsules, joints, concave `TriMesh`,
 //!    `300` steps = `1,200` substeps)**: pure CPU broadphase + narrow-phase + PGS solver `us/step`.
+//!    Then a sleeping pile and a mostly static level synced to a scene, a crowded level on one
+//!    floor, and hanging chains. `--physics-only` runs just these, and `--row=5e` one of them.
 //! 6. **CPU SAH `Bvh` Raycasting (`10,000` rays vs `10,240`-triangle mesh `Bvh`)**: pure CPU
 //!    `ns/ray`.
 //! 7. **`1,000,000` `SplatPass` Gaussian splats**: the frame with a still camera, and a re-sort
@@ -41,6 +43,7 @@
 #![forbid(unsafe_code)]
 
 mod clouds;
+mod physics;
 mod report;
 mod scatter;
 mod scene_passes;
@@ -85,8 +88,6 @@ const RETINA_WIDTH: u32 = 2560;
 const RETINA_HEIGHT: u32 = 1440;
 const GPU_WARMUP_FRAMES: usize = 12;
 const GPU_SAMPLE_FRAMES: usize = 40;
-const PHYSICS_STEPS_PER_TRIAL: usize = 300;
-const PHYSICS_TRIALS: usize = 7;
 const BVH_RAY_COUNT: usize = 10_000;
 const BVH_WARMUP_PASSES: usize = 3;
 const BVH_SAMPLE_PASSES: usize = 25;
@@ -850,152 +851,6 @@ fn bench_compute_particles_and_cloth(
     })
 }
 
-fn build_synthetic_200_body_physics_world(
-    bowl: &Arc<MeshData>,
-) -> (PhysicsWorld, relic_physics::RigidBodyId) {
-    let mut world = PhysicsWorld::new().with_solver_iterations(10, 4);
-
-    // 1. Static concave TriMesh bowl + safety floor + 4 perimeter static walls (`6` static bodies).
-    world.add_body(RigidBody::fixed(PhysicsShape::trimesh(Arc::clone(bowl))));
-    world.add_body(
-        RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(14.0, 0.5, 14.0)))
-            .with_position(Vec3::new(0.0, -2.25, 0.0)),
-    );
-    for (wx, wz, hx, hz) in [
-        (7.5, 0.0, 0.4, 7.5),
-        (-7.5, 0.0, 0.4, 7.5),
-        (0.0, 7.5, 7.5, 0.4),
-        (0.0, -7.5, 7.5, 0.4),
-    ] {
-        world.add_body(
-            RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(hx, 2.5, hz)))
-                .with_position(Vec3::new(wx, 0.0, wz)),
-        );
-    }
-
-    // 2. 16 stacked 6-tier box columns (`96` dynamic boxes with persistent 4-point SAT contacts).
-    for col in 0..16_u32 {
-        let ring = (col / 8) as f32;
-        let a = ((col % 8) as f32 / 8.0) * TAU + ring * 0.39;
-        let r = 1.35 + ring * 1.15;
-        let bx = a.cos() * r;
-        let bz = a.sin() * r;
-        for tier in 0..6_u32 {
-            let y = -1.52 + (tier as f32) * 0.46;
-            let rot = Quat::from_rotation_y((tier as f32) * 0.25 + a);
-            world.add_body(
-                RigidBody::dynamic(PhysicsShape::box_shape(Vec3::new(0.26, 0.22, 0.26)), 1.8)
-                    .with_position(Vec3::new(bx, y, bz))
-                    .with_rotation(rot)
-                    .with_friction(0.62)
-                    .with_restitution(0.12),
-            );
-        }
-    }
-
-    // 3. 56 dynamic spheres + 38 dynamic capsules raining and colliding (`94` dynamic bodies).
-    for i in 0..56_u32 {
-        let a = (i as f32) * 2.399_963_1;
-        let r = 0.4 + 2.4 * ((i as f32) / 56.0).sqrt();
-        let y = 0.4 + ((i % 7) as f32) * 0.42;
-        let vel = Vec3::new(-a.cos() * 3.2, -1.5, -a.sin() * 3.2);
-        world.add_body(
-            RigidBody::dynamic(PhysicsShape::sphere(0.21), 1.4)
-                .with_position(Vec3::new(a.cos() * r, y, a.sin() * r))
-                .with_velocity(vel)
-                .with_restitution(0.45)
-                .with_friction(0.48),
-        );
-    }
-    for i in 0..38_u32 {
-        let a = (i as f32) * 1.91;
-        let r = 0.7 + 2.3 * ((i as f32) / 38.0);
-        let y = 1.2 + ((i % 5) as f32) * 0.48;
-        world.add_body(
-            RigidBody::dynamic(PhysicsShape::capsule(0.16, 0.22), 1.6)
-                .with_position(Vec3::new(a.cos() * r, y, a.sin() * r))
-                .with_rotation(Quat::from_rotation_x(0.5 * (i as f32)))
-                .with_restitution(0.32)
-                .with_friction(0.52),
-        );
-    }
-
-    // 4. Jointed pendulum + motorized hinge (`4` bodies -> `6 + 96 + 94 + 4 = 200` bodies total!).
-    let anchor = world.add_body(
-        RigidBody::fixed(PhysicsShape::sphere(0.12)).with_position(Vec3::new(0.0, 2.8, 0.0)),
-    );
-    let bob = world.add_body(
-        RigidBody::dynamic(PhysicsShape::sphere(0.36), 8.5)
-            .with_position(Vec3::new(1.85, 2.1, 0.2))
-            .with_can_sleep(false),
-    );
-    world.add_distance_joint(DistanceJoint::rod(anchor, Vec3::ZERO, bob, Vec3::ZERO, 2.0));
-
-    let post = world.add_body(
-        RigidBody::fixed(PhysicsShape::box_shape(Vec3::new(0.12, 0.8, 0.12)))
-            .with_position(Vec3::new(-1.8, -0.95, 0.0)),
-    );
-    let paddle = world.add_body(
-        RigidBody::dynamic(PhysicsShape::box_shape(Vec3::new(0.65, 0.35, 0.10)), 3.0)
-            .with_position(Vec3::new(-1.03, -0.95, 0.0))
-            .with_can_sleep(false),
-    );
-    world.add_hinge_joint(
-        HingeJoint::new(
-            post,
-            Vec3::new(0.12, 0.0, 0.0),
-            Vec3::Y,
-            paddle,
-            Vec3::new(-0.65, 0.0, 0.0),
-            Vec3::Y,
-        )
-        .with_motor(2.2, 8.0),
-    );
-
-    (world, bob)
-}
-
-fn bench_cpu_physics_world(contact_refresh: ContactRefresh) -> (Stats, usize, u64) {
-    let dt = 1.0_f32 / 60.0;
-    let bowl = Arc::new(build_synthetic_concave_bowl(3.4, 6.8, -1.75, 32));
-
-    // Warmup run.
-    let (mut warm_world, _) = build_synthetic_200_body_physics_world(&bowl);
-    warm_world.contact_refresh = contact_refresh;
-    let body_count = warm_world.body_count();
-    for _ in 0..PHYSICS_STEPS_PER_TRIAL {
-        black_box(warm_world.step(black_box(dt)));
-    }
-
-    let mut trial_us_per_step = Vec::with_capacity(PHYSICS_TRIALS);
-    let mut checksum = 0_u64;
-
-    for trial in 0..PHYSICS_TRIALS {
-        let (mut world, bob) = build_synthetic_200_body_physics_world(&bowl);
-        world.contact_refresh = contact_refresh;
-        let t0 = Instant::now();
-        for _ in 0..PHYSICS_STEPS_PER_TRIAL {
-            black_box(world.step(black_box(dt)));
-        }
-        let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
-        trial_us_per_step.push(elapsed_us / (PHYSICS_STEPS_PER_TRIAL as f64));
-
-        if trial == 0
-            && let Some(b) = world.body(bob)
-        {
-            checksum = u64::from(b.position.x.to_bits())
-                ^ (u64::from(b.position.y.to_bits()) << 16)
-                ^ (u64::from(b.position.z.to_bits()) << 32);
-        }
-    }
-
-    (
-        Stats::from_samples(&trial_us_per_step),
-        body_count,
-        checksum,
-    )
-}
-
 fn bench_cpu_sah_bvh_raycast() -> (Stats, usize, usize) {
     // 64 radial x 80 tubular = 5,120 quads = 10,240 triangles (general procedural MeshData).
     let mesh = TorusGeometry::new(1.05, 0.36, 64, 80).to_mesh_data();
@@ -1126,6 +981,15 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // `--cpu-only` skips every GPU workload, for quick physics and raycast iterations.
     let cpu_only = has_flag("--cpu-only");
+    // `--physics-only` runs the rows of benchmark 5 alone.
+    if has_flag("--physics-only") {
+        let mut rows = report::BenchReport::new(report::TimingFlags::default());
+        physics::bench_physics(&mut rows);
+        if let Some(path) = parse_json_arg() {
+            rows.write_to(&path)?;
+        }
+        return Ok(());
+    }
     // `--skinned-vat-only` runs benchmark 10 alone.
     if has_flag("--skinned-vat-only") {
         let gpu = GpuContext::headless()?;
@@ -1368,17 +1232,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Err(err) => println!("GPU benchmarks skipped: {err}"),
     }
 
-    for (label, contact_refresh) in [
-        ("5. CPU PhysicsWorld", ContactRefresh::MovedBodies),
-        ("5b. ..contacts every substep", ContactRefresh::EverySubstep),
-    ] {
-        let (phys_us, body_count, phys_checksum) = bench_cpu_physics_world(contact_refresh);
-        bench_report.push(report::BenchRow::scalar(label, "us/step", phys_us));
-        println!(
-            "{label} ({body_count} bodies, 300 steps=1200 sub): median {:8.2} us/step | mean {:8.2} us/step | p90 {:8.2} us/step (checksum={phys_checksum:#018x})",
-            phys_us.median, phys_us.mean, phys_us.p90
-        );
-    }
+    physics::bench_physics(&mut bench_report);
 
     let (bvh_ns, tri_count, bvh_hits) = bench_cpu_sah_bvh_raycast();
     bench_report.push(report::BenchRow::scalar(

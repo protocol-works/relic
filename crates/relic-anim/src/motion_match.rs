@@ -8,11 +8,13 @@
 //! * Left and right foot 3D root-local velocities (`2 × Vec3 = 6` floats)
 //! * Hips 3D root-local velocity (`1 × Vec3 = 3` floats)
 //!
-//! [`search_best_frame`] scans the contiguous feature buffer with branch-and-bound early pruning
-//! (`0` heap allocations) and returns a [`MotionMatchResult`] designed to trigger
+//! [`search_best_frame`] compares eight frames at a time and skips blocks of frames whose bounding
+//! boxes are already too far away (`0` heap allocations) and returns a [`MotionMatchResult`] designed to trigger
 //! [`crate::Inertializer::transition`] whenever [`MotionMatchResult::switched`] is `true`.
 
+mod blocks;
 mod search;
+mod timeline;
 
 use glam::{Vec2, Vec3};
 use relic_core::{LoopMode, Transform};
@@ -21,6 +23,9 @@ use crate::clip::PoseClip;
 use crate::math::swing_twist_decomposition;
 use crate::pose::{LocalPose, ModelPose};
 use crate::rig::Rig;
+
+use blocks::FeatureBlocks;
+use timeline::ClipFrames;
 
 pub use search::{MotionMatchResult, MotionQuery, TrajectoryPredictor, search_best_frame};
 
@@ -332,7 +337,8 @@ impl MotionDatabaseBuilder {
                 scale,
                 clips: self.clips,
                 metas: Vec::new(),
-                normalized_features: Vec::new(),
+                clip_frames: Vec::new(),
+                features: FeatureBlocks::new(std::iter::empty()),
             };
         }
 
@@ -374,10 +380,11 @@ impl MotionDatabaseBuilder {
             }
         }
 
-        let mut normalized_features = Vec::with_capacity(count);
-        for feat in &self.raw_features {
-            normalized_features.push(normalize_raw_array(feat, &mean, &scale));
-        }
+        let features = FeatureBlocks::new(
+            self.raw_features
+                .iter()
+                .map(|feat| normalize_raw_array(feat, &mean, &scale)),
+        );
 
         MotionDatabase {
             horizons: self.horizons,
@@ -387,8 +394,9 @@ impl MotionDatabaseBuilder {
             mean,
             scale,
             clips: self.clips,
+            clip_frames: timeline::index_clips(&self.metas),
             metas: self.metas,
-            normalized_features,
+            features,
         }
     }
 }
@@ -540,7 +548,8 @@ pub struct MotionDatabase {
     scale: [f32; MOTION_FEATURE_DIM],
     clips: Vec<(usize, LoopMode)>,
     metas: Vec<MotionFrameMeta>,
-    normalized_features: Vec<[f32; MOTION_FEATURE_DIM]>,
+    clip_frames: Vec<ClipFrames>,
+    features: FeatureBlocks,
 }
 
 impl MotionDatabase {
@@ -556,13 +565,13 @@ impl MotionDatabase {
     /// Number of indexed frames in this database.
     #[inline]
     pub fn frame_count(&self) -> usize {
-        self.normalized_features.len()
+        self.features.len()
     }
 
     /// Whether this database contains zero frames.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.normalized_features.is_empty()
+        self.features.len() == 0
     }
 
     /// Future trajectory lookahead timestamps in seconds (`[t1, t2, t3]`).
@@ -598,13 +607,7 @@ impl MotionDatabase {
 
     /// Frame of a clip that is closest to `time` in seconds.
     pub fn frame_at(&self, clip_index: usize, time: f32) -> Option<usize> {
-        let gap = |meta: &MotionFrameMeta| (meta.time - time).abs();
-        self.metas
-            .iter()
-            .enumerate()
-            .filter(|(_, meta)| meta.clip_index == clip_index)
-            .min_by(|a, b| gap(a.1).total_cmp(&gap(b.1)))
-            .map(|(frame, _)| frame)
+        timeline::closest_frame(&self.metas, &self.clip_frames, clip_index, time)
     }
 
     /// Slice of all indexed frame metadata entries.
@@ -626,7 +629,7 @@ impl MotionDatabase {
     }
 
     #[inline]
-    pub(super) fn normalized_features_slice(&self) -> &[[f32; MOTION_FEATURE_DIM]] {
-        &self.normalized_features
+    fn features(&self) -> &FeatureBlocks {
+        &self.features
     }
 }
