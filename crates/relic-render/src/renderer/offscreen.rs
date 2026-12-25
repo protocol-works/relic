@@ -783,8 +783,9 @@ impl Renderer {
             }
             let index = (registry, id.index() as u32);
             let _ = self.ibl_cache_mut();
-            if self.offscreen.probe_baker.is_none() {
-                let baker = ProbeBaker::new(device, self.ibl_cache());
+            let baker = self.offscreen.probe_baker.as_ref();
+            if !baker.is_some_and(|baker| baker.matches(formats.color)) {
+                let baker = ProbeBaker::new(device, self.ibl_cache(), formats.color);
                 self.offscreen.probe_baker = Some(baker);
             }
             let resolution = cube
@@ -796,13 +797,7 @@ impl Renderer {
             ) {
                 (Some(slot), _) if slot.probe.matches(resolution, formats.color) => slot,
                 (_, Some(baker)) => ProbeSlot {
-                    probe: CubeProbe::new(
-                        device,
-                        self.ibl_cache(),
-                        baker,
-                        resolution,
-                        formats.color,
-                    ),
+                    probe: CubeProbe::new(device, self.ibl_cache(), baker, resolution),
                     face_target: None,
                     grab: None,
                     state: None,

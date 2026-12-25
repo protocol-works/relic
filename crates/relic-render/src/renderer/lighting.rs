@@ -8,7 +8,7 @@ use crate::light_clusters::{LightClusters, cullable_count};
 use crate::mesh::{GpuLight, MAX_LIGHTS, MAX_SPOT_GOBOS, SceneLighting};
 use crate::post::{FroxelFogLights, LightShaftLights};
 use crate::shadow::{
-    MAX_SHADOW_MAPS, ShadowPass, csm_directional_matrices, directional_shadow_matrix,
+    MAX_SHADOW_MAPS, ShadowPass, csm_directional_matrices_on_grid, directional_shadow_matrix,
     octahedral_point_slot_matrix, point_light_shadow_bounds_matrix, spot_shadow_matrix,
 };
 
@@ -58,6 +58,8 @@ struct ShadowAssignment {
     bias: f32,
     pcss_uv_radius: f32,
     is_directional: bool,
+    /// One of several cascades of a sun, whose `bias` is an upper limit.
+    is_cascade: bool,
     octa_point: Option<(Vec3, f32)>,
 }
 
@@ -190,9 +192,11 @@ impl Renderer {
             bias: 0.0,
             pcss_uv_radius: 0.0,
             is_directional: false,
+            is_cascade: false,
             octa_point: None,
         }; MAX_SHADOW_MAPS];
         let mut assignment_count = 0usize;
+        let expected_slots = expected_shadow_slots(scene);
 
         // Shadow-capable lights first so truncation at `MAX_LIGHTS` never drops a caster;
         // zero-intensity lights are skipped so active_lights reflects live contributors.
@@ -221,12 +225,13 @@ impl Renderer {
                         && light.csm_max_distance > 0.0
                         && radius > light.csm_max_distance);
                 if use_csm_frustum {
-                    let (matrices, splits) = csm_directional_matrices(
+                    let (matrices, splits) = csm_directional_matrices_on_grid(
                         light.direction,
                         shadow_camera,
                         k,
                         light.csm_max_distance,
                         0.65,
+                        self.shadow_atlas.cascade_grid(expected_slots),
                     );
                     lighting = lighting.with_csm_splits(splits);
                     let atlas_gen = self.shadow_atlas.atlas_generation();
@@ -262,6 +267,7 @@ impl Renderer {
                             bias: light.shadow_bias,
                             pcss_uv_radius,
                             is_directional: true,
+                            is_cascade: k > 1,
                             octa_point: None,
                         };
                         assignment_count += 1;
@@ -288,6 +294,7 @@ impl Renderer {
                         bias: light.shadow_bias,
                         pcss_uv_radius,
                         is_directional: true,
+                        is_cascade: false,
                         octa_point: None,
                     };
                     assignment_count += 1;
@@ -337,6 +344,7 @@ impl Renderer {
                     bias: light.shadow_bias,
                     pcss_uv_radius,
                     is_directional: false,
+                    is_cascade: false,
                     octa_point: None,
                 };
                 assignment_count += 1;
@@ -441,6 +449,7 @@ impl Renderer {
                         bias: light.shadow_bias,
                         pcss_uv_radius,
                         is_directional: false,
+                        is_cascade: false,
                         octa_point: Some((light.position, far)),
                     };
                     assignment_count += 1;
@@ -496,9 +505,15 @@ impl Renderer {
                     shadow_frustums[slot] =
                         Frustum::from_view_proj(point_light_shadow_bounds_matrix(pos, far));
                 } else {
+                    let bias = if a.is_cascade {
+                        self.shadow_atlas
+                            .cascade_bias(count, a.view_proj, a.bias, a.pcss_uv_radius)
+                    } else {
+                        a.bias
+                    };
                     lighting.shadows[slot] =
                         self.shadow_atlas
-                            .slot_descriptor(slot, count, a.view_proj, a.bias);
+                            .slot_descriptor(slot, count, a.view_proj, bias);
                     self.shadow_cache.set_slot_view_proj(slot, a.view_proj);
                     shadow_pass.upload_slot_with(&mut uploader, slot, a.view_proj);
                     #[cfg(feature = "skinned")]
@@ -626,6 +641,27 @@ impl Renderer {
     fn casts(light: &DirectionalLight) -> bool {
         light.cast_shadow && light.intensity > 0.0
     }
+}
+
+/// Number of atlas slots the lights of `scene` ask for, which fixes the tile size before the
+/// slots are handed out.
+fn expected_shadow_slots(scene: &Scene) -> usize {
+    let suns = std::iter::once(&scene.directional_light)
+        .chain(scene.extra_directional_lights())
+        .filter(|light| Renderer::casts(light))
+        .map(|light| (light.csm_cascades as usize).clamp(1, 4))
+        .sum::<usize>();
+    let spots = scene
+        .spot_lights()
+        .iter()
+        .filter(|light| light.cast_shadow && light.intensity > 0.0)
+        .count();
+    let points = scene
+        .point_lights()
+        .iter()
+        .filter(|light| light.cast_shadow && light.intensity > 0.0)
+        .count();
+    (suns + spots + points).min(MAX_SHADOW_MAPS)
 }
 
 #[cfg(test)]

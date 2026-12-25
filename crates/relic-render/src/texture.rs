@@ -22,6 +22,7 @@ mod surface_detail;
 pub use compressed::{
     TEXTURE_COMPRESSION_FEATURES, supported_texture_compression, supports_compressed_format,
 };
+pub(crate) use mipgen::BOX_SHARE_WGSL;
 pub use mipgen::MipGenerator;
 pub(crate) use surface_detail::{
     SurfaceDetailBinding, SurfaceDetailParams, SurfaceDetailUniform,

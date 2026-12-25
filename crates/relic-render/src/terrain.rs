@@ -1,10 +1,10 @@
 //! Opt-in GPU Geometry Clipmaps / CDLOD terrain pass ([`TerrainPass`]).
 //!
 //! Renders km-scale heightfield terrain with static nested morphing grid rings snapped to camera
-//! XZ grid steps (zero per-frame CPU vertex rebuilds), 16-bit packed `Rgba8Unorm` heightmap
-//! bilinear sampling in the vertex and fragment shaders (100% compatible with
+//! XZ grid steps (zero per-frame CPU vertex rebuilds), 16-bit heights packed into `Rg8Unorm` and
+//! bilinearly sampled in the vertex and fragment shaders (100% compatible with
 //! `wgpu::Features::empty()` and `wgpu::Limits::downlevel_defaults()`), crack-free L-trim strips
-//! and smooth CDLOD ring-boundary morphing, analytic central-difference normals, PBR
+//! and smooth CDLOD ring-boundary morphing, normals from a filtered `Rg16Float` slope map, PBR
 //! Cook-Torrance slope/altitude splat shading, directional sun CSM shadow sampling, and distance
 //! fog / aerial perspective.
 //!
@@ -23,6 +23,7 @@ use wgpu::util::DeviceExt;
 
 use crate::color_hook::ColorHookBinding;
 use crate::context::TargetFormats;
+use crate::ibl::f32_to_f16_clamped;
 use crate::shadow::{GpuShadowSlot, ShadowAtlas};
 
 /// Static 2D integer grid vertex shared by all clipmap rings and L-trim strips (8 bytes).
@@ -163,14 +164,14 @@ struct TerrainMesh {
     trim_indices: [Range<u32>; 4],
 }
 
-/// Cached 16-bit packed `Rgba8Unorm` GPU heightmap texture.
+/// Cached GPU heightmap: heights packed into `Rg8Unorm` and slopes in `Rg16Float`.
 #[derive(Debug)]
 struct TerrainHeightGpu {
     content_id: u64,
     width: u32,
     height: u32,
-    _texture: wgpu::Texture,
-    view: wgpu::TextureView,
+    height_view: wgpu::TextureView,
+    slope_view: wgpu::TextureView,
 }
 
 /// GPU Geometry Clipmaps / CDLOD terrain render pass.
@@ -281,8 +282,16 @@ fn build_clipmap_mesh(device: &wgpu::Device, n: u32) -> TerrainMesh {
     }
 }
 
-/// Packs normalized `[0.0, 1.0]` height samples into 16-bit RG channels and analytic
-/// central-difference gradients `(dh/dx, dh/dz)` into BA channels of an `Rgba8Unorm` texture.
+/// Slope between the neighbours of sample `i` along an axis of `len` samples: `height` per
+/// `1 / side` of the terrain's width. One-sided at the borders.
+fn axis_slope(i: usize, len: usize, side: f32, height: impl Fn(usize) -> f32) -> f32 {
+    let (before, after) = (i.saturating_sub(1), (i + 1).min(len - 1));
+    let span = after.saturating_sub(before).max(1) as f32;
+    (height(after) - height(before)) / span * ((len - 1) as f32 / side)
+}
+
+/// Uploads normalized `[0.0, 1.0]` heights as 16 bits in two `Rg8Unorm` channels, and their
+/// slopes along X and Z as `Rg16Float`, which the sampler can filter without steps.
 fn upload_heightmap(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -291,54 +300,54 @@ fn upload_heightmap(
     let w = hf.width() as usize;
     let h = hf.height() as usize;
     let samples = hf.samples();
-    let sample_at = |x: usize, z: usize| -> f32 { samples[z.min(h - 1) * w + x.min(w - 1)] };
-    let mut rgba = Vec::with_capacity(w * h * 4);
+    let side = w.max(h).max(2) as f32;
+    let mut heights: Vec<u8> = Vec::with_capacity(w * h * 2);
+    let mut slopes: Vec<u16> = Vec::with_capacity(w * h * 2);
     for z in 0..h {
-        let zm = z.saturating_sub(1);
-        let zp = (z + 1).min(h - 1);
         for x in 0..w {
-            let xm = x.saturating_sub(1);
-            let xp = (x + 1).min(w - 1);
-            let s = sample_at(x, z);
-            let q = (s.clamp(0.0, 1.0) * 65535.0).round() as u32;
-            let hi = ((q >> 8) & 0xff) as u8;
-            let lo = (q & 0xff) as u8;
-            // Central-difference gradient in normalized height per texel (encoded in [-0.125, +0.125]).
-            let gx = (sample_at(xp, z) - sample_at(xm, z)) * 0.5;
-            let gz = (sample_at(x, zp) - sample_at(x, zm)) * 0.5;
-            let b = ((gx * 4.0 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-            let a = ((gz * 4.0 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba.extend_from_slice(&[hi, lo, b, a]);
+            let packed = (samples[z * w + x].clamp(0.0, 1.0) * 65535.0).round() as u16;
+            heights.extend_from_slice(&packed.to_be_bytes());
+            let along_x = axis_slope(x, w, side, |x| samples[z * w + x]);
+            let along_z = axis_slope(z, h, side, |z| samples[z * w + x]);
+            slopes.extend([along_x, along_z].map(f32_to_f16_clamped));
         }
     }
-    let w = hf.width();
-    let h = hf.height();
-    let texture = device.create_texture_with_data(
-        queue,
-        &wgpu::TextureDescriptor {
-            label: Some("relic-terrain-heightmap"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
+    let upload = |label, format, data: &[u8]| {
+        let texture = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: hf.width(),
+                    height: hf.height(),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
             },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        },
-        wgpu::util::TextureDataOrder::LayerMajor,
-        &rgba,
-    );
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            wgpu::util::TextureDataOrder::LayerMajor,
+            data,
+        );
+        texture.create_view(&wgpu::TextureViewDescriptor::default())
+    };
     TerrainHeightGpu {
         content_id: hf.content_id(),
-        width: w,
-        height: h,
-        _texture: texture,
-        view,
+        width: hf.width(),
+        height: hf.height(),
+        height_view: upload(
+            "relic-terrain-heightmap",
+            wgpu::TextureFormat::Rg8Unorm,
+            &heights,
+        ),
+        slope_view: upload(
+            "relic-terrain-slopes",
+            wgpu::TextureFormat::Rg16Float,
+            bytemuck::cast_slice(&slopes),
+        ),
     }
 }
 
@@ -347,11 +356,12 @@ fn create_pipeline(
     bind_group_layout: &wgpu::BindGroupLayout,
     formats: TargetFormats,
     hook: Option<&ColorHookBinding>,
+    source: &str,
 ) -> wgpu::RenderPipeline {
     let shader = crate::shader_module::create(
         device,
         "relic-terrain-clipmap-shader",
-        wgsl::TERRAIN_WGSL,
+        source,
         hook.map(|hook| hook.shader(0)),
         None,
     );
@@ -469,11 +479,27 @@ impl TerrainPass {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             ),
         });
 
-        let pipeline = create_pipeline(device, &bind_group_layout, formats, hook);
+        let pipeline = create_pipeline(
+            device,
+            &bind_group_layout,
+            formats,
+            hook,
+            wgsl::TERRAIN_WGSL,
+        );
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-terrain-uniforms"),
             size: std::mem::size_of::<TerrainUniforms>() as u64,
@@ -521,8 +547,13 @@ impl TerrainPass {
     pub fn ensure_formats(&mut self, device: &wgpu::Device, formats: TargetFormats) {
         if self.formats != formats {
             self.formats = formats;
-            self.pipeline =
-                create_pipeline(device, &self.bind_group_layout, formats, self.hook.as_ref());
+            self.pipeline = create_pipeline(
+                device,
+                &self.bind_group_layout,
+                formats,
+                self.hook.as_ref(),
+                wgsl::TERRAIN_WGSL,
+            );
         }
     }
 
@@ -577,7 +608,7 @@ impl TerrainPass {
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&hg.view),
+                            resource: wgpu::BindingResource::TextureView(&hg.height_view),
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
@@ -590,6 +621,10 @@ impl TerrainPass {
                         wgpu::BindGroupEntry {
                             binding: 4,
                             resource: wgpu::BindingResource::Sampler(&self.height_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(&hg.slope_view),
                         },
                     ],
                 ),
@@ -784,6 +819,9 @@ impl TerrainPass {
         }
     }
 }
+
+#[cfg(test)]
+mod slope_tests;
 
 #[cfg(test)]
 mod tests {

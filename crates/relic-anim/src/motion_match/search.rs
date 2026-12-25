@@ -1,8 +1,9 @@
 //! Spring-damped [`TrajectoryPredictor`], [`MotionQuery`], [`MotionMatchResult`], and
-//! branch-and-bound [`search_best_frame`].
+//! [`search_best_frame`].
 
 use glam::Vec2;
 
+use super::blocks::LANES;
 use super::{
     MOTION_FEATURE_DIM, MotionDatabase, MotionFeature, world_to_root_local_point,
     world_to_root_local_vec,
@@ -254,15 +255,23 @@ pub struct MotionMatchResult {
     pub switched: bool,
 }
 
-/// Searches `db` for the lowest-cost frame matching `query` using unrolled squared Euclidean
-/// distance with branch-and-bound early pruning (`0` heap allocations).
+/// Searches `db` for the lowest-cost frame matching `query` by squared Euclidean distance (`0` heap
+/// allocations).
+///
+/// Of frames that cost the same, the one that continues the current frame wins, then the first in
+/// the database.
 pub fn search_best_frame(db: &MotionDatabase, query: &MotionQuery) -> Option<MotionMatchResult> {
+    search_counted(db, query).map(|(found, _)| found)
+}
+
+/// [`search_best_frame`], and how many blocks of frames it had to read.
+fn search_counted(db: &MotionDatabase, query: &MotionQuery) -> Option<(MotionMatchResult, usize)> {
     if db.is_empty() {
         return None;
     }
     let q = db.normalize_feature(&query.feature);
     let metas = db.metas();
-    let features = db.normalized_features_slice();
+    let features = db.features();
 
     let natural_next = query.current_frame.and_then(|cur| {
         let cur_meta = metas.get(cur)?;
@@ -276,46 +285,55 @@ pub fn search_best_frame(db: &MotionDatabase, query: &MotionQuery) -> Option<Mot
     let mut best_raw_cost = f32::INFINITY;
 
     if let Some(seed) = natural_next.or(query.current_frame)
-        && let Some(feat) = features.get(seed)
+        && let Some(feat) = features.feature(seed)
     {
-        let raw = squared_distance_27(&q, feat);
+        let raw = squared_distance_27(&q, &feat);
         let biased = (raw - query.continuing_pose_bias).max(0.0);
         best_idx = seed;
         best_raw_cost = raw;
         best_biased_cost = biased;
     }
 
-    for (i, feat) in features.iter().enumerate() {
-        let is_continuing = Some(i) == natural_next || Some(i) == query.current_frame;
-        let cutoff = if is_continuing {
-            best_biased_cost + query.continuing_pose_bias
+    // Blocks with a frame that gets the continuation bias are always read.
+    let is_continuing = |frame| Some(frame) == natural_next || Some(frame) == query.current_frame;
+    let current_block = query.current_frame.map(|frame| frame / LANES);
+    let next_block = natural_next.map(|frame| frame / LANES);
+    let seed_cost = best_biased_cost;
+    let mut blocks_read = 0;
+    let mut visit = |block: usize, best_so_far: f32| {
+        let continues = Some(block) == current_block || Some(block) == next_block;
+        blocks_read += 1;
+        let cutoff = if continues {
+            f32::INFINITY
         } else {
-            best_biased_cost
+            best_so_far
         };
-
-        let mut acc = 0.0_f32;
-        for d in 0..12 {
-            let diff = q[d] - feat[d];
-            acc += diff * diff;
-        }
-        if acc >= cutoff {
-            continue;
-        }
-        for d in 12..MOTION_FEATURE_DIM {
-            let diff = q[d] - feat[d];
-            acc += diff * diff;
-        }
-        let biased = if is_continuing {
-            (acc - query.continuing_pose_bias).max(0.0)
-        } else {
-            acc
+        let Some(costs) = features.costs(block, &q, cutoff) else {
+            return best_so_far;
         };
-        if biased < best_biased_cost {
-            best_biased_cost = biased;
-            best_raw_cost = acc;
-            best_idx = i;
+        let first = block * LANES;
+        for (lane, (&leading, &full)) in costs.leading.iter().zip(&costs.full).enumerate() {
+            let frame = first + lane;
+            if frame >= features.len() {
+                break;
+            }
+            let biased = if continues && is_continuing(frame) {
+                if leading >= best_biased_cost + query.continuing_pose_bias {
+                    continue;
+                }
+                (full - query.continuing_pose_bias).max(0.0)
+            } else {
+                full
+            };
+            if biased < best_biased_cost {
+                best_biased_cost = biased;
+                best_raw_cost = full;
+                best_idx = frame;
+            }
         }
-    }
+        best_biased_cost
+    };
+    features.visit_below(&q, seed_cost, [current_block, next_block], &mut visit);
 
     let meta = metas[best_idx];
     let switched = match query.current_frame {
@@ -325,13 +343,14 @@ pub fn search_best_frame(db: &MotionDatabase, query: &MotionQuery) -> Option<Mot
         }
     };
 
-    Some(MotionMatchResult {
+    let found = MotionMatchResult {
         frame_index: best_idx,
         clip_index: meta.clip_index,
         time: meta.time,
         cost: best_raw_cost,
         switched,
-    })
+    };
+    Some((found, blocks_read))
 }
 
 #[inline]
@@ -343,3 +362,6 @@ fn squared_distance_27(a: &[f32; MOTION_FEATURE_DIM], b: &[f32; MOTION_FEATURE_D
     }
     sum
 }
+
+#[cfg(test)]
+mod tests;

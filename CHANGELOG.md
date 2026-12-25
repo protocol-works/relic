@@ -15,6 +15,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operations. This speeds up the default `f32` trace, not the `f16` or bent-normal variants. Both
   passes draw the same picture up to rounding.
 
+### Changed — Lighting Fidelity: Sun Shadows, Environment Light & Terrain Slopes (`relic-render`)
+
+- **Cascaded sun shadows** start where objects touch the ground: the depth bias follows the texel
+  size of each cascade instead of being fixed. Soft suns keep a larger bias and gain little.
+  Cascade edges move by whole texels with 5 to 9 shadow maps too.
+- **Environment light** no longer applies the Fresnel term twice, which made a default dielectric
+  return up to 14% more light than it receives. A clearcoat now takes from the layer below exactly
+  what it reflects itself. The base layer and the clearcoat no longer add light; sheen still adds
+  its own on top. Scenes lit by an environment look slightly darker, mostly on floors and at
+  grazing angles.
+- **Environment maps and reflection probes** are averaged down by solid angle before filtering, and
+  rough reflections and diffuse light read those averages. Small bright lamps no longer speckle or
+  vanish, and keep their light to within about 15%, also at the poles of a map, at cube corners and
+  in probes whose size is not a power of two. At the roughest level a single small lamp can still
+  be further off.
+- **Terrain slopes** are stored in half floats, which removes steps in the shading of gentle hills
+  for 6 instead of 4 bytes per height sample.
+
+### Performance — Wave 19: Resting Worlds, Wide Colliders, Joints & Motion Search (`relic-physics`, `relic-anim`)
+
+- `PhysicsWorld::step` returns at once while every dynamic body sleeps, no body is kinematic and
+  nothing was edited. `sync_to_scene` leaves nodes alone that already hold their body's pose, so a
+  resting world no longer invalidates the scene's world matrices.
+- Very wide sleeping or static colliders, such as floors, are swept as a list of their own in the
+  broadphase, so they no longer pair every body with every prop.
+- Joints are prepared once per substep instead of in every solver iteration.
+- Motion matching skips blocks of frames by their feature bounds, and `frame_at` finds its clip
+  by binary search. All results are bit-identical.
+- `bench_engine` has physics rows for these cases (`--physics-only`, `--row=<label>`).
+
+### Performance — Wave 19: Keyed Meshes, Bakes, Font Atlases & Heightfields (`relic-core`)
+
+- Re-stating an unchanged shared custom mesh in a keyed scene no longer reads its vertices, so the
+  cost is the same for any mesh size. A mesh that holds NaN now equals itself, though not a copy.
+- `bake_lightmaps` builds the hierarchies of dense occluder meshes on all cores, and
+  `generate_lightmap_uvs` cuts each mesh into charts once instead of once per tried density.
+- `SdfFontAtlas` and `HeightField::procedural` run on all cores with identical results.
+- `bench_core` has rows for these cases and can run selected rows only.
+
 ### Performance — Wave 18: Characters, Splats & Still Scenes (`relic-character`, `relic-render`)
 
 - **`build_humanoid`:** builds faster with bit-identical meshes and textures. Brush strokes are
