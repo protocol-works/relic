@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — Removing Bodies in Flight (`relic-physics`)
+
+- `PhysicsWorld::remove_body` forgets how fast the body was moving. Its empty slot used to make every
+  later substep look for contacts again until a new body took the slot, which slowed the world down
+  and let it drift from a clone of itself.
+
 ### Performance — Wave 18: Characters, Splats & Still Scenes (`relic-character`, `relic-render`)
 
 - **`build_humanoid`:** builds faster with bit-identical meshes and textures. Brush strokes are
