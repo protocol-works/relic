@@ -802,21 +802,6 @@ fn bright_bakes_are_stored_scaled_and_decode_back() {
 }
 
 #[test]
-fn results_do_not_depend_on_the_number_of_threads() {
-    let job = |index: usize| index * index + 1;
-    let serial: Vec<usize> = (0..1000).map(job).collect();
-    for threads in [1, 2, 3, 7, 64, 5000] {
-        assert_eq!(
-            parallel_map_on(threads, 1000, job),
-            serial,
-            "{threads} threads"
-        );
-    }
-    assert_eq!(parallel_map_on(4, 0, job), Vec::<usize>::new());
-    assert_eq!(parallel_map(1000, job), serial);
-}
-
-#[test]
 fn extreme_settings_and_broken_meshes_are_refused_without_panicking() {
     let build = || {
         let mut scene = dark_scene();
@@ -841,21 +826,26 @@ fn extreme_settings_and_broken_meshes_are_refused_without_panicking() {
         }
     }
 
-    // An absurd density still packs inside the square.
+    // An absurd density still packs inside the square, even one the builder would refuse.
     let cube = BoxGeometry::cube(5.0).to_mesh_data();
-    let dense = UnwrapOptions::default().with_texels_per_unit(1e9);
-    let Some(unwrap) = unwrap_lightmap_uvs(&cube, &dense) else {
-        panic!("unwrap failed");
-    };
-    assert!(unwrap.resolution <= dense.max_resolution);
-    assert!(
-        unwrap
-            .mesh
-            .lightmap_uvs
-            .iter()
-            .flatten()
-            .all(|uv| (0.0..=1.0).contains(uv))
-    );
+    for texels_per_unit in [1e9, f32::MAX, f32::INFINITY] {
+        let dense = UnwrapOptions {
+            texels_per_unit,
+            ..UnwrapOptions::default()
+        };
+        let Some(unwrap) = unwrap_lightmap_uvs(&cube, &dense) else {
+            panic!("unwrap failed at {texels_per_unit}");
+        };
+        assert!(unwrap.resolution <= dense.max_resolution);
+        assert!(
+            unwrap
+                .mesh
+                .lightmap_uvs
+                .iter()
+                .flatten()
+                .all(|uv| (0.0..=1.0).contains(uv))
+        );
+    }
 
     let mut broken = cube.clone();
     broken.vertices[3] = Vertex::new([f32::NAN, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0; 2]);
@@ -874,4 +864,69 @@ fn extreme_settings_and_broken_meshes_are_refused_without_panicking() {
     let empty = bake_lightmaps(&dark_scene(), &quick);
     assert_eq!((empty.width(), empty.height()), (0, 0));
     assert_eq!(empty.to_texture(), None);
+}
+
+#[test]
+fn a_crowded_atlas_lowers_the_density_to_the_first_that_fits() {
+    let mut scene = dark_scene();
+    let shapes = [
+        BoxGeometry::cube(2.0),
+        SphereGeometry::new(1.0, 24),
+        Geometry::custom(crate::geometry::sphere_mesh(0.7, 12, 20)),
+    ];
+    for (i, shape) in shapes.into_iter().enumerate() {
+        let transform = Transform::from_xyz(i as f32 * 3.0, 0.0, 0.0).with_scale(Vec3::new(
+            1.0,
+            1.5,
+            0.5 + i as f32,
+        ));
+        scene.add_mesh(Mesh::new(shape, StandardMaterial::default()).with_transform(transform));
+    }
+    // This one keeps the UVs it came with, and still takes its share of the atlas.
+    let source = PlaneGeometry::new(2.0, 2.0).to_mesh_data();
+    let own_uvs = source.vertices.iter().map(|v| v.uv).collect();
+    let authored = Geometry::custom(source.with_lightmap_uvs(own_uvs));
+    let authored = scene.add_mesh(Mesh::new(authored, StandardMaterial::default()));
+
+    let settings = BakeSettings::default()
+        .with_texels_per_unit(100.0)
+        .with_max_atlas_size(128);
+    // The plain search: unwrap everything at each density until the squares fit.
+    let (padding, side) = (settings.effective_padding(), settings.max_side());
+    let mut tried = 0;
+    let expected = settings.densities().find_map(|density| {
+        tried += 1;
+        let meshes: Vec<MeshData> = scene
+            .meshes()
+            .iter()
+            .map(|entry| {
+                let mesh = entry_mesh(entry);
+                let options = UnwrapOptions::default()
+                    .with_texels_per_unit(density)
+                    .with_padding(padding)
+                    .with_max_resolution(side - padding * 2)
+                    .with_transform(scene.world_matrix(entry.node));
+                if mesh.has_lightmap_uvs() {
+                    MeshData::clone(&mesh)
+                } else {
+                    unwrap_lightmap_uvs(&mesh, &options).expect("unwraps").mesh
+                }
+            })
+            .collect();
+        let scales: Vec<f64> = meshes
+            .iter()
+            .zip(scene.meshes())
+            .filter_map(|(mesh, entry)| receiver_scale(mesh, scene.world_matrix(entry.node)))
+            .collect();
+        pack_receivers(&scales, density, &settings).map(|_| meshes)
+    });
+    assert!(tried >= 5, "the atlas must be crowded: {tried} densities");
+    let expected = expected.expect("fits at some density");
+
+    let replaced = generate_lightmap_uvs(&mut scene, &settings);
+    assert_eq!(replaced.len(), 3);
+    assert!(!replaced.contains(&authored));
+    for (entry, expected) in scene.meshes().iter().zip(&expected) {
+        assert_eq!(*entry_mesh(entry), *expected);
+    }
 }

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use glam::Vec3;
 
 use crate::color::{Rgb, hex_rgb, srgb_to_linear};
+use crate::parallel::{available_threads, parallel_map_on};
 use crate::world::Scene;
 
 /// Minimum vertices per side for each clipmap ring grid.
@@ -33,6 +34,13 @@ pub const MIN_HEIGHTFIELD_SIZE: u32 = 16;
 
 /// Maximum heightmap side length for [`HeightField::procedural`].
 pub const MAX_HEIGHTFIELD_SIZE: u32 = 2048;
+
+/// Samples below which [`HeightField::procedural`] stays on the calling thread: about half a
+/// millisecond of work.
+const PARALLEL_HEIGHTFIELD_SAMPLES: usize = 64 * 64;
+
+/// Heightfield rows a thread claims at a time.
+const HEIGHTFIELD_ROW_BLOCK: usize = 4;
 
 static NEXT_HEIGHTFIELD_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -150,20 +158,21 @@ impl HeightField {
     /// Deterministically generates a procedural alpine valley and ridged-mountain heightfield
     /// (`size × size`, clamped to [`MIN_HEIGHTFIELD_SIZE`]`..=`[`MAX_HEIGHTFIELD_SIZE`]).
     pub fn procedural(size: u32, seed: u64) -> Self {
+        Self::procedural_on(available_threads(), size, seed)
+    }
+
+    /// [`Self::procedural`] on at most `threads` threads.
+    fn procedural_on(threads: usize, size: u32, seed: u64) -> Self {
         let n = size.clamp(MIN_HEIGHTFIELD_SIZE, MAX_HEIGHTFIELD_SIZE);
         let count = (n as usize).saturating_mul(n as usize);
-        let mut raw = vec![0.0_f32; count];
         let inv = 1.0 / (n.saturating_sub(1).max(1) as f32);
 
-        let mut min_h = f32::INFINITY;
-        let mut max_h = f32::NEG_INFINITY;
-
-        for iz in 0..n {
+        let row = |iz: usize| -> Vec<f32> {
             let v = iz as f32 * inv;
             let nz = v * 2.0 - 1.0;
             // Gentle winding alpine valley spine running roughly along Z.
             let valley_center_x = 0.14 * (nz * 3.1 + 0.4).sin() + 0.06 * (nz * 6.4).cos();
-            for ix in 0..n {
+            let height_at = |ix: u32| {
                 let u = ix as f32 * inv;
                 let nx = u * 2.0 - 1.0;
 
@@ -196,13 +205,24 @@ impl HeightField {
                     + 0.56 * ridges_macro
                     + 0.16 * ridges_detail
                     + 0.04 * micro;
-                let h = floor_h + (peak_h - floor_h) * mountain_mask;
-
-                min_h = min_h.min(h);
-                max_h = max_h.max(h);
-                raw[(iz as usize) * (n as usize) + (ix as usize)] = h;
-            }
+                floor_h + (peak_h - floor_h) * mountain_mask
+            };
+            (0..n).map(height_at).collect()
+        };
+        let threads = if count >= PARALLEL_HEIGHTFIELD_SAMPLES {
+            threads
+        } else {
+            1
+        };
+        let mut raw = Vec::with_capacity(count);
+        for heights in parallel_map_on(threads, n as usize, HEIGHTFIELD_ROW_BLOCK, row) {
+            raw.extend(heights);
         }
+        let (min_h, max_h) = raw
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &h| {
+                (lo.min(h), hi.max(h))
+            });
 
         let span = (max_h - min_h).max(1e-5);
         for h in &mut raw {
@@ -688,6 +708,24 @@ mod tests {
             .fold(f32::NEG_INFINITY, f32::max);
         assert!((min - 0.0).abs() < 1e-4, "min={min}");
         assert!((max - 1.0).abs() < 1e-4, "max={max}");
+    }
+
+    #[test]
+    fn procedural_heights_do_not_depend_on_the_number_of_threads() {
+        for size in [16, 63, 64, 130] {
+            let serial = HeightField::procedural_on(1, size, 104_729);
+            for threads in [2, 4, 10] {
+                let field = HeightField::procedural_on(threads, size, 104_729);
+                assert!(
+                    serial
+                        .samples()
+                        .iter()
+                        .zip(field.samples())
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "size {size} on {threads} threads"
+                );
+            }
+        }
     }
 
     #[test]

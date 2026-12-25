@@ -189,33 +189,6 @@ fn slot_light_clip(
     return slot_light_uvz(uvz, rect_bias, margin, 1.0 - margin, half_texel);
 }
 
-fn slot_light(idx: u32, p: vec3<f32>, margin: f32, half_texel: vec2<f32>) -> vec2<f32> {
-    let slot = u.shadows[min(idx, 15u)];
-    return slot_light_clip(
-        slot.light_view_proj * vec4<f32>(p, 1.0),
-        slot.atlas_rect_bias,
-        margin,
-        half_texel,
-    );
-}
-
-// Light reaching `p` from a directional light: the first cascade that contains it decides, then
-// the first one it lies past the far side of.
-fn directional_light(base_slot: u32, cascades: u32, p: vec3<f32>, half_texel: vec2<f32>) -> f32 {
-    var past_far = vec2<f32>(1.0, 0.0);
-    let margin = select(0.0, 0.02, cascades > 1u);
-    for (var c: u32 = 0u; c < cascades; c = c + 1u) {
-        let lit = slot_light(base_slot + c, p, margin, half_texel);
-        if lit.y > 0.75 {
-            return lit.x;
-        }
-        if lit.y > 0.25 && past_far.y < 0.25 {
-            past_far = lit;
-        }
-    }
-    return past_far.x;
-}
-
 fn distance_attenuation_sq(dist2: f32, cutoff_range: f32) -> f32 {
     let inv_sq = 1.0 / max(dist2, 0.04);
     if cutoff_range <= 0.0 {
@@ -233,59 +206,278 @@ fn phase(cos_theta: f32, g: f32) -> f32 {
     return (1.0 - g2) * inverseSqrt(d) / d;
 }
 
-// Light scattered toward the camera at `p` along the unit view ray `ray`.
-fn scattered(
-    p: vec3<f32>,
+// One jittered view ray and its evenly spaced samples `p0 + dp * i`, `i < steps`.
+struct March {
+    origin: vec3<f32>,
     ray: vec3<f32>,
+    p0: vec3<f32>,
+    dp: vec3<f32>,
+    // Distance from the origin to the first sample, and between samples.
+    t0: f32,
+    step_len: f32,
+    steps: u32,
+    // Transmittance to the first sample, and over one step.
+    atten0: f32,
+    atten_step: f32,
     half_texel: vec2<f32>,
-    dir_rad_phase: array<vec3<f32>, 4>,
-    spot_axes: array<vec3<f32>, 4>,
-    active_mask: u32,
-) -> vec3<f32> {
-    let g = u.params.w;
-    let count = min(u32(u.params2.y), 4u);
-    var sum = vec3<f32>(0.0);
-    for (var i: u32 = 0u; i < count; i = i + 1u) {
-        if ((active_mask & (1u << i)) == 0u) {
-            continue;
-        }
-        let light = u.lights[i];
-        if light.pos_kind.w < 0.5 {
-            let slot = u32(max(light.spot_shadow.z, 0.0) + 0.5);
-            let cascades = clamp(u32(light.spot_shadow.x + 0.5), 1u, 4u);
-            sum += dir_rad_phase[i] * directional_light(slot, cascades, p, half_texel);
-        } else {
-            let to_light = light.pos_kind.xyz - p;
-            let dist2 = dot(to_light, to_light);
-            let l = to_light * inverseSqrt(max(dist2, 1e-8));
-            let cos_outer = light.spot_shadow.y;
-            let cos_theta = dot(l, spot_axes[i]);
-            if cos_theta <= cos_outer {
-                continue;
-            }
-            let cone = smoothstep(cos_outer, max(light.spot_shadow.x, cos_outer + 1e-4), cos_theta);
-            let falloff = distance_attenuation_sq(dist2, light.dir_range.w) * cone;
-            if falloff <= 0.0 {
-                continue;
-            }
+};
+
+// Light of a directional light reaching each sample, summed with the haze's attenuation: the
+// first cascade that contains a sample decides, then the first one it lies past the far side of.
+// Cascade coordinates are affine along the ray, so each step is one addition per cascade.
+fn march_directional(base_slot: u32, cascades: u32, m: March) -> f32 {
+    let margin = select(0.0, 0.02, cascades > 1u);
+    let s0 = u.shadows[min(base_slot, 15u)];
+    let s1 = u.shadows[min(base_slot + 1u, 15u)];
+    let s2 = u.shadows[min(base_slot + 2u, 15u)];
+    let s3 = u.shadows[min(base_slot + 3u, 15u)];
+    var clip0 = s0.light_view_proj * vec4<f32>(m.p0, 1.0);
+    var clip1 = s1.light_view_proj * vec4<f32>(m.p0, 1.0);
+    var clip2 = s2.light_view_proj * vec4<f32>(m.p0, 1.0);
+    var clip3 = s3.light_view_proj * vec4<f32>(m.p0, 1.0);
+    let dclip0 = s0.light_view_proj * vec4<f32>(m.dp, 0.0);
+    let dclip1 = s1.light_view_proj * vec4<f32>(m.dp, 0.0);
+    let dclip2 = s2.light_view_proj * vec4<f32>(m.dp, 0.0);
+    let dclip3 = s3.light_view_proj * vec4<f32>(m.dp, 0.0);
+    let lo = margin;
+    let hi = 1.0 - margin;
+    let ortho = abs(clip0.w - 1.0) < 1e-4 && abs(dclip0.w) < 1e-4
+        && (cascades <= 1u || (abs(clip1.w - 1.0) < 1e-4 && abs(dclip1.w) < 1e-4))
+        && (cascades <= 2u || (abs(clip2.w - 1.0) < 1e-4 && abs(dclip2.w) < 1e-4))
+        && (cascades <= 3u || (abs(clip3.w - 1.0) < 1e-4 && abs(dclip3.w) < 1e-4));
+
+    var atten = m.atten0;
+    var vis_accum = 0.0;
+    if ortho {
+        var uvz0 = vec3<f32>(clip0.x * 0.5 + 0.5, 0.5 - clip0.y * 0.5, clip0.z);
+        var uvz1 = vec3<f32>(clip1.x * 0.5 + 0.5, 0.5 - clip1.y * 0.5, clip1.z);
+        var uvz2 = vec3<f32>(clip2.x * 0.5 + 0.5, 0.5 - clip2.y * 0.5, clip2.z);
+        var uvz3 = vec3<f32>(clip3.x * 0.5 + 0.5, 0.5 - clip3.y * 0.5, clip3.z);
+        let duvz0 = vec3<f32>(dclip0.x * 0.5, -dclip0.y * 0.5, dclip0.z);
+        let duvz1 = vec3<f32>(dclip1.x * 0.5, -dclip1.y * 0.5, dclip1.z);
+        let duvz2 = vec3<f32>(dclip2.x * 0.5, -dclip2.y * 0.5, dclip2.z);
+        let duvz3 = vec3<f32>(dclip3.x * 0.5, -dclip3.y * 0.5, dclip3.z);
+        for (var i: u32 = 0u; i < m.steps; i = i + 1u) {
             var vis = 1.0;
-            if light.spot_shadow.z >= -0.25 {
-                let slot = u32(light.spot_shadow.z + 0.5);
-                vis = slot_light(slot, p, 0.0, half_texel).x;
+            var decided = false;
+            var past_far = vec2<f32>(1.0, 0.0);
+
+            let l0 = slot_light_uvz(uvz0, s0.atlas_rect_bias, lo, hi, m.half_texel);
+            if l0.y > 0.75 {
+                vis = l0.x;
+                decided = true;
+            } else if l0.y > 0.25 {
+                past_far = l0;
             }
-            if vis <= 0.0 {
-                continue;
+            if !decided && cascades > 1u {
+                let l1 = slot_light_uvz(uvz1, s1.atlas_rect_bias, lo, hi, m.half_texel);
+                if l1.y > 0.75 {
+                    vis = l1.x;
+                    decided = true;
+                } else if l1.y > 0.25 && past_far.y < 0.25 {
+                    past_far = l1;
+                }
             }
-            let radiance = light.color_intensity.rgb * light.color_intensity.w;
-            var beam = radiance * (falloff * vis * phase(dot(ray, l), g));
-            let gobo_slot = shaft_gobo_slot(i);
-            if gobo_slot >= 0 {
-                beam *= sample_shaft_gobo(u32(gobo_slot), p);
+            if !decided && cascades > 2u {
+                let l2 = slot_light_uvz(uvz2, s2.atlas_rect_bias, lo, hi, m.half_texel);
+                if l2.y > 0.75 {
+                    vis = l2.x;
+                    decided = true;
+                } else if l2.y > 0.25 && past_far.y < 0.25 {
+                    past_far = l2;
+                }
             }
-            sum += beam;
+            if !decided && cascades > 3u {
+                let l3 = slot_light_uvz(uvz3, s3.atlas_rect_bias, lo, hi, m.half_texel);
+                if l3.y > 0.75 {
+                    vis = l3.x;
+                    decided = true;
+                } else if l3.y > 0.25 && past_far.y < 0.25 {
+                    past_far = l3;
+                }
+            }
+            if !decided {
+                vis = past_far.x;
+            }
+            vis_accum += vis * atten;
+            uvz0 += duvz0;
+            if cascades > 1u { uvz1 += duvz1; }
+            if cascades > 2u { uvz2 += duvz2; }
+            if cascades > 3u { uvz3 += duvz3; }
+            atten *= m.atten_step;
         }
+        return vis_accum;
     }
-    return sum;
+
+    for (var i: u32 = 0u; i < m.steps; i = i + 1u) {
+        var vis = 1.0;
+        var decided = false;
+        var past_far = vec2<f32>(1.0, 0.0);
+
+        let l0 = slot_light_clip(clip0, s0.atlas_rect_bias, margin, m.half_texel);
+        if l0.y > 0.75 {
+            vis = l0.x;
+            decided = true;
+        } else if l0.y > 0.25 {
+            past_far = l0;
+        }
+        if !decided && cascades > 1u {
+            let l1 = slot_light_clip(clip1, s1.atlas_rect_bias, margin, m.half_texel);
+            if l1.y > 0.75 {
+                vis = l1.x;
+                decided = true;
+            } else if l1.y > 0.25 && past_far.y < 0.25 {
+                past_far = l1;
+            }
+        }
+        if !decided && cascades > 2u {
+            let l2 = slot_light_clip(clip2, s2.atlas_rect_bias, margin, m.half_texel);
+            if l2.y > 0.75 {
+                vis = l2.x;
+                decided = true;
+            } else if l2.y > 0.25 && past_far.y < 0.25 {
+                past_far = l2;
+            }
+        }
+        if !decided && cascades > 3u {
+            let l3 = slot_light_clip(clip3, s3.atlas_rect_bias, margin, m.half_texel);
+            if l3.y > 0.75 {
+                vis = l3.x;
+                decided = true;
+            } else if l3.y > 0.25 && past_far.y < 0.25 {
+                past_far = l3;
+            }
+        }
+        if !decided {
+            vis = past_far.x;
+        }
+        vis_accum += vis * atten;
+        clip0 += dclip0;
+        clip1 += dclip1;
+        clip2 += dclip2;
+        clip3 += dclip3;
+        atten *= m.atten_step;
+    }
+    return vis_accum;
+}
+
+// Light of a directional light scattered toward the camera, summed over the samples.
+fn directional_beam(light: ShaftLight, m: March) -> vec3<f32> {
+    let base_slot = u32(max(light.spot_shadow.z, 0.0) + 0.5);
+    let cascades = clamp(u32(light.spot_shadow.x + 0.5), 1u, 4u);
+    let toward_sun = phase(dot(m.ray, normalize(light.dir_range.xyz)), u.params.w);
+    return light.color_intensity.rgb
+        * (light.color_intensity.w * toward_sun * march_directional(base_slot, cascades, m));
+}
+
+// Distances along the ray, measured from its closest point to the light, between which it can lie
+// inside a spot light's cone and range (`x > y` when it never does). `h` is the vector from that
+// closest point to the light and `axis` points back along the beam.
+fn spot_interval(h: vec3<f32>, ray: vec3<f32>, axis: vec3<f32>, cos_outer: f32, range: f32) -> vec2<f32> {
+    let h2 = dot(h, h);
+    var span = vec2<f32>(-1e9, 1e9);
+    if range > 0.0 {
+        let half2 = range * range - h2;
+        if half2 <= 0.0 {
+            return vec2<f32>(1.0, -1.0);
+        }
+        let half_chord = sqrt(half2);
+        span = vec2<f32>(-half_chord, half_chord);
+    }
+    // A sample `s` along the ray is lit when `a - s * b > cos_outer * sqrt(h2 + s * s)`. Squared,
+    // that is a quadratic in `s` which also holds in the mirrored cone behind the light.
+    let a = dot(axis, h);
+    let b = dot(axis, ray);
+    let qa = b * b - cos_outer * cos_outer;
+    // Cones of a half-angle near 90 degrees or more, and rays along the cone's surface, keep the
+    // whole range: the per-sample test still rejects what lies outside.
+    if cos_outer < 0.02 || abs(qa) < 1e-4 {
+        return span;
+    }
+    // The error of the discriminant is taken to widen the interval.
+    let slack = 1e-5 * (a * a + h2);
+    let disc = a * a + qa * h2 + select(-slack, slack, qa < 0.0);
+    if disc <= 0.0 {
+        if qa < 0.0 {
+            return vec2<f32>(1.0, -1.0);
+        }
+        return span;
+    }
+    let root = cos_outer * sqrt(disc);
+    let s0 = (a * b - root) / qa;
+    let s1 = (a * b + root) / qa;
+    if qa < 0.0 {
+        // Lit between the roots, unless they lie in the mirrored cone.
+        if a - 0.5 * (s0 + s1) * b <= 0.0 {
+            return vec2<f32>(1.0, -1.0);
+        }
+        return vec2<f32>(max(span.x, s1), min(span.y, s0));
+    }
+    // The ray crosses into the cone once and stays in it.
+    if b > 0.0 {
+        return vec2<f32>(span.x, min(span.y, s0));
+    }
+    return vec2<f32>(max(span.x, s1), span.y);
+}
+
+// Light of spot light `li` scattered toward the camera, summed over the samples inside its cone.
+fn march_spot(li: u32, light: ShaftLight, m: March) -> vec3<f32> {
+    let g = u.params.w;
+    let axis = normalize(light.dir_range.xyz);
+    let range = light.dir_range.w;
+    let cos_outer = light.spot_shadow.y;
+    let cos_inner = max(light.spot_shadow.x, cos_outer + 1e-4);
+    let to_light = light.pos_kind.xyz - m.origin;
+    let t_near = dot(to_light, m.ray);
+    let h = to_light - m.ray * t_near;
+    let span = spot_interval(h, m.ray, axis, cos_outer, range);
+    if span.x > span.y {
+        return vec3<f32>(0.0);
+    }
+    // First and past-the-end sample inside the interval, with one sample to spare on each side.
+    let s_first = m.t0 - t_near;
+    let inv_step = 1.0 / m.step_len;
+    let last = f32(m.steps);
+    let first_i = u32(clamp(floor((span.x - s_first) * inv_step), 0.0, last));
+    let end_i = u32(clamp(floor((span.y - s_first) * inv_step) + 2.0, 0.0, last));
+    if first_i >= end_i {
+        return vec3<f32>(0.0);
+    }
+
+    let h2 = dot(h, h);
+    let axis_h = dot(axis, h);
+    let axis_ray = dot(axis, m.ray);
+    let shadowed = light.spot_shadow.z >= -0.25;
+    let slot = u.shadows[min(u32(max(light.spot_shadow.z, 0.0) + 0.5), 15u)];
+    var clip = slot.light_view_proj * vec4<f32>(m.p0 + m.dp * f32(first_i), 1.0);
+    let dclip = slot.light_view_proj * vec4<f32>(m.dp, 0.0);
+    let gobo_slot = shaft_gobo_slot(li);
+    var atten = m.atten0 * exp(-u.params.x * m.step_len * f32(first_i));
+    var sum = vec3<f32>(0.0);
+    for (var i: u32 = first_i; i < end_i; i = i + 1u) {
+        let s = s_first + m.step_len * f32(i);
+        let dist2 = h2 + s * s;
+        let inv_dist = inverseSqrt(max(dist2, 1e-8));
+        let cos_theta = (axis_h - s * axis_ray) * inv_dist;
+        if cos_theta > cos_outer {
+            let cone = smoothstep(cos_outer, cos_inner, cos_theta);
+            let falloff = distance_attenuation_sq(dist2, range) * cone;
+            var vis = falloff;
+            if shadowed && falloff > 0.0 {
+                vis *= slot_light_clip(clip, slot.atlas_rect_bias, 0.0, m.half_texel).x;
+            }
+            if vis > 0.0 {
+                var beam = vec3<f32>(vis * phase(-s * inv_dist, g) * atten);
+                if gobo_slot >= 0 {
+                    beam *= sample_shaft_gobo(u32(gobo_slot), m.p0 + m.dp * f32(i));
+                }
+                sum += beam;
+            }
+        }
+        clip += dclip;
+        atten *= m.atten_step;
+    }
+    return sum * (light.color_intensity.rgb * light.color_intensity.w);
 }
 
 @fragment
@@ -324,196 +516,33 @@ fn fs_march(in: FsOut) -> @location(0) vec4<f32> {
     let jitter_px = vec2<f32>(half_px) + vec2<f32>(5.588238 * u.temporal.x);
     let ign = fract(52.9829189 * fract(0.06711056 * jitter_px.x + 0.00583715 * jitter_px.y));
     let haze_t0 = ign * step_len;
-    var p = origin + ray * (t_start + haze_t0);
-    let dp = ray * step_len;
-    var atten = exp(-density * haze_t0);
-    let atten_step = exp(-density * step_len);
+    let t0 = t_start + haze_t0;
+    let m = March(
+        origin,
+        ray,
+        origin + ray * t0,
+        ray * step_len,
+        t0,
+        step_len,
+        steps,
+        exp(-density * haze_t0),
+        exp(-density * step_len),
+        half_texel,
+    );
     let scale = density * step_len * u.params2.x;
     let count = min(u32(u.params2.y), 4u);
-    let g = u.params.w;
-
-    // Fast path for the common single directional sun/CSM light: hoist all cascade clip-space
-    // affine origins & step deltas outside the raymarch loop (`mat4x4 * vec4` -> 1 `vec4` add/step).
+    // One sun alone is the common case, and costs a fifth less outside the loop over the lights.
     if count == 1u && u.lights[0].pos_kind.w < 0.5 {
-        let light0 = u.lights[0];
-        let base_slot = u32(max(light0.spot_shadow.z, 0.0) + 0.5);
-        let cascades = clamp(u32(light0.spot_shadow.x + 0.5), 1u, 4u);
-        let margin = select(0.0, 0.02, cascades > 1u);
-        let l_dir = normalize(light0.dir_range.xyz);
-        let rad_phase = (light0.color_intensity.rgb * light0.color_intensity.w) * phase(dot(ray, l_dir), g);
-
-        let s0 = u.shadows[min(base_slot, 15u)];
-        let s1 = u.shadows[min(base_slot + 1u, 15u)];
-        let s2 = u.shadows[min(base_slot + 2u, 15u)];
-        let s3 = u.shadows[min(base_slot + 3u, 15u)];
-        var clip0 = s0.light_view_proj * vec4<f32>(p, 1.0);
-        var clip1 = s1.light_view_proj * vec4<f32>(p, 1.0);
-        var clip2 = s2.light_view_proj * vec4<f32>(p, 1.0);
-        var clip3 = s3.light_view_proj * vec4<f32>(p, 1.0);
-        let dclip0 = s0.light_view_proj * vec4<f32>(dp, 0.0);
-        let dclip1 = s1.light_view_proj * vec4<f32>(dp, 0.0);
-        let dclip2 = s2.light_view_proj * vec4<f32>(dp, 0.0);
-        let dclip3 = s3.light_view_proj * vec4<f32>(dp, 0.0);
-        let lo = margin;
-        let hi = 1.0 - margin;
-        let ortho = abs(clip0.w - 1.0) < 1e-4 && abs(dclip0.w) < 1e-4
-            && (cascades <= 1u || (abs(clip1.w - 1.0) < 1e-4 && abs(dclip1.w) < 1e-4))
-            && (cascades <= 2u || (abs(clip2.w - 1.0) < 1e-4 && abs(dclip2.w) < 1e-4))
-            && (cascades <= 3u || (abs(clip3.w - 1.0) < 1e-4 && abs(dclip3.w) < 1e-4));
-
-        var vis_accum = 0.0;
-        if ortho {
-            var uvz0 = vec3<f32>(clip0.x * 0.5 + 0.5, 0.5 - clip0.y * 0.5, clip0.z);
-            var uvz1 = vec3<f32>(clip1.x * 0.5 + 0.5, 0.5 - clip1.y * 0.5, clip1.z);
-            var uvz2 = vec3<f32>(clip2.x * 0.5 + 0.5, 0.5 - clip2.y * 0.5, clip2.z);
-            var uvz3 = vec3<f32>(clip3.x * 0.5 + 0.5, 0.5 - clip3.y * 0.5, clip3.z);
-            let duvz0 = vec3<f32>(dclip0.x * 0.5, -dclip0.y * 0.5, dclip0.z);
-            let duvz1 = vec3<f32>(dclip1.x * 0.5, -dclip1.y * 0.5, dclip1.z);
-            let duvz2 = vec3<f32>(dclip2.x * 0.5, -dclip2.y * 0.5, dclip2.z);
-            let duvz3 = vec3<f32>(dclip3.x * 0.5, -dclip3.y * 0.5, dclip3.z);
-            for (var i: u32 = 0u; i < steps; i = i + 1u) {
-                var vis = 1.0;
-                var decided = false;
-                var past_far = vec2<f32>(1.0, 0.0);
-
-                let l0 = slot_light_uvz(uvz0, s0.atlas_rect_bias, lo, hi, half_texel);
-                if l0.y > 0.75 {
-                    vis = l0.x;
-                    decided = true;
-                } else if l0.y > 0.25 {
-                    past_far = l0;
-                }
-                if !decided && cascades > 1u {
-                    let l1 = slot_light_uvz(uvz1, s1.atlas_rect_bias, lo, hi, half_texel);
-                    if l1.y > 0.75 {
-                        vis = l1.x;
-                        decided = true;
-                    } else if l1.y > 0.25 && past_far.y < 0.25 {
-                        past_far = l1;
-                    }
-                }
-                if !decided && cascades > 2u {
-                    let l2 = slot_light_uvz(uvz2, s2.atlas_rect_bias, lo, hi, half_texel);
-                    if l2.y > 0.75 {
-                        vis = l2.x;
-                        decided = true;
-                    } else if l2.y > 0.25 && past_far.y < 0.25 {
-                        past_far = l2;
-                    }
-                }
-                if !decided && cascades > 3u {
-                    let l3 = slot_light_uvz(uvz3, s3.atlas_rect_bias, lo, hi, half_texel);
-                    if l3.y > 0.75 {
-                        vis = l3.x;
-                        decided = true;
-                    } else if l3.y > 0.25 && past_far.y < 0.25 {
-                        past_far = l3;
-                    }
-                }
-                if !decided {
-                    vis = past_far.x;
-                }
-                vis_accum += vis * atten;
-                uvz0 += duvz0;
-                if cascades > 1u { uvz1 += duvz1; }
-                if cascades > 2u { uvz2 += duvz2; }
-                if cascades > 3u { uvz3 += duvz3; }
-                atten *= atten_step;
-            }
-            return vec4<f32>(rad_phase * (vis_accum * scale), out_alpha);
-        }
-
-        for (var i: u32 = 0u; i < steps; i = i + 1u) {
-            var vis = 1.0;
-            var decided = false;
-            var past_far = vec2<f32>(1.0, 0.0);
-
-            let l0 = slot_light_clip(clip0, s0.atlas_rect_bias, margin, half_texel);
-            if l0.y > 0.75 {
-                vis = l0.x;
-                decided = true;
-            } else if l0.y > 0.25 {
-                past_far = l0;
-            }
-            if !decided && cascades > 1u {
-                let l1 = slot_light_clip(clip1, s1.atlas_rect_bias, margin, half_texel);
-                if l1.y > 0.75 {
-                    vis = l1.x;
-                    decided = true;
-                } else if l1.y > 0.25 && past_far.y < 0.25 {
-                    past_far = l1;
-                }
-            }
-            if !decided && cascades > 2u {
-                let l2 = slot_light_clip(clip2, s2.atlas_rect_bias, margin, half_texel);
-                if l2.y > 0.75 {
-                    vis = l2.x;
-                    decided = true;
-                } else if l2.y > 0.25 && past_far.y < 0.25 {
-                    past_far = l2;
-                }
-            }
-            if !decided && cascades > 3u {
-                let l3 = slot_light_clip(clip3, s3.atlas_rect_bias, margin, half_texel);
-                if l3.y > 0.75 {
-                    vis = l3.x;
-                    decided = true;
-                } else if l3.y > 0.25 && past_far.y < 0.25 {
-                    past_far = l3;
-                }
-            }
-            if !decided {
-                vis = past_far.x;
-            }
-            vis_accum += vis * atten;
-            clip0 += dclip0;
-            clip1 += dclip1;
-            clip2 += dclip2;
-            clip3 += dclip3;
-            atten *= atten_step;
-        }
-        return vec4<f32>(rad_phase * (vis_accum * scale), out_alpha);
+        return vec4<f32>(directional_beam(u.lights[0], m) * scale, out_alpha);
     }
-
-    var dir_rad_phase = array<vec3<f32>, 4>(
-        vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),
-    );
-    var spot_axes = array<vec3<f32>, 4>(
-        vec3<f32>(0.0, 0.0, 1.0),
-        vec3<f32>(0.0, 0.0, 1.0),
-        vec3<f32>(0.0, 0.0, 1.0),
-        vec3<f32>(0.0, 0.0, 1.0),
-    );
-    var active_mask: u32 = 0u;
+    var sum = vec3<f32>(0.0);
     for (var li: u32 = 0u; li < count; li = li + 1u) {
         let light = u.lights[li];
         if light.pos_kind.w < 0.5 {
-            let l_dir = normalize(light.dir_range.xyz);
-            dir_rad_phase[li] = (light.color_intensity.rgb * light.color_intensity.w) * phase(dot(ray, l_dir), g);
-            active_mask = (active_mask | (1u << li));
+            sum += directional_beam(light, m);
         } else {
-            let cutoff = light.dir_range.w;
-            var in_range = true;
-            if cutoff > 0.0 {
-                let t_near = clamp(dot(light.pos_kind.xyz - origin, ray), t_start, t_end);
-                let diff = light.pos_kind.xyz - (origin + ray * t_near);
-                in_range = dot(diff, diff) < cutoff * cutoff;
-            }
-            if in_range {
-                spot_axes[li] = normalize(light.dir_range.xyz);
-                active_mask = (active_mask | (1u << li));
-            }
+            sum += march_spot(li, light, m);
         }
-    }
-    if active_mask == 0u {
-        return vec4<f32>(0.0, 0.0, 0.0, out_alpha);
-    }
-
-    var sum = vec3<f32>(0.0);
-    for (var i: u32 = 0u; i < steps; i = i + 1u) {
-        sum += scattered(p, ray, half_texel, dir_rad_phase, spot_axes, active_mask) * atten;
-        p += dp;
-        atten *= atten_step;
     }
     return vec4<f32>(sum * scale, out_alpha);
 }
@@ -693,6 +722,8 @@ fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
 
 #[cfg(test)]
 mod tests {
+    use glam::Vec3;
+    use relic_core::math::hash;
     use wgpu::naga::front::wgsl;
     use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
 
@@ -725,5 +756,90 @@ mod tests {
                     });
             }
         }
+    }
+
+    /// `spot_interval` of [`SHAFT_MARCH_WGSL`], term by term.
+    fn spot_interval(h: Vec3, ray: Vec3, axis: Vec3, cos_outer: f32, range: f32) -> (f32, f32) {
+        const NEVER: (f32, f32) = (1.0, -1.0);
+        let h2 = h.dot(h);
+        let mut span = (-1e9_f32, 1e9_f32);
+        if range > 0.0 {
+            let half2 = range * range - h2;
+            if half2 <= 0.0 {
+                return NEVER;
+            }
+            span = (-half2.sqrt(), half2.sqrt());
+        }
+        let (a, b) = (axis.dot(h), axis.dot(ray));
+        let qa = b * b - cos_outer * cos_outer;
+        if cos_outer < 0.02 || qa.abs() < 1e-4 {
+            return span;
+        }
+        let slack = 1e-5 * (a * a + h2);
+        let disc = a * a + qa * h2 + if qa < 0.0 { slack } else { -slack };
+        if disc <= 0.0 {
+            return if qa < 0.0 { NEVER } else { span };
+        }
+        let root = cos_outer * disc.sqrt();
+        let (s0, s1) = ((a * b - root) / qa, (a * b + root) / qa);
+        if qa < 0.0 {
+            if a - 0.5 * (s0 + s1) * b <= 0.0 {
+                return NEVER;
+            }
+            return (span.0.max(s1), span.1.min(s0));
+        }
+        if b > 0.0 {
+            (span.0, span.1.min(s0))
+        } else {
+            (span.0.max(s1), span.1)
+        }
+    }
+
+    /// The march skips the samples outside the interval, so a lit sample outside it would cut a
+    /// beam. It keeps one sample to spare on each side; this allows a tenth of one.
+    #[test]
+    fn a_spot_interval_holds_every_lit_sample_of_the_ray() {
+        const STEP: f32 = 0.05;
+        const SAMPLES: i32 = 400;
+        let unit = |i: i32, salt: i32| hash(i, salt) * 2.0 - 1.0;
+        let vector = |i, salt| Vec3::new(unit(i, salt), unit(i, salt + 1), unit(i, salt + 2));
+        let (mut lit_rays, mut tight_rays) = (0, 0);
+        for i in 0..4000 {
+            let axis = vector(i, 0).normalize_or(Vec3::Y);
+            let half_angle = 0.05 + 1.6 * hash(i, 9);
+            let to_light = vector(i, 10) * 8.0;
+            let ray = if i % 4 == 0 {
+                // Along the cone's surface, where the quadratic degenerates.
+                let side = axis.any_orthonormal_vector();
+                -(axis * half_angle.cos() + side * half_angle.sin())
+            } else {
+                vector(i, 3).normalize_or(Vec3::X)
+            };
+            let cos_outer = half_angle.cos();
+            let range = if i % 3 == 0 { 0.0 } else { 6.0 };
+            let near = to_light.dot(ray);
+            let h = to_light - ray * near;
+            let (from, to) = spot_interval(h, ray, axis, cos_outer, range);
+            let mut lit = 0;
+            for j in 0..SAMPLES {
+                let s = STEP * j as f32 - near;
+                let toward = h - ray * s;
+                let dist = toward.length();
+                let inside = toward.dot(axis) > (cos_outer + 1e-5) * dist;
+                if inside && (range <= 0.0 || dist < range) {
+                    lit += 1;
+                    assert!(
+                        s > from - 0.1 * STEP && s < to + 0.1 * STEP,
+                        "ray {i}: the sample at {s} is lit but outside {from}..{to}"
+                    );
+                }
+            }
+            lit_rays += i32::from(lit > 0);
+            tight_rays += i32::from(lit == 0 && from > to);
+        }
+        assert!(
+            lit_rays > 500 && tight_rays > 500,
+            "{lit_rays} {tight_rays}"
+        );
     }
 }

@@ -38,9 +38,23 @@ pub(crate) struct BroadphaseSoa {
     meta: Vec<ProxyMeta>,
     active_keys: Vec<(u32, u32)>,
     passive_keys: Vec<(u32, u32)>,
+    /// Passive proxies far wider than the rest along the sweep axis, swept on their own.
+    wide_passive_keys: Vec<(u32, u32)>,
+    extents: Vec<f32>,
     counts: Vec<u32>,
     pair_scratch: Vec<(RigidBodyId, RigidBodyId)>,
+    /// Sweeps all passive proxies as one list.
+    #[cfg(test)]
+    single_passive_list: bool,
+    /// Box tests the last active-against-passive sweep ran, counting every SIMD lane.
+    #[cfg(test)]
+    passive_tests: u64,
 }
+
+/// Passive proxies are swept as one list below this count.
+const MIN_PASSIVES_TO_SPLIT: usize = 64;
+/// How many times wider than the median passive proxy one must be to be swept separately.
+const WIDE_PASSIVE_FACTOR: f32 = 8.0;
 
 /// Maps an IEEE-754 `f32` to a `u32` whose unsigned integer ordering matches [`f32::total_cmp`].
 #[inline]
@@ -115,14 +129,10 @@ fn axis_bounds(aabb: &Aabb, axis: usize) -> (f32, f32, f32, f32, f32, f32) {
 fn pack_sorted_soa(
     proxies: &[BroadphaseProxy],
     axis: usize,
+    keys: &[(u32, u32)],
     soa: &mut BroadphaseSoa,
-    use_passive_keys: bool,
+    with_prefix_max: bool,
 ) {
-    let keys = if use_passive_keys {
-        soa.passive_keys.as_slice()
-    } else {
-        soa.active_keys.as_slice()
-    };
     let n = keys.len();
     soa.s_min.clear();
     soa.s_max.clear();
@@ -138,7 +148,7 @@ fn pack_sorted_soa(
     soa.o2_min.reserve(n);
     soa.o2_max.reserve(n);
     soa.meta.reserve(n);
-    if use_passive_keys {
+    if with_prefix_max {
         soa.prefix_max_s.clear();
         soa.prefix_max_s.reserve(n);
         let mut running_max = f32::NEG_INFINITY;
@@ -229,14 +239,56 @@ fn sort_pairs_by_slot_indices(
     }
 }
 
+#[inline]
+fn sort_sweep_keys(proxies: &[BroadphaseProxy], keys: &mut [(u32, u32)]) {
+    keys.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| proxies[a.1 as usize].id.cmp(&proxies[b.1 as usize].id))
+    });
+}
+
+/// Moves the few passive proxies that are far wider than the median along `axis`, such as floors
+/// and terrain, into `wide_passive_keys`.
+///
+/// The sweep skips the passive proxies that end before an active one begins, but only up to the
+/// first that does not. One floor in the list would keep it from skipping anything.
+fn split_wide_passives(proxies: &[BroadphaseProxy], axis: usize, soa: &mut BroadphaseSoa) {
+    soa.wide_passive_keys.clear();
+    if soa.passive_keys.len() < MIN_PASSIVES_TO_SPLIT {
+        return;
+    }
+    #[cfg(test)]
+    if soa.single_passive_list {
+        return;
+    }
+    let extent = |&(_, idx): &(u32, u32)| {
+        let aabb = &proxies[idx as usize].aabb;
+        aabb.max[axis] - aabb.min[axis]
+    };
+    soa.extents.clear();
+    soa.extents.extend(soa.passive_keys.iter().map(extent));
+    let middle = soa.extents.len() / 2;
+    let (_, median, _) = soa.extents.select_nth_unstable_by(middle, f32::total_cmp);
+    let limit = *median * WIDE_PASSIVE_FACTOR;
+    let wide = &mut soa.wide_passive_keys;
+    soa.passive_keys.retain(|key| {
+        let is_wide = extent(key) > limit;
+        if is_wide {
+            wide.push(*key);
+        }
+        !is_wide
+    });
+}
+
 /// Deterministic adaptive-axis sweep-and-prune broadphase returning canonical `(min_id, max_id)`
 /// candidate pairs sorted in lexicographical [`RigidBodyId`] order.
 ///
 /// Partitions proxy indices into active (`Dynamic && !sleeping` or `Kinematic`) and passive
 /// (`Static` or `Sleeping Dynamic`) sets so `Static–Static`, `Sleeping–Sleeping`, and
 /// `Sleeping–Static` pairs are never compared. Picks the maximum-variance axis (`X`, `Y`, or `Z`)
-/// to avoid `O(N²)` vertical-stack or corridor projection, aligns every inner sweep tail to the
-/// SIMD vector boundary so 100% of active queries run vectorized [`pulp::Arch`] SoA overlap tests,
+/// to avoid `O(N²)` vertical-stack or corridor projection, sweeps very wide passive proxies as a
+/// list of their own (see [`split_wide_passives`]), aligns every inner sweep tail to the SIMD
+/// vector boundary so 100% of active queries run vectorized [`pulp::Arch`] SoA overlap tests,
 /// and orders output pairs in `O(slots + pairs)` linear time with zero steady-state allocations.
 pub(crate) fn sweep_and_prune(
     proxies: &mut [BroadphaseProxy],
@@ -267,11 +319,9 @@ pub(crate) fn sweep_and_prune(
         return;
     }
 
-    soa.active_keys.sort_unstable_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| proxies[a.1 as usize].id.cmp(&proxies[b.1 as usize].id))
-    });
-    pack_sorted_soa(proxies, axis, soa, false);
+    let mut active_keys = std::mem::take(&mut soa.active_keys);
+    sort_sweep_keys(proxies, &mut active_keys);
+    pack_sorted_soa(proxies, axis, &active_keys, soa, false);
 
     // 1. Active vs Active self-sweep (with scalar alignment prologue so 100% of tails hit SIMD).
     if soa.meta.len() >= 2 {
@@ -438,73 +488,202 @@ pub(crate) fn sweep_and_prune(
     }
 
     // 2. Active vs Passive cross-sweep (zero passive-vs-passive comparisons).
-    if !soa.passive_keys.is_empty() {
-        soa.passive_keys.sort_unstable_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| proxies[a.1 as usize].id.cmp(&proxies[b.1 as usize].id))
-        });
-        pack_sorted_soa(proxies, axis, soa, true);
+    #[cfg(test)]
+    {
+        soa.passive_tests = 0;
+    }
+    split_wide_passives(proxies, axis, soa);
+    let mut passive_keys = std::mem::take(&mut soa.passive_keys);
+    sweep_active_vs_passive(
+        proxies,
+        axis,
+        &active_keys,
+        &mut passive_keys,
+        soa,
+        out_pairs,
+    );
+    soa.passive_keys = passive_keys;
+    let mut wide_keys = std::mem::take(&mut soa.wide_passive_keys);
+    sweep_active_vs_passive(proxies, axis, &active_keys, &mut wide_keys, soa, out_pairs);
+    soa.wide_passive_keys = wide_keys;
+    soa.active_keys = active_keys;
 
-        struct ActivePassiveDispatch<'a> {
-            proxies: &'a [BroadphaseProxy],
-            active_keys: &'a [(u32, u32)],
-            passive_meta: &'a [ProxyMeta],
-            axis: usize,
-            s_min: &'a [f32],
-            s_max: &'a [f32],
-            o1_min: &'a [f32],
-            o1_max: &'a [f32],
-            o2_min: &'a [f32],
-            o2_max: &'a [f32],
-            prefix_max_s: &'a [f32],
-            out_pairs: &'a mut Vec<(RigidBodyId, RigidBodyId)>,
-        }
+    // Live bodies have unique slot indices, so a two-pass counting sort by `(b.raw(), a.raw())`
+    // matches full lexicographical `(a.id, b.id)` ordering in `O(slots + pairs)` time.
+    sort_pairs_by_slot_indices(out_pairs, max_raw, &mut soa.counts, &mut soa.pair_scratch);
+}
 
-        impl WithSimd for ActivePassiveDispatch<'_> {
-            type Output = ();
+/// Emits every overlapping pair of an active proxy and one of `passive_keys`, which it sorts.
+fn sweep_active_vs_passive(
+    proxies: &[BroadphaseProxy],
+    axis: usize,
+    active_keys: &[(u32, u32)],
+    passive_keys: &mut [(u32, u32)],
+    soa: &mut BroadphaseSoa,
+    out_pairs: &mut Vec<(RigidBodyId, RigidBodyId)>,
+) {
+    if passive_keys.is_empty() {
+        return;
+    }
+    sort_sweep_keys(proxies, passive_keys);
+    pack_sorted_soa(proxies, axis, passive_keys, soa, true);
 
-            #[inline(always)]
-            fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
-                let m = self.passive_meta.len();
-                let lane_width = core::mem::size_of::<S::f32s>() / core::mem::size_of::<f32>();
-                let one_u32 = simd.splat_u32s(1);
-                let zero_u32 = simd.splat_u32s(0);
-                let mut hit_buf = [0_u32; 16];
-                let mut p_first = 0_usize;
+    struct ActivePassiveDispatch<'a> {
+        proxies: &'a [BroadphaseProxy],
+        active_keys: &'a [(u32, u32)],
+        passive_meta: &'a [ProxyMeta],
+        axis: usize,
+        s_min: &'a [f32],
+        s_max: &'a [f32],
+        o1_min: &'a [f32],
+        o1_max: &'a [f32],
+        o2_min: &'a [f32],
+        o2_max: &'a [f32],
+        prefix_max_s: &'a [f32],
+        out_pairs: &'a mut Vec<(RigidBodyId, RigidBodyId)>,
+        #[cfg(test)]
+        tests: &'a mut u64,
+    }
 
-                let (s_min_all, _) = S::as_simd_f32s(self.s_min);
-                let (s_max_all, _) = S::as_simd_f32s(self.s_max);
-                let (o1_min_all, _) = S::as_simd_f32s(self.o1_min);
-                let (o1_max_all, _) = S::as_simd_f32s(self.o1_max);
-                let (o2_min_all, _) = S::as_simd_f32s(self.o2_min);
-                let (o2_max_all, _) = S::as_simd_f32s(self.o2_max);
-                let simd_chunks = s_min_all.len();
-                let simd_end = simd_chunks * lane_width;
+    impl WithSimd for ActivePassiveDispatch<'_> {
+        type Output = ();
 
-                for &(_, act_idx) in self.active_keys {
-                    let a = self.proxies[act_idx as usize];
-                    let a_dyn = a.body_type == BodyType::Dynamic;
-                    let (min_s, max_s, a_o1_min_s, a_o1_max_s, a_o2_min_s, a_o2_max_s) =
-                        axis_bounds(&a.aabb, self.axis);
-                    // Advance lower cursor past passive proxies whose entire prefix ends before `min_s`.
-                    while p_first < m && self.prefix_max_s[p_first] < min_s {
-                        p_first += 1;
-                    }
-                    if p_first >= m {
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) -> Self::Output {
+            let m = self.passive_meta.len();
+            let lane_width = core::mem::size_of::<S::f32s>() / core::mem::size_of::<f32>();
+            let one_u32 = simd.splat_u32s(1);
+            let zero_u32 = simd.splat_u32s(0);
+            let mut hit_buf = [0_u32; 16];
+            let mut p_first = 0_usize;
+
+            let (s_min_all, _) = S::as_simd_f32s(self.s_min);
+            let (s_max_all, _) = S::as_simd_f32s(self.s_max);
+            let (o1_min_all, _) = S::as_simd_f32s(self.o1_min);
+            let (o1_max_all, _) = S::as_simd_f32s(self.o1_max);
+            let (o2_min_all, _) = S::as_simd_f32s(self.o2_min);
+            let (o2_max_all, _) = S::as_simd_f32s(self.o2_max);
+            let simd_chunks = s_min_all.len();
+            let simd_end = simd_chunks * lane_width;
+
+            for &(_, act_idx) in self.active_keys {
+                let a = self.proxies[act_idx as usize];
+                let a_dyn = a.body_type == BodyType::Dynamic;
+                let (min_s, max_s, a_o1_min_s, a_o1_max_s, a_o2_min_s, a_o2_max_s) =
+                    axis_bounds(&a.aabb, self.axis);
+                // Advance lower cursor past passive proxies whose entire prefix ends before `min_s`.
+                while p_first < m && self.prefix_max_s[p_first] < min_s {
+                    p_first += 1;
+                }
+                if p_first >= m {
+                    break;
+                }
+
+                let c_start = if lane_width > 1 {
+                    p_first.div_ceil(lane_width)
+                } else {
+                    p_first
+                };
+                let aligned_start = (c_start * lane_width).min(m);
+                let mut hit_end = false;
+                for j in p_first..aligned_start {
+                    if self.s_min[j] > max_s {
+                        hit_end = true;
                         break;
                     }
+                    #[cfg(test)]
+                    {
+                        *self.tests += 1;
+                    }
+                    let overlaps = (self.s_max[j] >= min_s)
+                        & (a_o1_min_s <= self.o1_max[j])
+                        & (a_o1_max_s >= self.o1_min[j])
+                        & (a_o2_min_s <= self.o2_max[j])
+                        & (a_o2_max_s >= self.o2_min[j]);
+                    if overlaps {
+                        let b = self.passive_meta[j];
+                        if a_dyn || b.is_dynamic {
+                            let pair = if a.id < b.id {
+                                (a.id, b.id)
+                            } else {
+                                (b.id, a.id)
+                            };
+                            self.out_pairs.push(pair);
+                        }
+                    }
+                }
+                if hit_end || aligned_start >= m {
+                    continue;
+                }
 
-                    let c_start = if lane_width > 1 {
-                        p_first.div_ceil(lane_width)
-                    } else {
-                        p_first
-                    };
-                    let aligned_start = (c_start * lane_width).min(m);
-                    let mut hit_end = false;
-                    for j in p_first..aligned_start {
+                if c_start < simd_chunks {
+                    let a_min_s = simd.splat_f32s(min_s);
+                    let a_max_s = simd.splat_f32s(max_s);
+                    let a_o1_min = simd.splat_f32s(a_o1_min_s);
+                    let a_o1_max = simd.splat_f32s(a_o1_max_s);
+                    let a_o2_min = simd.splat_f32s(a_o2_min_s);
+                    let a_o2_max = simd.splat_f32s(a_o2_max_s);
+
+                    for c in c_start..simd_chunks {
+                        let j = c * lane_width;
                         if self.s_min[j] > max_s {
                             hit_end = true;
                             break;
+                        }
+                        #[cfg(test)]
+                        {
+                            *self.tests += lane_width as u64;
+                        }
+                        let s_ok = simd.and_m32s(
+                            simd.less_than_or_equal_f32s(s_min_all[c], a_max_s),
+                            simd.greater_than_or_equal_f32s(s_max_all[c], a_min_s),
+                        );
+                        let o1_ok = simd.and_m32s(
+                            simd.less_than_or_equal_f32s(a_o1_min, o1_max_all[c]),
+                            simd.greater_than_or_equal_f32s(a_o1_max, o1_min_all[c]),
+                        );
+                        let o2_ok = simd.and_m32s(
+                            simd.less_than_or_equal_f32s(a_o2_min, o2_max_all[c]),
+                            simd.greater_than_or_equal_f32s(a_o2_max, o2_min_all[c]),
+                        );
+                        let hit = simd.and_m32s(s_ok, simd.and_m32s(o1_ok, o2_ok));
+
+                        if simd.first_true_m32s(hit) < lane_width {
+                            let hit_u32 = simd.select_u32s(hit, one_u32, zero_u32);
+                            let (buf_v, _) = S::as_mut_simd_u32s(&mut hit_buf[..lane_width]);
+                            buf_v[0] = hit_u32;
+
+                            for (lane, &is_hit) in hit_buf.iter().enumerate().take(lane_width) {
+                                if is_hit != 0 {
+                                    let b = self.passive_meta[j + lane];
+                                    if a_dyn || b.is_dynamic {
+                                        let pair = if a.id < b.id {
+                                            (a.id, b.id)
+                                        } else {
+                                            (b.id, a.id)
+                                        };
+                                        self.out_pairs.push(pair);
+                                    }
+                                }
+                            }
+                        }
+
+                        if self.s_min[j + lane_width - 1] > max_s {
+                            hit_end = true;
+                            break;
+                        }
+                    }
+                }
+
+                if !hit_end {
+                    let rem_start = aligned_start.max(simd_end);
+                    for j in rem_start..m {
+                        if self.s_min[j] > max_s {
+                            break;
+                        }
+                        #[cfg(test)]
+                        {
+                            *self.tests += 1;
                         }
                         let overlaps = (self.s_max[j] >= min_s)
                             & (a_o1_min_s <= self.o1_max[j])
@@ -523,112 +702,27 @@ pub(crate) fn sweep_and_prune(
                             }
                         }
                     }
-                    if hit_end || aligned_start >= m {
-                        continue;
-                    }
-
-                    if c_start < simd_chunks {
-                        let a_min_s = simd.splat_f32s(min_s);
-                        let a_max_s = simd.splat_f32s(max_s);
-                        let a_o1_min = simd.splat_f32s(a_o1_min_s);
-                        let a_o1_max = simd.splat_f32s(a_o1_max_s);
-                        let a_o2_min = simd.splat_f32s(a_o2_min_s);
-                        let a_o2_max = simd.splat_f32s(a_o2_max_s);
-
-                        for c in c_start..simd_chunks {
-                            let j = c * lane_width;
-                            if self.s_min[j] > max_s {
-                                hit_end = true;
-                                break;
-                            }
-                            let s_ok = simd.and_m32s(
-                                simd.less_than_or_equal_f32s(s_min_all[c], a_max_s),
-                                simd.greater_than_or_equal_f32s(s_max_all[c], a_min_s),
-                            );
-                            let o1_ok = simd.and_m32s(
-                                simd.less_than_or_equal_f32s(a_o1_min, o1_max_all[c]),
-                                simd.greater_than_or_equal_f32s(a_o1_max, o1_min_all[c]),
-                            );
-                            let o2_ok = simd.and_m32s(
-                                simd.less_than_or_equal_f32s(a_o2_min, o2_max_all[c]),
-                                simd.greater_than_or_equal_f32s(a_o2_max, o2_min_all[c]),
-                            );
-                            let hit = simd.and_m32s(s_ok, simd.and_m32s(o1_ok, o2_ok));
-
-                            if simd.first_true_m32s(hit) < lane_width {
-                                let hit_u32 = simd.select_u32s(hit, one_u32, zero_u32);
-                                let (buf_v, _) = S::as_mut_simd_u32s(&mut hit_buf[..lane_width]);
-                                buf_v[0] = hit_u32;
-
-                                for (lane, &is_hit) in hit_buf.iter().enumerate().take(lane_width) {
-                                    if is_hit != 0 {
-                                        let b = self.passive_meta[j + lane];
-                                        if a_dyn || b.is_dynamic {
-                                            let pair = if a.id < b.id {
-                                                (a.id, b.id)
-                                            } else {
-                                                (b.id, a.id)
-                                            };
-                                            self.out_pairs.push(pair);
-                                        }
-                                    }
-                                }
-                            }
-
-                            if self.s_min[j + lane_width - 1] > max_s {
-                                hit_end = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if !hit_end {
-                        let rem_start = aligned_start.max(simd_end);
-                        for j in rem_start..m {
-                            if self.s_min[j] > max_s {
-                                break;
-                            }
-                            let overlaps = (self.s_max[j] >= min_s)
-                                & (a_o1_min_s <= self.o1_max[j])
-                                & (a_o1_max_s >= self.o1_min[j])
-                                & (a_o2_min_s <= self.o2_max[j])
-                                & (a_o2_max_s >= self.o2_min[j]);
-                            if overlaps {
-                                let b = self.passive_meta[j];
-                                if a_dyn || b.is_dynamic {
-                                    let pair = if a.id < b.id {
-                                        (a.id, b.id)
-                                    } else {
-                                        (b.id, a.id)
-                                    };
-                                    self.out_pairs.push(pair);
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
-
-        Arch::new().dispatch(ActivePassiveDispatch {
-            proxies,
-            active_keys: soa.active_keys.as_slice(),
-            passive_meta: soa.meta.as_slice(),
-            axis,
-            s_min: soa.s_min.as_slice(),
-            s_max: soa.s_max.as_slice(),
-            o1_min: soa.o1_min.as_slice(),
-            o1_max: soa.o1_max.as_slice(),
-            o2_min: soa.o2_min.as_slice(),
-            o2_max: soa.o2_max.as_slice(),
-            prefix_max_s: soa.prefix_max_s.as_slice(),
-            out_pairs,
-        });
     }
 
-    // Live bodies have unique slot indices, so a two-pass counting sort by `(b.raw(), a.raw())`
-    // matches full lexicographical `(a.id, b.id)` ordering in `O(slots + pairs)` time.
-    sort_pairs_by_slot_indices(out_pairs, max_raw, &mut soa.counts, &mut soa.pair_scratch);
+    Arch::new().dispatch(ActivePassiveDispatch {
+        proxies,
+        active_keys,
+        passive_meta: soa.meta.as_slice(),
+        axis,
+        s_min: soa.s_min.as_slice(),
+        s_max: soa.s_max.as_slice(),
+        o1_min: soa.o1_min.as_slice(),
+        o1_max: soa.o1_max.as_slice(),
+        o2_min: soa.o2_min.as_slice(),
+        o2_max: soa.o2_max.as_slice(),
+        prefix_max_s: soa.prefix_max_s.as_slice(),
+        out_pairs,
+        #[cfg(test)]
+        tests: &mut soa.passive_tests,
+    });
 }
 
 #[cfg(test)]
@@ -824,5 +918,93 @@ mod tests {
         );
         sweep_and_prune(&mut proxies, &mut soa, &mut got);
         assert_eq!(got, expected);
+    }
+
+    /// Props, sleepers and awake bodies spread along `axis`, among `giants` wide static bodies.
+    fn level(count: u32, giants: u32, axis: usize, seed: i32) -> Vec<BroadphaseProxy> {
+        use relic_core::math::hash;
+        let length = count as f32 * 0.4;
+        (0..count)
+            .map(|i| {
+                let at = |salt: i32| hash(i as i32, seed * 16 + salt) - 0.5;
+                let mut center = Vec3::new(at(0), at(1), at(2)) * 6.0;
+                center[axis] = at(3) * length;
+                let mut half = Vec3::splat(0.3 + 0.4 * (at(4) + 0.5));
+                let is_giant = i % (count / giants.max(1)) == 3 && giants > 0;
+                if is_giant {
+                    half = Vec3::splat(3.0);
+                    half[axis] = length * (0.2 + 0.5 * (at(5) + 0.5));
+                }
+                BroadphaseProxy {
+                    id: RigidBodyId::from_parts(i, 0),
+                    body_type: match i % 8 {
+                        _ if is_giant => BodyType::Static,
+                        0 => BodyType::Dynamic,
+                        1 => BodyType::Kinematic,
+                        2 | 3 => BodyType::Dynamic,
+                        _ => BodyType::Static,
+                    },
+                    sleeping: !is_giant && matches!(i % 8, 2 | 3),
+                    aabb: Aabb::from_center_half(center, half),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wide_statics_change_no_pair_on_any_axis() {
+        let mut soa = BroadphaseSoa::default();
+        let mut got = Vec::new();
+        for axis in 0..3 {
+            for giants in [0, 1, 7] {
+                for (seed, count) in [60, 90, 400, 1_100].into_iter().enumerate() {
+                    let mut proxies = level(count, giants, axis, seed as i32);
+                    assert_eq!(select_sweep_axis(&proxies), axis);
+                    let expected = reference_pairs(&proxies);
+                    assert!(!expected.is_empty());
+                    sweep_and_prune(&mut proxies, &mut soa, &mut got);
+                    assert_eq!(
+                        got, expected,
+                        "axis {axis}, {giants} giants, {count} bodies"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_floor_does_not_make_every_body_test_every_prop() {
+        // 1,000 awake bodies over 5,000 props and one floor, 160 units wide.
+        let mut proxies = vec![BroadphaseProxy {
+            id: RigidBodyId::from_parts(0, 0),
+            body_type: BodyType::Static,
+            sleeping: false,
+            aabb: Aabb::from_center_half(Vec3::new(0.0, -0.5, 0.0), Vec3::new(80.0, 0.5, 80.0)),
+        }];
+        for i in 1..=6_000_u32 {
+            let at = |salt| relic_core::math::hash(i as i32, salt) * 144.0 - 72.0;
+            proxies.push(BroadphaseProxy {
+                id: RigidBodyId::from_parts(i, 0),
+                body_type: if i % 6 == 0 {
+                    BodyType::Dynamic
+                } else {
+                    BodyType::Static
+                },
+                sleeping: false,
+                aabb: Aabb::from_center_half(Vec3::new(at(0), 0.3, at(1)), Vec3::splat(0.3)),
+            });
+        }
+        let (mut soa, mut split, mut single) = (BroadphaseSoa::default(), Vec::new(), Vec::new());
+        sweep_and_prune(&mut proxies, &mut soa, &mut split);
+        let split_tests = soa.passive_tests;
+        soa.single_passive_list = true;
+        sweep_and_prune(&mut proxies, &mut soa, &mut single);
+        let single_tests = soa.passive_tests;
+        println!("box tests per pass: {single_tests} as one list, {split_tests} split");
+        assert_eq!(split, single);
+        assert!(
+            split_tests * 10 <= single_tests,
+            "{split_tests} against {single_tests}"
+        );
     }
 }

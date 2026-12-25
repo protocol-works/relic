@@ -78,16 +78,6 @@ pub struct LightmapUnwrap {
     pub chart_count: usize,
 }
 
-/// One chart: triangles that face the same axis and are connected through shared vertices.
-struct Chart {
-    /// Minimum of the chart's projected coordinates, in texels.
-    min: Vec2,
-    /// Size of the chart's texel rectangle, without padding.
-    size: [u32; 2],
-    /// Where the packer put the rectangle.
-    origin: [u32; 2],
-}
-
 /// Index `0..6` of the axis direction `normal` leans toward most: `+X`, `-X`, `+Y`, `-Y`, `+Z`,
 /// `-Z`.
 fn dominant_axis(normal: Vec3) -> usize {
@@ -189,134 +179,201 @@ pub(super) fn pack_square(
 /// last vertex, or when duplicating the vertices shared between charts would exceed the `u16`
 /// index range.
 pub fn unwrap_lightmap_uvs(mesh: &MeshData, options: &UnwrapOptions) -> Option<LightmapUnwrap> {
-    let triangle_count = mesh.triangle_count();
-    if triangle_count == 0 || mesh.vertices.is_empty() {
-        return None;
-    }
-    let positions: Vec<Vec3> = mesh
-        .vertices
-        .iter()
-        .map(|v| options.transform.transform_point3(Vec3::from(v.pos)))
-        .collect();
-    if !positions.iter().all(|position| position.is_finite()) {
-        return None;
-    }
-    let corners = |triangle: usize| -> Option<[usize; 3]> {
-        let tri = mesh.indices.get(triangle * 3..triangle * 3 + 3)?;
-        let ids = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
-        ids.iter().all(|&i| i < positions.len()).then_some(ids)
-    };
+    let charts = ChartedMesh::new(mesh, options.transform)?;
+    let layout = charts.layout(
+        options.texels_per_unit,
+        options.padding,
+        options.max_resolution,
+    )?;
+    Some(charts.unwrap(mesh, layout))
+}
 
-    // Triangles that share a vertex and face the same axis belong to one chart.
-    let mut axes = vec![2usize; triangle_count];
-    let mut parents: Vec<u32> = (0..triangle_count as u32).collect();
-    let mut first_user = vec![u32::MAX; positions.len() * 6];
-    for (triangle, triangle_axis) in axes.iter_mut().enumerate() {
-        let ids = corners(triangle)?;
-        let [a, b, c] = ids.map(|i| positions[i]);
-        let axis = dominant_axis((b - a).cross(c - a));
-        *triangle_axis = axis;
-        for id in ids {
-            let slot = &mut first_user[id * 6 + axis];
-            if *slot == u32::MAX {
-                *slot = triangle as u32;
-            } else {
-                let (root_a, root_b) = (
-                    find(&mut parents, *slot),
-                    find(&mut parents, triangle as u32),
-                );
-                parents[root_b.max(root_a) as usize] = root_b.min(root_a);
-            }
-        }
-    }
+/// One vertex of an unwrapped mesh: a source vertex as seen by one chart.
+struct ChartVertex {
+    source: u32,
+    chart: u32,
+    /// The source position projected along the chart's axis, in world units.
+    projected: Vec2,
+}
 
-    // Number the charts in triangle order and measure each in projected units.
-    let mut chart_of_root = vec![u32::MAX; triangle_count];
-    let mut chart_of_triangle = vec![0u32; triangle_count];
-    let mut bounds: Vec<(Vec2, Vec2)> = Vec::new();
-    for triangle in 0..triangle_count {
-        let root = find(&mut parents, triangle as u32) as usize;
-        if chart_of_root[root] == u32::MAX {
-            chart_of_root[root] = bounds.len() as u32;
-            bounds.push((Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)));
-        }
-        let chart = chart_of_root[root];
-        chart_of_triangle[triangle] = chart;
-        let (min, max) = &mut bounds[chart as usize];
-        for id in corners(triangle)? {
-            let p = project(positions[id], axes[triangle]);
-            *min = min.min(p);
-            *max = max.max(p);
-        }
-    }
-    if bounds
-        .iter()
-        .any(|(min, max)| !(min.is_finite() && max.is_finite()))
-    {
-        return None;
-    }
+/// A mesh cut into charts: the part of [`unwrap_lightmap_uvs`] that does not depend on the
+/// texel density.
+pub(super) struct ChartedMesh {
+    /// Projected bounds of each chart, in world units.
+    bounds: Vec<(Vec2, Vec2)>,
+    vertices: Vec<ChartVertex>,
+    indices: Vec<u16>,
+    /// World-space area of all triangles.
+    world_area: f64,
+}
 
-    // Pack at the requested density, halving it until the square fits.
-    let mut density = options.texels_per_unit.max(1e-6);
-    let max_side = options.max_resolution.max(8);
-    let padding = options.padding.min(max_side / 4);
-    let (resolution, charts) = loop {
-        let sizes: Vec<[u32; 2]> = bounds
-            .iter()
-            .map(|(min, max)| {
-                let extent = (*max - *min) * density;
-                // One texel more than the extent, so both edges land on texel centres.
-                [extent.x, extent.y].map(|length| (length.ceil() as u32).saturating_add(1))
-            })
-            .collect();
-        if let Some((side, origins)) = pack_square(&sizes, padding, max_side) {
-            let charts: Vec<Chart> = bounds
-                .iter()
-                .zip(sizes.iter().zip(origins))
-                .map(|((min, _), (&size, origin))| Chart {
-                    min: *min * density,
-                    size,
-                    origin,
-                })
-                .collect();
-            break (side, charts);
-        }
-        density *= 0.5;
-        if density < 1e-6 {
+/// The UVs of a [`ChartedMesh`] packed at one density.
+pub(super) struct ChartLayout {
+    resolution: u32,
+    uvs: Vec<[f32; 2]>,
+}
+
+impl ChartedMesh {
+    /// Cuts `mesh`, measured under `transform`, into charts. `None` for the meshes
+    /// [`unwrap_lightmap_uvs`] refuses.
+    pub(super) fn new(mesh: &MeshData, transform: Mat4) -> Option<Self> {
+        let triangle_count = mesh.triangle_count();
+        if triangle_count == 0 || mesh.vertices.is_empty() {
             return None;
         }
-    };
-
-    // Give every (vertex, chart) pair its own vertex.
-    let mut vertices: Vec<Vertex> = Vec::with_capacity(mesh.vertices.len());
-    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(mesh.vertices.len());
-    let mut indices: Vec<u16> = Vec::with_capacity(triangle_count * 3);
-    let mut copies: Vec<Vec<(u32, u16)>> = vec![Vec::new(); positions.len()];
-    for triangle in 0..triangle_count {
-        let chart_id = chart_of_triangle[triangle];
-        let chart = &charts[chart_id as usize];
-        debug_assert!(chart.size[0] <= resolution && chart.size[1] <= resolution);
-        for id in corners(triangle)? {
-            let existing = copies[id].iter().find(|(c, _)| *c == chart_id);
-            let index = if let Some(&(_, index)) = existing {
-                index
-            } else {
-                let index = u16::try_from(vertices.len()).ok()?;
-                let texel = project(positions[id], axes[triangle]) * density - chart.min
-                    + Vec2::new(chart.origin[0] as f32, chart.origin[1] as f32)
-                    + Vec2::splat(0.5);
-                vertices.push(mesh.vertices[id]);
-                uvs.push((texel / resolution as f32).to_array());
-                copies[id].push((chart_id, index));
-                index
-            };
-            indices.push(index);
+        let positions: Vec<Vec3> = mesh
+            .vertices
+            .iter()
+            .map(|v| transform.transform_point3(Vec3::from(v.pos)))
+            .collect();
+        if !positions.iter().all(|position| position.is_finite()) {
+            return None;
         }
+        let corners = |triangle: usize| -> Option<[usize; 3]> {
+            let tri = mesh.indices.get(triangle * 3..triangle * 3 + 3)?;
+            let ids = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+            ids.iter().all(|&i| i < positions.len()).then_some(ids)
+        };
+
+        // Triangles that share a vertex and face the same axis belong to one chart.
+        let mut world_area = 0.0_f64;
+        let mut axes = vec![2usize; triangle_count];
+        let mut parents: Vec<u32> = (0..triangle_count as u32).collect();
+        let mut first_user = vec![u32::MAX; positions.len() * 6];
+        for (triangle, triangle_axis) in axes.iter_mut().enumerate() {
+            let ids = corners(triangle)?;
+            let [a, b, c] = ids.map(|i| positions[i]);
+            let normal = (b - a).cross(c - a);
+            world_area += f64::from(normal.length()) * 0.5;
+            let axis = dominant_axis(normal);
+            *triangle_axis = axis;
+            for id in ids {
+                let slot = &mut first_user[id * 6 + axis];
+                if *slot == u32::MAX {
+                    *slot = triangle as u32;
+                } else {
+                    let (root_a, root_b) = (
+                        find(&mut parents, *slot),
+                        find(&mut parents, triangle as u32),
+                    );
+                    parents[root_b.max(root_a) as usize] = root_b.min(root_a);
+                }
+            }
+        }
+
+        // Number the charts in triangle order, measure each in projected units, and give every
+        // (vertex, chart) pair its own vertex.
+        let mut chart_of_root = vec![u32::MAX; triangle_count];
+        let mut bounds: Vec<(Vec2, Vec2)> = Vec::new();
+        let mut vertices: Vec<ChartVertex> = Vec::with_capacity(positions.len());
+        let mut indices: Vec<u16> = Vec::with_capacity(triangle_count * 3);
+        let mut copies: Vec<Vec<(u32, u16)>> = vec![Vec::new(); positions.len()];
+        for (triangle, &axis) in axes.iter().enumerate() {
+            let root = find(&mut parents, triangle as u32) as usize;
+            if chart_of_root[root] == u32::MAX {
+                chart_of_root[root] = bounds.len() as u32;
+                bounds.push((Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY)));
+            }
+            let chart = chart_of_root[root];
+            let (min, max) = &mut bounds[chart as usize];
+            for id in corners(triangle)? {
+                if let Some(&(_, index)) = copies[id].iter().find(|(c, _)| *c == chart) {
+                    indices.push(index);
+                    continue;
+                }
+                let index = u16::try_from(vertices.len()).ok()?;
+                let projected = project(positions[id], axis);
+                *min = min.min(projected);
+                *max = max.max(projected);
+                vertices.push(ChartVertex {
+                    source: id as u32,
+                    chart,
+                    projected,
+                });
+                copies[id].push((chart, index));
+                indices.push(index);
+            }
+        }
+        bounds
+            .iter()
+            .all(|(min, max)| min.is_finite() && max.is_finite())
+            .then_some(Self {
+                bounds,
+                vertices,
+                indices,
+                world_area,
+            })
     }
 
-    Some(LightmapUnwrap {
-        mesh: MeshData::new(vertices, indices).with_lightmap_uvs(uvs),
-        resolution,
-        chart_count: charts.len(),
-    })
+    /// Packs the charts at `texels_per_unit`, halving it until the square fits.
+    pub(super) fn layout(
+        &self,
+        texels_per_unit: f32,
+        padding: u32,
+        max_resolution: u32,
+    ) -> Option<ChartLayout> {
+        // Halving would never bring an infinite density down.
+        let mut density = if texels_per_unit == f32::INFINITY {
+            f32::MAX
+        } else {
+            texels_per_unit.max(1e-6)
+        };
+        let max_side = max_resolution.max(8);
+        let padding = padding.min(max_side / 4);
+        let (resolution, origins) = loop {
+            let sizes: Vec<[u32; 2]> = self
+                .bounds
+                .iter()
+                .map(|(min, max)| {
+                    let extent = (*max - *min) * density;
+                    // One texel more than the extent, so both edges land on texel centres.
+                    [extent.x, extent.y].map(|length| (length.ceil() as u32).saturating_add(1))
+                })
+                .collect();
+            if let Some(packed) = pack_square(&sizes, padding, max_side) {
+                break packed;
+            }
+            density *= 0.5;
+            if density < 1e-6 {
+                return None;
+            }
+        };
+        let uvs = self
+            .vertices
+            .iter()
+            .map(|vertex| {
+                let chart = vertex.chart as usize;
+                let origin = origins[chart];
+                let texel = vertex.projected * density - self.bounds[chart].0 * density
+                    + Vec2::new(origin[0] as f32, origin[1] as f32)
+                    + Vec2::splat(0.5);
+                (texel / resolution as f32).to_array()
+            })
+            .collect();
+        Some(ChartLayout { resolution, uvs })
+    }
+
+    /// [`super::receiver_scale`] of the mesh unwrapped with `layout`.
+    pub(super) fn receiver_scale(&self, layout: &ChartLayout) -> Option<f64> {
+        let mut uv_area = 0.0_f64;
+        for triangle in self.indices.as_chunks::<3>().0 {
+            let [a, b, c] = triangle.map(|i| Vec2::from(layout.uvs[usize::from(i)]));
+            uv_area += f64::from((b - a).perp_dot(c - a).abs()) * 0.5;
+        }
+        super::scale_of_areas(self.world_area, uv_area)
+    }
+
+    /// `mesh`, which this was cut from, with the UVs of `layout`.
+    pub(super) fn unwrap(&self, mesh: &MeshData, layout: ChartLayout) -> LightmapUnwrap {
+        let vertices: Vec<Vertex> = self
+            .vertices
+            .iter()
+            .map(|vertex| mesh.vertices[vertex.source as usize])
+            .collect();
+        LightmapUnwrap {
+            mesh: MeshData::new(vertices, self.indices.clone()).with_lightmap_uvs(layout.uvs),
+            resolution: layout.resolution,
+            chart_count: self.bounds.len(),
+        }
+    }
 }

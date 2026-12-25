@@ -95,11 +95,19 @@ impl Clone for MeshData {
     }
 }
 
+/// Compares vertices, indices and lightmap UVs, not the caches.
+///
+/// A mesh equals itself without being read, so comparing two handles to one shared mesh costs
+/// the same whatever its size. It also means a mesh holding NaN equals itself, though not a copy.
 impl PartialEq for MeshData {
     fn eq(&self, other: &Self) -> bool {
-        self.vertices == other.vertices
-            && self.indices == other.indices
-            && self.lightmap_uvs == other.lightmap_uvs
+        std::ptr::eq(self, other)
+            || (self.vertices.len() == other.vertices.len()
+                && self.indices.len() == other.indices.len()
+                && self.lightmap_uvs.len() == other.lightmap_uvs.len()
+                && self.vertices == other.vertices
+                && self.indices == other.indices
+                && self.lightmap_uvs == other.lightmap_uvs)
     }
 }
 
@@ -1353,6 +1361,40 @@ mod tests {
         // Calling warm_bvh again is an idempotent no-op.
         mesh.warm_bvh();
         assert!(mesh.has_cached_bvh());
+    }
+
+    #[test]
+    fn a_shared_mesh_equals_itself_unread_and_equal_content_still_compares_equal() {
+        let mut mesh = MeshData::unit_sphere(8, 12);
+        let twin = Geometry::custom(mesh.clone());
+        let shared = Geometry::custom(mesh.clone());
+        assert_eq!(shared, shared.clone());
+        assert_eq!(shared, twin, "equal content in another allocation");
+        let mut moved = mesh.clone();
+        moved.vertices[7].pos[1] += 0.5;
+        assert_ne!(shared, Geometry::custom(moved));
+        let lightmapped = mesh.clone();
+        let uvs = vec![[0.5; 2]; lightmapped.vertices.len()];
+        assert_ne!(shared, Geometry::custom(lightmapped.with_lightmap_uvs(uvs)));
+
+        mesh.vertices[3].pos[0] = f32::NAN;
+        let shared = Arc::new(mesh);
+        assert_eq!(shared, Arc::clone(&shared));
+        assert_ne!(
+            *shared,
+            MeshData::clone(&shared),
+            "a copy is read, and NaN differs"
+        );
+
+        // Re-stating the same shared mesh leaves the picking hierarchy alone.
+        let mut scene = crate::Scene::new();
+        let material = crate::StandardMaterial::default();
+        scene.upsert_mesh("mesh", Geometry::from_shared(Arc::clone(&shared)), material);
+        let revision = scene.meshes_tlas_revision;
+        scene.upsert_mesh("mesh", Geometry::from_shared(Arc::clone(&shared)), material);
+        assert_eq!(scene.meshes_tlas_revision, revision);
+        scene.upsert_mesh("mesh", twin, material);
+        assert_ne!(scene.meshes_tlas_revision, revision);
     }
 
     #[test]

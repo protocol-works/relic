@@ -184,7 +184,7 @@ fn directional_bakes_do_not_depend_on_the_number_of_threads() {
         .with_directional(true);
     let serial = bake_lightmaps_on(&scene, &settings, 1);
     assert!(serial.texels().len() > 64 * 16);
-    for threads in [2, 5, 16] {
+    for threads in [2, 4, 5, 10, 16] {
         assert_eq!(
             bake_lightmaps_on(&scene, &settings, threads),
             serial,
