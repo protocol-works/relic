@@ -623,16 +623,30 @@ fn every_lamp_keeps_its_light() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
+/// A value that half floats hold.
+const CONSTANT: f32 = 0.7001953;
+
+fn values(baked: Baked) -> impl Iterator<Item = f32> {
+    let levels = baked.specular.into_iter().chain([baked.irradiance]);
+    levels.flatten().map(|(_, value)| value)
+}
+
+/// The largest distance of a texel from [`CONSTANT`] in probes that captured nothing else, in
+/// steps of the half floats around it, by probe size.
+fn constant_probe_errors(gpu: &GpuContext) -> Vec<(u32, f32)> {
+    let off = |value: f32| (value - CONSTANT).abs() * 2048.0;
+    [1, 2, 15, 100, 128, 255]
+        .map(|size| {
+            let (probe, _) = bake_probe(gpu, size, |_| CONSTANT);
+            (size, values(probe).map(off).fold(0.0, f32::max))
+        })
+        .to_vec()
+}
+
 #[test]
 fn a_constant_environment_stays_constant_and_a_broken_one_finite() {
     let Some(gpu) = gpu() else { return };
     let mut cache = IblCache::new(&gpu.device);
-    // A value that half floats hold.
-    const VALUE: f32 = 0.7001953;
-    let texels = |baked: Baked| {
-        let levels = baked.specular.into_iter().chain([baked.irradiance]);
-        levels.flatten().map(|(_, value)| value)
-    };
     for (width, height) in [
         (1, 1),
         (3, 1),
@@ -642,21 +656,27 @@ fn a_constant_environment_stays_constant_and_a_broken_one_finite() {
         (1000, 333),
         (2048, 1024),
     ] {
-        let mut image = Equirect::new(width, height, |_| VALUE);
+        let mut image = Equirect::new(width, height, |_| CONSTANT);
         let baked = bake_equirect(&gpu, &mut cache, &image);
-        assert!(texels(baked).all(|v| v == VALUE), "{width}x{height}");
+        assert!(values(baked).all(|v| v == CONSTANT), "{width}x{height}");
 
         image.texels[0] = f32::NAN;
         if let Some(last) = image.texels.last_mut() {
             *last = f32::INFINITY;
         }
         let baked = bake_equirect(&gpu, &mut cache, &image);
-        assert!(texels(baked).all(f32::is_finite), "{width}x{height}");
+        assert!(values(baked).all(f32::is_finite), "{width}x{height}");
     }
-    for size in [1, 2, 15, 100, 128, 255] {
-        let (probe, _) = bake_probe(&gpu, size, |_| VALUE);
-        assert!(texels(probe).all(|v| v == VALUE), "{size} px probe");
-    }
+    let errors = constant_probe_errors(&gpu);
+    assert!(errors.iter().all(|&(_, steps)| steps <= 1.01), "{errors:?}");
+}
+
+/// Exact where the adapter samples a cube of one value exactly.
+#[test]
+fn a_constant_probe_stays_exactly_constant() {
+    let Some(gpu) = gpu() else { return };
+    let errors = constant_probe_errors(&gpu);
+    assert!(errors.iter().all(|&(_, steps)| steps == 0.0), "{errors:?}");
 }
 
 /// An overflowed pixel counts as the brightest finite one, not as a whole coarse texel of them.
