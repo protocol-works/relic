@@ -9,6 +9,7 @@ use relic_core::{MeshData, Skeleton, SkinnedMesh, StandardMaterial, Texture2D, V
 use super::landmarks::Landmarks;
 use super::rig::B_EYE;
 use super::skin::noise;
+use super::srgb::encode_srgb;
 use crate::character::merge_rigid_skinned_parts;
 
 /// Radius of the iris over that of the eyeball.
@@ -140,15 +141,4 @@ pub(super) fn eye_texture(iris: [f32; 3]) -> Texture2D {
         }
     }
     Texture2D::from_rgba8(TEXTURE_SIZE, TEXTURE_SIZE, rgba)
-}
-
-/// Encodes a linear channel as an 8-bit sRGB texel.
-pub(super) fn encode_srgb(linear: f32) -> u8 {
-    let v = linear.clamp(0.0, 1.0);
-    let s = if v <= 0.003_130_8 {
-        v * 12.92
-    } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
-    };
-    (s * 255.0 + 0.5) as u8
 }

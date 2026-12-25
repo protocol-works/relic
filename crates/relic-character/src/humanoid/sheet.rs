@@ -1,11 +1,50 @@
 //! Sheets cut from the body surface: the common base of clothes and scalp hair.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use glam::Vec3;
 use relic_core::{MeshData, Skeleton, SkinnedMesh, SkinningMode, StandardMaterial, Vertex};
 
 use crate::skin_weights::{SkinBinding, strongest_four};
+
+/// Map from small indices of points, or tuples of them.
+pub(super) type PointMap<K, V> = HashMap<K, V, BuildHasherDefault<IndexHasher>>;
+
+/// An empty [`PointMap`] with room for `capacity` entries.
+pub(super) fn point_map<K, V>(capacity: usize) -> PointMap<K, V> {
+    HashMap::with_capacity_and_hasher(capacity, BuildHasherDefault::default())
+}
+
+/// Multiplicative hash of a few integers. The default hasher guards against keys that were chosen
+/// to collide, which would cost more here than all else about a lookup.
+#[derive(Default)]
+pub(super) struct IndexHasher(u64);
+
+impl Hasher for IndexHasher {
+    fn finish(&self) -> u64 {
+        // The map takes the bucket from the low bits, but a product mixes best into the high ones.
+        self.0.rotate_left(26)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(byte.into());
+        }
+    }
+
+    fn write_u16(&mut self, i: u16) {
+        self.write_u64(i.into());
+    }
+
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
 
 /// An open surface that follows part of the body and shares its skin weights.
 pub(super) struct Sheet {
@@ -100,7 +139,7 @@ impl Slabs {
 /// Adds the point where the edge `a..b` is split, once per edge.
 fn split(
     points: &mut Vec<SheetPoint>,
-    cache: &mut HashMap<(u16, u16), u16>,
+    cache: &mut PointMap<(u16, u16), u16>,
     a: u16,
     b: u16,
     t: f32,
@@ -138,8 +177,8 @@ impl Sheet {
             .collect();
         let mut points = Vec::new();
         let mut triangles = Vec::new();
-        let mut moved: HashMap<u16, u16> = HashMap::new();
-        let mut cache = HashMap::new();
+        let mut moved: PointMap<u16, u16> = point_map(body.vertices.len());
+        let mut cache = point_map(0);
         for tri in body.indices.as_chunks::<3>().0 {
             if tri.iter().all(|&i| inset[usize::from(i)] <= 0.0) {
                 continue;
@@ -190,7 +229,7 @@ impl Sheet {
 
     /// Splits every triangle into four.
     pub(super) fn refine(&mut self) {
-        let mut cache = HashMap::with_capacity(self.triangles.len() * 2);
+        let mut cache = point_map(self.triangles.len() * 2);
         let mut fine = Vec::with_capacity(self.triangles.len() * 4);
         let mut points = self.points.clone();
         for &[a, b, c] in &self.triangles {
@@ -227,7 +266,7 @@ impl Sheet {
 
     /// Edges that belong to one triangle, directed so that the sheet is on their left.
     fn rim(&self) -> Vec<(u16, u16)> {
-        let mut seen: HashMap<(u16, u16), u8> = HashMap::with_capacity(self.triangles.len() * 2);
+        let mut seen: PointMap<(u16, u16), u8> = point_map(self.triangles.len() * 2);
         let edges = || {
             self.triangles
                 .iter()
@@ -286,7 +325,7 @@ impl Sheet {
 
     /// Folds the rim inwards by `thickness` meters, which gives the cloth a visible edge.
     pub(super) fn close_rim(&mut self, thickness: f32) {
-        let mut inner: HashMap<u16, u16> = HashMap::new();
+        let mut inner: PointMap<u16, u16> = point_map(0);
         for (a, b) in self.rim() {
             let mut tucked = |i: u16| -> Option<u16> {
                 if let Some(&at) = inner.get(&i) {
@@ -309,7 +348,7 @@ impl Sheet {
 
     /// Splits the triangles along the line `width` meters inside the edge.
     pub(super) fn crease(&mut self, width: f32) {
-        let mut cache = HashMap::new();
+        let mut cache = point_map(0);
         let mut out = Vec::with_capacity(self.triangles.len() * 5 / 4);
         let mut points = self.points.clone();
         for &tri in &self.triangles {
@@ -436,7 +475,7 @@ impl Sheet {
             .iter()
             .map(|_| (vec![], vec![], vec![], vec![]))
             .collect();
-        let mut placed: HashMap<(u16, usize, usize), u16> = HashMap::new();
+        let mut placed: PointMap<(u16, usize, usize), u16> = point_map(self.points.len());
         for tri in &self.triangles {
             let corners = tri.map(|i| &self.points[usize::from(i)]);
             let middle = corners.iter().map(|p| p.skin).sum::<Vec3>() / 3.0;

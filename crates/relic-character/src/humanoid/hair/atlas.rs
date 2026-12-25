@@ -1,9 +1,13 @@
 //! Strand textures: color tint, and coverage in the alpha channel. `v` runs from root to tip.
 
+use std::hint::black_box;
+use std::sync::OnceLock;
+
 use relic_core::math::{hash, smoothstep};
 use relic_core::{Texture2D, TextureWrap};
 
-use crate::humanoid::eyes::encode_srgb;
+use crate::humanoid::srgb::encode_srgb;
+use crate::parallel::for_each_chunk;
 
 /// Tiles of the scalp atlas, from dense and dark for the inside to sparse for stray hairs.
 pub(super) const TILES: usize = 8;
@@ -28,58 +32,107 @@ struct Hair {
     shade: f32,
 }
 
+/// Where one row of a tile crosses a [`Hair`].
+struct Crossing {
+    center: f32,
+    half: f32,
+}
+
 impl Hair {
-    /// Coverage at `(u, v)` and the shade there.
-    fn cover(&self, u: f32, v: f32) -> f32 {
+    /// Where the row at `v` crosses this hair, if it reaches that far.
+    fn crossing(&self, v: f32) -> Option<Crossing> {
         if v > self.length || v < self.start {
-            return 0.0;
+            return None;
         }
         let center =
             self.root + self.drift * v * v + self.wave * (v * 5.0 + self.phase).sin() * v.sqrt();
         let thin = smoothstep(self.length, self.length - 0.30, v);
         let half =
             self.half_width * (0.25 + 0.75 * thin) * smoothstep(self.start, self.start + 0.008, v);
-        let texel = 1.0 / TILE_WIDTH as f32;
-        ((half - (u - center).abs()) / texel + 0.5).clamp(0.0, 1.0)
+        Some(Crossing { center, half })
     }
+}
+
+impl Crossing {
+    /// Coverage at `u`.
+    fn cover(&self, u: f32) -> f32 {
+        let texel = 1.0 / TILE_WIDTH as f32;
+        ((self.half - (u - self.center).abs()) / texel + 0.5).clamp(0.0, 1.0)
+    }
+
+    /// Texels outside of which nothing is covered.
+    fn span(&self) -> std::ops::Range<usize> {
+        // Half a texel of soft edge, half to the middle of a texel, and some for rounding.
+        let reach = self.half + 1.5 / TILE_WIDTH as f32;
+        let at = |u: f32| (u * TILE_WIDTH as f32) as usize;
+        at(self.center - reach)..(at(self.center + reach) + 1).min(TILE_WIDTH)
+    }
+}
+
+/// Middle of the texel in column `col` of a tile.
+fn middle(col: usize) -> f32 {
+    (col as f32 + 0.5) / TILE_WIDTH as f32
+}
+
+/// Brightness and coverage of the texels in the row at `v` of a tile that is `mean` bright
+/// between its hairs. Work is linear in the covered texels, not in texels times hairs.
+fn paint_row(hairs: &[Hair], mean: f32, v: f32) -> [(f32, f32); TILE_WIDTH] {
+    let mut row = [(mean, 0.0); TILE_WIDTH];
+    // Later hairs lie on top.
+    for hair in hairs {
+        let Some(crossing) = hair.crossing(v) else {
+            continue;
+        };
+        for col in crossing.span() {
+            let (shade, alpha) = &mut row[col];
+            let cover = crossing.cover(middle(col));
+            *shade += (hair.shade - *shade) * cover;
+            *alpha += (1.0 - *alpha) * cover;
+        }
+    }
+    row
 }
 
 fn paint(tiles: usize, hairs: impl Fn(usize) -> Vec<Hair>, root: f32) -> Texture2D {
     let width = tiles * TILE_WIDTH;
+    let tiles: Vec<_> = (0..tiles)
+        .map(|tile| {
+            // Opaque to the compiler, which would otherwise work out the hashes of known tiles with
+            // a sine that rounds differently from the one of the platform.
+            let hairs = hairs(black_box(tile));
+            let mean = hairs.iter().map(|h| h.shade).sum::<f32>() / hairs.len().max(1) as f32;
+            (hairs, mean)
+        })
+        .collect();
     let mut rgba = vec![0; width * HEIGHT * 4];
-    for tile in 0..tiles {
-        let hairs = hairs(tile);
-        let mean = hairs.iter().map(|h| h.shade).sum::<f32>() / hairs.len().max(1) as f32;
-        for row in 0..HEIGHT {
-            let v = (row as f32 + 0.5) / HEIGHT as f32;
-            for col in 0..TILE_WIDTH {
-                let u = (col as f32 + 0.5) / TILE_WIDTH as f32;
-                let (mut alpha, mut shade) = (0.0_f32, mean);
-                // Later hairs lie on top.
-                for hair in &hairs {
-                    let cover = hair.cover(u, v);
-                    shade += (hair.shade - shade) * cover;
-                    alpha += (1.0 - alpha) * cover;
-                }
-                let dark_root = root + (1.0 - root) * smoothstep(0.0, 0.35, v);
+    for_each_chunk(&mut rgba, width * 4, |row, out| {
+        let v = (row as f32 + 0.5) / HEIGHT as f32;
+        let dark_root = root + (1.0 - root) * smoothstep(0.0, 0.35, v);
+        for (out, (hairs, mean)) in out
+            .as_chunks_mut::<{ TILE_WIDTH * 4 }>()
+            .0
+            .iter_mut()
+            .zip(&tiles)
+        {
+            let texels = paint_row(hairs, *mean, v);
+            for (out, (shade, alpha)) in out.as_chunks_mut::<4>().0.iter_mut().zip(texels) {
                 let texel = encode_srgb(shade * dark_root);
-                let at = (row * width + tile * TILE_WIDTH + col) * 4;
-                rgba[at..at + 4].copy_from_slice(&[
-                    texel,
-                    texel,
-                    texel,
-                    (alpha * 255.0 + 0.5) as u8,
-                ]);
+                *out = [texel, texel, texel, (alpha * 255.0 + 0.5) as u8];
             }
         }
-    }
+    });
     Texture2D::from_rgba8(width as u32, HEIGHT as u32, rgba)
         .with_wrap(TextureWrap::ClampToEdge)
         .with_anisotropy(8)
 }
 
-/// Atlas of the hair on the head.
+/// Atlas of the hair on the head, the same for everybody.
 pub(super) fn strands() -> Texture2D {
+    static ATLAS: OnceLock<Texture2D> = OnceLock::new();
+    ATLAS.get_or_init(paint_strands).clone()
+}
+
+fn paint_strands() -> Texture2D {
     paint(
         TILES,
         |tile| {
@@ -112,8 +165,13 @@ pub(super) fn strands() -> Texture2D {
     )
 }
 
-/// Atlas of the brows (left half) and the lashes (right half).
+/// Atlas of the brows (left half) and the lashes (right half), the same for everybody.
 pub(super) fn lashes() -> Texture2D {
+    static ATLAS: OnceLock<Texture2D> = OnceLock::new();
+    ATLAS.get_or_init(paint_lashes).clone()
+}
+
+fn paint_lashes() -> Texture2D {
     paint(
         2,
         |tile| {
@@ -138,4 +196,41 @@ pub(super) fn lashes() -> Texture2D {
         },
         1.0,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_painted_hair_by_hair_equals_every_hair_at_every_texel() {
+        let hairs: Vec<Hair> = (0..60)
+            .map(|i| {
+                let r = |k: i32| hash(i, 9000 + k);
+                Hair {
+                    // Some leave the tile at either side.
+                    root: 1.3 * r(0) - 0.15,
+                    start: 0.1 * r(1) - 0.05,
+                    drift: 0.4 * (r(2) - 0.5),
+                    wave: 0.05 * r(3),
+                    phase: 6.3 * r(4),
+                    length: 0.3 + 0.7 * r(5),
+                    half_width: 0.03 * r(6),
+                    shade: r(7),
+                }
+            })
+            .collect();
+        for v in (0..64).map(|row| (row as f32 + 0.5) / 64.0) {
+            let row = paint_row(&hairs, 0.4, v);
+            for (col, texel) in row.into_iter().enumerate() {
+                let (mut shade, mut alpha) = (0.4, 0.0_f32);
+                for hair in &hairs {
+                    let cover = hair.crossing(v).map_or(0.0, |c| c.cover(middle(col)));
+                    shade += (hair.shade - shade) * cover;
+                    alpha += (1.0 - alpha) * cover;
+                }
+                assert_eq!(texel, (shade, alpha), "column {col} at {v}");
+            }
+        }
+    }
 }

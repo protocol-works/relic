@@ -7,7 +7,7 @@ use glam::Vec3;
 use relic_core::math::{hash, smoothstep};
 use relic_core::{Texture2D, TextureWrap};
 
-use super::eyes::encode_srgb;
+use super::srgb::encode_srgb;
 use crate::character::SurfaceMaps;
 use crate::parallel::for_each_chunk;
 

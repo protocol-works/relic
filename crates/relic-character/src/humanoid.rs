@@ -17,6 +17,7 @@ mod sculpt;
 mod seam;
 mod sheet;
 mod skin;
+mod srgb;
 mod timings;
 
 use crate::parallel::join;
@@ -112,17 +113,18 @@ fn build(
 
     skin::unwrap_skin(&lm, &mut body);
     let start = watch.start();
+    let head_field = skin::head_field(&lm, &field);
     let ((body_maps, paint_ms), ((hair, hair_ms), (garments, dress_ms))) = join(
         || {
             let start = watch.start();
-            (skin::paint_skin(params, &lm, &field), start.ms())
+            (skin::paint_skin(params, &lm, &head_field), start.ms())
         },
         || {
             join(
                 || {
                     let start = watch.start();
                     let hair = hair::build_hair(params, &lm, &skeleton);
-                    let lashes = hair::build_lashes(params, &lm, &field, &skeleton);
+                    let lashes = hair::build_lashes(params, &lm, &head_field, &skeleton);
                     let hair: Vec<_> = hair.into_iter().chain(lashes).collect();
                     (hair, start.ms())
                 },

@@ -6,6 +6,7 @@
 //! rows are cones rather than planes, so that the undersides of nose and chin get their share.
 
 mod face_paint;
+mod noise;
 
 use std::f32::consts::PI;
 
@@ -13,16 +14,17 @@ use glam::Vec3;
 use relic_core::math::smoothstep;
 use relic_core::{MeshData, Texture2D, TextureWrap};
 
-use super::eyes::encode_srgb;
 use super::landmarks::Landmarks;
 use super::params::HumanoidBodyParams;
+use super::srgb::encode_srgb;
 use crate::character::SurfaceMaps;
 use crate::parallel::for_each_chunk;
-use crate::sdf::SdfField;
+use crate::sdf::{SdfBlendOp, SdfField};
 
 pub(super) use face_paint::brow_line;
+pub(super) use noise::noise;
 
-use face_paint::Paint;
+use face_paint::{Brush, Paint};
 
 const WIDTH: usize = 1024;
 const HEIGHT: usize = 1536;
@@ -78,22 +80,44 @@ pub(super) fn unwrap_skin(lm: &Landmarks, body: &mut MeshData) {
     }
 }
 
-/// Paints the maps of the skin sculpted in `field`.
+/// The part of the body's `field` that can be felt in and around the head, where it evaluates to
+/// the same. Most of the body is far away, and there is no need to find that out for every sample.
+pub(super) fn head_field(lm: &Landmarks, field: &SdfField) -> SdfField {
+    // Farthest that anything here looks for the surface, and then some.
+    let band = Vec3::splat(0.070 * lm.hs.max(1.0) + 0.010);
+    let (lo, hi) = (lm.face(-0.17, -0.10, -0.17), lm.face(0.17, 0.31, 0.17));
+    let mut near = SdfField::new();
+    for entry in field.entries() {
+        let bounds = entry.primitive.local_aabb();
+        let blend = Vec3::splat(match entry.op {
+            SdfBlendOp::SmoothUnion { blend_radius, .. }
+            | SdfBlendOp::SmoothSubtract { blend_radius } => blend_radius,
+        });
+        let reach = blend + band;
+        if (bounds.min - reach).cmple(hi).all() && (bounds.max + reach).cmpge(lo).all() {
+            near.add_entry(entry.primitive.clone(), entry.op);
+        }
+    }
+    near
+}
+
+/// Paints the maps of the skin sculpted in `field`, which has to cover the head only.
 pub(super) fn paint_skin(p: &HumanoidBodyParams, lm: &Landmarks, field: &SdfField) -> SurfaceMaps {
     let surface = HeadSurface::trace(lm, field);
     let paint = Paint::new(p, lm);
     let mut texels = vec![Texel::PLAIN; WIDTH * HEIGHT];
     let mut spots = vec![Spot::default(); WIDTH * HEIGHT];
     let head_rows = (HEIGHT as f32 * HEAD_SHARE) as usize;
+    let columns: Vec<Column> = (0..WIDTH)
+        .map(|col| Column::new((col as f32 + 0.5) / WIDTH as f32))
+        .collect();
     for_each_chunk(&mut spots[..head_rows * WIDTH], WIDTH, |row, spots| {
-        let v = (row as f32 + 0.5) / head_rows as f32;
-        for (col, spot) in spots.iter_mut().enumerate() {
-            *spot = surface.at((col as f32 + 0.5) / WIDTH as f32, v);
-        }
+        surface.row(&columns, (row as f32 + 0.5) / head_rows as f32, spots);
     });
     for_each_chunk(&mut texels[..head_rows * WIDTH], WIDTH, |row, texels| {
+        let mut brush = Brush::new();
         for (texel, spot) in texels.iter_mut().zip(&spots[row * WIDTH..]) {
-            *texel = paint.head(spot.point);
+            *texel = paint.head(spot.point, &mut brush);
         }
     });
 
@@ -183,11 +207,19 @@ fn slant(q: Vec3) -> f32 {
 
 /// Inverse of [`slant`] at the radius `r`.
 fn height_of(row: f32, r: f32) -> f32 {
-    let mut h = row;
-    for _ in 0..8 {
-        h = row - drop_at(h) * (r - NECK_RADIUS);
-    }
+    let [h] = heights_of(row, [r]);
     h
+}
+
+/// [`height_of`] at several radii side by side.
+fn heights_of<const N: usize>(row: f32, r: [f32; N]) -> [f32; N] {
+    let mut heights = [row; N];
+    for _ in 0..8 {
+        for (h, r) in heights.iter_mut().zip(r) {
+            *h = row - drop_at(*h) * (r - NECK_RADIUS);
+        }
+    }
+    heights
 }
 
 /// Map coordinates of the point `q` in head coordinates.
@@ -270,25 +302,54 @@ impl HeadSurface {
         }
     }
 
-    /// The skin at `u` around and `v` down the head.
-    fn at(&self, u: f32, v: f32) -> Spot {
-        let (x, y) = (u * (Self::COLS - 1) as f32, v * (Self::ROWS - 1) as f32);
-        let (col, row) = (
-            (x as usize).min(Self::COLS - 2),
-            (y as usize).min(Self::ROWS - 2),
-        );
-        let (fx, fy) = (x - col as f32, y - row as f32);
-        let mix = |c: usize| {
-            let at = |c: usize, r: usize, k: usize| self.samples[r * Self::COLS + c][k];
-            let upper = at(col, row, c) * (1.0 - fx) + at(col + 1, row, c) * fx;
-            let lower = at(col, row + 1, c) * (1.0 - fx) + at(col + 1, row + 1, c) * fx;
-            upper * (1.0 - fy) + lower * fy
-        };
-        let r = mix(0);
+    /// The skin at `columns` around and `v` down the head.
+    fn row(&self, columns: &[Column], v: f32, spots: &mut [Spot]) {
+        let y = v * (Self::ROWS - 1) as f32;
+        let row = (y as usize).min(Self::ROWS - 2);
+        let fy = y - row as f32;
+        let (upper, lower) = self.samples[row * Self::COLS..].split_at(Self::COLS);
+        let slant = HIGH - (HIGH - LOW) * v;
+        const LANES: usize = 16;
+        for (spots, columns) in spots.chunks_mut(LANES).zip(columns.chunks(LANES)) {
+            let mut radii = [0.0; LANES];
+            for ((spot, column), radius) in spots.iter_mut().zip(columns).zip(&mut radii) {
+                let (col, fx) = (column.col, column.fx);
+                let [r, open] = [0, 1].map(|c| {
+                    let upper = upper[col][c] * (1.0 - fx) + upper[col + 1][c] * fx;
+                    let lower = lower[col][c] * (1.0 - fx) + lower[col + 1][c] * fx;
+                    upper * (1.0 - fy) + lower * fy
+                });
+                *radius = r;
+                spot.point = Vec3::new(column.sin * r, 0.0, column.cos * r);
+                spot.open = open;
+            }
+            for (spot, h) in spots.iter_mut().zip(heights_of(slant, radii)) {
+                spot.point.y = h;
+            }
+        }
+    }
+}
+
+/// One column of the map, seen from the samples of [`HeadSurface`].
+struct Column {
+    /// The sample before it, and how far it is on the way to the next one.
+    col: usize,
+    fx: f32,
+    /// Its direction around the head.
+    sin: f32,
+    cos: f32,
+}
+
+impl Column {
+    fn new(u: f32) -> Self {
+        let x = u * (HeadSurface::COLS - 1) as f32;
+        let col = (x as usize).min(HeadSurface::COLS - 2);
         let (sin, cos) = angle_of(u).sin_cos();
-        Spot {
-            point: Vec3::new(sin * r, height_of(HIGH - (HIGH - LOW) * v, r), cos * r),
-            open: mix(1),
+        Self {
+            col,
+            fx: x - col as f32,
+            sin,
+            cos,
         }
     }
 }
@@ -336,53 +397,25 @@ pub(super) fn above_hairline(q: Vec3) -> f32 {
     q.y - hairline(q.x.abs().atan2(q.z))
 }
 
-/// Smooth value noise in `0.0..=1.0`.
-pub(super) fn noise(p: Vec3) -> f32 {
-    let cell = p.floor();
-    let f = p - cell;
-    let f = f * f * (Vec3::splat(3.0) - 2.0 * f);
-    let (x, y, z) = (cell.x as i32, cell.y as i32, cell.z as i32);
-    let at = |dx: i32, dy: i32, dz: i32| scramble(x + dx, y + dy, z + dz);
-    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let layer = |dz: i32| {
-        mix(
-            mix(at(0, 0, dz), at(1, 0, dz), f.x),
-            mix(at(0, 1, dz), at(1, 1, dz), f.x),
-            f.y,
-        )
-    };
-    mix(layer(0), layer(1), f.z)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::humanoid::sculpt::sculpt_body;
 
-/// Uniform value in `0.0..1.0` of an integer cell.
-///
-/// Integer mixing: the sine hash of `relic_core` repeats visibly over the many cells of a map.
-pub(super) fn scramble(x: i32, y: i32, z: i32) -> f32 {
-    let mut h = (x as u32)
-        .wrapping_mul(0x8da6_b343)
-        .wrapping_add((y as u32).wrapping_mul(0xd816_3841))
-        .wrapping_add((z as u32).wrapping_mul(0xcb1a_b31f));
-    h = (h ^ (h >> 15)).wrapping_mul(0x2c1b_3c6d);
-    h = (h ^ (h >> 12)).wrapping_mul(0x297a_2d39);
-    ((h ^ (h >> 15)) >> 8) as f32 / (1 << 24) as f32
-}
-
-/// Distances to the closest and second closest of scattered points, one per unit cell.
-fn cells(x: f32, y: f32, seed: i32) -> [f32; 2] {
-    let (cx, cy) = (x.floor() as i32, y.floor() as i32);
-    let mut best = [f32::INFINITY; 2];
-    for dy in -1..=1 {
-        for dx in -1..=1 {
-            let (ix, iy) = (cx + dx, cy + dy);
-            let px = ix as f32 + scramble(ix, iy, seed);
-            let py = iy as f32 + scramble(ix, iy, seed + 1);
-            let d = (px - x).hypot(py - y);
-            if d < best[0] {
-                best = [d, best[0]];
-            } else if d < best[1] {
-                best[1] = d;
+    #[test]
+    fn the_field_of_the_head_equals_that_of_the_body() {
+        for seed in 0..4 {
+            let p = HumanoidBodyParams::random(seed).clamped();
+            let lm = Landmarks::new(&p);
+            let body = sculpt_body(&p, &lm);
+            let head = head_field(&lm, &body);
+            assert!(head.len() < body.len());
+            for i in 0..4000 {
+                let [x, y, z] = [0, 1, 2].map(|k| relic_core::math::hash(i, 60 + k));
+                let q = lm.face(0.34 * x - 0.17, 0.41 * y - 0.10, 0.34 * z - 0.17);
+                assert_eq!(head.eval_near_band(q, 0.03), body.eval_near_band(q, 0.03));
+                assert_eq!(head.normal_at(q, 0.001), body.normal_at(q, 0.001));
             }
         }
     }
-    best
 }
