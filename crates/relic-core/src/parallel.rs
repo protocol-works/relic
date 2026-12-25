@@ -18,7 +18,7 @@ pub(crate) fn available_threads() -> usize {
 ///
 /// Threads claim `block` consecutive indices at a time, so slow cores and expensive stretches
 /// do not hold up the rest. Work of a single block, and all work on `wasm32`, stays on the
-/// calling thread.
+/// calling thread. So does whatever the system refuses to start a thread for.
 pub(crate) fn parallel_map_on<T: Send>(
     threads: usize,
     count: usize,
@@ -44,7 +44,10 @@ pub(crate) fn parallel_map_on<T: Send>(
         }
     };
     let mut blocks = std::thread::scope(|scope| {
-        let helpers: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+        // The caller claims blocks until none is left, so it needs no particular helper.
+        let helpers: Vec<_> = (1..threads)
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
         let mut blocks = work();
         for helper in helpers {
             match helper.join() {

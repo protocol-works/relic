@@ -312,7 +312,12 @@ impl ChartedMesh {
         padding: u32,
         max_resolution: u32,
     ) -> Option<ChartLayout> {
-        let mut density = texels_per_unit.max(1e-6);
+        // Halving would never bring an infinite density down.
+        let mut density = if texels_per_unit == f32::INFINITY {
+            f32::MAX
+        } else {
+            texels_per_unit.max(1e-6)
+        };
         let max_side = max_resolution.max(8);
         let padding = padding.min(max_side / 4);
         let (resolution, origins) = loop {

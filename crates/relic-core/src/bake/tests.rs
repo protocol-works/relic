@@ -826,21 +826,26 @@ fn extreme_settings_and_broken_meshes_are_refused_without_panicking() {
         }
     }
 
-    // An absurd density still packs inside the square.
+    // An absurd density still packs inside the square, even one the builder would refuse.
     let cube = BoxGeometry::cube(5.0).to_mesh_data();
-    let dense = UnwrapOptions::default().with_texels_per_unit(1e9);
-    let Some(unwrap) = unwrap_lightmap_uvs(&cube, &dense) else {
-        panic!("unwrap failed");
-    };
-    assert!(unwrap.resolution <= dense.max_resolution);
-    assert!(
-        unwrap
-            .mesh
-            .lightmap_uvs
-            .iter()
-            .flatten()
-            .all(|uv| (0.0..=1.0).contains(uv))
-    );
+    for texels_per_unit in [1e9, f32::MAX, f32::INFINITY] {
+        let dense = UnwrapOptions {
+            texels_per_unit,
+            ..UnwrapOptions::default()
+        };
+        let Some(unwrap) = unwrap_lightmap_uvs(&cube, &dense) else {
+            panic!("unwrap failed at {texels_per_unit}");
+        };
+        assert!(unwrap.resolution <= dense.max_resolution);
+        assert!(
+            unwrap
+                .mesh
+                .lightmap_uvs
+                .iter()
+                .flatten()
+                .all(|uv| (0.0..=1.0).contains(uv))
+        );
+    }
 
     let mut broken = cube.clone();
     broken.vertices[3] = Vertex::new([f32::NAN, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0; 2]);
