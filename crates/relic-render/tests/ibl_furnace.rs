@@ -51,6 +51,11 @@ fn colored_furnace_scene(
     metallic: f32,
     multi_scatter: bool,
 ) -> Scene {
+    let material = StandardMaterial::new(albedo, metallic, roughness);
+    material_scene(path, material, multi_scatter)
+}
+
+fn material_scene(path: Path, mut material: StandardMaterial, multi_scatter: bool) -> Scene {
     let mut scene = Scene::new()
         .with_ambient_light(AmbientLight::new(0xffffff, 0.0))
         .with_directional_light(DirectionalLight::new(Vec3::NEG_Y, 0.0))
@@ -58,7 +63,6 @@ fn colored_furnace_scene(
         .with_box_bevel(0.0)
         .with_multi_scattering_ggx(multi_scatter)
         .with_environment(EnvironmentConfig::new(EnvironmentMap::solid([1.0; 3])));
-    let mut material = StandardMaterial::new(albedo, metallic, roughness);
     match path {
         // One step past the default index of refraction leaves the lean shader.
         Path::Physical => {
@@ -197,6 +201,37 @@ fn white_dielectrics_vanish_in_a_white_furnace_on_every_shading_path() {
     );
 }
 
+/// The coat takes from the layer below what it reflects itself. Without other features a coated
+/// mesh leaves the lean shaders for the coated one, and with translucency for the full one.
+#[test]
+fn a_clearcoat_adds_and_loses_no_light_on_every_shading_path() {
+    let mut failures = Vec::new();
+    for (precision, gpu) in contexts() {
+        for path in PATHS {
+            for coat_roughness in [0.1, 0.3, 0.6, 1.0] {
+                for (coat, roughness) in [(1.0, 0.1), (1.0, 0.8), (0.5, 0.5)] {
+                    let material = StandardMaterial::new([1.0; 3], 0.0, roughness)
+                        .with_clearcoat(coat, coat_roughness);
+                    let (min, max) = furnace_range(&gpu, &material_scene(path, material, true));
+                    let line = format!(
+                        "{precision} {path:?} coat={coat} coat_roughness={coat_roughness} \
+                         roughness={roughness}: {min:.4}..{max:.4}"
+                    );
+                    eprintln!("{line}");
+                    if min < 0.995 || max > 1.005 {
+                        failures.push(line);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "radiance must stay within 0.5% of the furnace:\n{}",
+        failures.join("\n")
+    );
+}
+
 #[test]
 fn a_white_metal_keeps_its_energy_and_a_mixed_surface_gains_none() {
     for (precision, gpu) in contexts() {
@@ -245,7 +280,7 @@ fn black_dielectrics_reflect_their_directional_albedo_on_every_shading_path() {
                      cosine {cos:.2}"
                 );
                 eprintln!("{line}");
-                if error > 0.01 {
+                if error > 0.006 {
                     failures.push(line);
                 }
             }

@@ -3,15 +3,17 @@
 //!
 //! The convolutions take few samples, so a sun or a lamp a degree across would fall between them
 //! in most texels and be counted hundreds of times over in the rest. Each sample therefore reads
-//! the level of the source whose texels cover the solid angle the sample stands for. The source
-//! is a cubemap because its texels are nearly square and its filtering crosses face edges, neither
-//! of which holds for an equirectangular image near its poles.
+//! the level of the source whose texels cover the solid angle the sample stands for, up to a
+//! limit that keeps broad gradients. The source is a cubemap because its texels are nearly square
+//! and its filtering crosses face edges, neither of which holds for an equirectangular image near
+//! its poles.
 
 use super::convolve::draw_half_cube;
 use super::{
     CUBE_FACES, CUBE_HALVES, HalfCube, IBL_FORMAT, IBL_SPECULAR_MIPS, create_half_cube_pipeline,
     cube_halves, sampled_cube_entry,
 };
+use crate::texture::BOX_SHARE_WGSL;
 
 /// How a [`CubeFilter`] reads its [`SourceCube`].
 #[derive(Clone, Copy, Debug)]
@@ -83,17 +85,46 @@ fn tangent_basis(n: vec3<f32>) -> mat3x3<f32> {
     return mat3x3<f32>(t, b, n);
 }
 
-// Halves the faces: the texel centre lies between four finer texels, so one tap averages them.
-// A captured pixel can hold an infinity, which must not grow with every level.
-fn halve(n: vec3<f32>) -> vec4<f32> {
-    let c = textureSampleLevel(source, source_sampler, n, 0.0);
-    return clamp(c, vec4<f32>(0.0), vec4<f32>(65500.0));
+// Averages the finer texels that texel `i` of a face covers by their solid angle. A captured pixel
+// can hold an infinity, which must not grow with every level.
+fn halve(face: u32, i: vec2<u32>) -> vec4<f32> {
+    let s = textureDimensions(source).x;
+    let d = max(s / 2u, 1u);
+    let first = i * s / d;
+    // Like the convolutions below, this sums differences to the first sample, which keeps a constant
+    // environment exactly constant.
+    var base = vec4<f32>(0.0);
+    var sum = vec4<f32>(0.0);
+    var total = 0.0;
+    for (var ky = 0u; ky < 3u; ky += 1u) {
+        let wy = share(i.y, first.y + ky, s, d);
+        for (var kx = 0u; kx < 3u; kx += 1u) {
+            let area = wy * share(i.x, first.x + kx, s, d);
+            if area <= 0.0 {
+                continue;
+            }
+            let texel = vec2<f32>(first + vec2<u32>(kx, ky)) + 0.5;
+            let dir = cube_face_dir(face, texel / f32(s));
+            let a = abs(dir);
+            let major = max(a.x, max(a.y, a.z));
+            let w = area * major * major * major;
+            let tap = textureSampleLevel(source, source_sampler, dir, 0.0);
+            let c = clamp(tap, vec4<f32>(0.0), vec4<f32>(65500.0));
+            if kx + ky == 0u {
+                base = c;
+            }
+            sum += w * (c - base);
+            total += w;
+        }
+    }
+    return base + sum / total;
 }
 
 @fragment
 fn fs_halve(in: FsOut) -> Faces {
-    let d = face_dirs(in.uv);
-    return Faces(halve(d[0]), halve(d[1]), halve(d[2]));
+    let first = u32(u.face_roughness.x + 0.5);
+    let i = vec2<u32>(in.position.xy);
+    return Faces(halve(first, i), halve(first + 1u, i), halve(first + 2u, i));
 }
 
 fn prefilter(n: vec3<f32>) -> vec4<f32> {
@@ -106,6 +137,7 @@ fn prefilter(n: vec3<f32>) -> vec4<f32> {
     let basis = tangent_basis(n);
     let a = roughness * roughness;
     let a2_minus_1 = a * a - 1.0;
+    var base = vec3<f32>(0.0);
     var acc = vec3<f32>(0.0);
     var total_w = 0.0;
 
@@ -122,12 +154,17 @@ fn prefilter(n: vec3<f32>) -> vec4<f32> {
             // The view is along the normal, so the density of `l` is `D(h) / 4`.
             let q = cos_theta * cos_theta * a2_minus_1 + 1.0;
             let solid_angle = 4.0 * PI * q * q / (f32(SPECULAR_SAMPLES) * a * a);
-            acc += sample_source_filtered(l, solid_angle) * ndotl;
+            let c = sample_source_filtered(l, solid_angle);
+            // The first sample is the normal itself, so it always counts.
+            if i == 0u {
+                base = c;
+            }
+            acc += (c - base) * ndotl;
             total_w += ndotl;
         }
     }
 
-    let out_rgb = select(sample_source(n, 0.0), acc / total_w, total_w > 1e-5);
+    let out_rgb = select(sample_source(n, 0.0), base + acc / total_w, total_w > 1e-5);
     return vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(65500.0)), 1.0);
 }
 
@@ -141,6 +178,7 @@ fn irradiance(n: vec3<f32>) -> vec4<f32> {
     let basis = tangent_basis(n);
 
     // Cosine-weighted hemisphere Hammersley sampling (`pdf = cos_theta / PI` -> `E = mean(L)`).
+    var base = vec3<f32>(0.0);
     var acc = vec3<f32>(0.0);
     for (var i: u32 = 0u; i < IRRADIANCE_SAMPLES; i = i + 1u) {
         let xi = hammersley(i, IRRADIANCE_SAMPLES);
@@ -150,10 +188,14 @@ fn irradiance(n: vec3<f32>) -> vec4<f32> {
         let l_local = vec3<f32>(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
         let l = normalize(basis * l_local);
         let solid_angle = PI / (f32(IRRADIANCE_SAMPLES) * max(cos_theta, 0.01));
-        acc += sample_source_filtered(l, solid_angle);
+        let c = sample_source_filtered(l, solid_angle);
+        if i == 0u {
+            base = c;
+        }
+        acc += c - base;
     }
 
-    let mean = acc / f32(IRRADIANCE_SAMPLES);
+    let mean = base + acc / f32(IRRADIANCE_SAMPLES);
     return vec4<f32>(clamp(mean, vec3<f32>(0.0), vec3<f32>(65500.0)), 1.0);
 }
 
@@ -184,7 +226,11 @@ impl CubeFilter {
         source_format: wgpu::TextureFormat,
         quality: FilterQuality,
     ) -> Self {
-        let src = format!("{}\n{}", super::shaders::CUBE_FACE_WGSL, quality.wgsl());
+        let src = format!(
+            "{}\n{BOX_SHARE_WGSL}\n{}",
+            super::shaders::CUBE_FACE_WGSL,
+            quality.wgsl()
+        );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-ibl-cube-filter-shader"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -292,8 +338,9 @@ impl SourceCube {
     /// Allocates a cubemap with faces `size` texels wide in the source format of `filter`.
     pub(super) fn new(device: &wgpu::Device, filter: &CubeFilter, size: u32) -> Self {
         let size = size.max(1);
-        // No sample is wider than a texel of the 8-wide level.
-        let mip_level_count = (size / 8).max(1).ilog2() + 1;
+        // No sample is wider than a texel of an 8-wide level.
+        let mip_level_count =
+            1 + (0..size.ilog2()).take_while(|&mip| size >> mip > 8).count() as u32;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("relic-ibl-source-cube"),
             size: wgpu::Extent3d {

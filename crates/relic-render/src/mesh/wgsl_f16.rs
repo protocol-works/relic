@@ -545,7 +545,13 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let kd_env = vec3<f32>(kd_env_h);
         var f_cc_env = 0.0;
         if (surf.clearcoat > 0.0h) {
-            f_cc_env = f32(f_schlick_roughness_h(ndotv_h, vec3<f16>(0.04h), cc_rough_h).x);
+            if (u.ibl_params.x > 0.0) {
+                // What the coat reflects of the environment, so the layer below gets the rest.
+                let cc_brdf = sample_brdf_lut(vec2<f32>(ndotv, cc_rough)).xy;
+                f_cc_env = 0.04 * cc_brdf.x + cc_brdf.y;
+            } else {
+                f_cc_env = f32(f_schlick_roughness_h(ndotv_h, vec3<f16>(0.04h), cc_rough_h).x);
+            }
         }
         let cc_atten = 1.0 - clearcoat * f_cc_env;
 
@@ -797,9 +803,8 @@ const FULL_PHYSICAL_MID_F16_WGSL: &str = r#"
             env_spec = prefiltered * f_env * ao * cc_atten;
 
             if (surf.clearcoat > 0.0h) {
-                let cc_brdf = sample_brdf_lut(vec2<f32>(ndotv, cc_rough)).xy;
                 let cc_pref = textureSampleLevel(ibl_prefiltered, ibl_sampler, rot_refl, cc_rough * 5.0).rgb * ibl_intensity;
-                env_spec += clearcoat * cc_pref * (0.04 * cc_brdf.x + cc_brdf.y) * ao;
+                env_spec += clearcoat * cc_pref * f_cc_env * ao;
             }
             if (surf.sheen_inv_alpha > 0.0h) {
                 let sheen_alb = sample_brdf_lut(vec2<f32>(ndotv, sheen_rough)).z;

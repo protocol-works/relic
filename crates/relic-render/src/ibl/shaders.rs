@@ -174,31 +174,71 @@ const TAU: f32 = 6.28318530718;
 @group(1) @binding(0) var eq_sampler: sampler;
 @group(1) @binding(1) var eq_tex: texture_2d<f32>;
 
-// Solid angle of a texel in the middle of a face of the source cube.
-const CUBE_TEXEL: f32 = 4.0 / (SOURCE_SIZE * SOURCE_SIZE);
+fn read(uv: vec2<f32>, level: f32) -> vec3<f32> {
+    let c = textureSampleLevel(eq_tex, eq_sampler, uv, level).rgb;
+    return clamp(c, vec3<f32>(0.0), vec3<f32>(65500.0));
+}
 
-fn project(dir: vec3<f32>) -> vec4<f32> {
+// The average radiance over a square `side` radians wide around `dir`. The level is the one whose
+// rows are as high as the square. Its columns narrow toward the poles, where the square covers
+// many of them, so it takes one tap for each.
+fn read_square(dir: vec3<f32>, side: f32) -> vec3<f32> {
+    let size = vec2<f32>(textureDimensions(eq_tex));
+    let level = max(log2(side * size.y / PI), 0.0);
+    let columns = size.x * exp2(-floor(level));
+    let sin_theta = max(sqrt(max(1.0 - dir.y * dir.y, 0.0)), 1e-4);
+    let width = min(side / (TAU * sin_theta), 1.0);
     let eq_u = atan2(dir.z, dir.x) / TAU + 0.5;
     let eq_v = acos(clamp(dir.y, -1.0, 1.0)) / PI;
-    var level = 0.0;
-    if u.face_roughness.y > 0.005 {
-        // A source for convolutions must hold all the light, so read the level of the image whose
-        // texels are as large as those of the cube.
-        let size = vec2<f32>(textureDimensions(eq_tex));
-        let sin_theta = max(sqrt(max(1.0 - dir.y * dir.y, 0.0)), 0.5 * PI / size.y);
+    let taps = u32(clamp(ceil(width * columns), 1.0, 1024.0));
+    let start = eq_u - 0.5 * width;
+    let spacing = width / f32(taps);
+    // Summing differences to the first tap keeps a constant image exactly constant.
+    let base = read(vec2<f32>(start + 0.5 * spacing, eq_v), level);
+    var sum = vec3<f32>(0.0);
+    for (var i = 1u; i < taps; i += 1u) {
+        sum += read(vec2<f32>(start + (f32(i) + 0.5) * spacing, eq_v), level) - base;
+    }
+    return base + sum / f32(taps);
+}
+
+// The average radiance over a texel of the source cube, which must hold all the light.
+fn average(face: u32, uv: vec2<f32>) -> vec3<f32> {
+    let taps = f32(TAPS);
+    var base = vec3<f32>(0.0);
+    var sum = vec3<f32>(0.0);
+    var total = 0.0;
+    for (var i = 0u; i < TAPS * TAPS; i += 1u) {
+        let cell = (vec2<f32>(f32(i % TAPS), f32(i / TAPS)) + 0.5) / taps - 0.5;
+        let dir = cube_face_dir(face, uv + cell / SOURCE_SIZE);
         let a = abs(dir);
         let major = max(a.x, max(a.y, a.z));
-        let wanted = CUBE_TEXEL * major * major * major;
-        level = max(0.5 * log2(wanted * size.x * size.y / (TAU * PI * sin_theta)), 0.0);
+        let solid_angle = major * major * major;
+        let c = read_square(dir, 2.0 / (SOURCE_SIZE * taps) * sqrt(solid_angle));
+        if i == 0u {
+            base = c;
+        }
+        sum += solid_angle * (c - base);
+        total += solid_angle;
     }
-    let c = textureSampleLevel(eq_tex, eq_sampler, vec2<f32>(eq_u, eq_v), level).rgb;
-    return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(65500.0)), 1.0);
+    return base + sum / total;
 }
 
 @fragment
 fn fs_project(in: FsOut) -> Faces {
-    let d = face_dirs(in.uv);
-    return Faces(project(d[0]), project(d[1]), project(d[2]));
+    let first = u32(u.face_roughness.x + 0.5);
+    var faces: array<vec3<f32>, 3>;
+    for (var i = 0u; i < 3u; i += 1u) {
+        if u.face_roughness.y > 0.005 {
+            faces[i] = average(first + i, in.uv);
+        } else {
+            let dir = cube_face_dir(first + i, in.uv);
+            let eq_u = atan2(dir.z, dir.x) / TAU + 0.5;
+            let eq_v = acos(clamp(dir.y, -1.0, 1.0)) / PI;
+            faces[i] = read(vec2<f32>(eq_u, eq_v), 0.0);
+        }
+    }
+    return Faces(vec4<f32>(faces[0], 1.0), vec4<f32>(faces[1], 1.0), vec4<f32>(faces[2], 1.0));
 }
 "#;
 

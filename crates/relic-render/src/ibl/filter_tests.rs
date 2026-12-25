@@ -19,44 +19,59 @@ use crate::{GpuContext, OffscreenTarget, TargetFormats};
 mod support;
 use support::{hdr_formats, hdr_target, read_hdr};
 
-const WIDTH: u32 = 256;
-const HEIGHT: u32 = 128;
 const SKY: f32 = 0.5;
 const LAMP: f32 = 4000.0;
 
-/// The direction of texel coordinates `(x, y)` in an equirectangular image.
-fn equirect_dir(x: f32, y: f32) -> Vec3 {
-    let phi = (x / WIDTH as f32 - 0.5) * TAU;
-    let theta = y / HEIGHT as f32 * PI;
-    Vec3::new(
-        phi.cos() * theta.sin(),
-        theta.cos(),
-        phi.sin() * theta.sin(),
-    )
+/// An equirectangular image.
+struct Equirect {
+    width: u32,
+    height: u32,
+    texels: Vec<f32>,
 }
 
-/// An equirectangular image of `radiance(direction)` at the texel centres.
-fn equirect(radiance: impl Fn(Vec3) -> f32) -> Vec<f32> {
-    (0..WIDTH * HEIGHT)
-        .map(|i| {
-            radiance(equirect_dir(
-                (i % WIDTH) as f32 + 0.5,
-                (i / WIDTH) as f32 + 0.5,
-            ))
-        })
-        .collect()
+impl Equirect {
+    /// The image of `radiance(direction)` at the texel centres.
+    fn new(width: u32, height: u32, radiance: impl Fn(Vec3) -> f32) -> Self {
+        let mut image = Self {
+            width,
+            height,
+            texels: Vec::new(),
+        };
+        let columns: Vec<_> = (0..width)
+            .map(|x| image.dir(x as f32 + 0.5, height as f32 * 0.5))
+            .collect();
+        for y in 0..height {
+            let (sin, cos) = ((y as f32 + 0.5) / height as f32 * PI).sin_cos();
+            let row = columns.iter().map(|d| Vec3::new(d.x * sin, cos, d.z * sin));
+            image.texels.extend(row.map(&radiance));
+        }
+        image
+    }
+
+    /// The direction of texel coordinates `(x, y)`.
+    fn dir(&self, x: f32, y: f32) -> Vec3 {
+        let phi = (x / self.width as f32 - 0.5) * TAU;
+        let theta = y / self.height as f32 * PI;
+        Vec3::new(
+            phi.cos() * theta.sin(),
+            theta.cos(),
+            phi.sin() * theta.sin(),
+        )
+    }
+}
+
+/// The radiance of a black sky with a white lamp `radius` degrees in radius.
+fn disc(toward: Vec3, radius: f32) -> impl Fn(Vec3) -> f32 {
+    let toward = toward.normalize();
+    // `Vec3::angle_between` loses small angles.
+    let chord = 2.0 * (radius.to_radians() * 0.5).sin();
+    move |d| if d.distance(toward) < chord { 1.0 } else { 0.0 }
 }
 
 /// The radiance of a constant sky with a lamp about two degrees across.
 fn lamp(toward: Vec3) -> impl Fn(Vec3) -> f32 {
-    let toward = toward.normalize();
-    move |d| {
-        if d.angle_between(toward) < 1.1_f32.to_radians() {
-            LAMP
-        } else {
-            SKY
-        }
-    }
+    let disc = disc(toward, 1.1);
+    move |d| SKY + (LAMP - SKY) * disc(d)
 }
 
 fn smooth(d: Vec3) -> f32 {
@@ -211,30 +226,28 @@ fn read_environment(gpu: &GpuContext, env: &IblEnvironment) -> Baked {
 }
 
 /// Filters the equirectangular `image` and reads its cubes back texel for texel.
-fn bake_equirect(gpu: &GpuContext, image: &[f32]) -> Baked {
-    let rgb: Vec<[f32; 3]> = image.iter().map(|&v| [v; 3]).collect();
-    let mut cache = IblCache::new(&gpu.device);
-    let env = cache.bake_equirectangular(&gpu.device, &gpu.queue, WIDTH, HEIGHT, &rgb);
+fn bake_equirect(gpu: &GpuContext, cache: &mut IblCache, image: &Equirect) -> Baked {
+    let rgb: Vec<[f32; 3]> = image.texels.iter().map(|&v| [v; 3]).collect();
+    let env = cache.bake_equirectangular(&gpu.device, &gpu.queue, image.width, image.height, &rgb);
     read_environment(gpu, &env)
 }
 
-/// Filters `radiance(direction)` as a reflection probe that captured it on 128-pixel faces, and
+/// Filters `radiance(direction)` as a reflection probe that captured it on `size`-pixel faces, and
 /// returns the captured texels as well.
-fn bake_probe(gpu: &GpuContext, radiance: impl Fn(Vec3) -> f32) -> (Baked, Vec<Sample>) {
-    const SIZE: u32 = 128;
+fn bake_probe(gpu: &GpuContext, size: u32, radiance: impl Fn(Vec3) -> f32) -> (Baked, Vec<Sample>) {
     let mut cache = IblCache::new(&gpu.device);
     cache.ensure_initialized(&gpu.queue);
     let baker = ProbeBaker::new(&gpu.device, &cache, IBL_FORMAT);
-    let probe = CubeProbe::new(&gpu.device, &cache, &baker, SIZE);
-    let mut samples = Vec::with_capacity((SIZE * SIZE * CUBE_FACES) as usize);
+    let probe = CubeProbe::new(&gpu.device, &cache, &baker, size);
+    let mut samples = Vec::with_capacity((size * size * CUBE_FACES) as usize);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     for face in 0..CUBE_FACES {
         let camera = relic_core::CubeCamera::new(Vec3::ZERO).face_camera(face as usize);
         let to_world = camera.view_proj().inverse();
-        let mut texels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-        for i in 0..SIZE * SIZE {
-            let x = ((i % SIZE) as f32 + 0.5) / SIZE as f32 * 2.0 - 1.0;
-            let y = 1.0 - ((i / SIZE) as f32 + 0.5) / SIZE as f32 * 2.0;
+        let mut texels = Vec::with_capacity((size * size * 4) as usize);
+        for i in 0..size * size {
+            let x = ((i % size) as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+            let y = 1.0 - ((i / size) as f32 + 0.5) / size as f32 * 2.0;
             let near = to_world.project_point3(Vec3::new(x, y, 0.0));
             let far = to_world.project_point3(Vec3::new(x, y, 0.5));
             let dir = (far - near).normalize();
@@ -250,8 +263,8 @@ fn bake_probe(gpu: &GpuContext, radiance: impl Fn(Vec3) -> f32) -> (Baked, Vec<S
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("probe-face"),
             size: wgpu::Extent3d {
-                width: SIZE,
-                height: SIZE,
+                width: size,
+                height: size,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -266,8 +279,8 @@ fn bake_probe(gpu: &GpuContext, radiance: impl Fn(Vec3) -> f32) -> (Baked, Vec<S
             bytemuck::cast_slice(&texels),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(SIZE * 8),
-                rows_per_image: Some(SIZE),
+                bytes_per_row: Some(size * 8),
+                rows_per_image: Some(size),
             },
             texture.size(),
         );
@@ -294,15 +307,16 @@ fn integrate(image: &[Sample], n: Vec3, weight: impl Fn(f32) -> f32) -> f32 {
 
 /// Samples of an equirectangular `image`, `split` to a texel side, read with the bilinear filter
 /// the GPU uses.
-fn quadrature(image: &[f32], split: u32) -> Vec<Sample> {
+fn quadrature(image: &Equirect, split: u32) -> Vec<Sample> {
     let texel = |x: i32, y: i32| {
-        let x = x.rem_euclid(WIDTH as i32) as u32;
-        image[(y.clamp(0, HEIGHT as i32 - 1) as u32 * WIDTH + x) as usize]
+        let x = x.rem_euclid(image.width as i32) as u32;
+        let y = y.clamp(0, image.height as i32 - 1) as u32;
+        image.texels[(y * image.width + x) as usize]
     };
-    let mut samples = Vec::with_capacity(image.len() * (split * split) as usize);
-    for j in 0..HEIGHT * split {
+    let mut samples = Vec::with_capacity(image.texels.len() * (split * split) as usize);
+    for j in 0..image.height * split {
         let y = (j as f32 + 0.5) / split as f32;
-        for i in 0..WIDTH * split {
+        for i in 0..image.width * split {
             let x = (i as f32 + 0.5) / split as f32;
             let (fx, fy) = ((x - 0.5).floor(), (y - 0.5).floor());
             let (tx, ty) = (x - 0.5 - fx, y - 0.5 - fy);
@@ -310,9 +324,9 @@ fn quadrature(image: &[f32], split: u32) -> Vec<Sample> {
             let top = texel(x0, y0) * (1.0 - tx) + texel(x0 + 1, y0) * tx;
             let bottom = texel(x0, y0 + 1) * (1.0 - tx) + texel(x0 + 1, y0 + 1) * tx;
             samples.push((
-                equirect_dir(x, y),
+                image.dir(x, y),
                 top * (1.0 - ty) + bottom * ty,
-                (y / HEIGHT as f32 * PI).sin(),
+                (y / image.height as f32 * PI).sin(),
             ));
         }
     }
@@ -460,10 +474,14 @@ fn small_bright_lamps_are_filtered_to_their_integrals() {
         ("side lamp", Vec3::new(-0.3, -0.4, 0.9)),
         ("back lamp", Vec3::new(-0.7, 0.6, 0.1)),
     ] {
-        let image = equirect(lamp(toward));
+        let image = Equirect::new(256, 128, lamp(toward));
         let samples = quadrature(&image, 2);
-        let equirect = errors(label, &bake_equirect(&gpu, &image), &samples);
-        let (probe, samples) = bake_probe(&gpu, lamp(toward));
+        let equirect = errors(
+            label,
+            &bake_equirect(&gpu, &mut IblCache::new(&gpu.device), &image),
+            &samples,
+        );
+        let (probe, samples) = bake_probe(&gpu, 128, lamp(toward));
         let probe = errors(&format!("{label} probe"), &probe, &samples);
         for (pooled, errors) in pooled.iter_mut().zip([equirect, probe]) {
             for (pooled, error) in pooled.iter_mut().zip(errors) {
@@ -490,16 +508,154 @@ fn small_bright_lamps_are_filtered_to_their_integrals() {
 #[test]
 fn a_smooth_environment_matches_its_integral() {
     let Some(gpu) = gpu() else { return };
-    let image = equirect(smooth);
+    let image = Equirect::new(256, 128, smooth);
     let samples = quadrature(&image, 2);
-    let (probe, probe_samples) = bake_probe(&gpu, smooth);
+    let (probe, probe_samples) = bake_probe(&gpu, 128, smooth);
     for (label, baked, samples) in [
-        ("smooth", bake_equirect(&gpu, &image), samples),
+        (
+            "smooth",
+            bake_equirect(&gpu, &mut IblCache::new(&gpu.device), &image),
+            samples,
+        ),
         ("smooth probe", probe, probe_samples),
     ] {
         for error in errors(label, &baked, &samples) {
             assert!(error.psnr_db() > 36.0, "{label}: {}", error.report());
         }
+    }
+}
+
+/// The mean of `(value, weight)` pairs.
+fn mean(samples: impl Iterator<Item = (f32, f32)>) -> f64 {
+    let (sum, total) = samples.fold((0.0, 0.0), |(sum, total), (value, weight)| {
+        let w = f64::from(weight);
+        (sum + w * f64::from(value), total + w)
+    });
+    sum / total
+}
+
+/// The mean radiance of `image` over the sphere, read with a bilinear filter.
+fn mean_radiance(image: &Equirect) -> f64 {
+    const SPLIT: u32 = 16;
+    let mut weights = vec![0.0_f32; image.height as usize];
+    for j in 0..image.height * SPLIT {
+        let y = (j as f32 + 0.5) / SPLIT as f32;
+        let area = (y / image.height as f32 * PI).sin();
+        let row = (y - 0.5).max(0.0);
+        let below = (row as usize + 1).min(weights.len() - 1);
+        weights[row as usize] += area * (1.0 - row.fract());
+        weights[below] += area * row.fract();
+    }
+    let rows = image.texels.chunks_exact(image.width as usize);
+    mean(rows.zip(weights).map(|(row, w)| (row.iter().sum(), w))) / f64::from(image.width)
+}
+
+/// The light of each filtered level past the sharp one, irradiance last, relative to the mean radiance `expected`.
+fn energies(baked: &Baked, expected: f64) -> Vec<f64> {
+    let levels = baked.specular.iter().skip(1).chain([&baked.irradiance]);
+    levels
+        .map(|level| {
+            let texels = level
+                .iter()
+                .map(|&(n, value)| (value, n.abs().max_element().powi(3)));
+            mean(texels) / expected
+        })
+        .collect()
+}
+
+/// Filtering moves light about and must neither add nor lose any, wherever a lamp stands.
+#[test]
+fn every_lamp_keeps_its_light() {
+    // The roughest lobe is wide, and the few samples it takes read limited solid angles, so a lamp
+    // that is alone in the dark is only held to the right order there.
+    const ROUGHEST: usize = IBL_SPECULAR_MIPS as usize - 2;
+    let Some(gpu) = gpu() else { return };
+    let off_pole = |degrees: f32, y: f32| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        Vec3::new(0.6 * sin, y * cos, 0.8 * sin)
+    };
+    // The largest error in environment maps and in probes.
+    let lamps = [
+        ("zenith", Vec3::Y, 0.1, 0.1),
+        ("nadir", Vec3::NEG_Y, 0.1, 0.1),
+        ("1 degree off the zenith", off_pole(1.0, 1.0), 0.07, 0.1),
+        ("2 degrees off the zenith", off_pole(2.0, 1.0), 0.06, 0.1),
+        ("1 degree off the nadir", off_pole(1.0, -1.0), 0.07, 0.1),
+        ("5 degrees off the nadir", off_pole(5.0, -1.0), 0.07, 0.09),
+        ("cube corner", Vec3::ONE, 0.07, 0.11),
+        ("opposite cube corner", Vec3::NEG_ONE, 0.11, 0.13),
+        ("cube edge", Vec3::new(1.0, 0.0, 1.0), 0.1, 0.1),
+        ("horizon", Vec3::new(1.0, 0.05, 0.1), 0.08, 0.08),
+    ];
+    let mut cache = IblCache::new(&gpu.device);
+    let mut failures = Vec::new();
+    let mut check = |line: String, energies: Vec<f64>, limit: f64| {
+        eprintln!("{line}: {energies:.3?}");
+        let off = |(i, e): (usize, &f64)| {
+            let limit = if i == ROUGHEST { 0.6 } else { limit };
+            (e - 1.0).abs() > limit
+        };
+        if energies.iter().enumerate().any(off) {
+            failures.push(format!("{line}: {energies:.3?}, limit {limit}"));
+        }
+    };
+    for (label, toward, map_limit, probe_limit) in lamps {
+        // The sun is 0.27 degrees in radius.
+        for (width, height, radius) in [
+            (256, 128, 1.1),
+            (1024, 512, 1.1),
+            (1024, 512, 0.27),
+            (2048, 1024, 0.27),
+            (1000, 333, 1.1),
+        ] {
+            let image = Equirect::new(width, height, disc(toward, radius));
+            let baked = bake_equirect(&gpu, &mut cache, &image);
+            let line = format!("{width}x{height}, radius {radius}, {label}");
+            check(line, energies(&baked, mean_radiance(&image)), map_limit);
+        }
+        for size in [128, 100, 255] {
+            let (probe, samples) = bake_probe(&gpu, size, disc(toward, 3.0));
+            let line = format!("{size} px probe, {label}");
+            let expected = mean(samples.iter().map(|&(_, value, w)| (value, w)));
+            check(line, energies(&probe, expected), probe_limit);
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+fn a_constant_environment_stays_constant_and_a_broken_one_finite() {
+    let Some(gpu) = gpu() else { return };
+    let mut cache = IblCache::new(&gpu.device);
+    // A value that half floats hold.
+    const VALUE: f32 = 0.7001953;
+    let texels = |baked: Baked| {
+        let levels = baked.specular.into_iter().chain([baked.irradiance]);
+        levels.flatten().map(|(_, value)| value)
+    };
+    for (width, height) in [
+        (1, 1),
+        (3, 1),
+        (5, 3),
+        (4096, 1),
+        (1, 512),
+        (1000, 333),
+        (2048, 1024),
+    ] {
+        let mut image = Equirect::new(width, height, |_| VALUE);
+        let baked = bake_equirect(&gpu, &mut cache, &image);
+        assert!(texels(baked).all(|v| v == VALUE), "{width}x{height}");
+
+        image.texels[0] = f32::NAN;
+        if let Some(last) = image.texels.last_mut() {
+            *last = f32::INFINITY;
+        }
+        let baked = bake_equirect(&gpu, &mut cache, &image);
+        assert!(texels(baked).all(f32::is_finite), "{width}x{height}");
+    }
+    for size in [1, 2, 15, 100, 128, 255] {
+        let (probe, _) = bake_probe(&gpu, size, |_| VALUE);
+        assert!(texels(probe).all(|v| v == VALUE), "{size} px probe");
     }
 }
 
@@ -513,7 +669,7 @@ fn an_infinite_captured_pixel_stays_as_small_as_a_pixel() {
         move |d: Vec3| if d.dot(toward) > 0.99999 { value } else { SKY }
     };
     let peak = |value: f32| {
-        let (baked, _) = bake_probe(&gpu, pixel(value));
+        let (baked, _) = bake_probe(&gpu, 128, pixel(value));
         let rough = baked.specular.last().into_iter().flatten();
         rough.fold(0.0_f32, |peak, &(_, value)| peak.max(value))
     };

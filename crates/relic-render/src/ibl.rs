@@ -10,8 +10,8 @@
 //!   `Rgba16Float`, [`wgpu::TextureViewDimension::Cube`]).
 //! * **Diffuse irradiance cubemap** (`32 × 32 × 6`, `Rgba16Float`,
 //!   [`wgpu::TextureViewDimension::Cube`]): 128-sample cosine-weighted hemisphere convolution.
-//! * Every sample of both convolutions averages the solid angle it stands for, read from the mips
-//!   of a cubemap copy of the environment, so small bright lights neither speckle nor vanish.
+//! * The samples of both convolutions read averages from the mips of a cubemap copy of the
+//!   environment, up to about 13 degrees wide, so small bright lights neither speckle nor vanish.
 //! * **Skybox pass** ([`SkyboxPass`]): fullscreen far-plane (`z = 1.0`, `LessEqual`,
 //!   `depth_write = false`) pass with `+Y` yaw rotation, roughness-mip `background_blur`, and
 //!   optional LDR filmic rolloff.
@@ -29,7 +29,7 @@ use wgpu::util::DeviceExt;
 use crate::color_hook::ColorHookBinding;
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::shader_module::Patch;
-use crate::texture::{MipGenerator, sampled_texture_entry};
+use crate::texture::sampled_texture_entry;
 
 mod transmission;
 pub use transmission::TransmissionGrabChain;
@@ -199,10 +199,12 @@ mod convolve;
 mod filter;
 #[cfg(test)]
 mod filter_tests;
+mod latlong;
 mod probe;
 mod shaders;
 use convolve::{HalfCube, create_half_cube_pipeline, cube_halves};
 use filter::{CubeFilter, FilterQuality, SourceCube};
+use latlong::{EquirectMips, PROJECTION_TAPS, projected_levels};
 pub(crate) use probe::{CubeProbe, ProbeBaker};
 use shaders::{CUBE_FACE_WGSL, EQUIRECT_TO_CUBE_WGSL, GRAB_CHAIN_WGSL, IBL_BAKE_WGSL, SKYBOX_WGSL};
 
@@ -559,7 +561,7 @@ pub struct IblCache {
     source: SourceCube,
     slot_buffers: [wgpu::Buffer; TOTAL_BAKE_SLOTS],
     slot_bgs: [wgpu::BindGroup; TOTAL_BAKE_SLOTS],
-    source_mips: MipGenerator,
+    equirect_mips: EquirectMips,
     environments: HashMap<u64, CachedIblEnv>,
 }
 
@@ -606,6 +608,7 @@ impl IblCache {
             source: wgpu::ShaderSource::Wgsl(
                 format!(
                     "const SOURCE_SIZE: f32 = {IBL_SPECULAR_SIZE}.0;\n\
+                     const TAPS: u32 = {PROJECTION_TAPS}u;\n\
                      {CUBE_FACE_WGSL}{EQUIRECT_TO_CUBE_WGSL}"
                 )
                 .into(),
@@ -674,7 +677,7 @@ impl IblCache {
             source,
             slot_buffers,
             slot_bgs,
-            source_mips: MipGenerator::new(),
+            equirect_mips: EquirectMips::default(),
             environments: HashMap::new(),
         }
     }
@@ -937,8 +940,8 @@ impl IblCache {
             f16_rgba.extend_from_slice(&[0, 0, 0, one_f16]);
         }
 
-        // An image finer than the source cube is averaged down to it.
-        let mip_level_count = relic_core::full_mip_level_count(w, h);
+        // Only an image much finer than the source cube is read from coarser levels.
+        let mip_level_count = projected_levels(w, h, IBL_SPECULAR_SIZE);
         let equirect_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("relic-ibl-equirect-src"),
             size: wgpu::Extent3d {
@@ -974,13 +977,7 @@ impl IblCache {
                 depth_or_array_layers: 1,
             },
         );
-        self.source_mips.encode_mips_fragment(
-            device,
-            encoder,
-            &equirect_tex,
-            IBL_FORMAT,
-            mip_level_count,
-        );
+        self.equirect_mips.encode(device, encoder, &equirect_tex);
         let equirect_view = equirect_tex.create_view(&wgpu::TextureViewDescriptor {
             label: Some("relic-ibl-equirect-src-view"),
             ..Default::default()
