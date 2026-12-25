@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Wave 19: Light Shafts & SSAO (`relic-render`)
+
+- **Light shafts of spot lights** march only the samples that can lie inside the cone and range, and
+  step the shadow coordinates along the ray instead of projecting every sample.
+- **SSAO** projects its samples with sums of precomputed axes and rebuilds positions with fewer
+  operations. Both passes draw the same picture up to rounding.
+
 ### Performance — Wave 18: Characters, Splats & Still Scenes (`relic-character`, `relic-render`)
 
 - **`build_humanoid`:** builds faster with bit-identical meshes and textures. Brush strokes are

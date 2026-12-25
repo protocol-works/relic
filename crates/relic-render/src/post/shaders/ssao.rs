@@ -158,65 +158,168 @@ struct SsaoUniforms {
 
 const KERNEL_NEAR: vec3<f32> = vec3<f32>(0.044, 0.000, 0.125);
 
-const KERNEL_PYR: array<vec3<f32>, 9> = array<vec3<f32>, 9>(
-    vec3<f32>(-0.063,  0.058, 0.145),
-    vec3<f32>( 0.012, -0.132, 0.172),
-    vec3<f32>( 0.112,  0.147, 0.200),
-    vec3<f32>(-0.231, -0.041, 0.232),
-    vec3<f32>( 0.244, -0.156, 0.268),
-    vec3<f32>(-0.096,  0.357, 0.312),
-    vec3<f32>(-0.211, -0.403, 0.365),
-    vec3<f32>( 0.516,  0.188, 0.435),
-    vec3<f32>(-0.425, -0.525, 0.535),
-);
+// Unprojection terms that turn an integer scene pixel and a view depth into a view position.
+struct Unproject {
+    // Whether the near plane is oblique, so that view depth also depends on the pixel.
+    oblique: bool,
+    px_scale: vec2<f32>,
+    px_bias: vec2<f32>,
+    p2_xy: vec2<f32>,
+    p3_xy: vec2<f32>,
+    p23: f32,
+    p33: f32,
+};
 
-fn clamp_px(px: vec2<i32>) -> vec2<i32> {
-    let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
-    return clamp(px, vec2<i32>(0), max_px);
+// Everything the depth-pyramid taps of one pixel share.
+struct TapFrame {
+    p_c: vec3<f32>,
+    n: vec3<f32>,
+    // The shaded point, and the kernel axes scaled to the radius, in clip space as
+    // `(x * w, y * w, w)` with x and y in occlusion texels. Projection is linear before the
+    // divide, so a kernel offset is a sum of these.
+    c_h: vec3<f32>,
+    t_h: vec3<f32>,
+    b_h: vec3<f32>,
+    n_h: vec3<f32>,
+    px: vec2<i32>,
+    max_vp_i: vec2<i32>,
+    max_ao_i: vec2<i32>,
+    pyr0_dims: vec2<i32>,
+    max_pyr_mip: i32,
+    // The occlusion target has one texel per scene pixel.
+    same_res: bool,
+    ao_center: vec2<f32>,
+    ao_dims_f: vec2<f32>,
+    inv_ao_dims: vec2<f32>,
+    radius: f32,
+    eff_bias: f32,
+};
+
+fn px_to_ndc(px: vec2<i32>) -> vec2<f32> {
+    let uv = (vec2<f32>(px) + vec2<f32>(0.5)) * u.viewport.zw;
+    return vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 }
 
-fn px_to_uv(px: vec2<i32>) -> vec2<f32> {
-    return (vec2<f32>(px) + vec2<f32>(0.5)) * u.viewport.zw;
-}
-
-fn reconstruct_view_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    let v = u.inv_proj * ndc;
-    return v.xyz / max(v.w, 1e-6);
-}
-
-fn reconstruct_view_z_uv(uv: vec2<f32>, depth: f32) -> f32 {
-    if (abs(u.inv_proj[0].z) + abs(u.inv_proj[1].z) + abs(u.inv_proj[0].w) + abs(u.inv_proj[1].w)) <= 1e-7 {
-        let vz = depth * u.inv_proj[2].z + u.inv_proj[3].z;
-        let vw = depth * u.inv_proj[2].w + u.inv_proj[3].w;
-        return vz / max(vw, 1e-6);
+fn reconstruct_view_z(px: vec2<i32>, depth: f32, oblique: bool) -> f32 {
+    var vz = depth * u.inv_proj[2].z + u.inv_proj[3].z;
+    var vw = depth * u.inv_proj[2].w + u.inv_proj[3].w;
+    if oblique {
+        let ndc = px_to_ndc(px);
+        vz += dot(vec2<f32>(u.inv_proj[0].z, u.inv_proj[1].z), ndc);
+        vw += dot(vec2<f32>(u.inv_proj[0].w, u.inv_proj[1].w), ndc);
     }
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    let vz = dot(vec4<f32>(u.inv_proj[0].z, u.inv_proj[1].z, u.inv_proj[2].z, u.inv_proj[3].z), ndc);
-    let vw = dot(vec4<f32>(u.inv_proj[0].w, u.inv_proj[1].w, u.inv_proj[2].w, u.inv_proj[3].w), ndc);
     return vz / max(vw, 1e-6);
+}
+
+// The view position seen at scene pixel `px` when its view depth is `z`.
+fn unproject_px(px: vec2<i32>, z: f32, up: Unproject) -> vec3<f32> {
+    let cw = z * up.p23 + up.p33;
+    return vec3<f32>((vec2<f32>(px) * up.px_scale + up.px_bias) * cw - z * up.p2_xy - up.p3_xy, z);
+}
+
+fn reconstruct_view_pos(px: vec2<i32>, depth: f32, up: Unproject) -> vec3<f32> {
+    if up.oblique {
+        let v = u.inv_proj * vec4<f32>(px_to_ndc(px), depth, 1.0);
+        return v.xyz / max(v.w, 1e-6);
+    }
+    return unproject_px(px, reconstruct_view_z(px, depth, false), up);
+}
+
+// Smooth range falloff of an occluder at the offset `v` from the shaded point.
+fn occluder_falloff(v: vec3<f32>, radius: f32) -> f32 {
+    let ratio = min(radius * inverseSqrt(max(dot(v, v), 1e-12)), 1.0);
+    return ratio * ratio * (3.0 - 2.0 * ratio);
+}
+
+// Occlusion from one tap of the half-resolution linear view-Z pyramid, whose mip grows with the
+// distance from the shaded pixel so that the tap stays in the texture cache. The surface point is
+// rebuilt at the scene pixel the texel was taken from, so tilted slopes never occlude themselves
+// across pyramid cells.
+fn pyramid_tap(k: vec3<f32>, f: TapFrame, up: Unproject) -> f32 {
+    let s_h = f.c_h + f.t_h * k.x + f.b_h * k.y + f.n_h * k.z;
+    if s_h.z <= 1e-5 {
+        return 0.0;
+    }
+    let s_ao = s_h.xy * (1.0 / s_h.z);
+    if s_ao.x < 0.0 || s_ao.x > f.ao_dims_f.x || s_ao.y < 0.0 || s_ao.y > f.ao_dims_f.y {
+        return 0.0;
+    }
+    let d_ao = abs(s_ao - f.ao_center);
+    let dist_ao_px = max(d_ao.x, d_ao.y);
+    let raw_mip = select(
+        select(0, 1, dist_ao_px >= 18.0),
+        select(2, 3, dist_ao_px >= 78.0),
+        dist_ao_px >= 38.0,
+    );
+    let mip = min(raw_mip, f.max_pyr_mip);
+    let shift = vec2<u32>(u32(mip));
+    let mip_max = max((f.pyr0_dims >> shift) - vec2<i32>(1), vec2<i32>(0));
+    // 1 / (2 << mip) for mips 0 to 3.
+    let inv_step_ao = f32(8u >> u32(mip)) * 0.0625;
+    let s_mip_px = min(
+        vec2<i32>((s_ao - vec2<f32>(0.5)) * inv_step_ao + vec2<f32>(0.5)),
+        mip_max,
+    );
+    var s_px = min((s_mip_px << shift) * 2, f.max_ao_i);
+    if !f.same_res {
+        let ao_uv = (vec2<f32>(s_px) + vec2<f32>(0.5)) * f.inv_ao_dims;
+        s_px = min(vec2<i32>(ao_uv * u.viewport.xy), f.max_vp_i);
+    }
+    if all(s_px == f.px) {
+        return 0.0;
+    }
+    let actual_z = textureLoad(depth_pyr_tex, s_mip_px, mip).r;
+    if actual_z >= 0.0 {
+        return 0.0;
+    }
+    let v = unproject_px(s_px, actual_z, up) - f.p_c;
+    if dot(v, f.n) < k.z * f.radius + f.eff_bias {
+        return 0.0;
+    }
+    return occluder_falloff(v, f.radius);
 }
 
 @fragment
 fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
     let ao_px = vec2<i32>(in.position.xy);
-    let ao_dims_i = max(vec2<i32>(u.ao_dims.xy), vec2<i32>(1));
-    let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims_i);
-    let ao_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
-    let px = clamp_px(vec2<i32>(ao_uv * u.viewport.xy));
+    let vp_dims_i = max(vec2<i32>(u.viewport.xy), vec2<i32>(1));
+    let max_vp_i = vp_dims_i - vec2<i32>(1);
+    let ao_dims_f = max(u.ao_dims.xy, vec2<f32>(1.0));
+    let ao_dims_i = vec2<i32>(ao_dims_f);
+    let same_res = all(ao_dims_i == vp_dims_i);
+    let ao_center = vec2<f32>(ao_px) + vec2<f32>(0.5);
+    let inv_ao_dims = vec2<f32>(1.0) / ao_dims_f;
+    var px = min(ao_px, max_vp_i);
+    if !same_res {
+        // Multiplied in the same order as in the blur: at half resolution the product falls on a
+        // pixel boundary, and rounding decides which pixel the texel stands for.
+        px = min(vec2<i32>((ao_center * inv_ao_dims) * u.viewport.xy), max_vp_i);
+    }
     let d_c = load_depth(px);
     if d_c >= 0.99999 {
         return ao_with_depth(1.0, d_c);
     }
 
-    let p_c = reconstruct_view_pos(px_to_uv(px), d_c);
+    let inv_p = vec2<f32>(1.0 / u.proj[0].x, 1.0 / u.proj[1].y);
+    let p23 = u.proj[2].w;
+    let p33 = u.proj[3].w;
+    let up = Unproject(
+        (abs(u.inv_proj[0].z) + abs(u.inv_proj[1].z) + abs(u.inv_proj[0].w) + abs(u.inv_proj[1].w)) > 1e-7,
+        vec2<f32>(2.0, -2.0) * u.viewport.zw * inv_p,
+        vec2<f32>(u.viewport.z - 1.0, 1.0 - u.viewport.w) * inv_p,
+        u.proj[2].xy * inv_p,
+        u.proj[3].xy * inv_p,
+        p23,
+        p33,
+    );
+    let p_c = reconstruct_view_pos(px, d_c, up);
 
     // Reconstruct view-space normal using minimum-depth-delta neighbors (evaluating only the two
     // winning neighbors) so silhouettes never straddle depth discontinuities or produce halos.
-    let px_l = clamp_px(px + vec2<i32>(-1, 0));
-    let px_r = clamp_px(px + vec2<i32>( 1, 0));
-    let px_u = clamp_px(px + vec2<i32>( 0, -1));
-    let px_d = clamp_px(px + vec2<i32>( 0,  1));
+    let px_l = vec2<i32>(max(px.x - 1, 0), px.y);
+    let px_r = vec2<i32>(min(px.x + 1, max_vp_i.x), px.y);
+    let px_u = vec2<i32>(px.x, max(px.y - 1, 0));
+    let px_d = vec2<i32>(px.x, min(px.y + 1, max_vp_i.y));
 
     let d_l = load_depth(px_l);
     let d_r = load_depth(px_r);
@@ -225,8 +328,8 @@ fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
 
     let use_r = abs(d_r - d_c) < abs(d_c - d_l);
     let use_u = abs(d_u - d_c) < abs(d_c - d_d);
-    let p_x = reconstruct_view_pos(px_to_uv(select(px_l, px_r, use_r)), select(d_l, d_r, use_r));
-    let p_y = reconstruct_view_pos(px_to_uv(select(px_d, px_u, use_u)), select(d_d, d_u, use_u));
+    let p_x = reconstruct_view_pos(select(px_l, px_r, use_r), select(d_l, d_r, use_r), up);
+    let p_y = reconstruct_view_pos(select(px_d, px_u, use_u), select(d_d, d_u, use_u), up);
 
     let dp_dx = select(p_c - p_x, p_x - p_c, use_r);
     // `px_u` (`y - 1`) is higher on screen (+Y in view space); `px_d` (`y + 1`) is lower (-Y).
@@ -238,7 +341,7 @@ fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
         return ao_with_depth(1.0, d_c);
     }
     var n = raw_n * inverseSqrt(n_len2);
-    let is_persp = u.proj[3].w < 0.5;
+    let is_persp = p33 < 0.5;
     let view_dir = select(
         vec3<f32>(0.0, 0.0, 1.0),
         -p_c * inverseSqrt(max(dot(p_c, p_c), 1e-12)),
@@ -262,116 +365,69 @@ fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
     let b0 = cross(n, t0);
 
     let radius = max(u.params.x, 0.01);
-    let inv_radius = 1.0 / radius;
-    let bias = max(u.params.y, 0.0);
-    let eff_bias = bias + 5e-4 * abs(p_c.z);
+    let eff_bias = max(u.params.y, 0.0) + 5e-4 * abs(p_c.z);
     let intensity = max(u.params.z, 0.0);
     let t_r = (t0 * ca + b0 * sa) * radius;
     let b_r = (-t0 * sa + b0 * ca) * radius;
     let n_r = n * radius;
-    let max_pyr_mip = max(i32(u.temporal.w), 0);
-    let pyr0_dims = max(vec2<i32>(textureDimensions(depth_pyr_tex, 0)), vec2<i32>(1));
-    let max_ao_i = ao_dims_i - vec2<i32>(1);
 
-    let p00 = u.proj[0].x;
-    let inv_p00 = 1.0 / p00;
-    let p20 = u.proj[2].x;
-    let p30 = u.proj[3].x;
-    let p11 = u.proj[1].y;
-    let inv_p11 = 1.0 / p11;
-    let p21 = u.proj[2].y;
-    let p31 = u.proj[3].y;
-    let p23 = u.proj[2].w;
-    let p33 = u.proj[3].w;
+    // View position to clip space with xy in pixels of the target times w: `xy = p.xy * proj_s
+    // + p.z * proj_2 + proj_3`, first as a fraction of the target.
+    let proj_s = vec2<f32>(u.proj[0].x, -u.proj[1].y) * 0.5;
+    let proj_2 = vec2<f32>(u.proj[2].x, -u.proj[2].y) * 0.5 + vec2<f32>(0.5 * p23);
+    let proj_3 = vec2<f32>(u.proj[3].x, -u.proj[3].y) * 0.5 + vec2<f32>(0.5 * p33);
 
     var occlusion = 0.0;
 
     // Tap 0: short-range full-resolution micro-contact tap (coherent within tile L1 cache).
-    {
-        let s_pos0 = p_c + t_r * KERNEL_NEAR.x + b_r * KERNEL_NEAR.y + n_r * KERNEL_NEAR.z;
-        let cw0 = s_pos0.z * p23 + p33;
-        if cw0 > 1e-5 {
-            let iw0 = 1.0 / cw0;
-            let s_uv0 = vec2<f32>(
-                (s_pos0.x * p00 + s_pos0.z * p20 + p30) * iw0 * 0.5 + 0.5,
-                0.5 - (s_pos0.y * p11 + s_pos0.z * p21 + p31) * iw0 * 0.5,
-            );
-            if s_uv0.x >= 0.0 && s_uv0.x <= 1.0 && s_uv0.y >= 0.0 && s_uv0.y <= 1.0 {
-                let s_px0 = clamp_px(vec2<i32>(s_uv0 * u.viewport.xy));
-                if !all(s_px0 == px) {
-                    let s_d0 = load_depth(s_px0);
-                    if s_d0 < 0.99999 {
-                        let s_uv0_exact = px_to_uv(s_px0);
-                        let az0 = reconstruct_view_z_uv(s_uv0_exact, s_d0);
-                        let cw_s0 = az0 * p23 + p33;
-                        let p_s0 = vec3<f32>(
-                            ((s_uv0_exact.x * 2.0 - 1.0) * cw_s0 - az0 * p20 - p30) * inv_p00,
-                            ((1.0 - s_uv0_exact.y * 2.0) * cw_s0 - az0 * p21 - p31) * inv_p11,
-                            az0,
-                        );
-                        let v0 = p_s0 - p_c;
-                        if dot(v0, n) >= KERNEL_NEAR.z * radius + eff_bias {
-                            let r0 = clamp(1.0 / max(length(v0) * inv_radius, 1e-4), 0.0, 1.0);
-                            occlusion += r0 * r0 * (3.0 - 2.0 * r0);
-                        }
+    let s_pos0 = p_c + t_r * KERNEL_NEAR.x + b_r * KERNEL_NEAR.y + n_r * KERNEL_NEAR.z;
+    let cw0 = s_pos0.z * p23 + p33;
+    if cw0 > 1e-5 {
+        let s_uv0 = (s_pos0.xy * proj_s + s_pos0.z * proj_2 + proj_3) * (1.0 / cw0);
+        if s_uv0.x >= 0.0 && s_uv0.x <= 1.0 && s_uv0.y >= 0.0 && s_uv0.y <= 1.0 {
+            let s_px0 = min(vec2<i32>(s_uv0 * u.viewport.xy), max_vp_i);
+            if any(s_px0 != px) {
+                let s_d0 = load_depth(s_px0);
+                if s_d0 < 0.99999 {
+                    let v0 = unproject_px(s_px0, reconstruct_view_z(s_px0, s_d0, up.oblique), up) - p_c;
+                    if dot(v0, n) >= KERNEL_NEAR.z * radius + eff_bias {
+                        occlusion += occluder_falloff(v0, radius);
                     }
                 }
             }
         }
     }
 
-    // Taps 1..9: branchless mip-selected taps from the half-res linear view-Z pyramid (100% L1 hit),
-    // reconstructing the exact 3D surface point at each pyramid texel's UV so tilted slopes never
-    // self-occlude across quantized pyramid cells.
-    for (var i: u32 = 0u; i < 9u; i = i + 1u) {
-        let k = KERNEL_PYR[i];
-        let sample_pos = p_c + t_r * k.x + b_r * k.y + n_r * k.z;
-        let clip_w = sample_pos.z * p23 + p33;
-        if clip_w > 1e-5 {
-            let inv_w = 1.0 / clip_w;
-            let s_uv = vec2<f32>(
-                (sample_pos.x * p00 + sample_pos.z * p20 + p30) * inv_w * 0.5 + 0.5,
-                0.5 - (sample_pos.y * p11 + sample_pos.z * p21 + p31) * inv_w * 0.5,
-            );
-            if s_uv.x >= 0.0 && s_uv.x <= 1.0 && s_uv.y >= 0.0 && s_uv.y <= 1.0 {
-                let d_uv = abs(s_uv - ao_uv) * u.ao_dims.xy;
-                let dist_ao_px = max(d_uv.x, d_uv.y);
-                let raw_mip = select(
-                    select(0, 1, dist_ao_px >= 18.0),
-                    select(2, 3, dist_ao_px >= 78.0),
-                    dist_ao_px >= 38.0,
-                );
-                let mip = min(raw_mip, max_pyr_mip);
-                let shift = vec2<u32>(u32(mip));
-                let mip_dims = max(pyr0_dims >> shift, vec2<i32>(1));
-                let step_ao = f32(2u << u32(mip));
-                let s_mip_px = clamp(
-                    vec2<i32>(floor((s_uv * u.ao_dims.xy - vec2<f32>(0.5)) / step_ao + vec2<f32>(0.5))),
-                    vec2<i32>(0),
-                    mip_dims - vec2<i32>(1),
-                );
-                let orig_ao_px = min((s_mip_px << shift) * 2, max_ao_i);
-                let s_px = clamp_px(vec2<i32>(((vec2<f32>(orig_ao_px) + vec2<f32>(0.5)) * inv_ao_dims) * u.viewport.xy));
-                if !all(s_px == px) {
-                    let actual_z = textureLoad(depth_pyr_tex, s_mip_px, mip).r;
-                    if actual_z < 0.0 {
-                        let s_uv_exact = px_to_uv(s_px);
-                        let cw_s = actual_z * p23 + p33;
-                        let p_s = vec3<f32>(
-                            ((s_uv_exact.x * 2.0 - 1.0) * cw_s - actual_z * p20 - p30) * inv_p00,
-                            ((1.0 - s_uv_exact.y * 2.0) * cw_s - actual_z * p21 - p31) * inv_p11,
-                            actual_z,
-                        );
-                        let v = p_s - p_c;
-                        if dot(v, n) >= k.z * radius + eff_bias {
-                            let ratio = clamp(1.0 / max(length(v) * inv_radius, 1e-4), 0.0, 1.0);
-                            occlusion += ratio * ratio * (3.0 - 2.0 * ratio);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let ao_s = proj_s * ao_dims_f;
+    let ao_2 = proj_2 * ao_dims_f;
+    let f = TapFrame(
+        p_c,
+        n,
+        vec3<f32>(p_c.xy * ao_s + p_c.z * ao_2 + proj_3 * ao_dims_f, p_c.z * p23 + p33),
+        vec3<f32>(t_r.xy * ao_s + t_r.z * ao_2, t_r.z * p23),
+        vec3<f32>(b_r.xy * ao_s + b_r.z * ao_2, b_r.z * p23),
+        vec3<f32>(n_r.xy * ao_s + n_r.z * ao_2, n_r.z * p23),
+        px,
+        max_vp_i,
+        ao_dims_i - vec2<i32>(1),
+        max(vec2<i32>(textureDimensions(depth_pyr_tex, 0)), vec2<i32>(1)),
+        max(i32(u.temporal.w), 0),
+        same_res,
+        ao_center,
+        ao_dims_f,
+        inv_ao_dims,
+        radius,
+        eff_bias,
+    );
+    occlusion += pyramid_tap(vec3<f32>(-0.063,  0.058, 0.145), f, up);
+    occlusion += pyramid_tap(vec3<f32>( 0.012, -0.132, 0.172), f, up);
+    occlusion += pyramid_tap(vec3<f32>( 0.112,  0.147, 0.200), f, up);
+    occlusion += pyramid_tap(vec3<f32>(-0.231, -0.041, 0.232), f, up);
+    occlusion += pyramid_tap(vec3<f32>( 0.244, -0.156, 0.268), f, up);
+    occlusion += pyramid_tap(vec3<f32>(-0.096,  0.357, 0.312), f, up);
+    occlusion += pyramid_tap(vec3<f32>(-0.211, -0.403, 0.365), f, up);
+    occlusion += pyramid_tap(vec3<f32>( 0.516,  0.188, 0.435), f, up);
+    occlusion += pyramid_tap(vec3<f32>(-0.425, -0.525, 0.535), f, up);
 
     let ao = clamp(1.0 - (occlusion * 0.1) * intensity, 0.0, 1.0);
     return ao_with_depth(ao, d_c);
