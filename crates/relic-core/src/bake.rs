@@ -51,12 +51,14 @@ use crate::color::linear_channel_to_srgb;
 use crate::geometry::{Geometry, MeshData};
 use crate::irradiance_volume::{AmbientCube, IrradianceVolume};
 use crate::lightmap::{Lightmap, LightmapFilter};
+use crate::parallel::{available_threads, parallel_map_on};
 use crate::scene::NodeId;
 use crate::texture::{Texture2D, TextureId, TextureWrap};
 use crate::world::{MeshEntry, Scene};
 
 use raster::{AtlasTriangle, TexelRect, TexelSample, dilate, rasterize};
 use trace::{BakeWorld, Sampler, SurfacePoint};
+use unwrap::ChartedMesh;
 pub use unwrap::{LightmapUnwrap, UnwrapOptions, unwrap_lightmap_uvs};
 
 /// Scale `relic-render`'s lit shader applies to directional, point and spot lights. The baker
@@ -81,6 +83,9 @@ pub const MAX_BAKE_BOUNCES: u32 = 8;
 
 /// Padding, in texels, that lets a bake be read with [`LightmapFilter::Bicubic`].
 const BICUBIC_PADDING: u32 = 2;
+
+/// Fewest texels or probe faces worth another thread.
+const MIN_TRACE_RUN: usize = 64;
 
 /// Quality and layout of a bake.
 #[derive(Clone, Debug, PartialEq)]
@@ -401,50 +406,10 @@ impl LightmapBake {
     }
 }
 
-/// Runs `job` for every index below `count` and returns the results in index order, on all
-/// available cores where the target has threads.
-fn parallel_map<T: Send>(count: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    parallel_map_on(available_threads(), count, job)
-}
-
-/// The cores a bake may use: all of them where the target has threads, else one.
-fn available_threads() -> usize {
-    #[cfg(not(target_arch = "wasm32"))]
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    #[cfg(target_arch = "wasm32")]
-    let threads = 1;
-    threads
-}
-
-/// [`parallel_map`] on at most `threads` workers, each taking one contiguous run of indices;
-/// a short job takes fewer.
-fn parallel_map_on<T: Send>(
-    threads: usize,
-    count: usize,
-    job: impl Fn(usize) -> T + Sync,
-) -> Vec<T> {
-    let threads = threads.min(count / 64 + 1);
-    if threads <= 1 || cfg!(target_arch = "wasm32") {
-        return (0..count).map(job).collect();
-    }
-    let chunk = count.div_ceil(threads).max(1);
-    let job = &job;
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|thread| {
-                let range = (thread * chunk).min(count)..((thread + 1) * chunk).min(count);
-                scope.spawn(move || range.map(job).collect::<Vec<T>>())
-            })
-            .collect();
-        let mut results = Vec::with_capacity(count);
-        for handle in handles {
-            match handle.join() {
-                Ok(part) => results.extend(part),
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        }
-        results
-    })
+/// Length of the runs that give each of at most `threads` threads one share of `count` texels or
+/// probe faces; a short bake uses fewer threads.
+fn trace_run(threads: usize, count: usize) -> usize {
+    count.div_ceil(threads.clamp(1, count / MIN_TRACE_RUN + 1))
 }
 
 /// The mesh an entry draws: morphed when it has active morph targets.
@@ -474,6 +439,11 @@ fn receiver_scale(mesh: &MeshData, world: Mat4) -> Option<f64> {
         world_area += f64::from((pb - pa).cross(pc - pa).length()) * 0.5;
         uv_area += f64::from((ub - ua).perp_dot(uc - ua).abs()) * 0.5;
     }
+    scale_of_areas(world_area, uv_area)
+}
+
+/// [`receiver_scale`] of a mesh with these areas.
+fn scale_of_areas(world_area: f64, uv_area: f64) -> Option<f64> {
     let usable = world_area.is_finite() && uv_area.is_finite() && world_area > 0.0;
     (usable && uv_area > 1e-9).then(|| (world_area / uv_area).sqrt())
 }
@@ -536,32 +506,47 @@ pub fn generate_lightmap_uvs(scene: &mut Scene, settings: &BakeSettings) -> Vec<
         return Vec::new();
     }
 
+    // Cutting a mesh into charts does not depend on the density, only laying them out does.
+    let charted: Vec<Option<ChartedMesh>> = receivers
+        .iter()
+        .map(|(_, mesh, world, unwrap)| unwrap.then(|| ChartedMesh::new(mesh, *world)).flatten())
+        .collect();
+    // Meshes that keep their UVs span the same share of the atlas at every density.
+    let kept_scales: Vec<Option<f64>> = receivers
+        .iter()
+        .zip(&charted)
+        .map(|((_, mesh, world, _), charts)| match charts {
+            Some(_) => None,
+            None => receiver_scale(mesh, *world),
+        })
+        .collect();
     for density in settings.densities() {
-        let mut unwrapped: Vec<(NodeId, MeshData)> = Vec::new();
+        let mut layouts = Vec::with_capacity(receivers.len());
         let mut scales = Vec::with_capacity(receivers.len());
-        for (node, mesh, world, unwrap) in &receivers {
-            let options = UnwrapOptions::default()
-                .with_texels_per_unit(density)
-                .with_padding(padding)
-                .with_max_resolution(max_resolution)
-                .with_transform(*world);
-            let generated = unwrap
-                .then(|| unwrap_lightmap_uvs(mesh, &options))
-                .flatten();
-            let scale = receiver_scale(generated.as_ref().map_or(mesh, |g| &g.mesh), *world);
-            scales.extend(scale);
-            if let Some(generated) = generated {
-                unwrapped.push((*node, generated.mesh));
-            }
+        for (((_, mesh, world, _), charts), kept) in
+            receivers.iter().zip(&charted).zip(&kept_scales)
+        {
+            let layout = charts
+                .as_ref()
+                .and_then(|charts| charts.layout(density, padding, max_resolution));
+            scales.extend(match (charts, &layout) {
+                (Some(charts), Some(layout)) => charts.receiver_scale(layout),
+                (Some(_), None) => receiver_scale(mesh, *world),
+                (None, _) => *kept,
+            });
+            layouts.push(layout);
         }
         if pack_receivers(&scales, density, settings).is_none() {
             continue;
         }
-        let mut replaced = Vec::with_capacity(unwrapped.len());
-        for (node, mesh) in unwrapped {
-            if let Some(entry) = scene.mesh_mut(node) {
-                entry.geometry = Geometry::custom(mesh);
-                replaced.push(node);
+        let mut replaced = Vec::new();
+        for (((node, mesh, ..), charts), layout) in receivers.iter().zip(&charted).zip(layouts) {
+            let (Some(charts), Some(layout)) = (charts, layout) else {
+                continue;
+            };
+            if let Some(entry) = scene.mesh_mut(*node) {
+                entry.geometry = Geometry::custom(charts.unwrap(mesh, layout).mesh);
+                replaced.push(*node);
             }
         }
         return replaced;
@@ -688,24 +673,29 @@ fn bake_lightmaps_on(scene: &Scene, settings: &BakeSettings, threads: usize) -> 
         .iter()
         .map(|(node, mesh, _)| (*node, Arc::clone(mesh)))
         .collect();
-    let world = BakeWorld::new(scene, &shared);
+    let world = BakeWorld::new(scene, &shared, threads);
     let covered: Vec<(usize, TexelSample)> = samples
         .iter()
         .enumerate()
         .filter_map(|(slot, sample)| sample.map(|sample| (slot, sample)))
         .collect();
     let (count, bounces) = (settings.sample_count(), settings.bounce_count());
-    let traced = parallel_map_on(threads, covered.len(), |index| {
-        let (slot, sample) = covered[index];
-        let (x, y) = (slot as u32 % width, slot as u32 / width);
-        let corner = Vec2::new(x as f32, y as f32);
-        let footprint = |offset: Vec2| sample.point(&triangles, corner, offset);
-        let received = world.receive(sample.centre, Some(&footprint), bounces, count, |path| {
-            Sampler::new(x, y, settings.seed, path)
-        });
-        // Mostly buried inside a mesh: leave the texel to dilation.
-        (received.buried * 2 <= count).then_some(received.incoming)
-    });
+    let traced = parallel_map_on(
+        threads,
+        covered.len(),
+        trace_run(threads, covered.len()),
+        |index| {
+            let (slot, sample) = covered[index];
+            let (x, y) = (slot as u32 % width, slot as u32 / width);
+            let corner = Vec2::new(x as f32, y as f32);
+            let footprint = |offset: Vec2| sample.point(&triangles, corner, offset);
+            let received = world.receive(sample.centre, Some(&footprint), bounces, count, |path| {
+                Sampler::new(x, y, settings.seed, path)
+            });
+            // Mostly buried inside a mesh: leave the texel to dilation.
+            (received.buried * 2 <= count).then_some(received.incoming)
+        },
+    );
 
     let mut texels = vec![Vec3::ZERO; samples.len()];
     let mut toward = vec![Vec3::ZERO; samples.len()];
@@ -778,7 +768,7 @@ pub fn bake_irradiance_volume(
     let mut volume = IrradianceVolume::new(min, max, counts);
     let [nx, ny, nz] = volume.counts();
     let probe_count = (nx * ny * nz) as usize;
-    let world = BakeWorld::new(scene, &HashMap::new());
+    let world = BakeWorld::new(scene, &HashMap::new(), available_threads());
     let (count, bounces) = (settings.sample_count(), settings.bounce_count());
     let index_of = |slot: usize| {
         let slot = slot as u32;
@@ -787,7 +777,9 @@ pub fn bake_irradiance_volume(
     let positions: Vec<Vec3> = (0..probe_count)
         .map(|slot| volume.probe_position(index_of(slot)))
         .collect();
-    let faces = parallel_map(probe_count * 6, |job| {
+    let threads = available_threads();
+    let run = trace_run(threads, probe_count * 6);
+    let faces = parallel_map_on(threads, probe_count * 6, run, |job| {
         let (probe, face) = (job / 6, job % 6);
         // The face picks the row, so the six faces of a probe draw different sequences.
         let point = SurfacePoint {

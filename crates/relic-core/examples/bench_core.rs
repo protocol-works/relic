@@ -2,21 +2,33 @@
 //!
 //! Run with:
 //! `cargo run -p relic-core --example bench_core --release`
+//!
+//! Pass row numbers to run only those (`-- 1 6 9b`); rows 2-5 and 10 share a scene and run
+//! together. Row 12 needs `--features terrain-clipmaps`.
 
 #![forbid(unsafe_code)]
 
 use std::f32::consts::TAU;
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{Quat, Vec3};
 use relic_core::math::hash;
 use relic_core::{
     AmbientLight, AnimationClip, AnimationMixer, BakeSettings, BoxGeometry, Bvh, Camera,
-    CapsuleGeometry, ConeGeometry, CylinderGeometry, DirectionalLight, KeyframeTrack, Mesh,
-    PlaneGeometry, PointLight, Scene, Skeleton, SkinnedMesh, StandardMaterial, TorusGeometry,
-    Transform, bake_lightmaps, sphere_mesh,
+    CapsuleGeometry, ConeGeometry, CylinderGeometry, DirectionalLight, Font, Geometry,
+    KeyframeTrack, Mesh, PlaneGeometry, PointLight, Scene, SdfAtlasConfig, SdfFontAtlas, Skeleton,
+    SkinnedMesh, StandardMaterial, TorusGeometry, Transform, bake_lightmaps, generate_lightmap_uvs,
+    sphere_mesh,
 };
+
+#[path = "../src/font/fixture_tests.rs"]
+#[expect(
+    dead_code,
+    reason = "the font builder is shared with the unit tests, which use all of it"
+)]
+mod font_fixture;
 
 #[derive(Clone, Copy)]
 struct Stats {
@@ -56,6 +68,13 @@ fn measure_us(warmup: usize, trials: usize, mut f: impl FnMut()) -> Stats {
         samples.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
     }
     Stats::from_samples(&samples)
+}
+
+/// FNV-1a over 32-bit words, to compare results between builds.
+fn checksum(words: impl IntoIterator<Item = u32>) -> u64 {
+    words.into_iter().fold(0xcbf2_9ce4_8422_2325, |h, word| {
+        (h ^ u64::from(word)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 fn build_50k_mixed_scene() -> (Scene, Camera, Vec<relic_core::NodeId>) {
@@ -162,6 +181,31 @@ fn bench_keyed_unchanged_sync() {
         "1. Keyed unchanged sync (5k meshes + worlds + pick): median {:8.2} us | p90 {:8.2} us",
         stats.median, stats.p90
     );
+}
+
+/// Re-states 500 keyed nodes, each with its own shared custom mesh, without changing anything.
+fn bench_keyed_unchanged_custom_meshes() {
+    const COUNT: usize = 500;
+    for (rings, segments) in [(9, 19), (39, 49), (62, 62)] {
+        let meshes: Vec<Geometry> = (0..COUNT)
+            .map(|_| Geometry::from_shared(Arc::new(sphere_mesh(0.5, rings, segments))))
+            .collect();
+        let vertices = meshes[0].to_mesh_data().vertices.len();
+        let mat = StandardMaterial::dielectric_hex(0xc8d0dc, 0.45);
+        let mut scene = Scene::new();
+        let sync_once = |scene: &mut Scene| {
+            for (i, geometry) in meshes.iter().enumerate() {
+                scene.upsert_mesh(("custom", i), geometry.clone(), mat);
+            }
+        };
+        sync_once(&mut scene);
+        let stats = measure_us(3, 40, || sync_once(&mut scene));
+        println!(
+            "1b. Keyed unchanged sync (500 x {vertices:4}-vertex meshes): median {:8.3} us/mesh | p90 {:8.3} us/mesh",
+            stats.median / COUNT as f64,
+            stats.p90 / COUNT as f64
+        );
+    }
 }
 
 fn bench_nodemut_move_then_pick_50k(scene: &mut Scene, camera: &Camera) {
@@ -278,7 +322,7 @@ fn bench_outlined_nodes_5k(scene: &mut Scene) {
 fn bench_sah_bvh_build() {
     let mesh = TorusGeometry::new(1.05, 0.36, 64, 80).to_mesh_data();
     let mut leaves = 0_usize;
-    let stats = measure_us(3, 20, || {
+    let stats = measure_us(10, 200, || {
         let bvh = Bvh::build(black_box(&mesh.vertices), black_box(&mesh.indices));
         leaves = black_box(bvh.stats().leaf_count);
     });
@@ -401,7 +445,8 @@ fn bench_animation_and_skinning() {
     );
 }
 
-fn bench_bake_occluders() {
+/// A floor under 24 x 24 shadow-casting pillars, and the floor plus four pillars to bake.
+fn pillar_scene() -> (Scene, Vec<relic_core::NodeId>) {
     let mut scene = Scene::new().with_ambient_light(AmbientLight::new(0xdde8ff, 0.15));
     scene.directional_light = DirectionalLight::new(Vec3::new(-0.4, 0.85, 0.35), 1.6);
     scene.add_point_light(PointLight::new(
@@ -417,7 +462,6 @@ fn bench_bake_occluders() {
     ));
     let pillar_mat = StandardMaterial::dielectric_hex(0xc48f65, 0.65);
     let pillar_geom = BoxGeometry::new(0.45, 2.2, 0.45);
-    // 24 x 24 = 576 shadow-casting occluder pillars; bake only the floor + 4 hero blocks!
     let mut receivers = vec![floor];
     for z in 0..24_i32 {
         for x in 0..24_i32 {
@@ -431,30 +475,202 @@ fn bench_bake_occluders() {
         }
     }
 
+    (scene, receivers)
+}
+
+fn measure_bake(label: &str, trials: usize, scene: &Scene, settings: &BakeSettings) {
+    let (mut hash, mut side) = (0_u64, 0);
+    let stats = measure_us(1, trials, || {
+        let bake = bake_lightmaps(black_box(scene), black_box(settings));
+        side = bake.width();
+        hash = checksum(bake.texels().iter().flatten().map(|c| c.to_bits()));
+    });
+    println!(
+        "{label}: median {:8.2} ms | p90 {:8.2} ms (atlas={side}, checksum={hash:#018x})",
+        stats.median / 1000.0,
+        stats.p90 / 1000.0
+    );
+}
+
+fn bench_bake_occluders() {
+    let (scene, receivers) = pillar_scene();
     let settings = BakeSettings::default()
         .with_texels_per_unit(2.0)
         .with_max_atlas_size(256)
         .with_samples(8)
         .with_bounces(1)
         .with_receivers(receivers);
-
-    let mut checksum = 0_u64;
-    let stats = measure_us(1, 5, || {
-        let bake = bake_lightmaps(black_box(&scene), black_box(&settings));
-        let mut h = 0xcbf2_9ce4_8422_2325_u64;
-        for &[r, g, b] in bake.texels() {
-            for c in [r.to_bits(), g.to_bits(), b.to_bits()] {
-                h ^= u64::from(c);
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-        }
-        checksum = black_box(h);
-    });
-    println!(
-        "9. bake_lightmaps (577 occluders, 8 spp, 1 bounce): median {:8.2} ms | p90 {:8.2} ms (checksum={checksum:#018x})",
-        stats.median / 1000.0,
-        stats.p90 / 1000.0
+    measure_bake(
+        "9. bake_lightmaps (577 occluders, 8 spp, 1 bounce)",
+        9,
+        &scene,
+        &settings,
     );
+}
+
+fn bench_bake_large() {
+    let (scene, receivers) = pillar_scene();
+    let settings = BakeSettings::default()
+        .with_texels_per_unit(12.0)
+        .with_max_atlas_size(512)
+        .with_samples(64)
+        .with_bounces(2)
+        .with_receivers(receivers);
+    measure_bake(
+        "9b. bake_lightmaps (512 atlas, 64 spp, 2 bounces) ",
+        3,
+        &scene,
+        &settings,
+    );
+}
+
+/// Few texels over many dense occluders: building the occluders' BVHs dominates.
+fn bench_bake_dense_occluders() {
+    let mut scene = Scene::new().with_ambient_light(AmbientLight::new(0xdde8ff, 0.4));
+    let mat = StandardMaterial::dielectric_hex(0x9aa3b2, 0.8);
+    let floor = scene.add_mesh(Mesh::new(PlaneGeometry::new(12.0, 12.0), mat));
+    for i in 0..48_i32 {
+        let at = Vec3::new((i % 7) as f32 - 3.0, 0.5, (i / 7) as f32 - 3.0) * 1.6;
+        scene.add_mesh(
+            Mesh::new(TorusGeometry::new(0.5, 0.2, 48, 64), mat).with_xyz(at.x, at.y, at.z),
+        );
+    }
+    let settings = BakeSettings::default()
+        .with_texels_per_unit(2.0)
+        .with_samples(4)
+        .with_bounces(0)
+        .with_receivers([floor]);
+    measure_bake(
+        "9c. bake_lightmaps (48 x 6,144-triangle occluders)",
+        7,
+        &scene,
+        &settings,
+    );
+}
+
+/// An atlas far too small for the requested density, so the layout is retried many times.
+fn bench_generate_lightmap_uvs() {
+    let mut scene = Scene::new();
+    let mat = StandardMaterial::dielectric_hex(0x9aa3b2, 0.8);
+    for i in 0..24_i32 {
+        let geometry = match i % 3 {
+            0 => TorusGeometry::new(0.8, 0.3, 40, 64),
+            1 => Geometry::custom(sphere_mesh(0.9, 48, 64)),
+            _ => CapsuleGeometry::new(0.5, 1.2, 24, 64),
+        };
+        scene.add_mesh(Mesh::new(geometry, mat).with_xyz(i as f32 * 2.5, 0.0, 0.0));
+    }
+    let settings = BakeSettings::default()
+        .with_texels_per_unit(48.0)
+        .with_max_atlas_size(512);
+    let mut hash = 0_u64;
+    let mut samples = Vec::new();
+    for _ in 0..7 {
+        let mut copy = scene.clone();
+        let t0 = Instant::now();
+        let replaced = generate_lightmap_uvs(&mut copy, black_box(&settings));
+        samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(replaced.len(), 24);
+        hash = checksum(copy.meshes().iter().flat_map(|entry| {
+            let mesh = entry.geometry.to_mesh_data();
+            let uvs = mesh.lightmap_uvs.iter().flatten().map(|c| c.to_bits());
+            let positions = mesh.vertices.iter().flat_map(|v| v.pos.map(f32::to_bits));
+            uvs.chain(positions)
+                .chain(mesh.indices.iter().map(|&i| u32::from(i)))
+                .collect::<Vec<u32>>()
+        }));
+    }
+    let stats = Stats::from_samples(&samples);
+    println!(
+        "9d. generate_lightmap_uvs (24 meshes, tiny atlas) : median {:8.2} ms | p90 {:8.2} ms (checksum={hash:#018x})",
+        stats.median, stats.p90
+    );
+}
+
+/// A font whose 94 printable ASCII glyphs are lumpy rings of 20 quadratic curves each.
+fn curved_ascii_font() -> Option<Font> {
+    let ring = |glyph: i32, radius: f32, points: i32, clockwise: bool| {
+        (0..points)
+            .map(|i| {
+                let turn = i as f32 / points as f32 * if clockwise { -TAU } else { TAU };
+                let r = radius * (0.8 + 0.4 * hash(glyph * 64 + i, 7));
+                let at = |centre: f32, unit: f32| (centre + r * unit) as i16;
+                (at(320.0, turn.cos()), at(360.0, turn.sin()), false)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut font = font_fixture::fixture_builder();
+    font.glyphs.truncate(1);
+    font.chars.clear();
+    font.kerning.clear();
+    for (i, ch) in ('!'..='~').enumerate() {
+        let glyph = i as i32 + 1;
+        font.glyphs.push((
+            font_fixture::TestGlyph::Simple(vec![
+                ring(glyph, 300.0, 12, true),
+                ring(-glyph, 130.0, 8, false),
+            ]),
+            700,
+        ));
+        font.chars.push((ch, glyph as u16));
+    }
+    Font::from_bytes(font.build()).ok()
+}
+
+fn bench_sdf_atlas() {
+    let Some(font) = curved_ascii_font() else {
+        println!("11. SdfFontAtlas: the generated font did not parse");
+        return;
+    };
+    let small = SdfAtlasConfig::default().with_em_px(16).with_spread_px(2);
+    for (label, chars, config, trials) in [
+        (
+            "11. SdfFontAtlas::ascii (94 glyphs, defaults)     ",
+            '!'..='~',
+            SdfAtlasConfig::default(),
+            15,
+        ),
+        (
+            "11b. SdfFontAtlas::build (5 glyphs, defaults)     ",
+            'A'..='E',
+            SdfAtlasConfig::default(),
+            40,
+        ),
+        (
+            "11c. SdfFontAtlas::build (5 glyphs, 16 px)        ",
+            'A'..='E',
+            small,
+            200,
+        ),
+    ] {
+        let mut hash = 0_u64;
+        let stats = measure_us(2, trials, || {
+            let atlas = SdfFontAtlas::build(black_box(&font), chars.clone(), &config);
+            hash = checksum(atlas.texture().rgba().iter().map(|&byte| u32::from(byte)));
+        });
+        println!(
+            "{label}: median {:8.3} ms | p90 {:8.3} ms (checksum={hash:#018x})",
+            stats.median / 1000.0,
+            stats.p90 / 1000.0
+        );
+    }
+}
+
+#[cfg(feature = "terrain-clipmaps")]
+fn bench_heightfield() {
+    use relic_core::terrain::HeightField;
+    for (row, size, trials) in [("12. ", 512, 15), ("12b.", 32, 200)] {
+        let mut hash = 0_u64;
+        let stats = measure_us(2, trials, || {
+            let field = HeightField::procedural(black_box(size), black_box(104_729));
+            hash = checksum(field.samples().iter().map(|h| h.to_bits()));
+        });
+        println!(
+            "{row} HeightField::procedural({size:3})                  : median {:8.3} ms | p90 {:8.3} ms (checksum={hash:#018x})",
+            stats.median / 1000.0,
+            stats.p90 / 1000.0
+        );
+    }
 }
 
 fn bench_sparse_50k_scene_graph_and_tlas_refit(scene: &mut Scene, camera: &Camera) {
@@ -504,15 +720,49 @@ fn bench_sparse_50k_scene_graph_and_tlas_refit(scene: &mut Scene, camera: &Camer
 }
 
 fn main() {
+    let rows: Vec<String> = std::env::args().skip(1).collect();
+    let wants = |row: &str| rows.is_empty() || rows.iter().any(|wanted| wanted == row);
     println!("=== relic-core CPU Micro-Benchmark Suite ===");
-    bench_keyed_unchanged_sync();
-    let (mut scene_50k, camera_50k, groups_50k) = build_50k_mixed_scene();
-    bench_nodemut_move_then_pick_50k(&mut scene_50k, &camera_50k);
-    bench_anchor_occlusion_50k(&scene_50k, &camera_50k, &groups_50k);
-    bench_subtree_bounds_and_children_50k(&scene_50k, &groups_50k);
-    bench_outlined_nodes_5k(&mut scene_50k);
-    bench_sah_bvh_build();
-    bench_animation_and_skinning();
-    bench_bake_occluders();
-    bench_sparse_50k_scene_graph_and_tlas_refit(&mut scene_50k, &camera_50k);
+    if wants("1") {
+        bench_keyed_unchanged_sync();
+    }
+    if wants("1b") {
+        bench_keyed_unchanged_custom_meshes();
+    }
+    let mut large = ["2", "3", "4", "5", "10"]
+        .iter()
+        .any(|row| wants(row))
+        .then(build_50k_mixed_scene);
+    if let Some((scene, camera, groups)) = &mut large {
+        bench_nodemut_move_then_pick_50k(scene, camera);
+        bench_anchor_occlusion_50k(scene, camera, groups);
+        bench_subtree_bounds_and_children_50k(scene, groups);
+        bench_outlined_nodes_5k(scene);
+    }
+    if wants("6") {
+        bench_sah_bvh_build();
+    }
+    if wants("7") || wants("8") {
+        bench_animation_and_skinning();
+    }
+    for (row, bench) in [
+        ("9", bench_bake_occluders as fn()),
+        ("9b", bench_bake_large),
+        ("9c", bench_bake_dense_occluders),
+        ("9d", bench_generate_lightmap_uvs),
+    ] {
+        if wants(row) {
+            bench();
+        }
+    }
+    if let Some((scene, camera, _)) = &mut large {
+        bench_sparse_50k_scene_graph_and_tlas_refit(scene, camera);
+    }
+    if wants("11") {
+        bench_sdf_atlas();
+    }
+    #[cfg(feature = "terrain-clipmaps")]
+    if wants("12") {
+        bench_heightfield();
+    }
 }
