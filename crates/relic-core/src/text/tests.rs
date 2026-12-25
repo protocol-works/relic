@@ -803,3 +803,74 @@ fn kerning_free_fonts_and_options_round_trip_through_builders() {
         DEFAULT_TEXT_CURVE_SEGMENTS
     );
 }
+
+/// Distance from `p` to the nearest segment: positive inside the outline, negative outside.
+fn signed_distance(segments: &[(Vec2, Vec2)], p: Vec2) -> f32 {
+    let mut nearest = f32::INFINITY;
+    let mut winding = 0_i32;
+    for &(a, b) in segments {
+        let ab = b - a;
+        let t = ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0);
+        nearest = nearest.min((a + ab * t).distance_squared(p));
+        let side = ab.perp_dot(p - a);
+        if a.y <= p.y {
+            if b.y > p.y && side > 0.0 {
+                winding += 1;
+            }
+        } else if b.y <= p.y && side < 0.0 {
+            winding -= 1;
+        }
+    }
+    let distance = nearest.sqrt();
+    if winding != 0 { distance } else { -distance }
+}
+
+#[test]
+fn every_atlas_texel_holds_the_distance_measured_on_its_own_for_any_thread_count() {
+    let font = fixture_font();
+    let config = SdfAtlasConfig::default();
+    let atlas = SdfFontAtlas::build_on(1, &font, "IO:.AV#".chars(), &config);
+    let texture = atlas.texture();
+    let (em, spread) = (config.em_px as f32, config.spread_px as f32);
+    let mut expected = vec![0_u8; (texture.width() * texture.height()) as usize];
+    for ch in "IO:.AV#".chars() {
+        let id = font.glyph_id(ch);
+        let edges = sdf::glyph_edges(&font, id).expect("the glyph decodes");
+        let placed = atlas.glyph(id).expect("the glyph is baked");
+        let (min, max) = edges
+            .iter()
+            .fold((edges[0].0, edges[0].0), |(lo, hi), &(a, _)| {
+                (lo.min(a), hi.max(a))
+            });
+        let size = Vec2::new(texture.width() as f32, texture.height() as f32);
+        let from = (placed.uv_min * size).round().as_uvec2();
+        let to = (placed.uv_max * size).round().as_uvec2();
+        for y in from.y..to.y {
+            for x in from.x..to.x {
+                let p = Vec2::new(
+                    min.x + ((x - from.x) as f32 + 0.5 - spread) / em,
+                    max.y - ((y - from.y) as f32 + 0.5 - spread) / em,
+                );
+                let value = 0.5 + signed_distance(&edges, p) * em / (2.0 * spread);
+                expected[(y * texture.width() + x) as usize] =
+                    (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    }
+    let alpha: Vec<u8> = texture
+        .rgba()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|t| t[3])
+        .collect();
+    assert_eq!(alpha, expected);
+
+    for threads in [2, 4, 10] {
+        assert_eq!(
+            SdfFontAtlas::build_on(threads, &font, "IO:.AV#".chars(), &config),
+            atlas,
+            "{threads} threads"
+        );
+    }
+}

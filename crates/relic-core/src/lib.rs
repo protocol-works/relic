@@ -100,6 +100,7 @@ pub mod mesh_opt;
 #[cfg(test)]
 pub(crate) mod mesh_tests;
 pub mod offscreen;
+mod parallel;
 pub mod ply;
 pub mod png;
 #[cfg(feature = "weather-rain")]

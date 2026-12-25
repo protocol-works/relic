@@ -8,6 +8,7 @@ use super::{TextLayout, TextMesh, TextOptions};
 use crate::font::{Font, GlyphId};
 use crate::geometry::{Geometry, Vertex};
 use crate::material::StandardMaterial;
+use crate::parallel::{available_threads, parallel_map_on};
 use crate::shape::{MAX_MESH_VERTICES, Path2D, finish_mesh};
 use crate::texture::{Texture2D, TextureId, TextureWrap};
 
@@ -18,6 +19,17 @@ const SDF_CURVE_SEGMENTS: u32 = 8;
 /// into more (their curves are tiny, so they lose nothing visible at fewer chords each), and a
 /// glyph of on-curve points alone can never exceed it.
 pub(super) const MAX_SDF_GLYPH_EDGES: usize = 1 << 14;
+
+/// Edges kept from measuring glyphs for rasterizing them, over the whole character set (one
+/// megabyte). Glyphs measured past it are flattened a second time.
+const MAX_KEPT_EDGES: usize = 1 << 16;
+
+/// Atlas texels below which glyphs are rasterized on the calling thread: a fraction of a
+/// millisecond of work.
+const PARALLEL_ATLAS_TEXELS: u64 = 4096;
+
+/// Glyph cells rasterized before they are copied into the atlas.
+const RASTER_BATCH: usize = 256;
 
 /// Resolution and extent of a [`SdfFontAtlas`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +162,8 @@ struct Cell {
     /// Corners of the outline's bounding box, in ems.
     min: Vec2,
     max: Vec2,
+    /// The outline, unless [`MAX_KEPT_EDGES`] was reached.
+    edges: Option<Vec<(Vec2, Vec2)>>,
 }
 
 impl SdfFontAtlas {
@@ -165,6 +179,16 @@ impl SdfFontAtlas {
         chars: impl IntoIterator<Item = char>,
         config: &SdfAtlasConfig,
     ) -> Self {
+        Self::build_on(available_threads(), font, chars, config)
+    }
+
+    /// [`Self::build`] on at most `threads` threads.
+    pub(super) fn build_on(
+        threads: usize,
+        font: &Font,
+        chars: impl IntoIterator<Item = char>,
+        config: &SdfAtlasConfig,
+    ) -> Self {
         let em_px = config.em_px.clamp(8, 256);
         let spread = config.spread_px.clamp(1, 32);
         let max_size = config.max_size.clamp(64, 8192);
@@ -176,9 +200,18 @@ impl SdfFontAtlas {
         // follows the atlas, while measuring still decodes every glyph asked for.
         let mut omitted = 0_usize;
         let mut cells: Vec<Cell> = Vec::with_capacity(ids.len());
+        let mut kept_edges = 0_usize;
         for glyph in ids {
             match measure(font, glyph, em_px, spread, max_size) {
-                Measured::Cell(cell) => cells.push(cell),
+                Measured::Cell(mut cell) => {
+                    let edges = cell.edges.as_ref().map_or(0, Vec::len);
+                    if kept_edges + edges <= MAX_KEPT_EDGES {
+                        kept_edges += edges;
+                    } else {
+                        cell.edges = None;
+                    }
+                    cells.push(cell);
+                }
                 Measured::Unfit => omitted += 1,
                 Measured::Blank => {}
             }
@@ -225,18 +258,18 @@ impl SdfFontAtlas {
         let (scale, margin) = (em_px as f32, spread as f32);
         let extent = Vec2::new(atlas_width as f32, atlas_height as f32);
         let mut glyphs = Vec::with_capacity(placed.len());
-        for &(index, x, y) in &placed {
+        let threads = if area >= PARALLEL_ATLAS_TEXELS {
+            threads
+        } else {
+            1
+        };
+        let mut place = |&(index, x, y): &(usize, u32, u32), alpha: &[u8]| {
             let cell = &cells[index];
-            let edges = glyph_edges(font, cell.glyph).unwrap_or_default();
-            for row in 0..cell.height {
-                // Row 0 is the top of the glyph.
-                let py = cell.max.y - (row as f32 + 0.5 - margin) / scale;
-                let target = ((y + row) * atlas_width + x) as usize;
-                for column in 0..cell.width {
-                    let px = cell.min.x + (column as f32 + 0.5 - margin) / scale;
-                    let signed = signed_distance(&edges, Vec2::new(px, py)) * scale;
-                    let value = (0.5 + signed / (2.0 * margin)).clamp(0.0, 1.0);
-                    rgba[(target + column as usize) * 4 + 3] = (value * 255.0).round() as u8;
+            for (row, values) in alpha.chunks_exact(cell.width as usize).enumerate() {
+                let start = ((y as usize + row) * atlas_width as usize + x as usize) * 4;
+                let texels = rgba[start..start + values.len() * 4].as_chunks_mut::<4>().0;
+                for (texel, value) in texels.iter_mut().zip(values) {
+                    texel[3] = *value;
                 }
             }
             // Cell sizes were rounded up to whole texels, so the quad is sized from the cell,
@@ -254,6 +287,15 @@ impl SdfFontAtlas {
                     plane_max: Vec2::new(top_left.x + size.x / scale, top_left.y),
                 },
             ));
+        };
+        // One batch at a time, so the cells waiting to be copied stay small beside the atlas.
+        for batch in placed.chunks(RASTER_BATCH) {
+            let alphas = parallel_map_on(threads, batch.len(), 1, |slot| {
+                rasterize_cell(font, &cells[batch[slot].0], scale, margin)
+            });
+            for (placement, alpha) in batch.iter().zip(&alphas) {
+                place(placement, alpha);
+            }
         }
         glyphs.sort_unstable_by_key(|&(glyph, _)| glyph);
 
@@ -398,31 +440,89 @@ fn measure(font: &Font, glyph: GlyphId, em_px: u32, spread: u32, max_size: u32) 
             height,
             min,
             max,
+            edges: Some(edges),
         }),
         _ => Measured::Unfit,
     }
 }
 
-/// Distance from `p` to the nearest segment: positive inside the outline (non-zero winding, as
-/// TrueType fills), negative outside.
-fn signed_distance(segments: &[(Vec2, Vec2)], p: Vec2) -> f32 {
-    let mut nearest = f32::INFINITY;
-    let mut winding = 0_i32;
-    for &(a, b) in segments {
-        let ab = b - a;
-        let t = ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0);
-        nearest = nearest.min((a + ab * t).distance_squared(p));
-        let side = ab.perp_dot(p - a);
-        if a.y <= p.y {
-            if b.y > p.y && side > 0.0 {
-                winding += 1;
+/// One outline edge from `a` along `ab`.
+struct Edge {
+    a: Vec2,
+    ab: Vec2,
+    length_squared: f32,
+    /// `y` of the end point; `a.y + ab.y` could round differently.
+    end_y: f32,
+}
+
+/// The alpha of every texel of `cell`, row by row from the top of the glyph: the distance to the
+/// nearest edge, positive inside the outline (non-zero winding, as TrueType fills) and negative
+/// outside.
+///
+/// Works a row at a time: every edge lowers the distances of the whole row, and only the edges
+/// that cross the row's height decide what lies inside.
+fn rasterize_cell(font: &Font, cell: &Cell, scale: f32, margin: f32) -> Vec<u8> {
+    let decoded;
+    let segments = match &cell.edges {
+        Some(edges) => edges,
+        None => {
+            decoded = glyph_edges(font, cell.glyph).unwrap_or_default();
+            &decoded
+        }
+    };
+    let edges: Vec<Edge> = segments
+        .iter()
+        .map(|&(a, b)| Edge {
+            a,
+            ab: b - a,
+            length_squared: (b - a).length_squared(),
+            end_y: b.y,
+        })
+        .collect();
+    let columns: Vec<f32> = (0..cell.width)
+        .map(|column| cell.min.x + (column as f32 + 0.5 - margin) / scale)
+        .collect();
+    let mut nearest = vec![0.0_f32; columns.len()];
+    let mut winding = vec![0_i32; columns.len()];
+    let mut alpha = Vec::with_capacity(columns.len() * cell.height as usize);
+    for row in 0..cell.height {
+        // Row 0 is the top of the glyph.
+        let py = cell.max.y - (row as f32 + 0.5 - margin) / scale;
+        nearest.fill(f32::INFINITY);
+        winding.fill(0);
+        for edge in &edges {
+            lower_distances(edge, py, &columns, &mut nearest);
+            let rises = edge.a.y <= py;
+            if rises != (edge.end_y > py) {
+                continue;
             }
-        } else if b.y <= p.y && side < 0.0 {
-            winding -= 1;
+            for (&px, winding) in columns.iter().zip(&mut winding) {
+                let side = edge.ab.perp_dot(Vec2::new(px, py) - edge.a);
+                if rises {
+                    *winding += i32::from(side > 0.0);
+                } else {
+                    *winding -= i32::from(side < 0.0);
+                }
+            }
+        }
+        for (&nearest, &winding) in nearest.iter().zip(&winding) {
+            let distance = nearest.sqrt();
+            let signed = if winding != 0 { distance } else { -distance } * scale;
+            let value = (0.5 + signed / (2.0 * margin)).clamp(0.0, 1.0);
+            alpha.push((value * 255.0).round() as u8);
         }
     }
-    let distance = nearest.sqrt();
-    if winding != 0 { distance } else { -distance }
+    alpha
+}
+
+/// Lowers each of `nearest` to the squared distance between `edge` and the point at the same
+/// place of `columns` and height `py`. Free of branches, so it compiles to SIMD.
+fn lower_distances(edge: &Edge, py: f32, columns: &[f32], nearest: &mut [f32]) {
+    for (&px, nearest) in columns.iter().zip(nearest) {
+        let p = Vec2::new(px, py);
+        let t = ((p - edge.a).dot(edge.ab) / edge.length_squared).clamp(0.0, 1.0);
+        *nearest = nearest.min((edge.a + edge.ab * t).distance_squared(p));
+    }
 }
 
 /// Builds one textured quad per visible letter of `text`, facing `+Z` in the `XY` plane, laid
