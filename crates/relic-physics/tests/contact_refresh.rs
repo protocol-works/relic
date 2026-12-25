@@ -2,7 +2,8 @@
 //! contacts lets a contact go unseen for up to a centimetre of travel, so the settings can
 //! differ for geometry thinner than that at low speed; these tests cover what must not differ.
 
-use relic_physics::glam::Vec3;
+use relic_core::math::hash;
+use relic_physics::glam::{Quat, Vec3};
 use relic_physics::{ContactRefresh, PhysicsShape, PhysicsWorld, RigidBody};
 
 const FRAME: f32 = 1.0 / 60.0;
@@ -315,6 +316,55 @@ fn a_ball_resting_on_a_triangle_mesh_keeps_its_contact_while_another_body_moves(
             assert!(
                 (y - 0.25).abs() < 0.01,
                 "{mode:?}, frame {frame}: ball at y = {y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_body_removed_in_flight_leaves_nothing_behind() {
+    // A clone starts without the internal state of earlier steps. It carries on like the original
+    // only if none of that state still speaks of the removed body.
+    for seed in 5..8 {
+        let mut world = world_with_slab(ContactRefresh::MovedBodies, 1.0);
+        let r = |i, k| hash(seed, i * 16 + k);
+        let boxes: Vec<_> = (0..10)
+            .map(|i| {
+                let half = Vec3::new(r(i, 0), r(i, 1), r(i, 2)) * 0.3 + Vec3::splat(0.1);
+                world.add_body(
+                    RigidBody::dynamic(PhysicsShape::box_shape(half), 0.5 + r(i, 3))
+                        .with_xyz(1.2 * r(i, 4), 0.4 + 2.0 * r(i, 5), 1.2 * r(i, 6))
+                        .with_rotation(Quat::from_rotation_x(6.0 * r(i, 7))),
+                )
+            })
+            .collect();
+        for _ in 0..150 {
+            world.step(FRAME);
+        }
+        let bullet = world.add_body(
+            RigidBody::dynamic(PhysicsShape::sphere(0.2), 1.0)
+                .with_xyz(0.0, 30.0, 9.0)
+                .with_velocity(Vec3::new(0.0, 0.0, 12.0)),
+        );
+        world.step(FRAME);
+        world.remove_body(bullet);
+        for &id in boxes.iter().step_by(3) {
+            let body = world.body_mut(id).expect("body");
+            body.apply_impulse(Vec3::new(0.3, 0.4, 0.2));
+        }
+        let mut copy = world.clone();
+        for frame in 0..60 {
+            world.step(FRAME);
+            copy.step(FRAME);
+            let when = format!("pile {seed}, frame {frame}");
+            for ((id, a), (_, b)) in world.bodies().zip(copy.bodies()) {
+                assert_eq!(a.position, b.position, "{when}, {id:?}");
+                assert_eq!(a.rotation, b.rotation, "{when}, {id:?}");
+            }
+            assert_eq!(
+                world.contact_manifolds(),
+                copy.contact_manifolds(),
+                "{when}"
             );
         }
     }

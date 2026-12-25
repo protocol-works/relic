@@ -469,6 +469,10 @@ impl PhysicsWorld {
         entry.generation = entry.generation.wrapping_add(1);
         self.free_body_slots.push(id.raw());
         self.live_bodies = self.live_bodies.saturating_sub(1);
+        // The empty slot must not look like a body in flight, which has contacts detected again.
+        if let Some(expected) = self.scratch.expected_travel.get_mut(id.index()) {
+            *expected = 0.0;
+        }
 
         // Wake any neighbor that had a cached or active contact/joint with `id`.
         let mut neighbors_to_wake = Vec::new();

@@ -338,6 +338,22 @@ mod tests {
     }
 
     #[test]
+    fn a_body_removed_in_flight_asks_for_no_further_detection() {
+        let (mut world, _) = stacked_boxes(ContactRefresh::MovedBodies);
+        let ball = RigidBody::dynamic(PhysicsShape::sphere(0.2), 1.0)
+            .with_xyz(0.0, 30.0, 0.0)
+            .with_velocity(Vec3::new(12.0, 0.0, 0.0));
+        let ball = world.add_body(ball);
+        for _ in 0..10 {
+            world.step(FRAME);
+        }
+        assert!(world.any_body_needs_contact_refresh());
+        world.remove_body(ball);
+        world.step(FRAME);
+        assert!(!world.any_body_needs_contact_refresh());
+    }
+
+    #[test]
     fn a_slow_body_is_still_refreshed_when_a_fast_one_shares_the_step() {
         // Two separate sliders on one floor. The fast one is detected in all four substeps. The
         // slow one covers 4 mm per substep, so it is due once more, before the third substep:
