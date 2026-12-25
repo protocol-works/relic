@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed — Lighting Fidelity: Sun Shadows, Environment Light & Terrain Slopes (`relic-render`)
 
 - **Cascaded sun shadows** start where objects touch the ground: the depth bias follows the texel
-  size of each cascade instead of being fixed. Cascade edges move by whole texels with 5 to 9
-  shadow maps too.
+  size of each cascade instead of being fixed. Soft suns keep a larger bias and gain little.
+  Cascade edges move by whole texels with 5 to 9 shadow maps too.
 - **Environment light** no longer applies the Fresnel term twice, which made surfaces reflect up to
   13% more light than they receive. Scenes lit by an environment look slightly darker, mostly on
   floors and at grazing angles.
