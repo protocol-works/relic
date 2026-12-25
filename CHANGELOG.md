@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Wave 19: Keyed Meshes, Bakes, Font Atlases & Heightfields (`relic-core`)
+
+- Re-stating an unchanged shared custom mesh in a keyed scene no longer reads its vertices, so the
+  cost is the same for any mesh size. A mesh that holds NaN now equals itself, though not a copy.
+- `bake_lightmaps` builds the hierarchies of dense occluder meshes on all cores, and
+  `generate_lightmap_uvs` cuts each mesh into charts once instead of once per tried density.
+- `SdfFontAtlas` and `HeightField::procedural` run on all cores with identical results.
+- `bench_core` has rows for these cases and can run selected rows only.
+
 ### Performance — Wave 18: Characters, Splats & Still Scenes (`relic-character`, `relic-render`)
 
 - **`build_humanoid`:** builds faster with bit-identical meshes and textures. Brush strokes are

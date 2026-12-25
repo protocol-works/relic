@@ -1,7 +1,7 @@
 //! The path tracer behind the baker: a snapshot of a scene's occluders and lights, and the
 //! light gathered at a surface point.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_1_PI;
 use std::sync::Arc;
 
@@ -17,10 +17,11 @@ use crate::environment::EnvironmentMap;
 use crate::geometry::MeshData;
 use crate::material::{BlendMode, DirectionalLight, PointLight, SpotLight, StandardMaterial};
 use crate::math::{fract, hash, smoothstep};
+use crate::parallel::parallel_map_on;
 use crate::raycast::Aabb;
 use crate::scene::NodeId;
 use crate::texture::{Texture2D, TextureWrap};
-use crate::world::Scene;
+use crate::world::{MeshEntry, Scene};
 
 use super::bvh::OccluderBvh;
 use super::incoming::{Gathered, Incoming, Received};
@@ -231,6 +232,10 @@ pub(super) struct BakeWorld {
     pub(super) ray_offset: f32,
 }
 
+/// Triangles in distinct occluder meshes above which their BVHs are built on several threads:
+/// about half a millisecond of work.
+const PARALLEL_WARM_TRIANGLES: usize = 4096;
+
 /// Whether `material` lets most light through, so it neither blocks nor bounces it.
 fn is_see_through(material: &StandardMaterial) -> bool {
     material.blend_mode != BlendMode::Opaque
@@ -243,12 +248,14 @@ impl BakeWorld {
     /// Snapshots the visible, shadow-casting, opaque meshes of `scene` and all of its lights.
     ///
     /// `shared` holds meshes the caller already materialized, so they and their BVHs are not
-    /// built a second time.
-    pub(super) fn new(scene: &Scene, shared: &HashMap<NodeId, Arc<MeshData>>) -> Self {
+    /// built a second time. BVHs are built on at most `threads` threads.
+    pub(super) fn new(
+        scene: &Scene,
+        shared: &HashMap<NodeId, Arc<MeshData>>,
+        threads: usize,
+    ) -> Self {
         let _ = scene.graph().world_visibility_slice();
-        let mut occluders = Vec::new();
-        let mut occluder_aabbs = Vec::new();
-        let mut bounds: Option<Aabb> = None;
+        let mut blocking: Vec<(&MeshEntry, Arc<MeshData>, Mat4, Aabb)> = Vec::new();
         for entry in scene.meshes() {
             if !entry.cast_shadow
                 || !scene.graph().world_visible(entry.node)
@@ -267,9 +274,31 @@ impl BakeWorld {
             if !determinant.is_finite() || determinant.abs() <= 1e-12 {
                 continue;
             }
-            if mesh.triangle_count() >= 24 {
-                mesh.warm_bvh();
-            }
+            blocking.push((entry, mesh, world, local_aabb));
+        }
+
+        // Build each distinct mesh's hierarchy once, in parallel.
+        let mut seen = HashSet::new();
+        let traversed: Vec<&MeshData> = blocking
+            .iter()
+            .filter(|(_, mesh, ..)| mesh.triangle_count() >= 24 && seen.insert(Arc::as_ptr(mesh)))
+            .map(|(_, mesh, ..)| &**mesh)
+            .collect();
+        let triangles: usize = traversed.iter().map(|mesh| mesh.triangle_count()).sum();
+        let warmers = if triangles >= PARALLEL_WARM_TRIANGLES {
+            threads
+        } else {
+            1
+        };
+        parallel_map_on(warmers, traversed.len(), 1, |index| {
+            traversed[index].warm_bvh();
+        });
+
+        let mut occluders = Vec::with_capacity(blocking.len());
+        let mut occluder_aabbs = Vec::with_capacity(blocking.len());
+        let mut bounds: Option<Aabb> = None;
+        for (entry, mesh, world, local_aabb) in blocking {
+            let determinant = world.determinant();
             let inverse = world.inverse();
             let world_aabb = transform_aabb(local_aabb, world);
             bounds = Some(bounds.map_or(world_aabb, |b| {
