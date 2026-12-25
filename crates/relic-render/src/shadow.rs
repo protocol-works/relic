@@ -9,6 +9,7 @@
 //! **one** depth render pass using viewport and scissor rectangles — requiring only
 //! [`wgpu::Features::empty()`] and zero texture arrays.
 
+mod cascade;
 mod octa;
 pub use octa::point_light_shadow_bounds_matrix;
 pub(crate) use octa::{
@@ -22,6 +23,8 @@ use glam::camera::rh::{proj::directx, view::look_at_mat4};
 use glam::{Mat4, Vec3, Vec4};
 use relic_core::Camera;
 use wgpu::util::DeviceExt;
+
+use cascade::DEFAULT_GRID;
 
 use crate::context::{DEPTH_FORMAT, uniform_entry};
 use crate::mesh::{GpuVertex, InstanceData};
@@ -159,6 +162,26 @@ pub fn csm_directional_matrices(
     max_distance: f32,
     lambda: f32,
 ) -> (Vec<Mat4>, [f32; 4]) {
+    csm_directional_matrices_on_grid(
+        direction_towards_light,
+        camera,
+        cascades,
+        max_distance,
+        lambda,
+        DEFAULT_GRID,
+    )
+}
+
+/// [`csm_directional_matrices`] with origins snapped to a grid of `grid` steps across a cascade
+/// (see [`ShadowAtlas::cascade_grid`]).
+pub(crate) fn csm_directional_matrices_on_grid(
+    direction_towards_light: Vec3,
+    camera: &Camera,
+    cascades: usize,
+    max_distance: f32,
+    lambda: f32,
+    grid: f32,
+) -> (Vec<Mat4>, [f32; 4]) {
     let k = cascades.clamp(1, 4);
     let (raw_near, raw_far) = (camera.projection.near(), camera.projection.far());
     let safe_near = raw_near.max(0.05);
@@ -230,8 +253,8 @@ pub fn csm_directional_matrices(
         // Quantize bounding-sphere radius so camera rotation never induces sub-texel scale jitter.
         let radius = ((radius * 16.0).ceil() / 16.0).max(0.5);
 
-        // Texel-snap the orthographic center in light space (`1024 × 1024` tile reference grid).
-        let units_per_texel = (2.0 * radius) / 1024.0;
+        // Texel-snap the orthographic center in light space.
+        let units_per_texel = (2.0 * radius) / grid;
         let mut center_ls = light_basis.transform_point3(center);
         center_ls.x = (center_ls.x / units_per_texel).floor() * units_per_texel;
         center_ls.y = (center_ls.y / units_per_texel).floor() * units_per_texel;

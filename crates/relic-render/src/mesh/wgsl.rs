@@ -638,8 +638,16 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let bevel_strength = u.env_params.z;
         let studio_fill = max(u.irr_fog.z, 0.0);
 
-        let f_env = f_schlick_roughness(ndotv, f0, roughness);
-        let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
+        // The split sum already holds the Fresnel term, and diffuse light gets what it leaves.
+        var f_env: vec3<f32>;
+        var kd_env: vec3<f32>;
+        if u.ibl_params.x > 0.0 {
+            f_env = (f0 * brdf_lut.x + vec3<f32>(brdf_lut.y)) * (vec3<f32>(1.0) + f0 * ms_k);
+            kd_env = max(vec3<f32>(1.0) - f_env, vec3<f32>(0.0)) * (1.0 - metallic);
+        } else {
+            f_env = f_schlick_roughness(ndotv, f0, roughness);
+            kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
+        }
         var f_cc_env = 0.0;
         if surf.clearcoat > 0.0 {
             f_cc_env = f_schlick_roughness(ndotv, vec3<f32>(0.04), cc_rough).x;
@@ -939,7 +947,7 @@ const MESH_FRAGMENT_MID_WGSL: &str = r#"
 
             ambient_diff = kd_env * (1.0 - diffuse_loss) * albedo
                 * (irradiance + u.ambient.rgb * u.ambient.w + hemi_extra) * ao * cc_atten;
-            env_spec = prefiltered * (f_env * brdf_lut.x + vec3<f32>(brdf_lut.y)) * ms_comp * ao * cc_atten;
+            env_spec = prefiltered * f_env * ao * cc_atten;
 
             if surf.clearcoat > 0.0 {
                 let cc_brdf = sample_brdf_lut(vec2<f32>(ndotv, cc_rough)).xy;

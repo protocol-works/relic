@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — Lighting Fidelity: Sun Shadows, Environment Light & Terrain Slopes (`relic-render`)
+
+- **Cascaded sun shadows** start where objects touch the ground: the depth bias follows the texel
+  size of each cascade instead of being fixed. Cascade edges move by whole texels with 5 to 9
+  shadow maps too.
+- **Environment light** no longer applies the Fresnel term twice, which made surfaces reflect up to
+  13% more light than they receive. Scenes lit by an environment look slightly darker, mostly on
+  floors and at grazing angles.
+- **Environment maps and reflection probes** average the area each filter sample stands for, so
+  small bright lamps neither speckle nor vanish in rough reflections.
+- **Terrain slopes** are stored in half floats, which removes steps in the shading of gentle hills
+  for 6 instead of 4 bytes per height sample.
+
 ### Performance — Wave 18: Characters, Splats & Still Scenes (`relic-character`, `relic-render`)
 
 - **`build_humanoid`:** builds faster with bit-identical meshes and textures. Brush strokes are

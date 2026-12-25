@@ -1,21 +1,53 @@
-//! The cubemap convolutions that turn an equirectangular radiance image into an
-//! [`IblEnvironment`]: GGX-prefiltered specular mips and a cosine-weighted irradiance cube.
-//! Loaded environment maps and reflection probes share them.
+//! Turns an equirectangular radiance image into an [`IblEnvironment`]: GGX-prefiltered specular
+//! mips and a cosine-weighted irradiance cube.
 
 use super::{
-    CUBE_FACES, IBL_IRRADIANCE_SIZE, IBL_SPECULAR_MIPS, IBL_SPECULAR_SIZE, IblCache,
+    CUBE_HALVES, HALF_FACES, IBL_IRRADIANCE_SIZE, IBL_SPECULAR_MIPS, IBL_SPECULAR_SIZE, IblCache,
     IblEnvironment, create_cube_face_mip_view, create_cube_texture,
+    create_fullscreen_targets_pipeline,
 };
 
-/// Begins a pass that clears `view` to black and draws into it.
-pub(super) fn begin_color_pass<'e>(
-    encoder: &'e mut wgpu::CommandEncoder,
+/// Three faces of one level of a cubemap as render targets.
+pub(super) type HalfCube = [wgpu::TextureView; HALF_FACES as usize];
+
+/// Both halves of level `mip` of the cubemap `texture`.
+pub(super) fn cube_halves(
+    texture: &wgpu::Texture,
     label: &str,
-    view: &wgpu::TextureView,
-) -> wgpu::RenderPass<'e> {
-    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some(label),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+    mip: u32,
+) -> [HalfCube; CUBE_HALVES as usize] {
+    std::array::from_fn(|half| {
+        std::array::from_fn(|i| {
+            let face = half as u32 * HALF_FACES + i as u32;
+            create_cube_face_mip_view(texture, label, face, mip)
+        })
+    })
+}
+
+/// A fullscreen pipeline that draws a [`HalfCube`] in `format`.
+pub(super) fn create_half_cube_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    fs_entry: &str,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let targets: [_; HALF_FACES as usize] = std::array::from_fn(|_| Some(format.into()));
+    create_fullscreen_targets_pipeline(device, label, layout, shader, fs_entry, &targets)
+}
+
+/// Draws the three faces of `dst` with `pipeline`.
+pub(super) fn draw_half_cube(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    pipeline: &wgpu::RenderPipeline,
+    slot: &wgpu::BindGroup,
+    source: &wgpu::BindGroup,
+    dst: &HalfCube,
+) {
+    let attachments = dst.each_ref().map(|view| {
+        Some(wgpu::RenderPassColorAttachment {
             view,
             depth_slice: None,
             resolve_target: None,
@@ -23,12 +55,20 @@ pub(super) fn begin_color_pass<'e>(
                 load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                 store: wgpu::StoreOp::Store,
             },
-        })],
+        })
+    });
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &attachments,
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,
-    })
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, slot, &[]);
+    pass.set_bind_group(1, source, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 impl IblCache {
@@ -74,42 +114,42 @@ impl IblCache {
         }
     }
 
-    /// Records the GGX prefilter of every face and roughness mip, then the cosine irradiance
-    /// convolution, from the image bound by `equirect_bg` into `env`.
+    /// Records the convolutions of the image bound by `equirect_bg` into `env`: its sharp
+    /// specular level, a projection onto the source cube, and [`super::filter::CubeFilter`] from
+    /// there.
     pub(crate) fn encode_convolution(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         equirect_bg: &wgpu::BindGroup,
         env: &IblEnvironment,
     ) {
-        for mip in 0..IBL_SPECULAR_MIPS {
-            for face in 0..CUBE_FACES {
-                let dst = create_cube_face_mip_view(
-                    &env._prefiltered_tex,
-                    "relic-ibl-prefilter-face-mip",
-                    face,
-                    mip,
+        let label = "relic-ibl-face-mip";
+        // The sharp level reads the image as it is, the source averages what its texels cover.
+        let rough_slot = (IBL_SPECULAR_MIPS * CUBE_HALVES) as usize;
+        let sharp = cube_halves(&env._prefiltered_tex, label, 0);
+        for (first_slot, halves) in [(0, &sharp), (rough_slot, self.source.base())] {
+            for (half, dst) in halves.iter().enumerate() {
+                draw_half_cube(
+                    encoder,
+                    "relic-ibl-project-pass",
+                    &self.project_pipeline,
+                    &self.slot_bgs[first_slot + half],
+                    equirect_bg,
+                    dst,
                 );
-                let mut pass = begin_color_pass(encoder, "relic-ibl-prefilter-pass", &dst);
-                pass.set_pipeline(&self.prefilter_pipeline);
-                pass.set_bind_group(0, &self.slot_bgs[(mip * CUBE_FACES + face) as usize], &[]);
-                pass.set_bind_group(1, equirect_bg, &[]);
-                pass.draw(0..3, 0..1);
             }
         }
-        let irradiance_slot = (IBL_SPECULAR_MIPS * CUBE_FACES) as usize;
-        for face in 0..CUBE_FACES {
-            let dst = create_cube_face_mip_view(
-                &env._irradiance_tex,
-                "relic-ibl-irradiance-face",
-                face,
-                0,
-            );
-            let mut pass = begin_color_pass(encoder, "relic-ibl-irradiance-pass", &dst);
-            pass.set_pipeline(&self.irradiance_pipeline);
-            pass.set_bind_group(0, &self.slot_bgs[irradiance_slot + face as usize], &[]);
-            pass.set_bind_group(1, equirect_bg, &[]);
-            pass.draw(0..3, 0..1);
-        }
+        let prefiltered: Vec<_> = (1..IBL_SPECULAR_MIPS)
+            .flat_map(|mip| cube_halves(&env._prefiltered_tex, label, mip))
+            .collect();
+        let irradiance = cube_halves(&env._irradiance_tex, label, 0);
+        self.filter.encode(
+            encoder,
+            &self.slot_bgs,
+            &self.source,
+            1,
+            &prefiltered,
+            &irradiance,
+        );
     }
 }

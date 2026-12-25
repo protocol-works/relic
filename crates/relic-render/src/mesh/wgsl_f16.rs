@@ -532,8 +532,17 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let bevel_strength = u.env_params.z;
         let studio_fill = max(u.irr_fog.z, 0.0);
 
-        let f_env_h = f_schlick_roughness_h(ndotv_h, f0_h, roughness_h);
-        let kd_env = vec3<f32>((vec3<f16>(1.0h) - f_env_h) * (1.0h - metallic_h));
+        // The split sum already holds the Fresnel term, and diffuse light gets what it leaves.
+        var f_env_h: vec3<f16>;
+        var kd_env_h: vec3<f16>;
+        if (u.ibl_params.x > 0.0) {
+            f_env_h = (f0_h * f16(brdf_lut.x) + vec3<f16>(f16(brdf_lut.y))) * (vec3<f16>(1.0h) + f0_h * ms_k_h);
+            kd_env_h = max(vec3<f16>(1.0h) - f_env_h, vec3<f16>(0.0h)) * (1.0h - metallic_h);
+        } else {
+            f_env_h = f_schlick_roughness_h(ndotv_h, f0_h, roughness_h);
+            kd_env_h = (vec3<f16>(1.0h) - f_env_h) * (1.0h - metallic_h);
+        }
+        let kd_env = vec3<f32>(kd_env_h);
         var f_cc_env = 0.0;
         if (surf.clearcoat > 0.0h) {
             f_cc_env = f32(f_schlick_roughness_h(ndotv_h, vec3<f16>(0.04h), cc_rough_h).x);
@@ -785,7 +794,7 @@ const FULL_PHYSICAL_MID_F16_WGSL: &str = r#"
 
             ambient_diff = kd_env * (1.0 - diffuse_loss) * albedo
                 * (irradiance + u.ambient.rgb * u.ambient.w + hemi_extra) * ao * cc_atten;
-            env_spec = prefiltered * (f_env * brdf_lut.x + vec3<f32>(brdf_lut.y)) * ms_comp * ao * cc_atten;
+            env_spec = prefiltered * f_env * ao * cc_atten;
 
             if (surf.clearcoat > 0.0h) {
                 let cc_brdf = sample_brdf_lut(vec2<f32>(ndotv, cc_rough)).xy;

@@ -193,8 +193,16 @@ fn fs_lean_solid(in: VertOut, @builtin(front_facing) front_facing: bool) -> @loc
     let bevel_strength = u.env_params.z;
     let studio_fill = max(u.irr_fog.z, 0.0);
 
-    let f_env = f_schlick_roughness(ndotv, f0, roughness);
-    let kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
+    // The split sum already holds the Fresnel term, and diffuse light gets what it leaves.
+    var f_env: vec3<f32>;
+    var kd_env: vec3<f32>;
+    if (u.ibl_params.x > 0.0) {
+        f_env = (f0 * brdf_lut.x + vec3<f32>(brdf_lut.y)) * ms_comp;
+        kd_env = max(vec3<f32>(1.0) - f_env, vec3<f32>(0.0)) * (1.0 - metallic);
+    } else {
+        f_env = f_schlick_roughness(ndotv, f0, roughness);
+        kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
+    }
     var lo = vec3<f32>(0.0);
     lo = baked_diffuse(
         lightmap_sample, kd_env * albedo * ao, in.world_pos, n, geom_n,
@@ -232,7 +240,7 @@ const SKINNED_LEAN_MID_WGSL: &str = r#"
         let irradiance = textureSampleLevel(ibl_irradiance, ibl_sampler, rot_n, 0.0).rgb * ibl_intensity;
         let prefiltered = textureSampleLevel(ibl_prefiltered, ibl_sampler, rot_refl, roughness * 5.0).rgb * ibl_intensity;
         ambient_diff = kd_env * albedo * (irradiance + u.ambient.rgb * u.ambient.w + hemi_extra) * ao;
-        env_spec = prefiltered * (f_env * brdf_lut.x + vec3<f32>(brdf_lut.y)) * ms_comp * ao;
+        env_spec = prefiltered * f_env * ao;
     } else {
         let hemi = mix(vec3<f32>(0.32, 0.30, 0.28), vec3<f32>(0.88, 0.92, 1.0), n.y * 0.5 + 0.5);
         ambient_diff = kd_env * albedo * (hemi * u.ambient.rgb * u.ambient.w + hemi_extra) * ao;
@@ -302,8 +310,17 @@ fn fs_lean_solid(in: VertOut, @builtin(front_facing) front_facing: bool) -> @loc
     let bevel_strength = u.env_params.z;
     let studio_fill = max(u.irr_fog.z, 0.0);
 
-    let f_env_h = f_schlick_roughness_h(ndotv_h, f0_h, roughness_h);
-    let kd_env = vec3<f32>((vec3<f16>(1.0h) - f_env_h) * (1.0h - metallic_h));
+    // The split sum already holds the Fresnel term, and diffuse light gets what it leaves.
+    var f_env_h: vec3<f16>;
+    var kd_env_h: vec3<f16>;
+    if (ibl_intensity > 0.0) {
+        f_env_h = (f0_h * brdf_xy.x + vec3<f16>(brdf_xy.y)) * (vec3<f16>(1.0h) + f0_h * ms_k_h);
+        kd_env_h = max(vec3<f16>(1.0h) - f_env_h, vec3<f16>(0.0h)) * (1.0h - metallic_h);
+    } else {
+        f_env_h = f_schlick_roughness_h(ndotv_h, f0_h, roughness_h);
+        kd_env_h = (vec3<f16>(1.0h) - f_env_h) * (1.0h - metallic_h);
+    }
+    let kd_env = vec3<f32>(kd_env_h);
     var lo = vec3<f32>(0.0);
     lo = baked_diffuse(
         lightmap_sample, kd_env * albedo * ao, in.world_pos, n, geom_n,
@@ -342,7 +359,7 @@ const SKINNED_LEAN_MID_F16_WGSL: &str = r#"
         let irradiance = textureSampleLevel(ibl_irradiance, ibl_sampler, rot_n, 0.0).rgb * ibl_intensity;
         let prefiltered = textureSampleLevel(ibl_prefiltered, ibl_sampler, rot_refl, roughness * 5.0).rgb * ibl_intensity;
         ambient_diff = kd_env * albedo * (irradiance + u.ambient.rgb * u.ambient.w + hemi_extra) * ao;
-        env_spec = prefiltered * (f_env * f32(brdf_xy.x) + vec3<f32>(f32(brdf_xy.y))) * ms_comp * ao;
+        env_spec = prefiltered * f_env * ao;
     } else {
         let hemi = mix(vec3<f32>(0.32, 0.30, 0.28), vec3<f32>(0.88, 0.92, 1.0), n.y * 0.5 + 0.5);
         ambient_diff = kd_env * albedo * (hemi * u.ambient.rgb * u.ambient.w + hemi_extra) * ao;

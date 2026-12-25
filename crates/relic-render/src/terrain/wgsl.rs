@@ -1,10 +1,11 @@
 //! WGSL shader source for GPU Geometry Clipmaps / CDLOD terrain rendering.
 //!
 //! Portable across `wgpu::Features::empty()` and `wgpu::Limits::downlevel_defaults()`:
-//! samples 16-bit packed `Rgba8Unorm` heightmaps via `textureLoad` + manual bilinear
+//! samples 16-bit heights packed into `Rg8Unorm` via `textureLoad` + manual bilinear
 //! interpolation in both vertex and fragment shaders, morphs ring boundaries smoothly
-//! onto coarser rings without T-junctions or popping, computes analytic central-difference
-//! normals with procedural rock/grass micro-detail, shades with Cook-Torrance GGX PBR +
+//! onto coarser rings without T-junctions or popping, reads central-difference slopes from an
+//! `Rg16Float` texture (eight bits would step the normal by degrees on tall terrain) and adds
+//! procedural rock/grass micro-detail, shades with Cook-Torrance GGX PBR +
 //! slope/altitude biome splatting + CSM shadow sampling + aerial perspective / distance fog.
 
 pub(super) const TERRAIN_WGSL: &str = r#"
@@ -38,6 +39,8 @@ struct TerrainUniforms {
 @group(0) @binding(2) var shadow_atlas: texture_depth_2d;
 @group(0) @binding(3) var shadow_sampler: sampler_comparison;
 @group(0) @binding(4) var height_sampler: sampler;
+// Slope along X and Z: normalized height per `heightmap_dims.w` world units.
+@group(0) @binding(5) var slope_tex: texture_2d<f32>;
 
 struct VertexIn {
     @location(0) grid_xz: vec2<f32>,
@@ -166,12 +169,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let eps = u.heightmap_dims.w;
     let xz = in.world_pos.xz;
 
-    // Single hardware-bilinear tap reads precomputed central-difference gradient packed in BA.
+    // One hardware-bilinear tap. Samples lie on the terrain's borders, texels half a texel inside.
     let uv = (xz - u.terrain_params.xy) * u.terrain_params.z + vec2<f32>(0.5, 0.5);
     let uv_c = clamp(uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));
-    let grad_tex = textureSampleLevel(height_tex, height_sampler, uv_c, 0.0);
-    let dhdx = (grad_tex.b - 0.5) * 0.25 * max_h;
-    let dhdz = (grad_tex.a - 0.5) * 0.25 * max_h;
+    let dims = u.heightmap_dims.xy;
+    let slope_uv = (uv_c * (dims - vec2<f32>(1.0, 1.0)) + vec2<f32>(0.5, 0.5)) / dims;
+    let grad = textureSampleLevel(slope_tex, height_sampler, slope_uv, 0.0).xy;
+    let dhdx = grad.x * max_h;
+    let dhdz = grad.y * max_h;
     let n = normalize(vec3<f32>(-dhdx, eps, -dhdz));
 
     let view_vec = u.camera_pos_time.xyz - in.world_pos;

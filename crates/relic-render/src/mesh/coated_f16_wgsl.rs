@@ -300,8 +300,16 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let bevel_strength = u.env_params.z;
         let studio_fill = max(u.irr_fog.z, 0.0);
 
-        let f_env_h = f_schlick_roughness_h(ndotv_h, f0_h, roughness_h);
-        let kd_env_h = (vec3<f16>(1.0h) - f_env_h) * (1.0h - metallic_h);
+        // The split sum already holds the Fresnel term, and diffuse light gets what it leaves.
+        var f_env_h: vec3<f16>;
+        var kd_env_h: vec3<f16>;
+        if (u.ibl_params.x > 0.0) {
+            f_env_h = (f0_h * brdf_lut.x + vec3<f16>(brdf_lut.y)) * (vec3<f16>(1.0h) + f0_h * ms_k_h);
+            kd_env_h = max(vec3<f16>(1.0h) - f_env_h, vec3<f16>(0.0h)) * (1.0h - metallic_h);
+        } else {
+            f_env_h = f_schlick_roughness_h(ndotv_h, f0_h, roughness_h);
+            kd_env_h = (vec3<f16>(1.0h) - f_env_h) * (1.0h - metallic_h);
+        }
         var f_cc_env = 0.0;
         if (surf.clearcoat > 0.0h) {
             f_cc_env = f32(f_schlick_roughness_h(ndotv_h, vec3<f16>(0.04h), cc_rough_h).x);
@@ -536,7 +544,7 @@ pub(super) const COATED_FRAGMENT_MID_F16_WGSL: &str = r#"
             let prefiltered = textureSampleLevel(ibl_prefiltered, ibl_sampler, rot_refl, roughness * 5.0).rgb * ibl_intensity;
 
             ambient_diff = diff_env * (irradiance + u.ambient.rgb * u.ambient.w + hemi_extra);
-            env_spec = prefiltered * vec3<f32>((f_env_h * brdf_lut.x + vec3<f16>(brdf_lut.y)) * ms_comp_h) * ao_cc;
+            env_spec = prefiltered * vec3<f32>(f_env_h) * ao_cc;
 
             if (surf.clearcoat > 0.0h) {
                 let cc_brdf = sample_brdf_lut(vec2<f32>(ndv_f, cc_rough)).xy;

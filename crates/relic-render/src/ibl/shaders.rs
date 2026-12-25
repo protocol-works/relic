@@ -110,10 +110,9 @@ fn fs_brdf_lut(in: FsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-pub(super) const CUBE_CONVOLVE_WGSL: &str = r#"
-const PI: f32 = 3.14159265359;
-const TAU: f32 = 6.28318530718;
-
+/// What every pass that draws three cubemap faces starts with: a fullscreen triangle, the first
+/// face and the roughness it draws, and the directions of the texels.
+pub(super) const CUBE_FACE_WGSL: &str = r#"
 struct FsOut {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -134,22 +133,6 @@ struct BakeUniforms {
 };
 
 @group(0) @binding(0) var<uniform> u: BakeUniforms;
-@group(1) @binding(0) var eq_sampler: sampler;
-@group(1) @binding(1) var eq_tex: texture_2d<f32>;
-
-fn radical_inverse_vdc(bits_in: u32) -> f32 {
-    var bits = (bits_in << 16u) | (bits_in >> 16u);
-    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
-    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
-    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
-    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
-    return f32(bits) * 2.3283064365386963e-10;
-}
-
-fn hammersley(i: u32, n: u32) -> vec2<f32> {
-    return vec2<f32>(f32(i) / f32(n), radical_inverse_vdc(i));
-}
-
 // WebGPU cubemap face direction matching `TextureViewDimension::Cube`:
 // +X (0), -X (1), +Y (2), -Y (3), +Z (4), -Z (5).
 fn cube_face_dir(face: u32, uv: vec2<f32>) -> vec3<f32> {
@@ -167,76 +150,55 @@ fn cube_face_dir(face: u32, uv: vec2<f32>) -> vec3<f32> {
     return normalize(d);
 }
 
-fn sample_equirect(dir: vec3<f32>) -> vec3<f32> {
+struct Faces {
+    @location(0) first: vec4<f32>,
+    @location(1) second: vec4<f32>,
+    @location(2) third: vec4<f32>,
+};
+
+fn face_dirs(uv: vec2<f32>) -> array<vec3<f32>, 3> {
+    let first = u32(u.face_roughness.x + 0.5);
+    return array<vec3<f32>, 3>(
+        cube_face_dir(first, uv),
+        cube_face_dir(first + 1u, uv),
+        cube_face_dir(first + 2u, uv),
+    );
+}
+"#;
+
+/// Projects an equirectangular image onto cubemap faces (after [`CUBE_FACE_WGSL`]).
+pub(super) const EQUIRECT_TO_CUBE_WGSL: &str = r#"
+const PI: f32 = 3.14159265359;
+const TAU: f32 = 6.28318530718;
+
+@group(1) @binding(0) var eq_sampler: sampler;
+@group(1) @binding(1) var eq_tex: texture_2d<f32>;
+
+// Solid angle of a texel in the middle of a face of the source cube.
+const CUBE_TEXEL: f32 = 4.0 / (SOURCE_SIZE * SOURCE_SIZE);
+
+fn project(dir: vec3<f32>) -> vec4<f32> {
     let eq_u = atan2(dir.z, dir.x) / TAU + 0.5;
     let eq_v = acos(clamp(dir.y, -1.0, 1.0)) / PI;
-    let c = textureSampleLevel(eq_tex, eq_sampler, vec2<f32>(eq_u, eq_v), 0.0).rgb;
-    return clamp(c, vec3<f32>(0.0), vec3<f32>(65500.0));
-}
-
-fn tangent_basis(n: vec3<f32>) -> mat3x3<f32> {
-    let up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.999);
-    let t = normalize(cross(up, n));
-    let b = cross(n, t);
-    return mat3x3<f32>(t, b, n);
-}
-
-@fragment
-fn fs_prefilter(in: FsOut) -> @location(0) vec4<f32> {
-    let face = u32(u.face_roughness.x + 0.5);
-    let roughness = clamp(u.face_roughness.y, 0.0, 1.0);
-    let n = cube_face_dir(face, in.uv);
-
-    if roughness <= 0.005 {
-        return vec4<f32>(sample_equirect(n), 1.0);
+    var level = 0.0;
+    if u.face_roughness.y > 0.005 {
+        // A source for convolutions must hold all the light, so read the level of the image whose
+        // texels are as large as those of the cube.
+        let size = vec2<f32>(textureDimensions(eq_tex));
+        let sin_theta = max(sqrt(max(1.0 - dir.y * dir.y, 0.0)), 0.5 * PI / size.y);
+        let a = abs(dir);
+        let major = max(a.x, max(a.y, a.z));
+        let wanted = CUBE_TEXEL * major * major * major;
+        level = max(0.5 * log2(wanted * size.x * size.y / (TAU * PI * sin_theta)), 0.0);
     }
-
-    let basis = tangent_basis(n);
-    let a = roughness * roughness;
-    var acc = vec3<f32>(0.0);
-    var total_w = 0.0;
-
-    const SAMPLES: u32 = 64u;
-    for (var i: u32 = 0u; i < SAMPLES; i = i + 1u) {
-        let xi = hammersley(i, SAMPLES);
-        let phi = TAU * xi.x;
-        let cos_theta = sqrt(max((1.0 - xi.y) / max(1.0 + (a * a - 1.0) * xi.y, 1e-6), 0.0));
-        let sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
-        let h_local = vec3<f32>(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
-        let h = normalize(basis * h_local);
-        let l = normalize(2.0 * dot(n, h) * h - n);
-        let ndotl = max(dot(n, l), 0.0);
-        if ndotl > 0.0 {
-            acc += sample_equirect(l) * ndotl;
-            total_w += ndotl;
-        }
-    }
-
-    let out_rgb = select(sample_equirect(n), acc / total_w, total_w > 1e-5);
-    return vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(65500.0)), 1.0);
+    let c = textureSampleLevel(eq_tex, eq_sampler, vec2<f32>(eq_u, eq_v), level).rgb;
+    return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(65500.0)), 1.0);
 }
 
 @fragment
-fn fs_irradiance(in: FsOut) -> @location(0) vec4<f32> {
-    let face = u32(u.face_roughness.x + 0.5);
-    let n = cube_face_dir(face, in.uv);
-    let basis = tangent_basis(n);
-
-    // Cosine-weighted hemisphere Hammersley sampling (`pdf = cos_theta / PI` -> `E = mean(L)`).
-    var acc = vec3<f32>(0.0);
-    const SAMPLES: u32 = 128u;
-    for (var i: u32 = 0u; i < SAMPLES; i = i + 1u) {
-        let xi = hammersley(i, SAMPLES);
-        let phi = TAU * xi.x;
-        let cos_theta = sqrt(max(1.0 - xi.y, 0.0));
-        let sin_theta = sqrt(max(xi.y, 0.0));
-        let l_local = vec3<f32>(cos(phi) * sin_theta, sin(phi) * sin_theta, cos_theta);
-        let l = normalize(basis * l_local);
-        acc += sample_equirect(l);
-    }
-
-    let irradiance = clamp(acc * (1.0 / f32(SAMPLES)), vec3<f32>(0.0), vec3<f32>(65500.0));
-    return vec4<f32>(irradiance, 1.0);
+fn fs_project(in: FsOut) -> Faces {
+    let d = face_dirs(in.uv);
+    return Faces(project(d[0]), project(d[1]), project(d[2]));
 }
 "#;
 
