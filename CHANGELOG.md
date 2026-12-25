@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Wave 18: Characters, Splats & Still Scenes (`relic-character`, `relic-render`)
+
+- **`build_humanoid`:** builds faster with bit-identical meshes and textures. Brush strokes are
+  indexed, SDF grids are evaluated four points at a time and skip parts that cannot matter, skin
+  weights run in parallel, and hair, skin and garments no longer repeat work per texel. The hair
+  texture is built once and shared by all characters.
+- **`SplatPass`:** with multisampling, splats blend a zero outside their edge instead of discarding,
+  which was slow on tile-based GPUs. A colour hook that exceeds the half-float range is clamped.
+- **Still scenes:** while neither the camera nor the meshes change, `Renderer` carries the prepared
+  opaque draws over to the next frame, also through TAA (`RenderStats::reused_instances`).
+  `bytes_uploaded` counts the bytes written instead of those resident, and changing only
+  `receive_shadow` of a mesh takes effect.
+- **Benchmarks:** `bench_engine` prints GPU passes and CPU phases per scene (`--scenes-only`,
+  `--scene=<label>`, `--splats-only`), and `bench_character` prints build phases and checksums.
+  Added `build_humanoid_timed`.
+
 ### Performance — Wave 17: Physics CPU/GPU, Splat/Points/Probe Heavyweights & Core `f16` Shaders (`relic-physics`, `relic-render`)
 
 - **`relic-physics` CPU Solver, Narrowphase & SIMD Broadphase (`solver.rs`, `world.rs`, `collide.rs`, `collide/trimesh.rs`, `bvh.rs`, `broadphase.rs`):**
