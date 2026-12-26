@@ -83,6 +83,14 @@ done
   bash "$rune_build" "$package" --out "$out" --no-html "$@"
 )
 
+# Safari rejects a whole module over one relaxed SIMD instruction, even in code that never runs. The
+# compiler lists the features it used in the module's `target_features` section.
+if grep -aq relaxed-simd "$out/app_bg.wasm"; then
+  echo "web-build: app_bg.wasm contains relaxed SIMD, which Safari cannot load; a dependency enables it" >&2
+  echo "web-build: look for it with: cargo tree --target wasm32-unknown-unknown -e features -i pulp" >&2
+  exit 1
+fi
+
 # The page is ours: it checks for WebGPU before fetching the wasm and explains a missing GPU.
 cp examples/rune-embed/web/index.html "$out/index.html"
 # GitHub Pages runs Jekyll unless told otherwise; none of these files need it.

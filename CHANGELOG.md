@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed — Browser Studio in Safari (`relic-core`, `relic-physics`)
+
+- Browser builds no longer contain relaxed SIMD instructions, which made Safari reject the whole
+  module. They came from a default feature of `pulp` and were never used at runtime.
+  `scripts/web-build.sh` now fails if such instructions get back in.
+
 ### Fixed — Removing Bodies in Flight (`relic-physics`)
 
 - `PhysicsWorld::remove_body` forgets how fast the body was moving. Its empty slot used to make every
