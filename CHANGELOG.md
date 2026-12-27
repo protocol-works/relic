@@ -161,6 +161,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`character-rig` (`"Character Rig"`) Interactive Showcase (`examples/scenes/src/feature/character_rig/`, `examples/rune-embed`):**
   - Added a multi-material 24-bone stylized Astral Wayfarer patrolling a closed twilight courtyard loop (`Walk` across flagstones, `Climb` up a 3-step stone-and-brass staircase with grounded Two-Bone Foot IK & damped pelvis tracking, `Idle` on an upper overlook gazing at an orbiting golden astrolabe wisp, and `Run` down a sloped return ramp with a 5-bone spring-physics crimson velvet cloak) driven by `AnimStateMachine` with live Inspector state-machine & Foot IK readouts, `Patrol`/`Idle`/`Walk`/`Climb`/`Run` mode selector, `DQS` vs `LBS`, Foot IK, Motion Matching, Speed, Wind, and Animate controls.
 
+### Fixed — Black Picture With TAA in Browsers
+
+- With temporal anti-aliasing on, a browser drew nothing: the resolve read the depth of moving
+  meshes through a filtering sampler, which WebGPU forbids for depth and native drivers let pass.
+  It has a sampler of its own now, and a test holds the shader to the browser's rule.
+
 ### Fixed — Textures of Materials That Were Out of View
 
 - A mesh whose material was out of view for more than a few seconds, or drawn before
