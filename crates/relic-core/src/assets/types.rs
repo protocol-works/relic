@@ -536,7 +536,7 @@ impl ImportedAnimation {
     }
 }
 
-/// Result of instantiating a [`GltfAsset`] into a Relic [`Scene`].
+/// Result of instantiating a [`GltfAsset`] into a Relic [`crate::Scene`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GltfSceneInstance {
     /// Scene-graph root [`NodeId`]s spawned for the instantiated glTF scene.
@@ -547,15 +547,16 @@ pub struct GltfSceneInstance {
     pub textures: Vec<Option<TextureId>>,
 }
 
-/// Result of instantiating a rigged, morphed, and animated [`GltfAsset`] into a [`Scene`] and
-/// [`AnimationMixer`] via [`GltfAsset::instantiate_animated_into`].
+/// Result of instantiating a rigged, morphed, and animated [`GltfAsset`] into a [`crate::Scene`]
+/// and [`crate::AnimationMixer`] via [`GltfAsset::instantiate_animated_into`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GltfAnimatedInstance {
     /// Spawned scene root [`NodeId`]s, glTF-to-scene node table, and registered [`TextureId`]s.
     pub scene: GltfSceneInstance,
-    /// [`ClipId`] handles registered in the [`AnimationMixer`] (1:1 with [`GltfAsset::animations`]).
+    /// [`ClipId`] handles registered in the [`crate::AnimationMixer`] (1:1 with
+    /// [`GltfAsset::animations`]).
     pub clips: Vec<ClipId>,
-    /// Scene [`NodeId`]s onto which [`SkinnedMesh`] primitives were spawned.
+    /// Scene [`NodeId`]s onto which [`crate::SkinnedMesh`] primitives were spawned.
     pub skinned_nodes: Vec<NodeId>,
 }
 

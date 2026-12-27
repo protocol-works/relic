@@ -1,6 +1,6 @@
 //! High-level Three.js-style [`Renderer`] driving a complete Tier-1 & Tier-2 pipeline from a
 //! [`relic_core::Scene`]: camera & shadow-slot view-frustum culling, discrete distance
-//! [`relic_core::Lod`] selection, hardware-instanced PBR meshes for every [`Geometry`], cached
+//! [`relic_core::Lod`] selection, hardware-instanced PBR meshes for every [`relic_core::Geometry`], cached
 //! morph-target vertex deformation, 4-bone GPU skeletal skinning ([`SkinnedMeshPass`]) with live
 //! shadow casting, cached [`relic_core::Texture2D`] material maps, 128-light lighting with a 2D PCF
 //! [`ShadowAtlas`], custom WGSL [`relic_core::ShaderMaterial`] meshes, back-to-front sorted
@@ -197,8 +197,8 @@ enum SortedDraw {
 ///
 /// Evaluates a [`Scene`]'s transform hierarchy, camera & shadow frustum culling,
 /// [`relic_core::Lod`] tiers, lights, fog, textures, meshes, morph targets, [`SkinnedMeshPass`]
-/// skeletal rigs, custom shaders, sprites, lines, point clouds, and [`RibbonCurve`]s,
-/// automatically batching meshes of equal geometry into hardware-instanced [`InstancedMeshPass`]
+/// skeletal rigs, custom shaders, sprites, lines, point clouds, and [`relic_core::RibbonCurve`]s,
+/// automatically batching meshes of equal geometry into hardware-instanced [`crate::InstancedMeshPass`]
 /// draws, rendering shadow maps for up to [`MAX_SHADOW_MAPS`] shadow-casting lights, sorting
 /// translucent surfaces back-to-front, and recording exact [`RenderStats`].
 #[derive(Debug)]
