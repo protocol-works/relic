@@ -13,7 +13,7 @@
 //!   mesh transform changes, and the GPU sort also when the camera moves along its view axis
 //!   or its depth range changes. The comparison is exact, so a camera aimed anew at the same
 //!   direction sorts again if rounding lands it one bit away.
-//! * By default the order comes from the CPU radix sort ([`SplatDepthSorter`]). With
+//! * By default the order comes from the CPU radix sort (`SplatDepthSorter`). With
 //!   `--features compute` on a device that supports it, a compute pass sorts on the GPU and
 //!   writes straight into the instance buffer, with no upload and no readback.
 //!
