@@ -171,14 +171,9 @@ impl Player {
         }
     }
 
-    /// Adds every clip that it may play to `out`, each of them once.
+    /// Adds every clip that it may play to `out` (deduplicated by `EntryTable::build`).
     pub(super) fn collect_clips(&self, out: &mut Vec<Playing>) {
-        let mut add = |clip, mode| {
-            let playing = Playing { clip, mode };
-            if !out.contains(&playing) {
-                out.push(playing);
-            }
-        };
+        let mut add = |clip, mode| out.push(Playing { clip, mode });
         match &self.source {
             AnimStateSource::Empty => {}
             AnimStateSource::Clip {

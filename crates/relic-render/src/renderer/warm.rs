@@ -10,21 +10,18 @@ use std::sync::Arc;
 
 use relic_core::{Geometry, Lightmap, NodeId, Scene, StandardMaterial, TextureId};
 
-#[cfg(feature = "atmosphere")]
-use super::atmosphere::{AtmosphereIblBaker, AtmosphereSkyPass, AtmosphereState};
 use super::geo_key::{GeoKey, base_mesh};
 use super::pipeline_key::{
     is_coated_surface_material, is_lean_standard_material, is_lean_translucent_material,
     is_lean_transmissive_material, is_solid_opaque, is_unlit_material, mesh_pipeline_key,
     shader_pipeline_key,
 };
+use super::warm_pipelines::WarmPipelineTask;
 use super::{Cached, GeoBatch, Renderer};
 use crate::mesh::{
     InstancedMeshPass, MeshColorMode, MeshPipelineKey, MeshShadingProfile, OpaqueColorMode,
     SharedMeshPipelines,
 };
-use crate::parallel_compile::run_parallel;
-use crate::shadow::ShadowPass;
 
 /// Per-frame work budget for staged GPU pre-warming via [`Renderer::warm_scene`].
 ///
@@ -121,59 +118,32 @@ enum TexWarmKind {
     LinearData,
 }
 
-enum WarmPipelineTask {
-    Depth(bool),
-    Mesh(MeshPipelineKey, MeshColorMode),
-    Points(crate::points::PointsPipelineKey),
-    Sprites,
-    Lines {
-        has_fog: bool,
-        has_probe: bool,
-        variants: Vec<(crate::line::LineBlend, bool)>,
-    },
-    Skybox,
-    #[cfg(feature = "water")]
-    Water,
-    #[cfg(feature = "water-ripples")]
-    WaterRippleSim,
-    ShadowPass,
-    #[cfg(feature = "atmosphere")]
-    AtmosphereSky,
-    #[cfg(feature = "atmosphere")]
-    AtmosphereIblBaker,
-    #[cfg(feature = "xr")]
-    HiddenAreaMask,
-    #[cfg(feature = "xr")]
-    SpaceWarpMultiviewStatic,
-    #[cfg(feature = "xr")]
-    SpaceWarpMultiviewDynamic,
-    #[cfg(feature = "xr")]
-    SpaceWarpMultiviewSky,
+#[derive(Clone, Copy, Debug, Default)]
+struct WarmMaterialFlags {
+    any_lit_standard: bool,
+    any_surface_detail: bool,
+    any_alpha_to_coverage: bool,
 }
 
-enum WarmPipelineResult {
-    None,
-    Sprites(Box<crate::sprite::SpritePass>),
-    Lines(Box<crate::line::LinePass>),
-    Skybox(Box<crate::ibl::SkyboxPass>),
-    #[cfg(feature = "water")]
-    Water(Box<crate::water::WaterPass>),
-    #[cfg(feature = "water-ripples")]
-    WaterRippleSim(crate::water::ripples::WaterRippleSimPass),
-    ShadowPass(Box<ShadowPass>),
-    #[cfg(feature = "atmosphere")]
-    AtmosphereSky(AtmosphereSkyPass),
-    #[cfg(feature = "atmosphere")]
-    AtmosphereIblBaker(AtmosphereIblBaker),
-    #[cfg(feature = "xr")]
-    HiddenAreaMask(Box<crate::xr::HiddenMaskPipeline>),
-    #[cfg(feature = "xr")]
-    SpaceWarpMultiviewStatic([wgpu::RenderPipeline; 2]),
-    #[cfg(feature = "xr")]
-    SpaceWarpMultiviewDynamic([wgpu::RenderPipeline; 2]),
-    #[cfg(feature = "xr")]
-    SpaceWarpMultiviewSky(wgpu::RenderPipeline),
+impl WarmMaterialFlags {
+    #[inline]
+    fn observe(&mut self, mat: &StandardMaterial) {
+        if !is_unlit_material(mat) {
+            self.any_lit_standard = true;
+        }
+        if mat.has_surface_detail() {
+            self.any_surface_detail = true;
+        }
+        if mat.uses_alpha_to_coverage() {
+            self.any_alpha_to_coverage = true;
+        }
+    }
 }
+
+#[cfg(feature = "xr")]
+type WarmEnvResult = Option<wgpu::PipelineLayout>;
+#[cfg(not(feature = "xr"))]
+type WarmEnvResult = ();
 
 struct WarmTracker {
     budget: WarmBudget,
@@ -191,6 +161,15 @@ struct WarmTracker {
 }
 
 impl WarmTracker {
+    fn queue_or_defer(&mut self, task: WarmPipelineTask) {
+        if self.compiled_pipelines < self.budget.max_pipelines {
+            self.queued_pipelines.push(task);
+            self.compiled_pipelines += 1;
+        } else {
+            self.pending_extra_pipelines += 1;
+        }
+    }
+
     fn new(budget: WarmBudget) -> Self {
         Self {
             budget,
@@ -281,7 +260,81 @@ impl Renderer {
         let frame = self.frame;
         let scene_id = scene.id();
         let mut tracker = WarmTracker::new(budget);
+        let mut observed = WarmMaterialFlags::default();
+
         #[cfg(all(feature = "compute", feature = "xr"))]
+        self.warm_multiview_gpu_cull_if_needed(device, scene, &mut tracker);
+
+        self.warm_scene_meshes(device, queue, scene, frame, &mut observed, &mut tracker);
+        self.warm_scene_lods(device, queue, scene, frame, &mut observed, &mut tracker);
+        self.warm_scene_instanced_meshes(
+            device,
+            queue,
+            scene,
+            scene_id,
+            frame,
+            &mut observed,
+            &mut tracker,
+        );
+        self.warm_scene_batched_meshes(
+            device,
+            queue,
+            scene,
+            scene_id,
+            frame,
+            &mut observed,
+            &mut tracker,
+        );
+        #[cfg(feature = "skinned")]
+        self.warm_scene_skinned_meshes(device, queue, scene, scene_id, frame, &mut tracker);
+
+        self.warm_scene_sprites_and_lines(device, queue, scene, frame, &mut tracker);
+        self.warm_scene_points(device, queue, scene, budget, frame, &mut tracker);
+        #[cfg(feature = "water")]
+        self.warm_scene_water(device, queue, scene, frame, &mut tracker);
+
+        #[cfg(feature = "xr")]
+        let space_warp_layout = self.warm_scene_environment_and_passes(
+            device,
+            queue,
+            scene,
+            budget,
+            frame,
+            &mut tracker,
+        );
+        #[cfg(not(feature = "xr"))]
+        self.warm_scene_environment_and_passes(device, queue, scene, budget, frame, &mut tracker);
+
+        if budget == WarmBudget::unlimited() && observed.any_lit_standard {
+            self.warm_unlimited_coated_pipelines(observed, &mut tracker);
+        }
+
+        self.compile_and_install_warm_tasks(
+            device,
+            parallel,
+            #[cfg(feature = "xr")]
+            space_warp_layout.as_ref(),
+            std::mem::take(&mut tracker.queued_pipelines),
+        );
+
+        let hook_budget = budget
+            .max_pipelines
+            .saturating_sub(tracker.compiled_pipelines);
+        let (compiled, remaining) = self.warm_hooked_passes(device, scene, hook_budget);
+        tracker.compiled_pipelines += compiled;
+        tracker.pending_extra_pipelines += remaining;
+
+        self.textures.submit_pending_mips(device, queue);
+        tracker.finish()
+    }
+
+    #[cfg(all(feature = "compute", feature = "xr"))]
+    fn warm_multiview_gpu_cull_if_needed(
+        &mut self,
+        device: &wgpu::Device,
+        scene: &Scene,
+        tracker: &mut WarmTracker,
+    ) {
         if self.multiview_mask.is_some() && self.depth_prepass && self.gpu_cull.is_enabled() {
             let cfg = self.gpu_cull.config;
             let has_gpu_work = !scene.instanced_meshes().is_empty()
@@ -294,118 +347,38 @@ impl Renderer {
                 self.warm_multiview_gpu_cull(device);
             }
         }
+    }
 
-        // 1. Regular meshes (textures, geometry batches, pipelines).
+    fn warm_scene_meshes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        frame: u64,
+        observed: &mut WarmMaterialFlags,
+        tracker: &mut WarmTracker,
+    ) {
         let direct_shader = !self.hdr_output && self.direct_exposure_configured;
-        let mut any_lit_standard = false;
-        let mut any_surface_detail = false;
-        let mut any_alpha_to_coverage = false;
-        let mut observe_material = |mat: &StandardMaterial| {
-            if !is_unlit_material(mat) {
-                any_lit_standard = true;
-            }
-            if mat.has_surface_detail() {
-                any_surface_detail = true;
-            }
-            if mat.uses_alpha_to_coverage() {
-                any_alpha_to_coverage = true;
-            }
-        };
         let mut pending_custom_shaders: HashSet<(u64, bool, MeshPipelineKey)> = HashSet::new();
         for entry in scene.meshes() {
             if let Some(shader) = &entry.shader {
-                for id in shader.textures.into_iter().flatten() {
-                    self.warm_texture(
-                        device,
-                        queue,
-                        scene,
-                        id,
-                        TexWarmKind::Standard,
-                        frame,
-                        &mut tracker,
-                    );
-                }
-                let key = shader_pipeline_key(shader);
-                let formats = self.formats;
-                let multiview_mask = self.multiview_mask;
-                if !entry.geometry.is_empty() {
-                    let geo_key = GeoKey::of(&entry.geometry);
-                    let next_id = &mut self.next_shader_mesh_id;
-                    let shader_meshes = &mut self.shader_meshes;
-                    let shader_pass = &mut self.shader_pass;
-                    let pass = shader_pass.get_or_insert_with(|| {
-                        crate::ShaderPass::with_hook(
-                            device,
-                            formats,
-                            multiview_mask,
-                            self.color_hook.as_ref(),
-                        )
-                    });
-                    if let Some(cached) = shader_meshes.get_mut(&geo_key) {
-                        cached.last_used = frame;
-                        let (mesh_id, _, ref mesh_arc) = cached.value;
-                        if !pass.has_mesh(mesh_id) {
-                            if tracker.uploaded_meshes < tracker.budget.max_meshes {
-                                pass.upload_mesh(device, mesh_id, mesh_arc);
-                                tracker.uploaded_meshes += 1;
-                                tracker.pending_meshes.remove(&geo_key);
-                            } else {
-                                tracker.pending_meshes.insert(geo_key);
-                            }
-                        }
-                    } else if tracker.uploaded_meshes < tracker.budget.max_meshes {
-                        let mesh_id = *next_id;
-                        *next_id += 1;
-                        let mesh_arc = base_mesh(&entry.geometry);
-                        pass.upload_mesh(device, mesh_id, &mesh_arc);
-                        shader_meshes.insert(geo_key, Cached::new((mesh_id, 0, mesh_arc), frame));
-                        tracker.uploaded_meshes += 1;
-                        tracker.pending_meshes.remove(&geo_key);
-                    } else {
-                        tracker.pending_meshes.insert(geo_key);
-                    }
-                }
-                let pass = self.shader_pass.get_or_insert_with(|| {
-                    crate::ShaderPass::with_hook(
-                        device,
-                        formats,
-                        multiview_mask,
-                        self.color_hook.as_ref(),
-                    )
-                });
-                pass.ensure_formats_with_multiview(formats, multiview_mask);
-                if !pass.touch_warm_pipeline(
-                    &shader.wgsl,
-                    shader.is_fragment_only,
-                    key,
+                self.warm_custom_shader_entry(
+                    device,
+                    queue,
+                    scene,
+                    entry,
+                    shader,
                     direct_shader,
                     frame,
-                ) {
-                    if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                        pass.warm_pipeline(
-                            device,
-                            &shader.wgsl,
-                            shader.is_fragment_only,
-                            key,
-                            direct_shader,
-                            frame,
-                        );
-                        tracker.compiled_pipelines += 1;
-                    } else {
-                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                        std::hash::Hash::hash(&shader.wgsl, &mut hasher);
-                        let h = std::hash::Hasher::finish(&hasher);
-                        if pending_custom_shaders.insert((h, shader.is_fragment_only, key)) {
-                            tracker.pending_extra_pipelines += 1;
-                        }
-                    }
-                }
+                    &mut pending_custom_shaders,
+                    tracker,
+                );
                 continue;
             }
             if entry.material.wireframe {
                 continue;
             }
-            observe_material(&entry.material);
+            observed.observe(&entry.material);
             self.warm_material_textures(
                 device,
                 queue,
@@ -413,49 +386,158 @@ impl Renderer {
                 &entry.material,
                 entry.lightmap,
                 frame,
-                &mut tracker,
+                tracker,
             );
             let key = GeoKey::of(&entry.geometry);
-            self.warm_geometry_batch(device, key, &entry.geometry, None, frame, &mut tracker);
-            self.warm_material_pipeline(&entry.material, entry.lightmap.is_some(), &mut tracker);
+            self.warm_geometry_batch(device, key, &entry.geometry, None, frame, tracker);
+            self.warm_material_pipeline(&entry.material, entry.lightmap.is_some(), tracker);
         }
+    }
 
-        // 2. LODs (all level geometries + shared material).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "warms textures, mesh buffers, and pipeline for a single custom ShaderMaterial mesh"
+    )]
+    fn warm_custom_shader_entry(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        entry: &relic_core::MeshEntry,
+        shader: &relic_core::ShaderMaterial,
+        direct_shader: bool,
+        frame: u64,
+        pending_custom_shaders: &mut HashSet<(u64, bool, MeshPipelineKey)>,
+        tracker: &mut WarmTracker,
+    ) {
+        for id in shader.textures.into_iter().flatten() {
+            self.warm_texture(
+                device,
+                queue,
+                scene,
+                id,
+                TexWarmKind::Standard,
+                frame,
+                tracker,
+            );
+        }
+        let key = shader_pipeline_key(shader);
+        let formats = self.formats;
+        let multiview_mask = self.multiview_mask;
+        if !entry.geometry.is_empty() {
+            let geo_key = GeoKey::of(&entry.geometry);
+            let next_id = &mut self.next_shader_mesh_id;
+            let shader_meshes = &mut self.shader_meshes;
+            let pass = self.shader_pass.get_or_insert_with(|| {
+                crate::ShaderPass::with_hook(
+                    device,
+                    formats,
+                    multiview_mask,
+                    self.color_hook.as_ref(),
+                )
+            });
+            if let Some(cached) = shader_meshes.get_mut(&geo_key) {
+                cached.last_used = frame;
+                let (mesh_id, _, ref mesh_arc) = cached.value;
+                if !pass.has_mesh(mesh_id) {
+                    if tracker.uploaded_meshes < tracker.budget.max_meshes {
+                        pass.upload_mesh(device, mesh_id, mesh_arc);
+                        tracker.uploaded_meshes += 1;
+                        tracker.pending_meshes.remove(&geo_key);
+                    } else {
+                        tracker.pending_meshes.insert(geo_key);
+                    }
+                }
+            } else if tracker.uploaded_meshes < tracker.budget.max_meshes {
+                let mesh_id = *next_id;
+                *next_id += 1;
+                let mesh_arc = base_mesh(&entry.geometry);
+                pass.upload_mesh(device, mesh_id, &mesh_arc);
+                shader_meshes.insert(geo_key, Cached::new((mesh_id, 0, mesh_arc), frame));
+                tracker.uploaded_meshes += 1;
+                tracker.pending_meshes.remove(&geo_key);
+            } else {
+                tracker.pending_meshes.insert(geo_key);
+            }
+        }
+        let pass = self.shader_pass.get_or_insert_with(|| {
+            crate::ShaderPass::with_hook(device, formats, multiview_mask, self.color_hook.as_ref())
+        });
+        pass.ensure_formats_with_multiview(formats, multiview_mask);
+        if !pass.touch_warm_pipeline(
+            &shader.wgsl,
+            shader.is_fragment_only,
+            key,
+            direct_shader,
+            frame,
+        ) {
+            if tracker.compiled_pipelines < tracker.budget.max_pipelines {
+                pass.warm_pipeline(
+                    device,
+                    &shader.wgsl,
+                    shader.is_fragment_only,
+                    key,
+                    direct_shader,
+                    frame,
+                );
+                tracker.compiled_pipelines += 1;
+            } else {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(&shader.wgsl, &mut hasher);
+                let h = std::hash::Hasher::finish(&hasher);
+                if pending_custom_shaders.insert((h, shader.is_fragment_only, key)) {
+                    tracker.pending_extra_pipelines += 1;
+                }
+            }
+        }
+    }
+
+    fn warm_scene_lods(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        frame: u64,
+        observed: &mut WarmMaterialFlags,
+        tracker: &mut WarmTracker,
+    ) {
         for lod in scene.lods() {
             if lod.material.wireframe {
                 continue;
             }
-            observe_material(&lod.material);
-            self.warm_material_textures(
-                device,
-                queue,
-                scene,
-                &lod.material,
-                None,
-                frame,
-                &mut tracker,
-            );
+            observed.observe(&lod.material);
+            self.warm_material_textures(device, queue, scene, &lod.material, None, frame, tracker);
             for level in &lod.levels {
                 let key = GeoKey::of(&level.geometry);
-                self.warm_geometry_batch(device, key, &level.geometry, None, frame, &mut tracker);
+                self.warm_geometry_batch(device, key, &level.geometry, None, frame, tracker);
             }
-            let profile = self.warm_material_pipeline(&lod.material, false, &mut tracker);
+            let profile = self.warm_material_pipeline(&lod.material, false, tracker);
             if lod.cross_fade > 0.0 {
                 self.warm_mesh_pipeline_mode(
                     mesh_pipeline_key(&lod.material),
                     MeshColorMode::new(OpaqueColorMode::Standard, profile),
-                    &mut tracker,
+                    tracker,
                 );
             }
         }
+    }
 
-        // 3. Instanced meshes.
+    fn warm_scene_instanced_meshes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        scene_id: u64,
+        frame: u64,
+        observed: &mut WarmMaterialFlags,
+        tracker: &mut WarmTracker,
+    ) {
         for entry in scene.instanced_meshes() {
             let count = entry.mesh.matrices().len();
             if count == 0 || entry.mesh.material.wireframe {
                 continue;
             }
-            observe_material(&entry.mesh.material);
+            observed.observe(&entry.mesh.material);
             self.warm_material_textures(
                 device,
                 queue,
@@ -463,7 +545,7 @@ impl Renderer {
                 &entry.mesh.material,
                 None,
                 frame,
-                &mut tracker,
+                tracker,
             );
             if entry.mesh.lod_levels().is_empty() {
                 let key = GeoKey::Instanced(scene_id, entry.node);
@@ -473,7 +555,7 @@ impl Renderer {
                     entry.mesh.geometry(),
                     Some(count),
                     frame,
-                    &mut tracker,
+                    tracker,
                 );
             } else {
                 for tier in 0..entry.mesh.lod_tier_count() {
@@ -484,20 +566,30 @@ impl Renderer {
                         entry.mesh.lod_geometry(tier),
                         Some(count.min(64)),
                         frame,
-                        &mut tracker,
+                        tracker,
                     );
                 }
             }
-            self.warm_material_pipeline(&entry.mesh.material, false, &mut tracker);
+            self.warm_material_pipeline(&entry.mesh.material, false, tracker);
         }
+    }
 
-        // 4. Batched meshes.
+    fn warm_scene_batched_meshes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        scene_id: u64,
+        frame: u64,
+        observed: &mut WarmMaterialFlags,
+        tracker: &mut WarmTracker,
+    ) {
         for entry in scene.batched_meshes() {
             let batch = &entry.mesh;
             if batch.material.wireframe {
                 continue;
             }
-            observe_material(&batch.material);
+            observed.observe(&batch.material);
             self.warm_material_textures(
                 device,
                 queue,
@@ -505,7 +597,7 @@ impl Renderer {
                 &batch.material,
                 None,
                 frame,
-                &mut tracker,
+                tracker,
             );
             for g in 0..batch.geometry_count() as u32 {
                 if let Some(part) = batch.part(g)
@@ -518,21 +610,29 @@ impl Renderer {
                         part.geometry(),
                         Some(part.matrices().len()),
                         frame,
-                        &mut tracker,
+                        tracker,
                     );
                 }
             }
-            self.warm_material_pipeline(&batch.material, false, &mut tracker);
+            self.warm_material_pipeline(&batch.material, false, tracker);
         }
+    }
 
-        // 5. Skinned meshes.
-        #[cfg(feature = "skinned")]
+    #[cfg(feature = "skinned")]
+    fn warm_scene_skinned_meshes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        scene_id: u64,
+        frame: u64,
+        tracker: &mut WarmTracker,
+    ) {
         let mut pending_skinned_pipes: HashSet<(
             relic_core::SkinningMode,
             MeshPipelineKey,
             crate::skinned::SkinnedFragmentProfile,
         )> = HashSet::new();
-        #[cfg(feature = "skinned")]
         for entry in scene.skinned_meshes() {
             if entry.base_mesh.is_empty() || entry.material.wireframe {
                 continue;
@@ -544,7 +644,7 @@ impl Renderer {
                 &entry.material,
                 entry.lightmap,
                 frame,
-                &mut tracker,
+                tracker,
             );
             if !self.skinned_meshes.touch_current(scene_id, entry, frame)
                 && !self.skinned_meshes.used_in(scene_id, entry.node, frame)
@@ -587,8 +687,16 @@ impl Renderer {
                 }
             }
         }
+    }
 
-        // 6. Sprites, lines, point clouds, and water surfaces.
+    fn warm_scene_sprites_and_lines(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        frame: u64,
+        tracker: &mut WarmTracker,
+    ) {
         for entry in scene.sprites() {
             if let Some(id) = entry.texture {
                 self.warm_texture(
@@ -598,17 +706,12 @@ impl Renderer {
                     id,
                     TexWarmKind::Standard,
                     frame,
-                    &mut tracker,
+                    tracker,
                 );
             }
         }
         if self.multiview_mask.is_none() && !scene.sprites().is_empty() && self.sprites.is_none() {
-            if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                tracker.queued_pipelines.push(WarmPipelineTask::Sprites);
-                tracker.compiled_pipelines += 1;
-            } else {
-                tracker.pending_extra_pipelines += 1;
-            }
+            tracker.queue_or_defer(WarmPipelineTask::Sprites);
         }
         if self.multiview_mask.is_none() && !scene.lines().is_empty() && self.lines.is_none() {
             if tracker.compiled_pipelines < tracker.budget.max_pipelines {
@@ -639,128 +742,152 @@ impl Renderer {
                 tracker.pending_extra_pipelines += 1;
             }
         }
-        if !scene.points().is_empty() {
-            if !self
-                .points
-                .as_ref()
-                .is_some_and(|p| p.matches_target(self.formats, self.multiview_mask))
-            {
-                self.points = Some(crate::PointsPass::new_with_multiview(
-                    device,
-                    self.formats,
-                    1024,
-                    self.multiview_mask,
-                    self.color_hook.as_ref(),
-                ));
-                self.points_bgs.clear();
-            }
-            let has_volume = scene.irradiance_volume.is_some();
-            let mut queued_points: HashSet<crate::points::PointsPipelineKey> = HashSet::new();
-            let mut pending_points: HashSet<crate::points::PointsPipelineKey> = HashSet::new();
-            for entry in scene.points() {
-                if let Some(id) = entry.material.texture {
-                    self.warm_texture(
-                        device,
-                        queue,
-                        scene,
-                        id,
-                        TexWarmKind::Standard,
-                        frame,
-                        &mut tracker,
-                    );
-                    if let Some(tex) = scene.texture(id)
-                        && self.textures.get(Some(tex.content_id())).is_some()
-                    {
-                        self.ensure_prim_bind_group(device, tex.content_id(), false, frame);
-                    }
-                }
-                let mat = entry.material;
-                let textured = mat.texture.and_then(|id| scene.texture(id)).is_some();
-                let additive = mat.blend_mode == relic_core::BlendMode::Additive;
-                let depth_write = mat.depth_write;
-                let primary_probe = mat.probe_light && has_volume;
-                let mut candidates = [(primary_probe, true), (!primary_probe, false)];
-                if mat.probe_light && budget == WarmBudget::unlimited() {
-                    candidates[1].1 = true;
-                }
-                if let Some(points_pass) = self.points.as_ref() {
-                    for (probe, enabled) in candidates {
-                        if !enabled {
-                            continue;
-                        }
-                        let key = crate::points::PointsPipelineKey {
-                            probe,
-                            textured,
-                            additive,
-                            depth_write,
-                        };
-                        if !points_pass.has_pipeline(key) && !queued_points.contains(&key) {
-                            if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                                queued_points.insert(key);
-                                tracker.queued_pipelines.push(WarmPipelineTask::Points(key));
-                                tracker.compiled_pipelines += 1;
-                            } else if pending_points.insert(key) {
-                                tracker.pending_extra_pipelines += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        #[cfg(feature = "water")]
-        if !scene.waters().is_empty() {
-            self.offscreen.water.touch(frame);
-            for entry in scene.waters() {
-                if let Some(id) = entry.surface.normal_map {
-                    self.warm_texture(
-                        device,
-                        queue,
-                        scene,
-                        id,
-                        TexWarmKind::Standard,
-                        frame,
-                        &mut tracker,
-                    );
-                }
-            }
-            if !self.offscreen.water.has_ripples() {
-                if tracker.uploaded_textures < tracker.budget.max_textures {
-                    self.offscreen
-                        .water
-                        .ensure_ripples(device, queue, &self.textures);
-                    tracker.uploaded_textures += 1;
-                } else {
-                    tracker.pending_textures.insert((u64::MAX, true));
-                }
-            }
-            if !self
-                .offscreen
-                .water
-                .is_pass_warm(self.formats, self.multiview_mask)
-            {
-                if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                    tracker.queued_pipelines.push(WarmPipelineTask::Water);
-                    tracker.compiled_pipelines += 1;
-                } else {
-                    tracker.pending_extra_pipelines += 1;
-                }
-            }
-            #[cfg(feature = "water-ripples")]
-            if scene.waters().iter().any(|w| w.surface.ripples_sim)
-                && !self.offscreen.water.is_ripple_sim_warm()
-            {
-                if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                    tracker
-                        .queued_pipelines
-                        .push(WarmPipelineTask::WaterRippleSim);
-                    tracker.compiled_pipelines += 1;
-                } else {
-                    tracker.pending_extra_pipelines += 1;
-                }
-            }
-        }
+    }
 
-        // 7. HDRI IBL cache bake/keepalive, SkyboxPass, & procedural atmosphere pipelines.
+    fn warm_scene_points(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        budget: WarmBudget,
+        frame: u64,
+        tracker: &mut WarmTracker,
+    ) {
+        if scene.points().is_empty() {
+            return;
+        }
+        if !self
+            .points
+            .as_ref()
+            .is_some_and(|p| p.matches_target(self.formats, self.multiview_mask))
+        {
+            self.points = Some(crate::PointsPass::new_with_multiview(
+                device,
+                self.formats,
+                1024,
+                self.multiview_mask,
+                self.color_hook.as_ref(),
+            ));
+            self.points_bgs.clear();
+        }
+        let has_volume = scene.irradiance_volume.is_some();
+        let mut queued_points: HashSet<crate::points::PointsPipelineKey> = HashSet::new();
+        let mut pending_points: HashSet<crate::points::PointsPipelineKey> = HashSet::new();
+        for entry in scene.points() {
+            if let Some(id) = entry.material.texture {
+                self.warm_texture(
+                    device,
+                    queue,
+                    scene,
+                    id,
+                    TexWarmKind::Standard,
+                    frame,
+                    tracker,
+                );
+                if let Some(tex) = scene.texture(id)
+                    && self.textures.get(Some(tex.content_id())).is_some()
+                {
+                    self.ensure_prim_bind_group(device, tex.content_id(), false, frame);
+                }
+            }
+            let mat = entry.material;
+            let textured = mat.texture.and_then(|id| scene.texture(id)).is_some();
+            let additive = mat.blend_mode == relic_core::BlendMode::Additive;
+            let depth_write = mat.depth_write;
+            let primary_probe = mat.probe_light && has_volume;
+            let mut candidates = [(primary_probe, true), (!primary_probe, false)];
+            if mat.probe_light && budget == WarmBudget::unlimited() {
+                candidates[1].1 = true;
+            }
+            if let Some(points_pass) = self.points.as_ref() {
+                for (probe, enabled) in candidates {
+                    if !enabled {
+                        continue;
+                    }
+                    let key = crate::points::PointsPipelineKey {
+                        probe,
+                        textured,
+                        additive,
+                        depth_write,
+                    };
+                    if !points_pass.has_pipeline(key) && !queued_points.contains(&key) {
+                        if tracker.compiled_pipelines < tracker.budget.max_pipelines {
+                            queued_points.insert(key);
+                            tracker.queued_pipelines.push(WarmPipelineTask::Points(key));
+                            tracker.compiled_pipelines += 1;
+                        } else if pending_points.insert(key) {
+                            tracker.pending_extra_pipelines += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "water")]
+    fn warm_scene_water(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        frame: u64,
+        tracker: &mut WarmTracker,
+    ) {
+        if scene.waters().is_empty() {
+            return;
+        }
+        self.offscreen.water.touch(frame);
+        for entry in scene.waters() {
+            if let Some(id) = entry.surface.normal_map {
+                self.warm_texture(
+                    device,
+                    queue,
+                    scene,
+                    id,
+                    TexWarmKind::Standard,
+                    frame,
+                    tracker,
+                );
+            }
+        }
+        if !self.offscreen.water.has_ripples() {
+            if tracker.uploaded_textures < tracker.budget.max_textures {
+                self.offscreen
+                    .water
+                    .ensure_ripples(device, queue, &self.textures);
+                tracker.uploaded_textures += 1;
+            } else {
+                tracker.pending_textures.insert((u64::MAX, true));
+            }
+        }
+        if !self
+            .offscreen
+            .water
+            .is_pass_warm(self.formats, self.multiview_mask)
+        {
+            tracker.queue_or_defer(WarmPipelineTask::Water);
+        }
+        #[cfg(feature = "water-ripples")]
+        if scene.waters().iter().any(|w| w.surface.ripples_sim)
+            && !self.offscreen.water.is_ripple_sim_warm()
+        {
+            tracker.queue_or_defer(WarmPipelineTask::WaterRippleSim);
+        }
+    }
+
+    fn warm_scene_environment_and_passes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        #[cfg_attr(
+            not(feature = "xr"),
+            expect(unused_variables, reason = "budget is used by XR SpaceWarp warm-up")
+        )]
+        budget: WarmBudget,
+        frame: u64,
+        tracker: &mut WarmTracker,
+    ) -> WarmEnvResult {
         if let Some(cfg) = scene.environment() {
             let content_id = cfg.map.content_id();
             let already_baked = self
@@ -793,12 +920,7 @@ impl Renderer {
                     .as_ref()
                     .is_some_and(|s| s.matches_target(self.formats, self.multiview_mask))
             {
-                if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                    tracker.queued_pipelines.push(WarmPipelineTask::Skybox);
-                    tracker.compiled_pipelines += 1;
-                } else {
-                    tracker.pending_extra_pipelines += 1;
-                }
+                tracker.queue_or_defer(WarmPipelineTask::Skybox);
             }
         }
         #[cfg(feature = "atmosphere")]
@@ -809,58 +931,26 @@ impl Renderer {
                 .atmosphere
                 .is_sky_warm(self.formats, self.multiview_mask)
             {
-                if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                    tracker
-                        .queued_pipelines
-                        .push(WarmPipelineTask::AtmosphereSky);
-                    tracker.compiled_pipelines += 1;
-                } else {
-                    tracker.pending_extra_pipelines += 1;
-                }
+                tracker.queue_or_defer(WarmPipelineTask::AtmosphereSky);
             }
             if !self.atmosphere.is_ibl_baker_warm() {
-                if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                    tracker
-                        .queued_pipelines
-                        .push(WarmPipelineTask::AtmosphereIblBaker);
-                    tracker.compiled_pipelines += 1;
-                } else {
-                    tracker.pending_extra_pipelines += 1;
-                }
+                tracker.queue_or_defer(WarmPipelineTask::AtmosphereIblBaker);
             }
         }
-
-        // 8. Shadow atlas pass pipelines when the scene has active shadow-casting lights.
         if self.shadow_pass.is_none() && scene_has_shadow_casters(scene) {
-            if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                tracker.queued_pipelines.push(WarmPipelineTask::ShadowPass);
-                tracker.compiled_pipelines += 1;
-            } else {
-                tracker.pending_extra_pipelines += 1;
-            }
+            tracker.queue_or_defer(WarmPipelineTask::ShadowPass);
         }
-
-        // 8b. XR hidden-area visibility mask, multiview SpaceWarp (static + dynamic + sky), and
-        // dynamic CoatedSurface material-transition pipelines (`node.set_wetness` / clearcoat).
         #[cfg(feature = "xr")]
-        if self.hidden_area_mask.is_active() {
-            self.hidden_area_mask.ensure_buffers_uploaded(device);
-            if !self
-                .hidden_area_mask
-                .is_warm(self.formats, self.multiview_mask)
-            {
-                if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                    tracker
-                        .queued_pipelines
-                        .push(WarmPipelineTask::HiddenAreaMask);
-                    tracker.compiled_pipelines += 1;
-                } else {
-                    tracker.pending_extra_pipelines += 1;
+        {
+            if self.hidden_area_mask.is_active() {
+                self.hidden_area_mask.ensure_buffers_uploaded(device);
+                if !self
+                    .hidden_area_mask
+                    .is_warm(self.formats, self.multiview_mask)
+                {
+                    tracker.queue_or_defer(WarmPipelineTask::HiddenAreaMask);
                 }
             }
-        }
-        #[cfg(feature = "xr")]
-        let space_warp_layout =
             if budget == WarmBudget::unlimited() && self.multiview_mask.is_some() {
                 let layout = self.space_warp.ensure_layout(device).clone();
                 if !self.space_warp.has_multiview_static() {
@@ -881,255 +971,69 @@ impl Renderer {
                         .push(WarmPipelineTask::SpaceWarpMultiviewSky);
                     tracker.compiled_pipelines += 1;
                 }
-                Some(layout)
-            } else {
-                None
-            };
-        if budget == WarmBudget::unlimited() && any_lit_standard {
-            let solid_mode = if self.depth_prepass && self.multiview_mask.is_none() {
-                OpaqueColorMode::SolidAfterPrepass
-            } else {
-                OpaqueColorMode::Solid
-            };
-            for double_sided in [false, true] {
-                if solid_mode == OpaqueColorMode::SolidAfterPrepass {
-                    self.warm_depth_pipeline(double_sided, &mut tracker);
-                }
-                let base_key =
-                    MeshPipelineKey::new(crate::mesh::GpuBlendMode::Opaque, true, double_sided);
-                self.warm_mesh_pipeline_mode(
-                    base_key,
-                    MeshColorMode::new(solid_mode, MeshShadingProfile::CoatedSurface),
-                    &mut tracker,
+                return Some(layout);
+            }
+            None
+        }
+    }
+
+    fn warm_unlimited_coated_pipelines(
+        &self,
+        observed: WarmMaterialFlags,
+        tracker: &mut WarmTracker,
+    ) {
+        let solid_mode = if self.depth_prepass && self.multiview_mask.is_none() {
+            OpaqueColorMode::SolidAfterPrepass
+        } else {
+            OpaqueColorMode::Solid
+        };
+        for double_sided in [false, true] {
+            if solid_mode == OpaqueColorMode::SolidAfterPrepass {
+                self.warm_depth_pipeline(double_sided, tracker);
+            }
+            let base_key =
+                MeshPipelineKey::new(crate::mesh::GpuBlendMode::Opaque, true, double_sided);
+            self.warm_coated_key_variants(
+                base_key,
+                solid_mode,
+                observed.any_alpha_to_coverage,
+                tracker,
+            );
+            if observed.any_surface_detail {
+                self.warm_coated_key_variants(
+                    base_key.with_surface_detail(true),
+                    solid_mode,
+                    observed.any_alpha_to_coverage,
+                    tracker,
                 );
-                self.warm_mesh_pipeline_mode(
-                    base_key,
-                    MeshColorMode::new(
-                        OpaqueColorMode::Standard,
-                        MeshShadingProfile::CoatedSurface,
-                    ),
-                    &mut tracker,
-                );
-                if any_alpha_to_coverage {
-                    self.warm_mesh_pipeline_mode(
-                        base_key.with_alpha_to_coverage(true),
-                        MeshColorMode::new(
-                            OpaqueColorMode::Standard,
-                            MeshShadingProfile::CoatedSurface,
-                        ),
-                        &mut tracker,
-                    );
-                }
-                if any_surface_detail {
-                    let detail_key = base_key.with_surface_detail(true);
-                    self.warm_mesh_pipeline_mode(
-                        detail_key,
-                        MeshColorMode::new(solid_mode, MeshShadingProfile::CoatedSurface),
-                        &mut tracker,
-                    );
-                    self.warm_mesh_pipeline_mode(
-                        detail_key,
-                        MeshColorMode::new(
-                            OpaqueColorMode::Standard,
-                            MeshShadingProfile::CoatedSurface,
-                        ),
-                        &mut tracker,
-                    );
-                    if any_alpha_to_coverage {
-                        self.warm_mesh_pipeline_mode(
-                            detail_key.with_alpha_to_coverage(true),
-                            MeshColorMode::new(
-                                OpaqueColorMode::Standard,
-                                MeshShadingProfile::CoatedSurface,
-                            ),
-                            &mut tracker,
-                        );
-                    }
-                }
             }
         }
+    }
 
-        // 9. Compile all queued missing pipelines (in parallel on native, sequentially on wasm32).
-        let tasks = std::mem::take(&mut tracker.queued_pipelines);
-        if !tasks.is_empty() {
-            let mesh_shared = &self.mesh_shared;
-            let points_pass = self.points.as_ref();
-            let color_hook = self.color_hook.as_ref();
-            let formats = self.formats;
-            let multiview_mask = self.multiview_mask;
-            #[cfg(feature = "atmosphere")]
-            let ibl_cache = &self.ibl_cache;
-            #[cfg(feature = "xr")]
-            let sw_layout = space_warp_layout.as_ref();
-            let compile_task = |task: WarmPipelineTask| -> WarmPipelineResult {
-                match task {
-                    WarmPipelineTask::Depth(double_sided) => {
-                        let _ = mesh_shared.depth_pipeline(double_sided);
-                        WarmPipelineResult::None
-                    }
-                    WarmPipelineTask::Mesh(key, mode) => {
-                        let _ = mesh_shared.pipeline_for_mode(key, mode);
-                        WarmPipelineResult::None
-                    }
-                    WarmPipelineTask::Points(key) => {
-                        if let Some(p) = points_pass {
-                            p.warm_pipeline(key);
-                        }
-                        WarmPipelineResult::None
-                    }
-                    WarmPipelineTask::Sprites => WarmPipelineResult::Sprites(Box::new(
-                        crate::sprite::SpritePass::with_hook(device, formats, 256, color_hook),
-                    )),
-                    WarmPipelineTask::Lines {
-                        has_fog,
-                        has_probe,
-                        variants,
-                    } => {
-                        let pass =
-                            crate::line::LinePass::with_hook(device, formats, 4096, color_hook);
-                        for (blend, depth_write) in variants {
-                            pass.warm_pipeline(has_fog, false, blend, depth_write);
-                            if has_probe {
-                                pass.warm_pipeline(has_fog, true, blend, depth_write);
-                            }
-                        }
-                        WarmPipelineResult::Lines(Box::new(pass))
-                    }
-                    WarmPipelineTask::Skybox => WarmPipelineResult::Skybox(Box::new(
-                        crate::ibl::SkyboxPass::new_with_multiview(
-                            device,
-                            formats,
-                            multiview_mask,
-                            color_hook,
-                        ),
-                    )),
-                    #[cfg(feature = "water")]
-                    WarmPipelineTask::Water => {
-                        WarmPipelineResult::Water(Box::new(super::water::WaterState::build_pass(
-                            device,
-                            formats,
-                            multiview_mask,
-                            color_hook,
-                        )))
-                    }
-                    #[cfg(feature = "water-ripples")]
-                    WarmPipelineTask::WaterRippleSim => WarmPipelineResult::WaterRippleSim(
-                        super::water::WaterState::build_ripple_sim(device),
-                    ),
-                    WarmPipelineTask::ShadowPass => {
-                        WarmPipelineResult::ShadowPass(Box::new(ShadowPass::new(device)))
-                    }
-                    #[cfg(feature = "atmosphere")]
-                    WarmPipelineTask::AtmosphereSky => WarmPipelineResult::AtmosphereSky(
-                        AtmosphereState::build_sky(device, formats, multiview_mask, color_hook),
-                    ),
-                    #[cfg(feature = "atmosphere")]
-                    WarmPipelineTask::AtmosphereIblBaker => {
-                        let cache = ibl_cache.get_or_init(|| crate::ibl::IblCache::new(device));
-                        WarmPipelineResult::AtmosphereIblBaker(AtmosphereState::build_ibl_baker(
-                            device, cache,
-                        ))
-                    }
-                    #[cfg(feature = "xr")]
-                    WarmPipelineTask::HiddenAreaMask => WarmPipelineResult::HiddenAreaMask(
-                        Box::new(crate::xr::HiddenAreaMaskState::build_pipeline(
-                            device,
-                            formats,
-                            multiview_mask,
-                        )),
-                    ),
-                    #[cfg(feature = "xr")]
-                    WarmPipelineTask::SpaceWarpMultiviewStatic => match sw_layout {
-                        Some(layout) => WarmPipelineResult::SpaceWarpMultiviewStatic(
-                            crate::xr::SpaceWarpMotionState::build_multiview_static(device, layout),
-                        ),
-                        None => WarmPipelineResult::None,
-                    },
-                    #[cfg(feature = "xr")]
-                    WarmPipelineTask::SpaceWarpMultiviewDynamic => match sw_layout {
-                        Some(layout) => WarmPipelineResult::SpaceWarpMultiviewDynamic(
-                            crate::xr::SpaceWarpMotionState::build_multiview_dynamic(
-                                device, layout,
-                            ),
-                        ),
-                        None => WarmPipelineResult::None,
-                    },
-                    #[cfg(feature = "xr")]
-                    WarmPipelineTask::SpaceWarpMultiviewSky => match sw_layout {
-                        Some(layout) => WarmPipelineResult::SpaceWarpMultiviewSky(
-                            crate::xr::SpaceWarpMotionState::build_multiview_sky(device, layout),
-                        ),
-                        None => WarmPipelineResult::None,
-                    },
-                }
-            };
-
-            let results = if parallel {
-                run_parallel(tasks, compile_task)
-            } else {
-                tasks.into_iter().map(compile_task).collect()
-            };
-
-            for result in results {
-                match result {
-                    WarmPipelineResult::None => {}
-                    WarmPipelineResult::Sprites(pass) => {
-                        self.sprites = Some(*pass);
-                    }
-                    WarmPipelineResult::Lines(pass) => {
-                        self.lines = Some(*pass);
-                    }
-                    WarmPipelineResult::Skybox(pass) => {
-                        self.skybox = Some(*pass);
-                    }
-                    #[cfg(feature = "water")]
-                    WarmPipelineResult::Water(pass) => {
-                        self.offscreen.water.install_pass(*pass);
-                    }
-                    #[cfg(feature = "water-ripples")]
-                    WarmPipelineResult::WaterRippleSim(pass) => {
-                        self.offscreen.water.install_ripple_sim(pass);
-                    }
-                    WarmPipelineResult::ShadowPass(pass) => {
-                        self.shadow_pass = Some(*pass);
-                    }
-                    #[cfg(feature = "atmosphere")]
-                    WarmPipelineResult::AtmosphereSky(pass) => {
-                        self.atmosphere.install_sky(pass);
-                    }
-                    #[cfg(feature = "atmosphere")]
-                    WarmPipelineResult::AtmosphereIblBaker(baker) => {
-                        self.atmosphere.install_ibl_baker(baker);
-                    }
-                    #[cfg(feature = "xr")]
-                    WarmPipelineResult::HiddenAreaMask(pipe) => {
-                        self.hidden_area_mask.install_pipeline(*pipe);
-                    }
-                    #[cfg(feature = "xr")]
-                    WarmPipelineResult::SpaceWarpMultiviewStatic(pipes) => {
-                        self.space_warp.install_multiview_static(pipes);
-                    }
-                    #[cfg(feature = "xr")]
-                    WarmPipelineResult::SpaceWarpMultiviewDynamic(pipes) => {
-                        self.space_warp.install_multiview_dynamic(pipes);
-                    }
-                    #[cfg(feature = "xr")]
-                    WarmPipelineResult::SpaceWarpMultiviewSky(pipe) => {
-                        self.space_warp.install_multiview_sky(pipe);
-                    }
-                }
-            }
+    fn warm_coated_key_variants(
+        &self,
+        key: MeshPipelineKey,
+        solid_mode: OpaqueColorMode,
+        any_alpha_to_coverage: bool,
+        tracker: &mut WarmTracker,
+    ) {
+        self.warm_mesh_pipeline_mode(
+            key,
+            MeshColorMode::new(solid_mode, MeshShadingProfile::CoatedSurface),
+            tracker,
+        );
+        self.warm_mesh_pipeline_mode(
+            key,
+            MeshColorMode::new(OpaqueColorMode::Standard, MeshShadingProfile::CoatedSurface),
+            tracker,
+        );
+        if any_alpha_to_coverage {
+            self.warm_mesh_pipeline_mode(
+                key.with_alpha_to_coverage(true),
+                MeshColorMode::new(OpaqueColorMode::Standard, MeshShadingProfile::CoatedSurface),
+                tracker,
+            );
         }
-
-        let budget = budget
-            .max_pipelines
-            .saturating_sub(tracker.compiled_pipelines);
-        let (compiled, remaining) = self.warm_hooked_passes(device, scene, budget);
-        tracker.compiled_pipelines += compiled;
-        tracker.pending_extra_pipelines += remaining;
-
-        self.textures.submit_pending_mips(device, queue);
-        tracker.finish()
     }
 
     fn warm_material_textures(

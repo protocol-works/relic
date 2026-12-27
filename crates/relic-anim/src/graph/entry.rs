@@ -69,10 +69,22 @@ impl Place {
 }
 
 /// A clip and how it is played.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Playing {
     pub(super) clip: usize,
     pub(super) mode: LoopMode,
+}
+
+impl Playing {
+    #[inline]
+    const fn sort_key(self) -> (usize, u8) {
+        let mode = match self.mode {
+            LoopMode::Once => 0,
+            LoopMode::Loop => 1,
+            LoopMode::PingPong => 2,
+        };
+        (self.clip, mode)
+    }
 }
 
 /// For every clip and place in it, the best place to enter each other clip at.
@@ -86,7 +98,13 @@ pub(super) struct EntryTable {
 }
 
 impl EntryTable {
-    pub(super) fn build(humanoid: &HumanoidRig, clips: &[PoseClip], played: Vec<Playing>) -> Self {
+    pub(super) fn build(
+        humanoid: &HumanoidRig,
+        clips: &[PoseClip],
+        mut played: Vec<Playing>,
+    ) -> Self {
+        played.sort_unstable_by_key(|p| p.sort_key());
+        played.dedup();
         let motions: Vec<Motion> = played
             .iter()
             .map(|playing| Motion::sample(humanoid, clips.get(playing.clip), playing.mode))
@@ -110,7 +128,11 @@ impl EntryTable {
     /// Where to enter `to` when `from` has reached `place`.
     pub(super) fn look_up(&self, from: Playing, place: Place, to: Playing) -> Option<Place> {
         let phase = place.value();
-        let index = |wanted| self.clips.iter().position(|c| *c == wanted);
+        let index = |wanted: Playing| {
+            self.clips
+                .binary_search_by_key(&wanted.sort_key(), |c| c.sort_key())
+                .ok()
+        };
         let row = (phase.clamp(0.0, 1.0) * PHASES as f32).round() as usize;
         let row = match from.mode {
             LoopMode::Loop | LoopMode::PingPong => row % PHASES,

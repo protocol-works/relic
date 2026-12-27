@@ -71,16 +71,19 @@ pub(super) struct SheetPoint {
 
 impl SheetPoint {
     fn between(a: &Self, b: &Self, t: f32) -> Self {
-        let mut mix: Vec<(u16, f32)> = Vec::with_capacity(8);
+        let mut mix = [(0_u16, 0.0_f32); 8];
+        let mut len = 0_usize;
         for (p, share) in [(a, 1.0 - t), (b, t)] {
             for (&bone, &w) in p.joints.iter().zip(&p.weights) {
-                match mix.iter_mut().find(|(j, _)| *j == bone) {
-                    Some((_, sum)) => *sum += w * share,
-                    None => mix.push((bone, w * share)),
+                if let Some((_, sum)) = mix[..len].iter_mut().find(|(j, _)| *j == bone) {
+                    *sum += w * share;
+                } else {
+                    mix[len] = (bone, w * share);
+                    len += 1;
                 }
             }
         }
-        let (joints, weights) = strongest_four(&mut mix);
+        let (joints, weights) = strongest_four(&mut mix[..len]);
         Self {
             pos: a.pos.lerp(b.pos, t),
             skin: a.skin.lerp(b.skin, t),
@@ -207,18 +210,21 @@ impl Sheet {
                 };
             }
             // Walk the triangle, keeping covered corners and the crossings between.
-            let mut polygon: Vec<u16> = Vec::with_capacity(4);
+            let mut polygon = [0_u16; 6];
+            let mut poly_len = 0_usize;
             for k in 0..3 {
                 let (a, b) = (local[k], local[(k + 1) % 3]);
                 let (ca, cb) = (points[usize::from(a)].inset, points[usize::from(b)].inset);
                 if ca > 0.0 {
-                    polygon.push(a);
+                    polygon[poly_len] = a;
+                    poly_len += 1;
                 }
                 if (ca > 0.0) != (cb > 0.0) {
-                    polygon.push(split(&mut points, &mut cache, a, b, ca / (ca - cb))?);
+                    polygon[poly_len] = split(&mut points, &mut cache, a, b, ca / (ca - cb))?;
+                    poly_len += 1;
                 }
             }
-            for k in 2..polygon.len() {
+            for k in 2..poly_len {
                 triangles.push([polygon[0], polygon[k - 1], polygon[k]]);
             }
         }
@@ -290,8 +296,9 @@ impl Sheet {
             on_rim[usize::from(a)] = true;
             on_rim[usize::from(b)] = true;
         }
+        let mut sum = vec![(Vec3::ZERO, 0.0_f32); n];
         for _ in 0..passes {
-            let mut sum = vec![(Vec3::ZERO, 0.0_f32); n];
+            sum.fill((Vec3::ZERO, 0.0));
             let mut link = |a: u16, b: u16| {
                 let (a, b) = (usize::from(a), usize::from(b));
                 // A hem is only pulled along itself, which keeps it a clean line.
@@ -312,7 +319,7 @@ impl Sheet {
                 link(a, b);
                 link(b, a);
             }
-            for (p, (total, count)) in self.points.iter_mut().zip(sum) {
+            for (p, &(total, count)) in self.points.iter_mut().zip(&sum) {
                 if count == 0.0 {
                     continue;
                 }

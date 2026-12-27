@@ -3,6 +3,8 @@
 //!
 //! All evaluation is purely `dt`-driven and deterministic (no system clocks).
 
+use std::collections::HashMap;
+
 use glam::{Quat, Vec3, Vec4};
 
 use crate::scene::NodeId;
@@ -711,17 +713,80 @@ struct NodeBlendAccum {
     morph_weight: f32,
 }
 
+#[derive(Clone, Debug, Default)]
+struct BlendScratch {
+    /// Dense `NodeId::index() -> blend_entries index` table (`u32::MAX` when unvisited), avoiding
+    /// per-track `HashMap` hashing on every animation step.
+    slots: Vec<u32>,
+    entries: Vec<(NodeId, NodeBlendAccum)>,
+    /// `O(1)` fallback for rare `NodeId` generation collisions sharing the same slot index.
+    overflow: HashMap<NodeId, usize>,
+    morph_accum: Vec<f32>,
+    morph_scratch: Vec<f32>,
+}
+
+impl BlendScratch {
+    fn prepare(&mut self, min_slots: usize) {
+        if !self.entries.is_empty() {
+            self.clear_slots();
+        }
+        self.morph_accum.clear();
+        self.morph_scratch.clear();
+        if self.slots.len() < min_slots {
+            self.slots.resize(min_slots, u32::MAX);
+        }
+    }
+
+    fn clear_slots(&mut self) {
+        for &(node, _) in &self.entries {
+            if let Some(slot) = self.slots.get_mut(node.index()) {
+                *slot = u32::MAX;
+            }
+        }
+        self.entries.clear();
+        if !self.overflow.is_empty() {
+            self.overflow.clear();
+        }
+    }
+
+    #[inline]
+    fn entry_index(&mut self, node: NodeId) -> usize {
+        let n_idx = node.index();
+        if n_idx >= self.slots.len() {
+            self.slots.resize(n_idx + 1, u32::MAX);
+        }
+        let slot = self.slots[n_idx];
+        if slot != u32::MAX {
+            let entry_idx = slot as usize;
+            if self.entries[entry_idx].0 == node {
+                return entry_idx;
+            }
+            let entries = &mut self.entries;
+            return *self.overflow.entry(node).or_insert_with(|| {
+                let next = entries.len();
+                entries.push((node, NodeBlendAccum::default()));
+                next
+            });
+        }
+        let next = self.entries.len();
+        self.slots[n_idx] = next as u32;
+        self.entries.push((node, NodeBlendAccum::default()));
+        next
+    }
+
+    #[inline]
+    fn entry_mut(&mut self, node: NodeId) -> &mut NodeBlendAccum {
+        let idx = self.entry_index(node);
+        &mut self.entries[idx].1
+    }
+}
+
 /// Multi-clip keyframe player and crossfade blender (`THREE.AnimationMixer` analogue).
 #[derive(Clone, Debug, Default)]
 pub struct AnimationMixer {
     clips: Vec<AnimationClip>,
     actions: Vec<AnimationAction>,
-    /// Dense `NodeId::index() -> blend_entries index` table (`u32::MAX` when unvisited), avoiding
-    /// per-track `HashMap` hashing on every animation step.
-    blend_slots: Vec<u32>,
-    blend_entries: Vec<(NodeId, NodeBlendAccum)>,
-    morph_accum: Vec<f32>,
-    morph_scratch: Vec<f32>,
+    scratch: BlendScratch,
 }
 
 impl AnimationMixer {
@@ -860,24 +925,7 @@ impl AnimationMixer {
     pub fn update(&mut self, dt: f32, scene: &mut Scene) {
         let step_dt = if dt.is_finite() { dt } else { 0.0 };
         let fade_dt = step_dt.max(0.0);
-
-        for &(node, _) in &self.blend_entries {
-            if let Some(slot) = self.blend_slots.get_mut(node.index()) {
-                *slot = u32::MAX;
-            }
-        }
-        self.blend_entries.clear();
-        self.morph_accum.clear();
-        self.morph_scratch.clear();
-        let min_slots = scene.graph().slot_capacity();
-        if self.blend_slots.len() < min_slots {
-            self.blend_slots.resize(min_slots, u32::MAX);
-        }
-
-        let blend_slots = &mut self.blend_slots;
-        let blend_entries = &mut self.blend_entries;
-        let morph_accum = &mut self.morph_accum;
-        let morph_scratch = &mut self.morph_scratch;
+        self.scratch.prepare(scene.graph().slot_capacity());
 
         for action in &mut self.actions {
             if !action.playing {
@@ -888,161 +936,16 @@ impl AnimationMixer {
                 continue;
             };
 
-            let duration = clip.duration.max(0.0);
-            let delta = step_dt * action.speed;
-            let mut finished_once = false;
+            let finished_once = advance_action_time(action, clip.duration.max(0.0), step_dt);
+            step_action_fade(action, fade_dt);
 
-            match action.loop_mode {
-                LoopMode::Once => {
-                    if duration <= 1e-8 {
-                        action.time = 0.0;
-                        finished_once = true;
-                    } else if action.speed >= 0.0 {
-                        let next = action.time + delta;
-                        if next >= duration {
-                            action.time = duration;
-                            finished_once = true;
-                        } else {
-                            action.time = next.max(0.0);
-                        }
-                    } else {
-                        let next = action.time + delta;
-                        if next <= 0.0 {
-                            action.time = 0.0;
-                            finished_once = true;
-                        } else {
-                            action.time = next.min(duration);
-                        }
-                    }
-                }
-                LoopMode::Loop => {
-                    if duration > 1e-8 {
-                        action.time = (action.time + delta).rem_euclid(duration);
-                    } else {
-                        action.time = 0.0;
-                    }
-                }
-                LoopMode::PingPong => {
-                    if duration > 1e-8 {
-                        let period = 2.0 * duration;
-                        let cur = action.time.clamp(0.0, duration);
-                        let unfolded = if action.ping_pong_reverse {
-                            period - cur
-                        } else {
-                            cur
-                        };
-                        let next_unfolded = (unfolded + delta).rem_euclid(period);
-                        if next_unfolded <= duration {
-                            action.time = next_unfolded;
-                            action.ping_pong_reverse = false;
-                        } else {
-                            action.time = period - next_unfolded;
-                            action.ping_pong_reverse = true;
-                        }
-                    } else {
-                        action.time = 0.0;
-                    }
-                }
-            }
-
-            if let Some(mut ramp) = action.fade {
-                ramp.elapsed = (ramp.elapsed + fade_dt).min(ramp.duration);
-                if ramp.elapsed + 1e-6 >= ramp.duration {
-                    action.weight = ramp.target_weight;
-                    action.fade = None;
-                    if ramp.stop_on_finish {
-                        action.playing = false;
-                    }
-                } else {
-                    let alpha = ramp.elapsed / ramp.duration;
-                    action.weight =
-                        ramp.start_weight + (ramp.target_weight - ramp.start_weight) * alpha;
-                    action.fade = Some(ramp);
-                }
-            }
-
-            let w = if action.weight.is_finite() {
+            let weight = if action.weight.is_finite() {
                 action.weight.max(0.0)
             } else {
                 0.0
             };
-            let sample_time = action.time;
-
-            if w > 1e-6 {
-                for track in &clip.tracks {
-                    match track.target {
-                        TrackTarget::Translation(node) => {
-                            if let Some(v) = track.sample_vec3(sample_time) {
-                                let entry = blend_entry_mut(blend_slots, blend_entries, node);
-                                entry.translation_sum += v * w;
-                                entry.translation_weight += w;
-                            }
-                        }
-                        TrackTarget::Rotation(node) => {
-                            if let Some(q) = track.sample_quat(sample_time) {
-                                let entry = blend_entry_mut(blend_slots, blend_entries, node);
-                                let aligned = match entry.rotation_first {
-                                    None => {
-                                        entry.rotation_first = Some(q);
-                                        q
-                                    }
-                                    Some(first) => {
-                                        if first.dot(q) < 0.0 {
-                                            -q
-                                        } else {
-                                            q
-                                        }
-                                    }
-                                };
-                                entry.rotation_sum += Vec4::from(aligned) * w;
-                                entry.rotation_weight += w;
-                            }
-                        }
-                        TrackTarget::Scale(node) => {
-                            if let Some(v) = track.sample_vec3(sample_time) {
-                                let entry = blend_entry_mut(blend_slots, blend_entries, node);
-                                entry.scale_sum += v * w;
-                                entry.scale_weight += w;
-                            }
-                        }
-                        TrackTarget::MorphWeights(node) => {
-                            if track.sample_morph_weights(sample_time, morph_scratch) {
-                                let entry = blend_entry_mut(blend_slots, blend_entries, node);
-                                let needed = morph_scratch.len();
-                                if entry.morph_len < needed {
-                                    let new_start = morph_accum.len();
-                                    morph_accum.resize(new_start + needed, 0.0);
-                                    for k in 0..entry.morph_len {
-                                        morph_accum[new_start + k] =
-                                            morph_accum[entry.morph_start + k];
-                                    }
-                                    entry.morph_start = new_start;
-                                    entry.morph_len = needed;
-                                }
-                                let dst_slice =
-                                    &mut morph_accum[entry.morph_start..entry.morph_start + needed];
-                                for (dst, &src) in dst_slice.iter_mut().zip(morph_scratch.iter()) {
-                                    *dst += src * w;
-                                }
-                                entry.morph_weight += w;
-                            }
-                        }
-                        TrackTarget::MaterialOpacity(node) => {
-                            if let Some(s) = track.sample_scalar(sample_time) {
-                                let entry = blend_entry_mut(blend_slots, blend_entries, node);
-                                entry.opacity_sum += s * w;
-                                entry.opacity_weight += w;
-                            }
-                        }
-                        TrackTarget::MaterialEmissive(node) => {
-                            if let Some(s) = track.sample_scalar(sample_time) {
-                                let entry = blend_entry_mut(blend_slots, blend_entries, node);
-                                entry.emissive_sum += s * w;
-                                entry.emissive_weight += w;
-                            }
-                        }
-                    }
-                }
+            if weight > 1e-6 {
+                accumulate_clip_tracks(clip, action.time, weight, &mut self.scratch);
             }
 
             if finished_once {
@@ -1050,71 +953,215 @@ impl AnimationMixer {
             }
         }
 
-        for &(node, acc) in blend_entries.iter() {
-            let pos = (acc.translation_weight > 1e-6)
-                .then(|| acc.translation_sum / acc.translation_weight);
-            let rot = (acc.rotation_weight > 1e-6)
-                .then(|| safe_normalize_quat(Quat::from_vec4(acc.rotation_sum)));
-            let scl = (acc.scale_weight > 1e-6).then(|| acc.scale_sum / acc.scale_weight);
-            if pos.is_some() || rot.is_some() || scl.is_some() {
-                let _ = scene.set_trs_if_changed(node, pos, rot, scl);
-            }
+        apply_blended_poses(&mut self.scratch, scene);
+        self.scratch.clear_slots();
+    }
+}
 
-            if acc.morph_weight > 1e-6 && acc.morph_len > 0 {
-                let inv = 1.0 / acc.morph_weight;
-                let slice = &mut morph_accum[acc.morph_start..acc.morph_start + acc.morph_len];
-                for v in slice.iter_mut() {
-                    *v *= inv;
-                }
-                scene.set_morph_weights(node, slice);
-            }
+fn advance_action_time(action: &mut AnimationAction, duration: f32, step_dt: f32) -> bool {
+    let delta = step_dt * action.speed;
+    match action.loop_mode {
+        LoopMode::Once => advance_once(action, duration, delta),
+        LoopMode::Loop => {
+            action.time = if duration > 1e-8 {
+                (action.time + delta).rem_euclid(duration)
+            } else {
+                0.0
+            };
+            false
+        }
+        LoopMode::PingPong => {
+            advance_ping_pong(action, duration, delta);
+            false
+        }
+    }
+}
 
-            if (acc.opacity_weight > 1e-6 || acc.emissive_weight > 1e-6)
-                && let Some(mat) = scene.material_mut_unchecked(node)
-            {
-                if acc.opacity_weight > 1e-6 {
-                    mat.opacity = (acc.opacity_sum / acc.opacity_weight).clamp(0.0, 1.0);
-                }
-                if acc.emissive_weight > 1e-6 {
-                    mat.emissive = (acc.emissive_sum / acc.emissive_weight).max(0.0);
-                }
+fn advance_once(action: &mut AnimationAction, duration: f32, delta: f32) -> bool {
+    if duration <= 1e-8 {
+        action.time = 0.0;
+        return true;
+    }
+    let next = action.time + delta;
+    if action.speed >= 0.0 {
+        if next >= duration {
+            action.time = duration;
+            return true;
+        }
+        action.time = next.max(0.0);
+    } else {
+        if next <= 0.0 {
+            action.time = 0.0;
+            return true;
+        }
+        action.time = next.min(duration);
+    }
+    false
+}
+
+fn advance_ping_pong(action: &mut AnimationAction, duration: f32, delta: f32) {
+    if duration <= 1e-8 {
+        action.time = 0.0;
+        return;
+    }
+    let period = 2.0 * duration;
+    let cur = action.time.clamp(0.0, duration);
+    let unfolded = if action.ping_pong_reverse {
+        period - cur
+    } else {
+        cur
+    };
+    let next_unfolded = (unfolded + delta).rem_euclid(period);
+    if next_unfolded <= duration {
+        action.time = next_unfolded;
+        action.ping_pong_reverse = false;
+    } else {
+        action.time = period - next_unfolded;
+        action.ping_pong_reverse = true;
+    }
+}
+
+fn step_action_fade(action: &mut AnimationAction, fade_dt: f32) {
+    let Some(mut ramp) = action.fade else {
+        return;
+    };
+    ramp.elapsed = (ramp.elapsed + fade_dt).min(ramp.duration);
+    if ramp.elapsed + 1e-6 >= ramp.duration {
+        action.weight = ramp.target_weight;
+        action.fade = None;
+        if ramp.stop_on_finish {
+            action.playing = false;
+        }
+    } else {
+        let alpha = ramp.elapsed / ramp.duration;
+        action.weight = ramp.start_weight + (ramp.target_weight - ramp.start_weight) * alpha;
+        action.fade = Some(ramp);
+    }
+}
+
+fn accumulate_clip_tracks(
+    clip: &AnimationClip,
+    sample_time: f32,
+    weight: f32,
+    scratch: &mut BlendScratch,
+) {
+    for track in &clip.tracks {
+        accumulate_track(track, sample_time, weight, scratch);
+    }
+}
+
+fn accumulate_track(track: &KeyframeTrack, sample_time: f32, w: f32, scratch: &mut BlendScratch) {
+    match track.target {
+        TrackTarget::Translation(node) => {
+            if let Some(v) = track.sample_vec3(sample_time) {
+                let entry = scratch.entry_mut(node);
+                entry.translation_sum += v * w;
+                entry.translation_weight += w;
             }
         }
-        for &(node, _) in blend_entries.iter() {
-            if let Some(slot) = blend_slots.get_mut(node.index()) {
-                *slot = u32::MAX;
+        TrackTarget::Rotation(node) => {
+            if let Some(q) = track.sample_quat(sample_time) {
+                let entry = scratch.entry_mut(node);
+                let aligned = match entry.rotation_first {
+                    None => {
+                        entry.rotation_first = Some(q);
+                        q
+                    }
+                    Some(first) if first.dot(q) < 0.0 => -q,
+                    Some(_) => q,
+                };
+                entry.rotation_sum += Vec4::from(aligned) * w;
+                entry.rotation_weight += w;
+            }
+        }
+        TrackTarget::Scale(node) => {
+            if let Some(v) = track.sample_vec3(sample_time) {
+                let entry = scratch.entry_mut(node);
+                entry.scale_sum += v * w;
+                entry.scale_weight += w;
+            }
+        }
+        TrackTarget::MorphWeights(node) => {
+            accumulate_morph_track(track, node, sample_time, w, scratch);
+        }
+        TrackTarget::MaterialOpacity(node) => {
+            if let Some(s) = track.sample_scalar(sample_time) {
+                let entry = scratch.entry_mut(node);
+                entry.opacity_sum += s * w;
+                entry.opacity_weight += w;
+            }
+        }
+        TrackTarget::MaterialEmissive(node) => {
+            if let Some(s) = track.sample_scalar(sample_time) {
+                let entry = scratch.entry_mut(node);
+                entry.emissive_sum += s * w;
+                entry.emissive_weight += w;
             }
         }
     }
 }
 
-#[inline]
-fn blend_entry_mut<'a>(
-    blend_slots: &mut Vec<u32>,
-    blend_entries: &'a mut Vec<(NodeId, NodeBlendAccum)>,
+fn accumulate_morph_track(
+    track: &KeyframeTrack,
     node: NodeId,
-) -> &'a mut NodeBlendAccum {
-    let n_idx = node.index();
-    if n_idx >= blend_slots.len() {
-        blend_slots.resize(n_idx + 1, u32::MAX);
+    sample_time: f32,
+    w: f32,
+    scratch: &mut BlendScratch,
+) {
+    if !track.sample_morph_weights(sample_time, &mut scratch.morph_scratch) {
+        return;
     }
-    let slot = blend_slots[n_idx];
-    if slot != u32::MAX {
-        let entry_idx = slot as usize;
-        if blend_entries[entry_idx].0 == node {
-            return &mut blend_entries[entry_idx].1;
+    let needed = scratch.morph_scratch.len();
+    let entry_idx = scratch.entry_index(node);
+    let entry = &mut scratch.entries[entry_idx].1;
+    if entry.morph_len < needed {
+        let new_start = scratch.morph_accum.len();
+        scratch.morph_accum.resize(new_start + needed, 0.0);
+        for k in 0..entry.morph_len {
+            scratch.morph_accum[new_start + k] = scratch.morph_accum[entry.morph_start + k];
         }
-        if let Some(found) = blend_entries.iter().position(|(id, _)| *id == node) {
-            return &mut blend_entries[found].1;
-        }
-        let next = blend_entries.len();
-        blend_entries.push((node, NodeBlendAccum::default()));
-        return &mut blend_entries[next].1;
+        entry.morph_start = new_start;
+        entry.morph_len = needed;
     }
-    let next = blend_entries.len();
-    blend_slots[n_idx] = next as u32;
-    blend_entries.push((node, NodeBlendAccum::default()));
-    &mut blend_entries[next].1
+    let start = entry.morph_start;
+    let dst_slice = &mut scratch.morph_accum[start..start + needed];
+    for (dst, &src) in dst_slice.iter_mut().zip(scratch.morph_scratch.iter()) {
+        *dst += src * w;
+    }
+    entry.morph_weight += w;
+}
+
+fn apply_blended_poses(scratch: &mut BlendScratch, scene: &mut Scene) {
+    for &(node, acc) in &scratch.entries {
+        let pos =
+            (acc.translation_weight > 1e-6).then(|| acc.translation_sum / acc.translation_weight);
+        let rot = (acc.rotation_weight > 1e-6)
+            .then(|| safe_normalize_quat(Quat::from_vec4(acc.rotation_sum)));
+        let scl = (acc.scale_weight > 1e-6).then(|| acc.scale_sum / acc.scale_weight);
+        if pos.is_some() || rot.is_some() || scl.is_some() {
+            let _ = scene.set_trs_if_changed(node, pos, rot, scl);
+        }
+
+        if acc.morph_weight > 1e-6 && acc.morph_len > 0 {
+            let inv = 1.0 / acc.morph_weight;
+            let slice = &mut scratch.morph_accum[acc.morph_start..acc.morph_start + acc.morph_len];
+            for v in slice.iter_mut() {
+                *v *= inv;
+            }
+            scene.set_morph_weights(node, slice);
+        }
+
+        if (acc.opacity_weight > 1e-6 || acc.emissive_weight > 1e-6)
+            && let Some(mat) = scene.material_mut_unchecked(node)
+        {
+            if acc.opacity_weight > 1e-6 {
+                mat.opacity = (acc.opacity_sum / acc.opacity_weight).clamp(0.0, 1.0);
+            }
+            if acc.emissive_weight > 1e-6 {
+                mat.emissive = (acc.emissive_sum / acc.emissive_weight).max(0.0);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1614,5 +1661,33 @@ mod tests {
 
         // 3. Base rooted to bone0 at (0, 0.4) still hits!
         assert_eq!(scene.pick(&base_ray).map(|h| h.tag), Some(skinned_id));
+    }
+
+    #[test]
+    fn mixer_handles_generation_colliding_node_ids_in_overflow() {
+        let mut scene = Scene::new();
+        let stale = scene.add_group("stale", crate::scene::Transform::IDENTITY);
+        let stale_index = stale.index();
+        assert!(scene.remove_node(stale));
+        let live = scene.add_group("live", crate::scene::Transform::IDENTITY);
+        assert_eq!(live.index(), stale_index);
+        assert_ne!(live, stale);
+
+        let clip = AnimationClip::new(
+            "collision",
+            vec![
+                KeyframeTrack::translation(stale, vec![0.0, 1.0], vec![Vec3::ZERO, Vec3::X * 99.0]),
+                KeyframeTrack::translation(live, vec![0.0, 1.0], vec![Vec3::ZERO, Vec3::Y * 4.0]),
+                KeyframeTrack::scale(live, vec![0.0, 1.0], vec![Vec3::ONE, Vec3::splat(2.0)]),
+            ],
+        );
+        let mut mixer = AnimationMixer::new();
+        let id = mixer.add_clip(clip);
+        mixer.play_once(id);
+        mixer.update(0.5, &mut scene);
+
+        let tr = *scene.transform_mut(live).expect("live transform");
+        assert!((tr.position - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-5);
+        assert!((tr.scale - Vec3::splat(1.5)).length() < 1e-5);
     }
 }
