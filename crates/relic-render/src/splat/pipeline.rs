@@ -1,11 +1,106 @@
-//! The render pipeline that draws sorted splats.
+//! The render pipeline and uniform block for sorted splats.
 
+use bytemuck::{Pod, Zeroable};
+use glam::Mat4;
+use relic_core::SplatTransparencyMode;
+
+use super::DEFAULT_SPLAT_MIN_OPACITY;
 use super::wgsl::{SplatCutoff, splat_wgsl};
 use crate::color_hook::ColorHookBinding;
 use crate::context::{TargetFormats, color_target};
 
 /// Bind group of the colour hook's block.
 pub(super) const HOOK_GROUP: u32 = 1;
+
+/// Uniform block for [`super::SplatPass`] (160 bytes, 16-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct SplatUniforms {
+    /// Model → view matrix (`view * model`).
+    pub view_model: [[f32; 4]; 4],
+    /// View → clip matrix.
+    pub proj: [[f32; 4]; 4],
+    /// `x`, `y` = viewport size in pixels.
+    pub viewport: [f32; 4],
+    /// `x` = data texture width in texels, `y` = splat count, `z` = transparency mode
+    /// (`0` = sorted, `1` = weighted OIT, `2` = hybrid OIT).
+    pub dims: [u32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<SplatUniforms>() == 160);
+
+impl SplatUniforms {
+    /// Uniforms for drawing `count` splats stored in a data texture `data_width` texels wide.
+    pub fn new(
+        view_model: &Mat4,
+        proj: &Mat4,
+        viewport: [f32; 2],
+        data_width: u32,
+        count: u32,
+    ) -> Self {
+        Self::with_transparency_mode(
+            view_model,
+            proj,
+            viewport,
+            data_width,
+            count,
+            SplatTransparencyMode::Sorted,
+        )
+    }
+
+    /// Uniforms with an explicit [`SplatTransparencyMode`].
+    pub fn with_transparency_mode(
+        view_model: &Mat4,
+        proj: &Mat4,
+        viewport: [f32; 2],
+        data_width: u32,
+        count: u32,
+        mode: SplatTransparencyMode,
+    ) -> Self {
+        Self::with_mode_and_min_opacity(
+            view_model,
+            proj,
+            viewport,
+            data_width,
+            count,
+            mode,
+            DEFAULT_SPLAT_MIN_OPACITY,
+        )
+    }
+
+    pub(crate) fn with_mode_and_min_opacity(
+        view_model: &Mat4,
+        proj: &Mat4,
+        viewport: [f32; 2],
+        data_width: u32,
+        count: u32,
+        mode: SplatTransparencyMode,
+        min_opacity: f32,
+    ) -> Self {
+        let mode_id = match mode {
+            SplatTransparencyMode::Sorted => 0,
+            SplatTransparencyMode::WeightedOit => 1,
+            SplatTransparencyMode::Hybrid => 2,
+        };
+        let w = data_width.max(1);
+        let w_shift = if w.is_power_of_two() {
+            w.trailing_zeros()
+        } else {
+            0
+        };
+        Self {
+            view_model: view_model.to_cols_array_2d(),
+            proj: proj.to_cols_array_2d(),
+            viewport: [
+                viewport[0].max(1.0),
+                viewport[1].max(1.0),
+                min_opacity.max(0.0),
+                0.0,
+            ],
+            dims: [w, count, mode_id, w_shift],
+        }
+    }
+}
 
 /// The pipeline that draws sorted splats, with the shader and layout that the
 /// order-independent ones share.
