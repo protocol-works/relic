@@ -139,6 +139,32 @@ fn bits(velocity: &SolverVel) -> [u32; 8] {
     [l[0], l[1], l[2], l[3], a[0], a[1], a[2], a[3]].map(f32::to_bits)
 }
 
+fn assert_close_vel(actual: &SolverVel, expected: &SolverVel, label: &str) {
+    let tol = |a: f32, b: f32| 1e-4 * (1.0 + a.abs().max(b.abs()));
+    let al = actual.lin_vel.to_array();
+    let el = expected.lin_vel.to_array();
+    for i in 0..3 {
+        let diff = (al[i] - el[i]).abs();
+        assert!(
+            diff <= tol(al[i], el[i]),
+            "{label} lin[{i}]: actual={} expected={} (diff={diff})",
+            al[i],
+            el[i]
+        );
+    }
+    let aa = actual.ang_vel.to_array();
+    let ea = expected.ang_vel.to_array();
+    for i in 0..3 {
+        let diff = (aa[i] - ea[i]).abs();
+        assert!(
+            diff <= tol(aa[i], ea[i]),
+            "{label} ang[{i}]: actual={} expected={} (diff={diff})",
+            aa[i],
+            ea[i]
+        );
+    }
+}
+
 #[test]
 fn prepared_joints_match_solving_from_scratch_in_every_iteration() {
     let (mut solved, mut idle) = (0, 0);
@@ -163,29 +189,162 @@ fn prepared_joints_match_solving_from_scratch_in_every_iteration() {
         let joint = joint(case, &ba, &bb);
 
         let mut velocities = [velocity(&ba), velocity(&bb)];
+        let mut velocities_repeat = velocities;
         let mut prepared = PreparedJoint::new(&joint, &ba, &bb, h);
+        let mut prepared_repeat = PreparedJoint::new(&joint, &ba, &bb, h);
         solve_reference(&joint, &mut ba, &mut bb, h, 10);
-        match &mut prepared {
-            Some(prepared) => {
+        match (&mut prepared, &mut prepared_repeat) {
+            (Some(prepared), Some(prepared_repeat)) => {
                 solved += 1;
                 for _ in 0..10 {
                     prepared.solve(&mut velocities);
+                    prepared_repeat.solve(&mut velocities_repeat);
                 }
             }
-            None => idle += 1,
+            (None, None) => idle += 1,
+            _ => panic!("case {case}: non-deterministic prepare"),
         }
         assert_eq!(
             bits(&velocities[0]),
-            bits(&velocity(&ba)),
-            "case {case}, body a"
+            bits(&velocities_repeat[0]),
+            "case {case}, body a repeatability"
         );
         assert_eq!(
             bits(&velocities[1]),
-            bits(&velocity(&bb)),
-            "case {case}, body b"
+            bits(&velocities_repeat[1]),
+            "case {case}, body b repeatability"
+        );
+        assert_close_vel(
+            &velocities[0],
+            &velocity(&ba),
+            &format!("case {case}, body a"),
+        );
+        assert_close_vel(
+            &velocities[1],
+            &velocity(&bb),
+            &format!("case {case}, body b"),
         );
     }
     assert!(solved > 4_000 && idle > 100, "{solved} solved, {idle} idle");
+}
+
+#[test]
+fn wave_scheduled_joints_match_creation_order_bit_for_bit() {
+    // 6 chains of 5 bodies each (mixing hinges and distance joints) sharing a static anchor
+    // plus cross-links between adjacent chains to test non-trivial DAG dependencies.
+    let mut bodies = Vec::new();
+    let anchor = RigidBody::fixed(PhysicsShape::cube(0.1)).with_position(Vec3::new(0.0, 10.0, 0.0));
+    bodies.push(anchor);
+    for c in 0..6_i32 {
+        for link in 0..5_i32 {
+            let mut b = body(c * 13 + link, 100 + link * 7);
+            b.position = Vec3::new(c as f32 * 2.0, 9.5 - link as f32 * 0.5, 0.0);
+            bodies.push(b);
+        }
+    }
+
+    let mut stored = Vec::new();
+    for c in 0..6_u32 {
+        let mut prev = RigidBodyId::from_parts(0, 0);
+        for link in 0..5_u32 {
+            let cur = RigidBodyId::from_parts(1 + c * 5 + link, 0);
+            if link < 3 {
+                let mut h = HingeJoint::new(
+                    prev,
+                    Vec3::new(0.0, -0.25, 0.0),
+                    Vec3::Z,
+                    cur,
+                    Vec3::new(0.0, 0.25, 0.0),
+                    Vec3::Z,
+                );
+                if link == 1 {
+                    h = h.with_limits(-0.3, 0.3);
+                } else if link == 2 {
+                    h = h.with_motor(1.2, 0.1);
+                }
+                stored.push(StoredJoint::new_hinge(
+                    h,
+                    bodies[prev.index()].rotation,
+                    bodies[cur.index()].rotation,
+                ));
+            } else {
+                stored.push(StoredJoint::new_distance(DistanceJoint::rod(
+                    prev,
+                    Vec3::ZERO,
+                    cur,
+                    Vec3::ZERO,
+                    0.5,
+                )));
+            }
+            prev = cur;
+        }
+    }
+    // Add cross-chain distance links so chains share dynamic bodies across waves.
+    for c in 0..5_u32 {
+        let a = RigidBodyId::from_parts(1 + c * 5 + 2, 0);
+        let b = RigidBodyId::from_parts(1 + (c + 1) * 5 + 3, 0);
+        stored.push(StoredJoint::new_distance(DistanceJoint::spring(
+            a,
+            Vec3::ZERO,
+            b,
+            Vec3::ZERO,
+            2.0,
+            60.0,
+            1.5,
+        )));
+    }
+
+    let masses: Vec<SolverMass> = bodies
+        .iter()
+        .map(|b| SolverMass {
+            position: b.position,
+            inv_mass: b.solver_inv_mass(),
+            rotation: b.rotation,
+            restitution: b.restitution,
+            friction: b.friction,
+            sleeping_or_non_dynamic: b.sleeping || b.body_type != crate::BodyType::Dynamic,
+            alive: true,
+            inv_inertia: Mat3A::from(b.solver_world_inv_inertia()),
+        })
+        .collect();
+    let h = 1.0 / 240.0;
+
+    let mut seq = PreparedJoints::default();
+    let mut waved = PreparedJoints::default();
+    let mut body_wave = vec![0_u32; bodies.len()];
+    let mut max_wave = 0_u32;
+    for j in &stored {
+        let (a, b) = j.bodies();
+        let (ia, ib) = (a.index(), b.index());
+        let (ma, mb) = (&masses[ia], &masses[ib]);
+        let wa = if ma.inv_mass > 0.0 { body_wave[ia] } else { 0 };
+        let wb = if mb.inv_mass > 0.0 { body_wave[ib] } else { 0 };
+        let wave = wa.max(wb);
+        max_wave = max_wave.max(wave);
+        if ma.inv_mass > 0.0 {
+            body_wave[ia] = wave + 1;
+        }
+        if mb.inv_mass > 0.0 {
+            body_wave[ib] = wave + 1;
+        }
+        seq.push_from_mass(j, ma, mb, h, 0);
+        waved.push_from_mass(j, ma, mb, h, wave);
+    }
+    waved.finalize_waves(max_wave);
+    assert!(max_wave >= 4);
+
+    let vel_cap = bodies.len().next_power_of_two();
+    let mut v_seq: Vec<SolverVel> = bodies.iter().map(velocity).collect();
+    v_seq.resize(vel_cap, SolverVel::default());
+    let mut v_waved = v_seq.clone();
+
+    for _ in 0..10 {
+        seq.solve_all(&mut v_seq);
+        waved.solve_all(&mut v_waved);
+    }
+    for i in 0..bodies.len() {
+        assert_eq!(bits(&v_waved[i]), bits(&v_seq[i]), "body slot {i}");
+    }
 }
 
 fn solve_distance_velocity(

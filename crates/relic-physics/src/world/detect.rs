@@ -4,8 +4,10 @@
 use glam::Vec3;
 
 use super::{ContactRefresh, PhysicsWorld};
-use crate::body::{BodyType, RigidBodyId, normalize_quat_safe};
-use crate::broadphase::{BROADPHASE_AABB_MARGIN, BroadphaseProxy, sweep_and_prune};
+use crate::body::{RigidBodyId, normalize_quat_safe};
+use crate::broadphase::{
+    BROADPHASE_AABB_MARGIN, BroadphaseProxy, sweep_and_prune_with_static_cache,
+};
 use crate::collide::{ShapeQueryRef, collide_shapes_prenormalized_into};
 use crate::solver::POSITION_SLOP;
 
@@ -43,15 +45,12 @@ pub(super) enum DetectScope {
 
 impl super::PhysicsScratch {
     #[inline]
-    fn manifolds_clear_prep(&mut self, scope: DetectScope, slot_count: usize) {
+    fn manifolds_clear_prep(&mut self, scope: DetectScope) {
         if scope == DetectScope::AllPairs {
-            self.travel.clear();
+            for &slot_idx in &self.non_static_slots {
+                self.travel[slot_idx as usize] = 0.0;
+            }
         }
-        self.travel.resize(slot_count, 0.0);
-        self.expected_travel.resize(slot_count, 0.0);
-        self.bound_radius.clear();
-        self.bound_radius.resize(slot_count, 0.0);
-        self.norm_rots.resize(slot_count, glam::Quat::IDENTITY);
     }
 }
 
@@ -68,8 +67,12 @@ impl PhysicsWorld {
     /// Whether this substep needs a [`DetectScope::MovedBodies`] pass.
     pub(super) fn any_body_needs_contact_refresh(&self) -> bool {
         self.contact_refresh == ContactRefresh::MovedBodies
-            && (0..self.scratch.travel.len()).any(|i| {
-                Self::needs_contact_refresh(&self.scratch.travel, &self.scratch.expected_travel, i)
+            && self.scratch.non_static_slots.iter().any(|&slot_idx| {
+                Self::needs_contact_refresh(
+                    &self.scratch.travel,
+                    &self.scratch.expected_travel,
+                    slot_idx as usize,
+                )
             })
     }
 
@@ -85,50 +88,50 @@ impl PhysicsWorld {
     /// Runs the broadphase, then the narrowphase on the pairs `scope` selects, replacing
     /// `self.manifolds` and the contact and joint pair lists the wake and sleep passes read.
     pub(super) fn detect_contacts(&mut self, scope: DetectScope) {
-        let slot_count = self.slots.len();
-        self.scratch.manifolds_clear_prep(scope, slot_count);
+        self.scratch.manifolds_clear_prep(scope);
         let is_moved_scope = scope == DetectScope::MovedBodies;
         if is_moved_scope {
-            self.scratch.body_moved.clear();
-            self.scratch.body_moved.reserve(slot_count);
-            for i in 0..slot_count {
-                self.scratch.body_moved.push(Self::needs_contact_refresh(
+            for &slot_idx in &self.scratch.non_static_slots {
+                let i = slot_idx as usize;
+                self.scratch.body_moved[i] = Self::needs_contact_refresh(
                     &self.scratch.travel,
                     &self.scratch.expected_travel,
                     i,
-                ));
+                );
             }
         }
 
-        // Deterministic `+X` sweep-and-prune broadphase + once-per-body quaternion normalization.
+        // Build broadphase proxies only for non-static bodies; static bodies live in
+        // `self.scratch.static_cache` and are swept directly in sorted SoA form.
         self.scratch.proxies.clear();
-        self.scratch.proxies.reserve(self.live_bodies);
+        self.scratch
+            .proxies
+            .reserve(self.scratch.non_static_slots.len());
         let margin = Vec3::splat(BROADPHASE_AABB_MARGIN);
-        for (i, entry) in self.slots.iter_mut().enumerate() {
+        for &slot_idx in &self.scratch.non_static_slots {
+            let i = slot_idx as usize;
+            let entry = &mut self.slots[i];
             let Some(slot) = &mut entry.slot else {
                 continue;
             };
             self.scratch.norm_rots[i] = normalize_quat_safe(slot.body.rotation);
             let mut aabb = slot.world_aabb();
-            if slot.body.body_type != BodyType::Static {
-                // Farthest the box reaches from the body origin: how far a point of the body
-                // can be carried by a unit of rotation.
-                let pos = slot.body.position;
-                let reach = (aabb.max - pos).abs().max((pos - aabb.min).abs());
-                self.scratch.bound_radius[i] = reach.length();
-            }
+            let pos = slot.body.position;
+            let reach = (aabb.max - pos).abs().max((pos - aabb.min).abs());
+            self.scratch.bound_radius[i] = reach.length();
             aabb.min -= margin;
             aabb.max += margin;
             self.scratch.proxies.push(BroadphaseProxy {
-                id: RigidBodyId::from_parts(i as u32, entry.generation),
+                id: RigidBodyId::from_parts(slot_idx, entry.generation),
                 body_type: slot.body.body_type,
                 sleeping: slot.body.sleeping,
                 aabb,
             });
         }
 
-        sweep_and_prune(
-            &mut self.scratch.proxies,
+        sweep_and_prune_with_static_cache(
+            &self.scratch.proxies,
+            &mut self.scratch.static_cache,
             &mut self.scratch.broadphase_soa,
             &mut self.scratch.candidate_pairs,
         );
@@ -247,8 +250,9 @@ impl PhysicsWorld {
 
         // Every pair of a moved body was just detected, so its travel starts over.
         if is_moved_scope {
-            for (i, &moved) in self.scratch.body_moved.iter().enumerate() {
-                if moved {
+            for &slot_idx in &self.scratch.non_static_slots {
+                let i = slot_idx as usize;
+                if self.scratch.body_moved[i] {
                     self.scratch.travel[i] = 0.0;
                 }
             }
