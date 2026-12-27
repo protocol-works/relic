@@ -241,6 +241,64 @@ struct DetailGroup {
     bind_group: wgpu::BindGroup,
 }
 
+/// Small-vector + hash-map slot table: scans inline for small counts (<= 8) with zero extra
+/// allocation and promotes to `O(1)` hashing when a texture has many distinct parameter sets.
+#[derive(Debug)]
+struct SlotTable<T> {
+    inline: Vec<T>,
+    overflow: Option<FastHashMap<T, u32>>,
+}
+
+impl<T> Default for SlotTable<T> {
+    fn default() -> Self {
+        Self {
+            inline: Vec::new(),
+            overflow: None,
+        }
+    }
+}
+
+impl<T: Copy + Eq + std::hash::Hash> SlotTable<T> {
+    const INLINE_LIMIT: usize = 8;
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inline.is_empty() && self.overflow.as_ref().is_none_or(FastHashMap::is_empty)
+    }
+
+    fn clear(&mut self) {
+        self.inline.clear();
+        if let Some(map) = &mut self.overflow {
+            map.clear();
+        }
+    }
+
+    #[inline]
+    fn slot_for(&mut self, value: T) -> u32 {
+        if let Some(map) = &mut self.overflow {
+            let next = map.len() as u32;
+            return *map.entry(value).or_insert(next);
+        }
+        if let Some(pos) = self.inline.iter().position(|held| *held == value) {
+            return pos as u32;
+        }
+        if self.inline.len() < Self::INLINE_LIMIT {
+            let slot = self.inline.len() as u32;
+            self.inline.push(value);
+            return slot;
+        }
+        let mut map =
+            FastHashMap::with_capacity_and_hasher(self.inline.len() * 2, Default::default());
+        for (idx, item) in self.inline.drain(..).enumerate() {
+            map.insert(item, idx as u32);
+        }
+        let slot = map.len() as u32;
+        map.insert(value, slot);
+        self.overflow = Some(map);
+        slot
+    }
+}
+
 /// Surface-detail bind groups.
 ///
 /// Like [`LightmapCache`], a bind group is keyed by its texture and a slot, not by its
@@ -251,7 +309,7 @@ struct DetailGroup {
 #[derive(Debug, Default)]
 pub(super) struct SurfaceDetailCache {
     /// Uniforms met in the view being prepared, per detail texture.
-    seen: FastHashMap<Option<u64>, Vec<[u32; 16]>>,
+    seen: FastHashMap<Option<u64>, SlotTable<[u32; 16]>>,
     groups: FastHashMap<DetailKey, DetailGroup>,
     generation: u64,
 }
@@ -260,22 +318,22 @@ impl SurfaceDetailCache {
     /// Starts a view: slots are handed out afresh, and textures the last view did not use are
     /// forgotten.
     pub(super) fn begin_view(&mut self) {
-        self.seen.retain(|_, bits| {
-            let used = !bits.is_empty();
-            bits.clear();
+        self.seen.retain(|_, table| {
+            let used = !table.is_empty();
+            table.clear();
             used
         });
     }
 
+    /// The slot of `bits` among the draws of this view that share the detail `texture`.
+    fn slot_bits(&mut self, texture: Option<u64>, bits: [u32; 16]) -> u32 {
+        self.seen.entry(texture).or_default().slot_for(bits)
+    }
+
     /// The slot of `uniform` among the draws of this view that share the detail `texture`.
+    #[cfg(test)]
     fn slot(&mut self, texture: Option<u64>, uniform: &SurfaceDetailUniform) -> u32 {
-        let bits = uniform.bits();
-        let seen = self.seen.entry(texture).or_default();
-        let slot = seen.iter().position(|held| *held == bits);
-        slot.unwrap_or_else(|| {
-            seen.push(bits);
-            seen.len() - 1
-        }) as u32
+        self.slot_bits(texture, uniform.bits())
     }
 
     /// The surface-detail bind group of `detail`, if present.
@@ -305,7 +363,7 @@ impl SurfaceDetailCache {
 }
 
 /// What a lightmap uniform holds: the bits of its intensity and its filter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct LightmapUniform {
     intensity: u32,
     filter: LightmapFilter,
@@ -320,7 +378,7 @@ struct LightmapUniform {
 #[derive(Debug, Default)]
 pub(super) struct LightmapCache {
     /// Uniforms met in the view being prepared, per material maps and lightmap texture.
-    seen: FastHashMap<([Option<u64>; 5], u64), Vec<LightmapUniform>>,
+    seen: FastHashMap<([Option<u64>; 5], u64), SlotTable<LightmapUniform>>,
     /// The uniform of each lightmapped bind group and what it holds.
     params: FastHashMap<MatTexKey, (LightmapParams, LightmapUniform)>,
     /// The uniform shared by every bind group whose lightmap is switched off by its intensity.
@@ -331,9 +389,9 @@ impl LightmapCache {
     /// Starts a view: slots are handed out afresh, and textures the last view did not use are
     /// forgotten.
     pub(super) fn begin_view(&mut self) {
-        self.seen.retain(|_, bits| {
-            let used = !bits.is_empty();
-            bits.clear();
+        self.seen.retain(|_, table| {
+            let used = !table.is_empty();
+            table.clear();
             used
         });
     }
@@ -348,12 +406,10 @@ impl LightmapCache {
 
     /// The slot of `uniform` among the meshes of this view that share `maps` and `texture`.
     fn slot(&mut self, maps: [Option<u64>; 5], texture: u64, uniform: LightmapUniform) -> u32 {
-        let seen = self.seen.entry((maps, texture)).or_default();
-        let slot = seen.iter().position(|held| *held == uniform);
-        slot.unwrap_or_else(|| {
-            seen.push(uniform);
-            seen.len() - 1
-        }) as u32
+        self.seen
+            .entry((maps, texture))
+            .or_default()
+            .slot_for(uniform)
     }
 }
 
@@ -433,53 +489,96 @@ impl Renderer {
         // Surface detail is part of the key, so it is settled before the lightmap uniform is
         // stored under that key.
         if material.has_surface_detail() {
-            let detail = material.detail_map.filter(|d| d.is_active());
-            // The packed texels are data: read the stored bytes even from an sRGB-flagged
-            // texture, so `DETAIL_NEUTRAL` stays neutral however the texture was built.
-            let texture = detail.and_then(|d| {
-                self.textures
-                    .resolve_linear(device, queue, scene, Some(d.texture), frame)
-            });
-            // Parallax reads the height from the normal map's alpha.
-            let parallax = material.parallax.filter(|_| tex.maps[1].is_some());
-            let uniform = SurfaceDetailUniform::new(detail, texture.is_some(), parallax)
-                .with_hex_tiling(material.hex_tiling);
-            let key = DetailKey {
-                texture,
-                slot: self.surface_details.slot(texture, &uniform),
-            };
-            tex.detail = Some(key);
-            let resources = self.mesh_shared.resources();
-            let detail_texture = self.textures.get(texture);
-            let bits = uniform.bits();
-            let mut created_detail_bg = false;
-            let group = self.surface_details.groups.entry(key).or_insert_with(|| {
-                created_detail_bg = true;
-                let params = SurfaceDetailParams::new(device, &uniform);
-                let binding = SurfaceDetailBinding {
-                    detail: detail_texture,
-                    placeholder: &resources.defaults.white_linear,
-                    params: &params,
-                };
-                let bind_group =
-                    create_surface_detail_bind_group(device, &resources.detail_bgl, binding);
-                DetailGroup {
-                    params,
-                    held: bits,
-                    bind_group,
-                }
-            });
-            if group.held != bits {
-                group.params.set(queue, &uniform);
-                group.held = bits;
-            }
-            if created_detail_bg {
-                self.surface_details.generation = self.surface_details.generation.wrapping_add(1);
-            }
+            tex.detail = Some(self.resolve_surface_detail(
+                device,
+                queue,
+                scene,
+                material,
+                tex.maps[1].is_some(),
+                frame,
+            ));
         }
-        if let Some(lightmap) = lightmap.filter(|l| l.intensity > 0.0)
-            && let id = Some(lightmap.texture)
-            && let Some(map) = self.textures.resolve(device, queue, scene, id, frame)
+        if let Some(lightmap) = lightmap {
+            self.resolve_lightmap(device, queue, scene, lightmap, frame, &mut tex);
+        }
+        if tex == NO_TEXTURES_KEY {
+            return NO_TEXTURES;
+        }
+        if let Some(existing) = self.material_bgs.touch(&tex, frame) {
+            return existing;
+        }
+        let bg = self.build_material_bind_group(device, &tex);
+        self.material_bg_generation = self.material_bg_generation.wrapping_add(1);
+        self.material_bgs.insert(tex, bg, frame)
+    }
+
+    fn resolve_surface_detail(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        material: &StandardMaterial,
+        has_normal_map: bool,
+        frame: u64,
+    ) -> DetailKey {
+        let detail = material.detail_map.filter(|d| d.is_active());
+        // The packed texels are data: read the stored bytes even from an sRGB-flagged
+        // texture, so `DETAIL_NEUTRAL` stays neutral however the texture was built.
+        let texture = detail.and_then(|d| {
+            self.textures
+                .resolve_linear(device, queue, scene, Some(d.texture), frame)
+        });
+        // Parallax reads the height from the normal map's alpha.
+        let parallax = material.parallax.filter(|_| has_normal_map);
+        let uniform = SurfaceDetailUniform::new(detail, texture.is_some(), parallax)
+            .with_hex_tiling(material.hex_tiling);
+        let bits = uniform.bits();
+        let key = DetailKey {
+            texture,
+            slot: self.surface_details.slot_bits(texture, bits),
+        };
+        let resources = self.mesh_shared.resources();
+        let detail_texture = self.textures.get(texture);
+        let mut created_detail_bg = false;
+        let group = self.surface_details.groups.entry(key).or_insert_with(|| {
+            created_detail_bg = true;
+            let params = SurfaceDetailParams::new(device, &uniform);
+            let binding = SurfaceDetailBinding {
+                detail: detail_texture,
+                placeholder: &resources.defaults.white_linear,
+                params: &params,
+            };
+            let bind_group =
+                create_surface_detail_bind_group(device, &resources.detail_bgl, binding);
+            DetailGroup {
+                params,
+                held: bits,
+                bind_group,
+            }
+        });
+        if group.held != bits {
+            group.params.set(queue, &uniform);
+            group.held = bits;
+        }
+        if created_detail_bg {
+            self.surface_details.generation = self.surface_details.generation.wrapping_add(1);
+        }
+        key
+    }
+
+    fn resolve_lightmap(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        lightmap: Lightmap,
+        frame: u64,
+        tex: &mut MatTexKey,
+    ) {
+        if lightmap.intensity > 0.0
+            && let Some(map) =
+                self.textures
+                    .resolve(device, queue, scene, Some(lightmap.texture), frame)
         {
             // The bicubic read blends bilinear reads, which a nearest-filtered texture lacks.
             let nearest = scene
@@ -506,7 +605,7 @@ impl Renderer {
                 | (u32::from(tex.maps[3].is_none()) << 3)
                 | (u32::from(tex.maps[4].is_none()) << 4)
                 | (u32::from(same_emissive_albedo) << 5);
-            let (params, held) = self.lightmaps.params.entry(tex).or_insert_with(|| {
+            let (params, held) = self.lightmaps.params.entry(*tex).or_insert_with(|| {
                 let params = LightmapParams::new(device, lightmap.intensity);
                 params.set_filter_and_skip_mask(queue, uniform.filter, skip_mask);
                 params.set_directional(queue, directional);
@@ -520,17 +619,15 @@ impl Renderer {
             }
             *held = uniform;
         }
-        if lightmap.is_some() && tex.lightmap.is_none() {
+        if tex.lightmap.is_none() {
             tex.lightmap_off = true;
-            let off = &mut self.lightmaps.off;
-            off.get_or_insert_with(|| LightmapParams::new(device, 0.0));
+            self.lightmaps
+                .off
+                .get_or_insert_with(|| LightmapParams::new(device, 0.0));
         }
-        if tex == NO_TEXTURES_KEY {
-            return NO_TEXTURES;
-        }
-        if let Some(existing) = self.material_bgs.touch(&tex, frame) {
-            return existing;
-        }
+    }
+
+    fn build_material_bind_group(&self, device: &wgpu::Device, tex: &MatTexKey) -> wgpu::BindGroup {
         let textures = &self.textures;
         let lightmap_params = &self.lightmaps.params;
         let lightmap_off = self.lightmaps.off.as_ref().filter(|_| tex.lightmap_off);
@@ -542,16 +639,13 @@ impl Renderer {
             .map(GpuTexture2D::sampler);
         let maps = tex.maps.map(|k| textures.get(k).map(GpuTexture2D::view));
         let lightmap = tex.lightmap.and_then(|(key, _)| {
-            let (params, _) = lightmap_params.get(&tex)?;
+            let (params, _) = lightmap_params.get(tex)?;
             let binding = LightmapBinding::new(textures.get(Some(key))?, params);
             let direction = textures.get(tex.lightmap_direction);
             Some(direction.map_or(binding, |d| binding.with_direction(d)))
         });
         let off = lightmap_off.map(|p| LightmapBinding::new(&defaults.white_linear, p));
-        let lightmap = lightmap.or(off);
-        let bg = defaults.create_lightmapped_material_bind_group(device, sampler, maps, lightmap);
-        self.material_bg_generation = self.material_bg_generation.wrapping_add(1);
-        self.material_bgs.insert(tex, bg, frame)
+        defaults.create_lightmapped_material_bind_group(device, sampler, maps, lightmap.or(off))
     }
 
     /// Places `instance` in its `lightmap` and gives the batch `batch_id` the lightmap UV stream
@@ -846,5 +940,29 @@ mod tests {
         cache.begin_view();
         assert_eq!(cache.seen.len(), 1);
         assert!(cache.seen.contains_key(&(MAPS, 1)));
+    }
+
+    #[test]
+    fn slot_table_promotes_to_hash_map_beyond_inline_limit_and_resets_across_views() {
+        let mut lightmaps = LightmapCache::default();
+        let mut details = SurfaceDetailCache::default();
+        lightmaps.begin_view();
+        details.begin_view();
+        for i in 0..32_u32 {
+            let val = 1.0 + i as f32 * 0.25;
+            assert_eq!(lightmaps.slot(MAPS, 1, uniform(val)), i);
+            assert_eq!(details.slot(Some(9), &parallax(val)), i);
+        }
+        // Re-querying both inline-origin and overflow entries returns the same slots.
+        for i in 0..32_u32 {
+            let val = 1.0 + i as f32 * 0.25;
+            assert_eq!(lightmaps.slot(MAPS, 1, uniform(val)), i);
+            assert_eq!(details.slot(Some(9), &parallax(val)), i);
+        }
+        // Next view hands out slots afresh from 0.
+        lightmaps.begin_view();
+        details.begin_view();
+        assert_eq!(lightmaps.slot(MAPS, 1, uniform(99.0)), 0);
+        assert_eq!(details.slot(Some(9), &parallax(99.0)), 0);
     }
 }
