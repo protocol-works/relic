@@ -1,6 +1,6 @@
 //! High-level Three.js-style [`Renderer`] driving a complete Tier-1 & Tier-2 pipeline from a
 //! [`relic_core::Scene`]: camera & shadow-slot view-frustum culling, discrete distance
-//! [`relic_core::Lod`] selection, hardware-instanced PBR meshes for every [`Geometry`], cached
+//! [`relic_core::Lod`] selection, hardware-instanced PBR meshes for every [`relic_core::Geometry`], cached
 //! morph-target vertex deformation, 4-bone GPU skeletal skinning ([`SkinnedMeshPass`]) with live
 //! shadow casting, cached [`relic_core::Texture2D`] material maps, 128-light lighting with a 2D PCF
 //! [`ShadowAtlas`], custom WGSL [`relic_core::ShaderMaterial`] meshes, back-to-front sorted
@@ -28,37 +28,29 @@ use std::hash::BuildHasherDefault;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-use glam::{Mat4, Vec2, Vec3};
 #[cfg(feature = "skinned")]
 use relic_core::Vertex;
-use relic_core::{
-    BlendMode, Camera, Frustum, Geometry, MeshData, MeshEntry, NodeId, RibbonCurve, Scene,
-};
+use relic_core::{Camera, Frustum, MeshData, NodeId, Scene};
 
 use crate::color_hook::{ColorHookBinding, ColorHookData};
 use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
 use crate::ibl::{IblCache, SkyboxPass, TransmissionGrabChain};
 use crate::line::{LineBlend, LinePass, LineVertex};
-#[cfg(feature = "skinned")]
-use crate::mesh::GpuBlendMode;
-use crate::mesh::{
-    InstancedMeshPass, MeshPipelineKey, MeshShadingProfile, SharedLitScene, SharedMeshPipelines,
-};
+use crate::mesh::{MeshPipelineKey, MeshShadingProfile, SharedLitScene, SharedMeshPipelines};
 use crate::points::{PointInstance, PointsPass};
 use crate::post::LightShaftLights;
-use crate::ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
-use crate::shader_pass::{RelicScene, ShaderDrawCall, ShaderPass};
+use crate::ribbon::{RibbonPass, RibbonVertex};
+use crate::shader_pass::ShaderPass;
 use crate::shadow::{MAX_SHADOW_MAPS, ShadowAtlas, ShadowPass, ShadowQuality};
 #[cfg(feature = "skinned")]
-use crate::skinned::{SkinnedBatchDraw, SkinnedMeshPass};
+use crate::skinned::SkinnedMeshPass;
 use crate::sprite::{SpriteInstance, SpritePass};
 use crate::target::OffscreenTarget;
-use crate::texture::GpuTexture2D;
 #[cfg(feature = "vat")]
 use crate::vat::VatMeshPass;
 #[cfg(all(test, feature = "atmosphere"))]
 pub(crate) use atmosphere::compile_sky_shader;
-use atmosphere::{ActiveBackdrop, AtmosphereState, BackdropView, prepare_backdrop_and_ibl};
+use atmosphere::{ActiveBackdrop, AtmosphereState};
 pub(crate) use batch_arena::{BatchArena, BatchId, GeoBatch};
 use color_hook::clear_color;
 use edge_cache::EdgeCache;
@@ -79,7 +71,7 @@ use shadow_cache::PrepareEyeMode;
 use skin_cache::SkinCache;
 use texture_cache::TextureCache;
 #[cfg(feature = "vat")]
-use vat_encode::{DecodedVideoVatCache, VatDraw, VatFrameState, push_outline_vat_draw};
+use vat_encode::{DecodedVideoVatCache, VatDraw, VatFrameState};
 use water::SceneCapture;
 
 /// Alias for [`Renderer`].
@@ -205,8 +197,8 @@ enum SortedDraw {
 ///
 /// Evaluates a [`Scene`]'s transform hierarchy, camera & shadow frustum culling,
 /// [`relic_core::Lod`] tiers, lights, fog, textures, meshes, morph targets, [`SkinnedMeshPass`]
-/// skeletal rigs, custom shaders, sprites, lines, point clouds, and [`RibbonCurve`]s,
-/// automatically batching meshes of equal geometry into hardware-instanced [`InstancedMeshPass`]
+/// skeletal rigs, custom shaders, sprites, lines, point clouds, and [`relic_core::RibbonCurve`]s,
+/// automatically batching meshes of equal geometry into hardware-instanced [`crate::InstancedMeshPass`]
 /// draws, rendering shadow maps for up to [`MAX_SHADOW_MAPS`] shadow-casting lights, sorting
 /// translucent surfaces back-to-front, and recording exact [`RenderStats`].
 #[derive(Debug)]
@@ -710,10 +702,8 @@ impl Renderer {
 
         let worlds = scene.graph().world_matrices_slice();
         let graph_us = phase_clock.lap();
-        let world_of = |node: NodeId| worlds.get(node.index()).copied().unwrap_or(Mat4::IDENTITY);
         let eye = camera.eye;
         let forward = camera.forward();
-        let view_depth = |p: Vec3| (p - eye).dot(forward);
         let camera_frustum = match &eye_mode {
             #[cfg(feature = "xr")]
             PrepareEyeMode::StereoPrimary { center_camera, .. }
@@ -735,7 +725,7 @@ impl Renderer {
         let max_draw_distance = self.offscreen.max_draw_distance();
         let collect_shadow_casters = !is_secondary_eye && warm::scene_has_shadow_casters(scene);
 
-        // 1a. Meshes: PBR batches (with optional morph deformation), custom shaders, and wireframes.
+        // 1. Collect scene geometry: meshes, LODs, skinned, VAT, sprites, lines, points, instanced.
         self.collect_meshes(
             device,
             queue,
@@ -751,8 +741,6 @@ impl Renderer {
             &mut caster_bounds,
             &mut plane_bounds,
         );
-
-        // 1b. Distance / screen-space coverage LOD entries (with optional IGN dithered cross-fade).
         self.collect_lods(
             (device, queue),
             (scene, camera, &camera_frustum),
@@ -760,8 +748,6 @@ impl Renderer {
             (&mut caster_bounds, &mut plane_bounds),
             &mut scratch,
         );
-
-        // 1c. GPU-skinned meshes (with bind-space morph target caching and shadow casting).
         #[cfg(feature = "skinned")]
         self.collect_skinned_meshes(
             device,
@@ -779,8 +765,6 @@ impl Renderer {
             &mut scratch,
             &mut caster_bounds,
         );
-
-        // 1d. Zero-compute hardware-instanced bicubic VatMesh surfaces.
         #[cfg(feature = "vat")]
         self.collect_vat_meshes(
             device,
@@ -800,51 +784,22 @@ impl Renderer {
             &mut caster_bounds,
         );
 
-        // 2. Sprites join the sorted transparent phase (with conservative sphere frustum culling).
         let visible_nodes = scene.graph().world_visibility_slice();
-        for entry in scene.sprites() {
-            if !visible_nodes
-                .get(entry.node.index())
-                .copied()
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let world = world_of(entry.node);
-            let (scale, _, pos) = world.to_scale_rotation_translation();
-            let size = entry.size * Vec2::new(scale.x.abs(), scale.y.abs());
-            let bound_radius = 0.5 * size.length();
-            if entry.frustum_culled && !camera_frustum.intersects_sphere(pos, bound_radius) {
-                self.stats.culled_meshes += 1;
-                continue;
-            }
-            let instance = SpriteInstance::new(pos, size, entry.color)
-                .with_rotation(entry.rotation_2d)
-                .with_cylindrical(entry.cylindrical)
-                .with_uv_rect(entry.uv_rect);
-            let tex = self
-                .textures
-                .resolve(device, queue, scene, entry.texture, frame);
-            if let Some(key) = tex {
-                self.ensure_prim_bind_group(device, key, true, frame);
-            }
-            let additive = entry.blend_mode == BlendMode::Additive;
-            scratch.sorted.push(SortedItem {
-                depth: view_depth(pos),
-                order: scratch.sorted.len(),
-                kind: SortedKind::Sprite(
-                    instance,
-                    tex,
-                    [additive, entry.depth_write, entry.probe_light],
-                ),
-            });
-        }
-
-        // 3. Line segments and 4. Point clouds (with retained static GPU buffer fast paths).
+        self.collect_sprites(
+            device,
+            queue,
+            scene,
+            worlds,
+            visible_nodes,
+            &camera_frustum,
+            eye,
+            forward,
+            frame,
+            &mut scratch,
+        );
         self.collect_scene_lines(scene, worlds, visible_nodes);
         self.collect_scene_points(device, queue, scene, worlds, visible_nodes, frame);
 
-        // 4b. Instanced meshes: instances stay uploaded, only what the camera sees is drawn.
         let use_gpu_cull = gpu_cull_mode.is_some() && self.use_gpu_cull_for_view(target_size);
         self.collect_instanced(
             (device, queue),
@@ -855,131 +810,11 @@ impl Renderer {
         );
         let collect_us = phase_clock.lap();
 
-        // 5. Assign contiguous auto-instanced batch ranges and sort/partition `opaque_draws`
-        //    strictly by TBDR tier (`Solid` -> `AlphaToCoverage` -> `AlphaMaskDiscard`) and coarse
-        //    front-to-back depth buckets (`renderer/opaque.rs`).
+        // 2. Sort & coalesce opaque, transmissive, water/decals, and transparent draw lists.
         self.assign_and_sort_opaque_draws(&mut scratch, collect_shadow_casters);
         #[cfg(feature = "vat")]
         self.assign_opaque_vat_draws(&mut scratch.opaque_vat, &mut scratch.assigned_vat_casters);
-
-        // 6a. Back-to-front screen-space refractive transmission sub-phase (Pass 2, before translucent).
-        scratch
-            .transmissive
-            .sort_by(|a, b| b.depth.total_cmp(&a.depth).then(a.order.cmp(&b.order)));
-        self.opaque_shader_count = scratch.shader_items.len();
-        #[cfg(feature = "skinned")]
-        {
-            self.opaque_skinned_count = scratch.skinned_items.len();
-            for (idx, item) in scratch.skinned_items.iter().enumerate() {
-                if item.outlined {
-                    Self::push_outline_skinned_draw(&mut self.outline_skinned_draws, idx);
-                }
-            }
-        }
-
-        let mut transmissive_needs_mips = false;
-        for item in scratch.transmissive.drain(..) {
-            transmissive_needs_mips |= item.needs_mips;
-            match item.kind {
-                TransmissiveKind::Batch(draw) => {
-                    self.transmissive_draws.push(TransmissiveDraw::Mesh(draw));
-                }
-                TransmissiveKind::Mesh(mesh) => {
-                    let Some(batch) = self.batches.get_id_mut(mesh.batch_id) else {
-                        continue;
-                    };
-                    let start = batch.instances.len() as u32;
-                    batch.instances.push(mesh.instance);
-                    if mesh.outlined {
-                        Self::push_outline_mesh_draw(
-                            &mut self.outline_mesh_draws,
-                            mesh.batch_id,
-                            start,
-                        );
-                    }
-                    let draw = MeshDraw {
-                        batch_id: mesh.batch_id,
-                        key: mesh.key,
-                        range: start..start + 1,
-                        pipeline: mesh.pipeline,
-                        profile: mesh.profile,
-                        pipeline_bucket: mesh.pipeline_bucket,
-                        tex: mesh.tex,
-                        tbdr_tier: opaque::OpaqueTbdrTier::AlphaMaskDiscard,
-                        coarse_depth_bucket: opaque::coarse_opaque_depth_bucket(mesh.depth_bucket),
-                        depth_bucket: mesh.depth_bucket,
-                        solid: false,
-                        world_aabb: None,
-                        gpu_indirect: opaque::GpuIndirectKind::Direct,
-                    };
-                    match self.transmissive_draws.last_mut() {
-                        Some(TransmissiveDraw::Mesh(last))
-                            if !last.is_gpu_indirect()
-                                && last.batch_id == draw.batch_id
-                                && last.pipeline == draw.pipeline
-                                && last.profile == draw.profile
-                                && last.tex == draw.tex
-                                && last.range.end == start =>
-                        {
-                            last.range.end = start + 1;
-                        }
-                        _ => self.transmissive_draws.push(TransmissiveDraw::Mesh(draw)),
-                    }
-                }
-                #[cfg(feature = "vat")]
-                TransmissiveKind::Vat(vat) => {
-                    let start = self.vat_state.instances.len() as u32;
-                    self.vat_state.instances.push(vat.instance);
-                    if vat.outlined {
-                        push_outline_vat_draw(
-                            &mut self.vat_state.outline_draws,
-                            vat.source_slot,
-                            vat.carrier,
-                            vat.eval_mode,
-                            start,
-                        );
-                    }
-                    let draw = VatDraw {
-                        source_slot: vat.source_slot,
-                        carrier: vat.carrier,
-                        range: start..start + 1,
-                        pipeline: vat.pipeline,
-                        tex: vat.tex,
-                        eval_mode: vat.eval_mode,
-                    };
-                    match self.transmissive_draws.last_mut() {
-                        Some(TransmissiveDraw::Vat(last))
-                            if last.source_slot == draw.source_slot
-                                && last.carrier == draw.carrier
-                                && last.pipeline == draw.pipeline
-                                && last.tex == draw.tex
-                                && last.eval_mode == draw.eval_mode
-                                && last.range.end == start =>
-                        {
-                            last.range.end = start + 1;
-                        }
-                        _ => self.transmissive_draws.push(TransmissiveDraw::Vat(draw)),
-                    }
-                }
-                #[cfg(feature = "skinned")]
-                TransmissiveKind::Skinned(skinned) => {
-                    let index = scratch.skinned_items.len();
-                    if skinned.outlined {
-                        Self::push_outline_skinned_draw(&mut self.outline_skinned_draws, index);
-                    }
-                    scratch.skinned_items.push(*skinned);
-                    match self.transmissive_draws.last_mut() {
-                        Some(TransmissiveDraw::Skinned(last)) if last.end == index => {
-                            last.end = index + 1;
-                        }
-                        _ => self
-                            .transmissive_draws
-                            .push(TransmissiveDraw::Skinned(index..index + 1)),
-                    }
-                }
-            }
-        }
-        // Water in view shows the opaque scene too. Collected whether or not a mesh transmits.
+        let transmissive_needs_mips = self.sort_and_coalesce_transmissive(&mut scratch);
         let water_captures =
             self.collect_water(device, queue, scene, camera, target_size.is_some());
         self.collect_decals(device, queue, scene, camera, target_size);
@@ -988,423 +823,41 @@ impl Renderer {
             transmissive_needs_mips,
             water_captures,
         );
+        self.sort_and_coalesce_transparent(&mut scratch);
 
-        // 6b. Back-to-front transparent phase (farthest first, stable index tie-break).
-        scratch
-            .sorted
-            .sort_by(|a, b| b.depth.total_cmp(&a.depth).then(a.order.cmp(&b.order)));
-
-        for item in scratch.sorted.drain(..) {
-            match item.kind {
-                SortedKind::Batch(draw) => self.sorted_draws.push(SortedDraw::Mesh(draw)),
-                SortedKind::Mesh(mesh) => {
-                    let Some(batch) = self.batches.get_id_mut(mesh.batch_id) else {
-                        continue;
-                    };
-                    let start = batch.instances.len() as u32;
-                    batch.instances.push(mesh.instance);
-                    if mesh.outlined {
-                        Self::push_outline_mesh_draw(
-                            &mut self.outline_mesh_draws,
-                            mesh.batch_id,
-                            start,
-                        );
-                    }
-                    let draw = MeshDraw {
-                        batch_id: mesh.batch_id,
-                        key: mesh.key,
-                        range: start..start + 1,
-                        pipeline: mesh.pipeline,
-                        profile: mesh.profile,
-                        pipeline_bucket: mesh.pipeline_bucket,
-                        tex: mesh.tex,
-                        tbdr_tier: opaque::OpaqueTbdrTier::AlphaMaskDiscard,
-                        coarse_depth_bucket: opaque::coarse_opaque_depth_bucket(mesh.depth_bucket),
-                        depth_bucket: mesh.depth_bucket,
-                        solid: false,
-                        world_aabb: None,
-                        gpu_indirect: opaque::GpuIndirectKind::Direct,
-                    };
-                    match self.sorted_draws.last_mut() {
-                        Some(SortedDraw::Mesh(last))
-                            if !last.is_gpu_indirect()
-                                && last.batch_id == draw.batch_id
-                                && last.pipeline == draw.pipeline
-                                && last.profile == draw.profile
-                                && last.tex == draw.tex
-                                && last.range.end == start =>
-                        {
-                            last.range.end = start + 1;
-                        }
-                        _ => self.sorted_draws.push(SortedDraw::Mesh(draw)),
-                    }
-                }
-                #[cfg(feature = "vat")]
-                SortedKind::Vat(vat) => {
-                    let start = self.vat_state.instances.len() as u32;
-                    self.vat_state.instances.push(vat.instance);
-                    if vat.outlined {
-                        push_outline_vat_draw(
-                            &mut self.vat_state.outline_draws,
-                            vat.source_slot,
-                            vat.carrier,
-                            vat.eval_mode,
-                            start,
-                        );
-                    }
-                    let draw = VatDraw {
-                        source_slot: vat.source_slot,
-                        carrier: vat.carrier,
-                        range: start..start + 1,
-                        pipeline: vat.pipeline,
-                        tex: vat.tex,
-                        eval_mode: vat.eval_mode,
-                    };
-                    match self.sorted_draws.last_mut() {
-                        Some(SortedDraw::Vat(last))
-                            if last.source_slot == draw.source_slot
-                                && last.carrier == draw.carrier
-                                && last.pipeline == draw.pipeline
-                                && last.tex == draw.tex
-                                && last.eval_mode == draw.eval_mode
-                                && last.range.end == start =>
-                        {
-                            last.range.end = start + 1;
-                        }
-                        _ => self.sorted_draws.push(SortedDraw::Vat(draw)),
-                    }
-                }
-                #[cfg(feature = "skinned")]
-                SortedKind::Skinned(skinned) => {
-                    let index = scratch.skinned_items.len();
-                    if skinned.outlined {
-                        Self::push_outline_skinned_draw(&mut self.outline_skinned_draws, index);
-                    }
-                    scratch.skinned_items.push(*skinned);
-                    match self.sorted_draws.last_mut() {
-                        Some(SortedDraw::Skinned(last)) if last.end == index => {
-                            last.end = index + 1;
-                        }
-                        _ => self
-                            .sorted_draws
-                            .push(SortedDraw::Skinned(index..index + 1)),
-                    }
-                }
-                SortedKind::Shader(shader) => {
-                    let index = scratch.shader_items.len();
-                    scratch.shader_items.push(shader);
-                    match self.sorted_draws.last_mut() {
-                        Some(SortedDraw::Shader(last)) if last.end == index => {
-                            last.end = index + 1;
-                        }
-                        _ => self.sorted_draws.push(SortedDraw::Shader(index..index + 1)),
-                    }
-                }
-                SortedKind::Sprite(instance, tex, [additive, depth_write, probe_lit]) => {
-                    let start = self.sprite_instances.len() as u32;
-                    self.sprite_instances.push(instance);
-                    let draw = PrimDraw {
-                        range: start..start + 1,
-                        tex,
-                        additive,
-                        depth_write,
-                        probe_lit,
-                    };
-                    match self.sorted_draws.last_mut() {
-                        Some(SortedDraw::Sprite(last))
-                            if last.tex == tex
-                                && last.additive == additive
-                                && last.depth_write == depth_write
-                                && last.probe_lit == probe_lit
-                                && last.range.end == start =>
-                        {
-                            last.range.end = start + 1;
-                        }
-                        _ => self.sorted_draws.push(SortedDraw::Sprite(draw)),
-                    }
-                }
-            }
-        }
-
-        // 7. Lights, shadow slots, and per-slot shadow frustum culling (retaining off-camera casters!).
+        // 3. Lights, shadow slots, and per-slot shadow frustum culling.
         let sort_us = phase_clock.lap();
-        let (lighting, lit) = match eye_mode {
-            #[cfg(feature = "xr")]
-            PrepareEyeMode::StereoSecondary {
-                shared_lighting,
-                shared_lit,
-            } => {
-                let lit = self.rebind_shared_lighting_for_right_eye(
-                    device,
-                    queue,
-                    encoder.as_deref_mut(),
-                    camera,
-                    target_size,
-                    shared_lighting,
-                    shared_lit,
-                );
-                (shared_lighting.clone(), lit)
-            }
-            other => {
-                let shadow_cam = other.shadow_camera(camera);
-                let fit = caster_bounds.sphere().or_else(|| plane_bounds.sphere());
-                let (lighting, shadow_frustums, lit) = self.build_lighting_with_shadow_camera(
-                    device,
-                    queue,
-                    encoder.as_deref_mut(),
-                    scene,
-                    camera,
-                    right_camera,
-                    shadow_cam,
-                    fit,
-                    target_size,
-                    std::mem::take(&mut scratch.lights),
-                );
-                self.populate_shadow_draws_and_cache(
-                    device,
-                    queue,
-                    scene,
-                    frame,
-                    &shadow_frustums,
-                    &mut scratch,
-                );
-                #[cfg(feature = "xr")]
-                if let PrepareEyeMode::StereoPrimary { out_shared, .. } = other {
-                    *out_shared = Some((lighting.clone(), lit.clone()));
-                }
-                (lighting, lit)
-            }
-        };
-
-        // 8. Uploads (VAT source slots, IBL cubemap bake/fetch, skybox preparation, transmission grab sizing, and mesh batches).
-        let shadow_cull_us = phase_clock.lap();
-        let cull_us = cull_start.elapsed_to(phase_clock);
-        #[cfg(feature = "vat")]
-        self.bind_active_vat_source_slots(device, queue, encoder.as_deref_mut());
-        if self.scene_capture.any() {
-            let gw = (self.viewport[0].round() as u32).max(1);
-            let gh = (self.viewport[1].round() as u32).max(1);
-            let want_mips = self.scene_capture.needs_mips();
-            let color_fmt = self.formats.color;
-            let grab = self.transmission_grab.get_or_insert_with(|| {
-                TransmissionGrabChain::new_for_target(device, gw, gh, color_fmt, want_mips)
-            });
-            grab.ensure_for_target(device, gw, gh, color_fmt, want_mips);
-            self.transmission_last_used_frame = frame;
-        }
-        let formats = self.formats;
-        let hdr_output = self.hdr_output;
-        if let Some(enc) = encoder.as_deref_mut()
-            && let Some(cache) = self.ibl_cache.get_mut()
-        {
-            cache.encode_init(device, enc);
-        }
-        let (ibl_env, backdrop) = prepare_backdrop_and_ibl(
+        let (lighting, lit) = self.prepare_lighting_and_shadows(
             device,
             queue,
             encoder.as_deref_mut(),
-            &mut self.staging_belt,
-            BackdropView {
-                formats,
-                multiview_mask: self.multiview_mask,
-                right_camera,
-                hdr_output,
-                frame,
-                color_hook: self.color_hook.as_ref(),
-            },
             scene,
             camera,
-            &mut self.ibl_cache,
-            &mut self.skybox,
-            &mut self.atmosphere,
-        );
-        self.backdrop = backdrop;
-        if let Some(enc) = encoder.as_deref_mut() {
-            self.mesh_shared
-                .resources()
-                .encode_fallback_init(queue, enc, ibl_env.is_none());
-        }
-        let grab_view = (self.scene_capture.any())
-            .then(|| {
-                self.transmission_grab
-                    .as_ref()
-                    .map(TransmissionGrabChain::view)
-            })
-            .flatten();
-
-        let water_frame = water::WaterFrame {
-            environment: ibl_env,
-            grab: self.transmission_grab.as_ref(),
-            textures: &self.textures,
             right_camera,
-            hdr_output,
-            direct_exposure: self.direct_exposure,
+            target_size,
+            eye_mode,
             frame,
-        };
-        let main_view = self.offscreen.pass.is_none();
-        #[cfg(feature = "water-ripples")]
-        if main_view && let Some(enc) = encoder.as_deref_mut() {
-            self.offscreen
-                .water
-                .step_ripples(device, &mut self.staging_belt, enc, scene, frame);
-        }
-        {
-            let mut uploader = crate::upload::BufferUploader::new(
-                &mut self.staging_belt,
-                encoder.as_deref_mut(),
-                queue,
-            );
-            (self.offscreen.water).upload(
-                device,
-                &mut uploader,
-                scene,
-                camera,
-                main_view,
-                water_frame,
-            );
-            self.decals.upload(
-                device,
-                &mut uploader,
-                scene,
-                camera,
-                &self.textures,
-                &self.mesh_shared.resources().defaults,
-                hdr_output,
-                frame,
-            );
+            &caster_bounds,
+            &plane_bounds,
+            &mut scratch,
+        );
 
-            let shadow_view = self.shadow_atlas.view_for_count(self.shadow_count);
-            let shadow_sampler = self.shadow_atlas.sampler();
-            let mut shared_scene_prepared = false;
-            for &batch_id in &self.batch_order {
-                let Some(batch) = self.batches.get_id_mut(batch_id) else {
-                    continue;
-                };
-                if batch.instances.is_empty() && !batch.pass.is_retained() {
-                    continue;
-                }
-                let probe_env = self.offscreen.probe_env(&batch.key);
-                let needs_bevel = batch.bevel && scene.box_bevel.abs() > 1e-6;
-                if !needs_bevel && probe_env.is_none() {
-                    if !shared_scene_prepared {
-                        self.shared_lit_scene.prepare_with_right(
-                            device,
-                            &mut uploader,
-                            self.mesh_shared.resources(),
-                            camera,
-                            right_camera,
-                            &lighting,
-                            shadow_view,
-                            shadow_sampler,
-                            ibl_env,
-                            grab_view,
-                            &lit,
-                        );
-                        shared_scene_prepared = true;
-                    }
-                    batch.uses_shared_scene_bg = true;
-                    batch.upload_instances(device, &mut uploader);
-                } else {
-                    batch.uses_shared_scene_bg = false;
-                    let mut batch_lighting = lighting.clone();
-                    if needs_bevel {
-                        batch_lighting.bevel = scene.box_bevel;
-                    } else {
-                        batch_lighting =
-                            batch_lighting.with_ibl(scene.environment_intensity.max(0.0), 0.0);
-                    }
-                    batch.pass.set_frame_bindings(&lit);
-                    batch.track_instance_writes(|batch| {
-                        batch.pass.upload_lit_ibl_with_right(
-                            device,
-                            &mut uploader,
-                            camera,
-                            right_camera,
-                            &batch_lighting,
-                            shadow_view,
-                            shadow_sampler,
-                            probe_env.or(ibl_env),
-                            grab_view,
-                            &batch.instances,
-                        );
-                    });
-                }
-            }
-            #[cfg(feature = "vat")]
-            if !self.vat_state.instances.is_empty() {
-                let shared = Arc::clone(self.mesh_shared.resources());
-                let vat_pass = self.vat_pass.get_or_insert_with(|| {
-                    VatMeshPass::with_shared_resources(device, formats, shared)
-                });
-                vat_pass.set_frame_bindings(&lit);
-                vat_pass.upload_lit_ibl_with(
-                    device,
-                    &mut uploader,
-                    camera,
-                    &lighting,
-                    shadow_view,
-                    shadow_sampler,
-                    ibl_env,
-                    grab_view,
-                    &self.vat_state.instances,
-                );
-            }
-
-            // Upload SkinnedMeshPass scene lighting & per-character joint palettes.
-            #[cfg(feature = "skinned")]
-            if !scratch.skinned_items.is_empty() {
-                let skin_calls: Vec<SkinnedBatchDraw<'_>> = scratch
-                    .skinned_items
-                    .iter()
-                    .map(|item| SkinnedBatchDraw {
-                        mesh_id: item.mesh_id,
-                        uniforms: item.uniforms.as_ref(),
-                        key: item.pipeline,
-                        material_bg: self.material_bgs.get(item.tex),
-                        cast_shadow: item.cast_shadow
-                            && item.pipeline.blend == GpuBlendMode::Opaque,
-                    })
-                    .collect();
-                let shared = Arc::clone(self.mesh_shared.resources());
-                let multiview_mask = self.multiview_mask;
-                let skinned_pass = self.skinned_pass.get_or_insert_with(|| {
-                    SkinnedMeshPass::with_shared_resources_multiview(
-                        device,
-                        formats,
-                        multiview_mask,
-                        shared,
-                    )
-                });
-                skinned_pass.ensure_formats_with_multiview(formats, multiview_mask);
-                skinned_pass.set_frame_bindings(&lit);
-                skinned_pass.prepare_batch_lit_ibl_with_right(
-                    device,
-                    &mut uploader,
-                    camera,
-                    right_camera,
-                    &lighting,
-                    shadow_view,
-                    shadow_sampler,
-                    ibl_env,
-                    grab_view,
-                    &skin_calls,
-                );
-            } else if let Some(skinned_pass) = &mut self.skinned_pass {
-                skinned_pass.prepare_batch_lit_ibl_with_right(
-                    device,
-                    &mut uploader,
-                    camera,
-                    right_camera,
-                    &lighting,
-                    shadow_view,
-                    shadow_sampler,
-                    ibl_env,
-                    grab_view,
-                    &[],
-                );
-            }
-        }
-
+        // 4. GPU uploads, eviction, GPU-cull / opaque render bundles, and terrain/foliage passes.
+        let shadow_cull_us = phase_clock.lap();
+        let cull_us = cull_start.elapsed_to(phase_clock);
+        self.upload_scene_geometry_passes(
+            device,
+            queue,
+            encoder.as_deref_mut(),
+            scene,
+            camera,
+            right_camera,
+            &lighting,
+            &lit,
+            frame,
+            &scratch,
+        );
+        let formats = self.formats;
         let fog = scene.fog;
         self.upload_prims(
             device,
@@ -1416,160 +869,25 @@ impl Renderer {
             fog,
             &lit,
         );
-
-        // Custom shader draws (opaque first, then transparent in sorted order).
-        if !scratch.shader_items.is_empty() {
-            let (fog_color, fog_near, fog_far) = match fog {
-                Some(f) => (f.color, f.near, f.far),
-                None => (bg, 0.0, 0.0),
-            };
-            let relic_scene =
-                RelicScene::from_camera(camera, fog_color, fog_near, fog_far, scene.time);
-            let right_relic_scene = right_camera
-                .map(|rc| RelicScene::from_camera(rc, fog_color, fog_near, fog_far, scene.time));
-            let shader_direct_exposure = (!self.hdr_output && self.direct_exposure_configured)
-                .then_some(self.direct_exposure);
-            let meshes = scene.meshes();
-            let calls: Vec<ShaderDrawCall<'_>> = scratch
-                .shader_items
-                .iter()
-                .filter_map(|item| {
-                    let shader = meshes.get(item.entry_index)?.shader.as_ref()?;
-                    let (mesh_id, _, mesh) = &self.shader_meshes.get(&item.key)?.value;
-                    scratch
-                        .shader_tri_counts
-                        .push((mesh.indices.len() / 3) as u64);
-                    let mut textures = [None; 4];
-                    for (slot, key) in textures.iter_mut().zip(item.tex) {
-                        *slot = self.textures.get(key).map(GpuTexture2D::view);
-                    }
-                    let sampler = item
-                        .tex
-                        .iter()
-                        .find_map(|k| self.textures.get(*k))
-                        .map(GpuTexture2D::sampler);
-                    Some(ShaderDrawCall {
-                        mesh_id: *mesh_id,
-                        mesh,
-                        wgsl: &shader.wgsl,
-                        is_fragment_only: shader.is_fragment_only,
-                        key: item.pipeline,
-                        world: item.world,
-                        custom: shader.uniforms,
-                        sampler,
-                        textures,
-                    })
-                })
-                .collect();
-            let mut uploader = crate::upload::BufferUploader::new(
-                &mut self.staging_belt,
-                encoder.as_deref_mut(),
-                queue,
-            );
-            let multiview_mask = self.multiview_mask;
-            let shader_pass = self.shader_pass.get_or_insert_with(|| {
-                ShaderPass::with_hook(device, formats, multiview_mask, self.color_hook.as_ref())
-            });
-            shader_pass.ensure_formats_with_multiview(formats, multiview_mask);
-            #[cfg(feature = "audio-reactive")]
-            shader_pass.update_audio_spectrum_with(&mut uploader, scene.audio_spectrum());
-            shader_pass.prepare_stereo_lit_with(
-                device,
-                &mut uploader,
-                &relic_scene,
-                right_relic_scene.as_ref(),
-                shader_direct_exposure,
-                &calls,
-                frame,
-                &lit,
-            );
-        } else if let Some(shader_pass) = &mut self.shader_pass {
-            shader_pass.clear_prepared();
-        }
-
-        // Ribbons.
-        for curve in scene.ribbons() {
-            match curve {
-                RibbonCurve::Bezier {
-                    p0,
-                    ctrl,
-                    p1,
-                    width,
-                    color,
-                    segments,
-                } => push_ribbon(
-                    &mut self.ribbon_verts,
-                    *p0,
-                    *ctrl,
-                    *p1,
-                    *width,
-                    *color,
-                    *segments,
-                    camera.eye,
-                ),
-                RibbonCurve::Polyline {
-                    points,
-                    closed,
-                    width,
-                    color,
-                } => push_polyline_ribbon(
-                    &mut self.ribbon_verts,
-                    points,
-                    *closed,
-                    *width,
-                    *color,
-                    camera.eye,
-                ),
-            }
-        }
-        {
-            let mut uploader =
-                crate::upload::BufferUploader::new(&mut self.staging_belt, encoder, queue);
-            if !self.ribbon_verts.is_empty() {
-                let cap = self.ribbon_vertex_capacity;
-                let camera_binding = &self.camera_binding;
-                let ribbons = self.ribbons.get_or_insert_with(|| {
-                    RibbonPass::with_hook(
-                        device,
-                        camera_binding,
-                        formats,
-                        cap,
-                        self.color_hook.as_ref(),
-                    )
-                });
-                ribbons.ensure_capacity(device, self.ribbon_verts.len());
-                ribbons.upload_with(&mut uploader, &self.ribbon_verts);
-            } else if let Some(ribbons) = &mut self.ribbons {
-                ribbons.upload_with(&mut uploader, &[]);
-            }
-        }
-
+        self.upload_custom_shaders(
+            device,
+            queue,
+            encoder.as_deref_mut(),
+            scene,
+            camera,
+            right_camera,
+            bg,
+            fog,
+            frame,
+            &lit,
+            &mut scratch,
+        );
+        self.upload_ribbons(device, queue, encoder, scene, camera);
         if !is_secondary_eye {
             self.evict_stale();
         }
-        match gpu_cull_mode {
-            Some(None) => {
-                self.promote_opaque_batches_to_gpu_cull(device, queue, camera, None, target_size);
-                self.prepare_gpu_cull_for_bundle(device, camera, None, target_size);
-                self.prepare_opaque_bundle(device);
-            }
-            Some(Some(stereo_right)) => {
-                self.opaque_bundle.pause_for_view();
-                self.promote_opaque_batches_to_gpu_cull(
-                    device,
-                    queue,
-                    camera,
-                    Some(stereo_right),
-                    target_size,
-                );
-                self.prepare_gpu_cull_for_bundle(device, camera, Some(stereo_right), target_size);
-            }
-            None => {
-                self.opaque_bundle.pause_for_view();
-            }
-        }
+        self.finalize_gpu_cull_and_bundles(device, queue, camera, target_size, gpu_cull_mode);
 
-        // 9. Finalize exact RenderStats across shadow + main passes.
         #[cfg(feature = "terrain-clipmaps")]
         self.prepare_terrain(device, queue, scene, camera, &lighting);
         #[cfg(feature = "grass-blades")]
@@ -1586,6 +904,8 @@ impl Renderer {
                 self.viewport[1].max(1.0) as u32,
             ]),
         );
+
+        // 5. Finalize exact RenderStats across shadow + main passes.
         let upload_us = phase_clock.lap();
         let prepare_us = t_prepare.elapsed_to(phase_clock);
         self.finalize_stats(
@@ -1605,350 +925,6 @@ impl Renderer {
         );
         scratch.lights = lighting.lights;
         self.scratch = scratch;
-    }
-
-    fn reset_frame_state(&mut self) {
-        for batch_id in self.batch_order.drain(..) {
-            if let Some(batch) = self.batches.get_id_mut(batch_id) {
-                batch.instances.clear();
-                batch.camera_instance_len = 0;
-                batch.carried_len = None;
-                batch.written_bytes = 0;
-                batch.order = usize::MAX;
-            }
-        }
-        self.retained_prims.begin_view();
-        self.motion.begin_view();
-        self.lightmaps.begin_view();
-        self.surface_details.begin_view();
-        self.opaque_draws.clear();
-        self.solid_opaque_count = 0;
-        self.coverage_opaque_end = 0;
-        #[cfg(feature = "skinned")]
-        {
-            self.opaque_skinned_count = 0;
-        }
-        self.opaque_shader_count = 0;
-        self.transmissive_draws.clear();
-        self.sorted_draws.clear();
-        self.outline_mesh_draws.clear();
-        #[cfg(feature = "skinned")]
-        self.outline_skinned_draws.clear();
-        self.backdrop = ActiveBackdrop::None;
-        self.scene_capture = SceneCapture::None;
-        self.decals.clear_draws();
-        self.opaque_line_draws.clear();
-        self.transparent_line_draws.clear();
-        #[cfg(feature = "wide-lines")]
-        self.wide_lines.clear_frame();
-        #[cfg(feature = "terrain-clipmaps")]
-        if let Some(terrain) = &mut self.terrain {
-            terrain.clear_frame();
-        }
-        #[cfg(feature = "grass-blades")]
-        if let Some(grass) = &mut self.grass {
-            grass.clear_frame();
-        }
-        #[cfg(feature = "dust-motes")]
-        if let Some(dust_motes) = &mut self.dust_motes {
-            dust_motes.clear_frame();
-        }
-        self.points_draws.clear();
-        self.line_verts.clear();
-        self.sprite_instances.clear();
-        self.point_instances.clear();
-        self.ribbon_verts.clear();
-        self.shadow_count = 0;
-        self.shadow_cache.reset_pending();
-        for s in &mut self.shadow_draws {
-            s.clear();
-        }
-        #[cfg(feature = "skinned")]
-        for s in &mut self.skinned_shadow_draws {
-            s.clear();
-        }
-        #[cfg(feature = "vat")]
-        self.vat_state.reset();
-        self.stats = RenderStats::default();
-    }
-
-    /// Evaluates or retrieves cached morph-deformed [`MeshData`] for `entry`, avoiding CPU
-    /// recomputation on frames where `entry.morph_generation` has not changed.
-    fn resolve_morphed_mesh(
-        &mut self,
-        scene_id: u64,
-        entry: &MeshEntry,
-        frame: u64,
-    ) -> Option<(u64, Arc<MeshData>)> {
-        if !entry.has_active_morphs() {
-            return None;
-        }
-        let key = (scene_id, entry.node);
-        if let Some(cached) = self.morphed_meshes.get_mut(&key)
-            && cached.value.generation == entry.morph_generation
-        {
-            cached.last_used = frame;
-            return Some((cached.value.generation, Arc::clone(&cached.value.mesh)));
-        }
-        let morphed = Arc::new(entry.morphed_mesh_data()?);
-        self.morphed_meshes.insert(
-            key,
-            Cached::new(
-                CachedMorphedMesh {
-                    generation: entry.morph_generation,
-                    mesh: Arc::clone(&morphed),
-                },
-                frame,
-            ),
-        );
-        Some((entry.morph_generation, morphed))
-    }
-
-    fn ensure_batch(
-        &mut self,
-        device: &wgpu::Device,
-        key: GeoKey,
-        geometry: &Geometry,
-        frame: u64,
-    ) -> (BatchId, usize) {
-        let initial_cap = match key {
-            GeoKey::Box => self.box_capacity,
-            GeoKey::Sphere => self.sphere_capacity,
-            GeoKey::Plane => 128,
-            _ => 64,
-        };
-        let mesh_shared = &self.mesh_shared;
-        let batch = self.batches.get_or_insert_with(key, || {
-            let geo_key = GeoKey::of(geometry);
-            let mesh = base_mesh(geometry);
-            GeoBatch::new(
-                InstancedMeshPass::with_shared(device, Arc::clone(mesh_shared), &mesh, initial_cap),
-                geo_key,
-                mesh,
-                key == GeoKey::Box,
-                frame,
-            )
-        });
-        batch.last_used = frame;
-        if batch.order == usize::MAX {
-            batch.order = self.batch_order.len();
-            self.batch_order.push(batch.id);
-        }
-        (batch.id, batch.order)
-    }
-
-    fn ensure_morphed_batch(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        key: GeoKey,
-        morphed_mesh: &Arc<MeshData>,
-        generation: u64,
-        frame: u64,
-    ) -> (BatchId, usize) {
-        let _ = generation;
-        // A batch is updated in place with the index buffer it has, so one whose triangles join
-        // other vertices (another scene's mesh on this node, say) has to make way.
-        let incompatible = self.batches.get(&key).is_some_and(|batch| {
-            !Arc::ptr_eq(&batch.mesh, morphed_mesh) && batch.mesh.indices != morphed_mesh.indices
-        });
-        if incompatible {
-            let pass = InstancedMeshPass::with_shared(
-                device,
-                Arc::clone(&self.mesh_shared),
-                morphed_mesh,
-                4,
-            );
-            let id = self.batches.insert(
-                key,
-                GeoBatch::new(pass, key, Arc::clone(morphed_mesh), false, frame),
-            );
-            let Some(batch) = self.batches.get_id_mut(id) else {
-                unreachable!()
-            };
-            batch.order = self.batch_order.len();
-            self.batch_order.push(batch.id);
-            return (batch.id, batch.order);
-        }
-        let mesh_shared = &self.mesh_shared;
-        let batch = match self.batches.get_mut(&key) {
-            Some(batch) => {
-                if !Arc::ptr_eq(&batch.mesh, morphed_mesh) {
-                    batch.pass.update_vertices(device, queue, morphed_mesh);
-                    batch.set_mesh(Arc::clone(morphed_mesh));
-                }
-                batch.last_used = frame;
-                batch
-            }
-            None => self.batches.get_or_insert_with(key, || {
-                let pass = InstancedMeshPass::with_shared(
-                    device,
-                    Arc::clone(mesh_shared),
-                    morphed_mesh,
-                    4,
-                );
-                GeoBatch::new(pass, key, Arc::clone(morphed_mesh), false, frame)
-            }),
-        };
-        if batch.order == usize::MAX {
-            batch.order = self.batch_order.len();
-            self.batch_order.push(batch.id);
-        }
-        (batch.id, batch.order)
-    }
-
-    fn ensure_shader_mesh(&mut self, key: GeoKey, geometry: &Geometry, frame: u64) {
-        let next_id = &mut self.next_shader_mesh_id;
-        let entry = self.shader_meshes.entry(key).or_insert_with(|| {
-            let id = *next_id;
-            *next_id += 1;
-            Cached::new((id, 0, base_mesh(geometry)), frame)
-        });
-        entry.last_used = frame;
-    }
-
-    fn ensure_morphed_shader_mesh(
-        &mut self,
-        device: &wgpu::Device,
-        key: GeoKey,
-        morphed_mesh: &Arc<MeshData>,
-        generation: u64,
-        frame: u64,
-    ) {
-        let formats = self.formats;
-        match self.shader_meshes.get_mut(&key) {
-            Some(cached) => {
-                cached.last_used = frame;
-                if cached.value.1 != generation {
-                    let id = cached.value.0;
-                    self.shader_pass
-                        .get_or_insert_with(|| {
-                            ShaderPass::with_hook(device, formats, None, self.color_hook.as_ref())
-                        })
-                        .upload_mesh(device, id, morphed_mesh);
-                    cached.value.1 = generation;
-                    cached.value.2 = Arc::clone(morphed_mesh);
-                }
-            }
-            None => {
-                let id = self.next_shader_mesh_id;
-                self.next_shader_mesh_id += 1;
-                self.shader_pass
-                    .get_or_insert_with(|| {
-                        ShaderPass::with_hook(device, formats, None, self.color_hook.as_ref())
-                    })
-                    .upload_mesh(device, id, morphed_mesh);
-                self.shader_meshes.insert(
-                    key,
-                    Cached::new((id, generation, Arc::clone(morphed_mesh)), frame),
-                );
-            }
-        }
-    }
-
-    fn ensure_prim_bind_group(
-        &mut self,
-        device: &wgpu::Device,
-        key: u64,
-        sprite: bool,
-        frame: u64,
-    ) {
-        let Some(texture) = self.textures.get(Some(key)) else {
-            return;
-        };
-        let formats = self.formats;
-        if sprite {
-            let sprites = self.sprites.get_or_insert_with(|| {
-                SpritePass::with_hook(device, formats, 256, self.color_hook.as_ref())
-            });
-            let entry = self.sprite_bgs.entry(key).or_insert_with(|| {
-                Cached::new(
-                    sprites.bind_texture(device, texture.view(), texture.sampler()),
-                    frame,
-                )
-            });
-            entry.last_used = frame;
-        } else {
-            let mv = self.multiview_mask;
-            let points = self.points.get_or_insert_with(|| {
-                PointsPass::new_with_multiview(device, formats, 1024, mv, self.color_hook.as_ref())
-            });
-            let entry = self.points_bgs.entry(key).or_insert_with(|| {
-                Cached::new(
-                    points.bind_texture(device, texture.view(), texture.sampler()),
-                    frame,
-                )
-            });
-            entry.last_used = frame;
-        }
-    }
-
-    fn evict_stale(&mut self) {
-        let frame = self.frame;
-        let fresh = |last_used: u64| last_used + EVICT_AFTER_FRAMES >= frame;
-        let before_batches = self.batches.len();
-        self.batches
-            .retain(|key, b| key.is_persistent() || fresh(b.last_used) || b.pass.destroy_buffers());
-        if self.batches.len() != before_batches {
-            self.instanced.evict_stale(&self.batches);
-        }
-        self.morphed_meshes.retain(|_, m| fresh(m.last_used));
-        #[cfg(feature = "skinned")]
-        {
-            let skinned_pass = &mut self.skinned_pass;
-            self.skinned_meshes.retain_fresh(fresh, |mesh_id| {
-                if let Some(sp) = skinned_pass.as_mut() {
-                    sp.remove_mesh(mesh_id);
-                }
-            });
-        }
-        self.textures.evict(fresh);
-        self.offscreen.evict(fresh, &mut self.textures);
-        self.decals.evict(fresh);
-        #[cfg(feature = "vat")]
-        self.evict_vat_caches(frame);
-        let before_mat_bgs = self.material_bgs.len();
-        self.material_bgs.retain(fresh);
-        if self.material_bgs.len() != before_mat_bgs {
-            self.material_bg_generation = self.material_bg_generation.wrapping_add(1);
-        }
-        self.lightmaps.evict(&self.material_bgs);
-        self.surface_details.evict(&self.material_bgs);
-        self.sprite_bgs.retain(|_, b| fresh(b.last_used));
-        self.points_bgs.retain(|_, b| fresh(b.last_used));
-        self.edge_cache.retain_fresh(fresh);
-        let shader_pass = &mut self.shader_pass;
-        self.shader_meshes.retain(|_, m| {
-            let keep = fresh(m.last_used);
-            if !keep && let Some(sp) = shader_pass.as_mut() {
-                sp.remove_mesh(m.value.0);
-            }
-            keep
-        });
-        if self.shadow_atlas.has_atlas()
-            && self.shadow_count == 0
-            && !fresh(self.shadow_last_used_frame)
-        {
-            self.shadow_atlas.release_atlas();
-        }
-        if self.transmission_grab.is_some()
-            && !self.scene_capture.any()
-            && !fresh(self.transmission_last_used_frame)
-        {
-            self.transmission_grab = None;
-        }
-        if let Some(ibl_cache) = self.ibl_cache.get_mut() {
-            ibl_cache.evict_stale(frame, EVICT_AFTER_FRAMES);
-        }
-        self.atmosphere.evict_stale(frame, EVICT_AFTER_FRAMES);
-        if let Some(shader_pass) = &mut self.shader_pass {
-            shader_pass.evict_stale(frame, SHADER_PIPELINE_EVICT_FRAMES);
-        }
-        #[cfg(feature = "vat")]
-        if let Some(vat_pass) = &mut self.vat_pass {
-            vat_pass.evict_stale(frame, EVICT_AFTER_FRAMES, self.vat_state.sources.len());
-        }
-        self.evict_stale_gpu_cull();
     }
 
     /// Prepares `scene`, records its shadow pass and offscreen MSAA render pass (automatically
@@ -2123,6 +1099,7 @@ impl Renderer {
 mod atmosphere;
 mod batch_arena;
 mod bundles;
+mod cache_ops;
 mod color_hook;
 mod cull;
 mod decals;
@@ -2146,6 +1123,8 @@ mod opaque;
 mod opaque_reuse;
 mod pipeline_key;
 mod postfx;
+mod prepare_draws;
+mod prepare_upload;
 mod prims;
 #[cfg(any(feature = "reflector", feature = "water"))]
 mod reflector_cache;
@@ -2166,6 +1145,7 @@ mod vat_encode;
 mod viewport;
 mod warm;
 mod warm_hook;
+mod warm_pipelines;
 mod water;
 mod wireframe;
 
@@ -2177,6 +1157,9 @@ pub use warm::{WarmBudget, WarmProgress};
 
 #[cfg(test)]
 mod tests {
+    use glam::Vec3;
+    use relic_core::Geometry;
+
     use super::*;
     use crate::PostProcessConfig;
 

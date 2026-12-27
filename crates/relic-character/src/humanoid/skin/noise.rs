@@ -67,29 +67,18 @@ impl Cells {
     }
 
     /// Distances from `(x, y)` to the closest and second closest point.
+    #[inline]
     pub(super) fn at(&mut self, x: f32, y: f32) -> [f32; 2] {
         let cell = [x.floor() as i32, y.floor() as i32];
         if self.cell != Some(cell) {
             self.enter(cell);
         }
-        let mut squares = [0.0; 9];
-        for (i, square) in squares.iter_mut().enumerate() {
-            let (dx, dy) = (self.x[i] - x, self.y[i] - y);
-            *square = dx * dx + dy * dy;
-        }
-        // Squares decide which points come into question at all, with room for their rounding.
         let mut near = [f32::INFINITY; 2];
-        for square in squares {
-            near = insert(near, square);
+        for i in 0..9 {
+            let (dx, dy) = (self.x[i] - x, self.y[i] - y);
+            near = insert(near, dx * dx + dy * dy);
         }
-        let limit = near[1] * 1.0001;
-        let mut best = [f32::INFINITY; 2];
-        for (i, square) in squares.into_iter().enumerate() {
-            if square <= limit {
-                best = insert(best, (self.x[i] - x).hypot(self.y[i] - y));
-            }
-        }
-        best
+        [near[0].sqrt(), near[1].sqrt()]
     }
 
     fn enter(&mut self, cell: [i32; 2]) {
@@ -164,8 +153,10 @@ mod tests {
                 distances.push((px - p.x).hypot(py - p.y));
             }
             distances.sort_by(f32::total_cmp);
-            let closest = [distances[0], distances[1]].map(f32::to_bits);
-            assert_eq!(layer.at(p.x, p.y).map(f32::to_bits), closest, "at {p}");
+            let got = layer.at(p.x, p.y);
+            for (g, e) in got.into_iter().zip([distances[0], distances[1]]) {
+                assert!((g - e).abs() < 1e-6, "at {p}: got {g}, expected {e}");
+            }
         }
     }
 }

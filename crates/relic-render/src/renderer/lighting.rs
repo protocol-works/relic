@@ -146,8 +146,73 @@ impl Renderer {
         shadow_camera: &Camera,
         fit: Option<(Vec3, f32)>,
         target_size: Option<[u32; 2]>,
-        mut lights_buf: Vec<GpuLight>,
+        lights_buf: Vec<GpuLight>,
     ) -> (SceneLighting, [Frustum; MAX_SHADOW_MAPS], LitFrameBindings) {
+        let mut lighting = self.init_scene_lighting(scene, lights_buf);
+        let mut assignments = [ShadowAssignment {
+            view_proj: Mat4::IDENTITY,
+            bias: 0.0,
+            pcss_uv_radius: 0.0,
+            is_directional: false,
+            is_cascade: false,
+            octa_point: None,
+        }; MAX_SHADOW_MAPS];
+        let mut assignment_count = 0usize;
+        let expected_slots = expected_shadow_slots(scene);
+
+        // Shadow-capable lights first so truncation at `MAX_LIGHTS` never drops a caster;
+        // zero-intensity lights are skipped so active_lights reflects live contributors.
+        self.collect_directional_lights(
+            scene,
+            shadow_camera,
+            fit,
+            expected_slots,
+            &mut lighting,
+            &mut assignments,
+            &mut assignment_count,
+        );
+        let mut pending_gobos = Vec::new();
+        self.collect_spot_lights(
+            device,
+            queue,
+            scene,
+            fit,
+            &mut lighting,
+            &mut assignments,
+            &mut assignment_count,
+            &mut pending_gobos,
+        );
+        self.collect_area_hemi_and_point_lights(
+            scene,
+            shadow_camera,
+            fit,
+            &mut lighting,
+            &mut assignments,
+            &mut assignment_count,
+        );
+
+        let shadow_frustums = self.upload_shadow_assignments(
+            device,
+            queue,
+            encoder.as_deref_mut(),
+            &mut lighting,
+            &assignments[..assignment_count],
+        );
+        let frame = self.finalize_lit_frame_bindings(
+            device,
+            queue,
+            encoder,
+            scene,
+            camera,
+            right_camera,
+            target_size,
+            &pending_gobos,
+            &mut lighting,
+        );
+        (lighting, shadow_frustums, frame)
+    }
+
+    fn init_scene_lighting(&self, scene: &Scene, mut lights_buf: Vec<GpuLight>) -> SceneLighting {
         lights_buf.clear();
         let (fog_color, fog_near, fog_far) = match scene.fog {
             Some(f) => (f.color, f.near, f.far),
@@ -187,19 +252,19 @@ impl Renderer {
         } else if scene.atmosphere.is_some() {
             lighting = lighting.with_ibl(scene.environment_intensity.max(0.0), 0.0);
         }
-        let mut assignments = [ShadowAssignment {
-            view_proj: Mat4::IDENTITY,
-            bias: 0.0,
-            pcss_uv_radius: 0.0,
-            is_directional: false,
-            is_cascade: false,
-            octa_point: None,
-        }; MAX_SHADOW_MAPS];
-        let mut assignment_count = 0usize;
-        let expected_slots = expected_shadow_slots(scene);
+        lighting
+    }
 
-        // Shadow-capable lights first so truncation at `MAX_LIGHTS` never drops a caster;
-        // zero-intensity lights are skipped so active_lights reflects live contributors.
+    fn collect_directional_lights(
+        &mut self,
+        scene: &Scene,
+        shadow_camera: &Camera,
+        fit: Option<(Vec3, f32)>,
+        expected_slots: usize,
+        lighting: &mut SceneLighting,
+        assignments: &mut [ShadowAssignment; MAX_SHADOW_MAPS],
+        assignment_count: &mut usize,
+    ) {
         let directionals =
             std::iter::once(&scene.directional_light).chain(scene.extra_directional_lights());
         for light in directionals {
@@ -213,97 +278,131 @@ impl Renderer {
                 GpuLight::directional(light.direction, light.color, light.intensity);
             if let Some((center, radius)) = fit
                 && Self::casts(light)
-                && assignment_count < MAX_SHADOW_MAPS
+                && *assignment_count < MAX_SHADOW_MAPS
             {
-                let avail = MAX_SHADOW_MAPS - assignment_count;
-                let requested_csm = (light.csm_cascades as usize).clamp(1, 4);
-                let k = requested_csm.min(avail);
-                let first_slot = assignment_count;
-                let use_csm_frustum = (light.csm_cascades > 1 && k > 1)
-                    || (k == 1
-                        && light.shadow_extent <= 0.0
-                        && light.csm_max_distance > 0.0
-                        && radius > light.csm_max_distance);
-                if use_csm_frustum {
-                    let (matrices, splits) = csm_directional_matrices_on_grid(
-                        light.direction,
-                        shadow_camera,
-                        k,
-                        light.csm_max_distance,
-                        0.65,
-                        self.shadow_atlas.cascade_grid(expected_slots),
-                    );
-                    lighting = lighting.with_csm_splits(splits);
-                    let atlas_gen = self.shadow_atlas.atlas_generation();
-                    let main_view = self.offscreen.pass.is_none();
-                    for (cascade_idx, fresh_vp) in matrices.into_iter().enumerate() {
-                        let slot = assignment_count;
-                        let cadence = self
-                            .shadow_cache
-                            .effective_csm_far_cadence(light.csm_far_cadence);
-                        let vp = if main_view {
-                            self.shadow_cache.resolve_csm_cascade(
-                                slot,
-                                cascade_idx,
-                                self.frame,
-                                atlas_gen,
-                                light.direction,
-                                shadow_camera.eye,
-                                light.csm_max_distance,
-                                cadence,
-                                fresh_vp,
-                            )
-                        } else {
-                            fresh_vp
-                        };
-                        let pcss_uv_radius = if light.shadow_light_radius > 0.0 {
-                            (light.shadow_light_radius * 0.5 * vp.col(0).truncate().length())
-                                .clamp(0.0, 0.08)
-                        } else {
-                            0.0
-                        };
-                        assignments[slot] = ShadowAssignment {
-                            view_proj: vp,
-                            bias: light.shadow_bias,
-                            pcss_uv_radius,
-                            is_directional: true,
-                            is_cascade: k > 1,
-                            octa_point: None,
-                        };
-                        assignment_count += 1;
-                    }
-                    gpu_light = if k > 1 {
-                        gpu_light.with_csm_shadow_slots(first_slot, k)
-                    } else {
-                        gpu_light.with_shadow_slot(first_slot)
-                    };
-                } else {
-                    let radius = if light.shadow_extent > 0.0 {
-                        light.shadow_extent
-                    } else {
-                        radius.max(MIN_SHADOW_RADIUS)
-                    };
-                    let vp = directional_shadow_matrix(light.direction, center, radius);
-                    let pcss_uv_radius = if light.shadow_light_radius > 0.0 {
-                        (light.shadow_light_radius / (2.0 * radius.max(0.5))).clamp(0.0, 0.08)
-                    } else {
-                        0.0
-                    };
-                    assignments[assignment_count] = ShadowAssignment {
-                        view_proj: vp,
-                        bias: light.shadow_bias,
-                        pcss_uv_radius,
-                        is_directional: true,
-                        is_cascade: false,
-                        octa_point: None,
-                    };
-                    assignment_count += 1;
-                    gpu_light = gpu_light.with_shadow_slot(first_slot);
-                }
+                gpu_light = self.assign_directional_shadow(
+                    light,
+                    gpu_light,
+                    shadow_camera,
+                    (center, radius),
+                    expected_slots,
+                    lighting,
+                    assignments,
+                    assignment_count,
+                );
             }
             lighting.lights.push(gpu_light);
         }
-        let mut pending_gobos: Vec<PendingSpotGobo> = Vec::new();
+    }
+
+    fn assign_directional_shadow(
+        &mut self,
+        light: &DirectionalLight,
+        gpu_light: GpuLight,
+        shadow_camera: &Camera,
+        (center, radius): (Vec3, f32),
+        expected_slots: usize,
+        lighting: &mut SceneLighting,
+        assignments: &mut [ShadowAssignment; MAX_SHADOW_MAPS],
+        assignment_count: &mut usize,
+    ) -> GpuLight {
+        let avail = MAX_SHADOW_MAPS - *assignment_count;
+        let requested_csm = (light.csm_cascades as usize).clamp(1, 4);
+        let k = requested_csm.min(avail);
+        let first_slot = *assignment_count;
+        let use_csm_frustum = (light.csm_cascades > 1 && k > 1)
+            || (k == 1
+                && light.shadow_extent <= 0.0
+                && light.csm_max_distance > 0.0
+                && radius > light.csm_max_distance);
+        if !use_csm_frustum {
+            let extent = if light.shadow_extent > 0.0 {
+                light.shadow_extent
+            } else {
+                radius.max(MIN_SHADOW_RADIUS)
+            };
+            let vp = directional_shadow_matrix(light.direction, center, extent);
+            let pcss_uv_radius = if light.shadow_light_radius > 0.0 {
+                (light.shadow_light_radius / (2.0 * extent.max(0.5))).clamp(0.0, 0.08)
+            } else {
+                0.0
+            };
+            assignments[first_slot] = ShadowAssignment {
+                view_proj: vp,
+                bias: light.shadow_bias,
+                pcss_uv_radius,
+                is_directional: true,
+                is_cascade: false,
+                octa_point: None,
+            };
+            *assignment_count += 1;
+            return gpu_light.with_shadow_slot(first_slot);
+        }
+
+        let (matrices, splits) = csm_directional_matrices_on_grid(
+            light.direction,
+            shadow_camera,
+            k,
+            light.csm_max_distance,
+            0.65,
+            self.shadow_atlas.cascade_grid(expected_slots),
+        );
+        lighting.csm_splits = splits;
+        let atlas_gen = self.shadow_atlas.atlas_generation();
+        let main_view = self.offscreen.pass.is_none();
+        let cadence = self
+            .shadow_cache
+            .effective_csm_far_cadence(light.csm_far_cadence);
+        for (cascade_idx, fresh_vp) in matrices.into_iter().enumerate() {
+            let slot = *assignment_count;
+            let vp = if main_view {
+                self.shadow_cache.resolve_csm_cascade(
+                    slot,
+                    cascade_idx,
+                    self.frame,
+                    atlas_gen,
+                    light.direction,
+                    shadow_camera.eye,
+                    light.csm_max_distance,
+                    cadence,
+                    fresh_vp,
+                )
+            } else {
+                fresh_vp
+            };
+            let pcss_uv_radius = if light.shadow_light_radius > 0.0 {
+                (light.shadow_light_radius * 0.5 * vp.col(0).truncate().length()).clamp(0.0, 0.08)
+            } else {
+                0.0
+            };
+            assignments[slot] = ShadowAssignment {
+                view_proj: vp,
+                bias: light.shadow_bias,
+                pcss_uv_radius,
+                is_directional: true,
+                is_cascade: k > 1,
+                octa_point: None,
+            };
+            *assignment_count += 1;
+        }
+        if k > 1 {
+            gpu_light.with_csm_shadow_slots(first_slot, k)
+        } else {
+            gpu_light.with_shadow_slot(first_slot)
+        }
+    }
+
+    fn collect_spot_lights(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        fit: Option<(Vec3, f32)>,
+        lighting: &mut SceneLighting,
+        assignments: &mut [ShadowAssignment; MAX_SHADOW_MAPS],
+        assignment_count: &mut usize,
+        pending_gobos: &mut Vec<PendingSpotGobo>,
+    ) {
         for light in scene.spot_lights() {
             if light.intensity <= 0.0 {
                 continue;
@@ -322,8 +421,8 @@ impl Renderer {
                 light.outer_angle,
             );
             let mut spot_vp = None;
-            if fit.is_some() && light.cast_shadow && assignment_count < MAX_SHADOW_MAPS {
-                let slot = assignment_count;
+            if fit.is_some() && light.cast_shadow && *assignment_count < MAX_SHADOW_MAPS {
+                let slot = *assignment_count;
                 let far = light.range.max(1.0);
                 let vp = spot_shadow_matrix(
                     light.position,
@@ -339,7 +438,7 @@ impl Renderer {
                 } else {
                     0.0
                 };
-                assignments[assignment_count] = ShadowAssignment {
+                assignments[slot] = ShadowAssignment {
                     view_proj: vp,
                     bias: light.shadow_bias,
                     pcss_uv_radius,
@@ -347,7 +446,7 @@ impl Renderer {
                     is_cascade: false,
                     octa_point: None,
                 };
-                assignment_count += 1;
+                *assignment_count += 1;
                 gpu_light = gpu_light.with_shadow_slot(slot);
             }
             if pending_gobos.len() < MAX_SPOT_GOBOS
@@ -374,116 +473,141 @@ impl Renderer {
             }
             lighting.lights.push(gpu_light);
         }
+    }
 
+    fn collect_area_hemi_and_point_lights(
+        &self,
+        scene: &Scene,
+        shadow_camera: &Camera,
+        fit: Option<(Vec3, f32)>,
+        lighting: &mut SceneLighting,
+        assignments: &mut [ShadowAssignment; MAX_SHADOW_MAPS],
+        assignment_count: &mut usize,
+    ) {
         // Shadow-casting point lights first, then area and hemisphere lights (never casters, few
         // and global), then the unshadowed point lights as a contiguous trailing slice.
-        for want_shadow in [true, false] {
-            if !want_shadow {
-                for light in scene.rect_area_lights() {
-                    // The fields are public, so a panel can arrive with a size or pose its
-                    // constructors would have refused; such a panel lights nothing.
-                    let (half_width, half_height) = light.half_axes();
-                    let well_formed = light.width > 0.0
-                        && light.height > 0.0
-                        && light.position.is_finite()
-                        && half_width.is_finite()
-                        && half_height.is_finite();
-                    if light.intensity <= 0.0 || !well_formed {
-                        continue;
-                    }
-                    if lighting.lights.len() >= MAX_LIGHTS {
-                        break;
-                    }
-                    lighting.lights.push(GpuLight::rect_area(
-                        light.position,
-                        half_width,
-                        half_height,
-                        light.color,
-                        light.intensity,
-                    ));
-                }
-                if let Some(hemi) = scene.hemisphere_light
-                    && hemi.intensity > 0.0
-                    && lighting.lights.len() < MAX_LIGHTS
-                {
-                    lighting.lights.push(GpuLight::hemisphere(
-                        hemi.up,
-                        hemi.sky_color,
-                        hemi.ground_color,
-                        hemi.intensity,
-                    ));
-                }
+        self.collect_point_lights(scene, fit, true, lighting, assignments, assignment_count);
+        for light in scene.rect_area_lights() {
+            // The fields are public, so a panel can arrive with a size or pose its
+            // constructors would have refused; such a panel lights nothing.
+            let (half_width, half_height) = light.half_axes();
+            let well_formed = light.width > 0.0
+                && light.height > 0.0
+                && light.position.is_finite()
+                && half_width.is_finite()
+                && half_height.is_finite();
+            if light.intensity <= 0.0 || !well_formed {
+                continue;
             }
-            let unshadowed_start = lighting.lights.len();
-            #[cfg(feature = "dynamic-bounce")]
-            let point_lights = scene
-                .point_lights()
-                .iter()
-                .chain(scene.dynamic_bounce_lights())
-                .chain(self.lit_frame.dynamic_bounce_lights.iter());
-            #[cfg(not(feature = "dynamic-bounce"))]
-            let point_lights = scene.point_lights().iter();
-            for light in point_lights {
-                if light.cast_shadow != want_shadow || light.intensity <= 0.0 {
-                    continue;
-                }
-                if lighting.lights.len() >= MAX_LIGHTS {
-                    break;
-                }
-                let mut gpu_light =
-                    GpuLight::point(light.position, light.color, light.intensity, light.range);
-                if want_shadow && fit.is_some() && assignment_count < MAX_SHADOW_MAPS {
-                    let slot = assignment_count;
-                    let far = if light.range > 0.0 {
-                        light.range.max(1.0)
-                    } else {
-                        32.0
-                    };
-                    let pcss_uv_radius = if light.shadow_light_radius > 0.0 {
-                        (light.shadow_light_radius / far).clamp(0.0, 0.08)
-                    } else {
-                        0.0
-                    };
-                    assignments[slot] = ShadowAssignment {
-                        view_proj: Mat4::IDENTITY,
-                        bias: light.shadow_bias,
-                        pcss_uv_radius,
-                        is_directional: false,
-                        is_cascade: false,
-                        octa_point: Some((light.position, far)),
-                    };
-                    assignment_count += 1;
-                    gpu_light = gpu_light.with_point_shadow_slots(slot);
-                }
-                lighting.lights.push(gpu_light);
+            if lighting.lights.len() >= MAX_LIGHTS {
+                break;
             }
-            if !want_shadow && lighting.lights.len() > unshadowed_start + 1 {
-                // Depth-sort unshadowed point lights along the view axis (stable on ties) so
-                // Z-binned 32-bit/8-bit cluster masks pack active lights into contiguous slots at
-                // each depth while keeping identical accumulation order whether culling is on/off.
-                let eye = shadow_camera.eye;
-                let fwd = shadow_camera.forward();
-                lighting.lights[unshadowed_start..].sort_by(|a, b| {
-                    let pa = Vec3::new(a.pos_kind[0], a.pos_kind[1], a.pos_kind[2]);
-                    let pb = Vec3::new(b.pos_kind[0], b.pos_kind[1], b.pos_kind[2]);
-                    (pa - eye).dot(fwd).total_cmp(&(pb - eye).dot(fwd))
-                });
-            }
+            lighting.lights.push(GpuLight::rect_area(
+                light.position,
+                half_width,
+                half_height,
+                light.color,
+                light.intensity,
+            ));
+        }
+        if let Some(hemi) = scene.hemisphere_light
+            && hemi.intensity > 0.0
+            && lighting.lights.len() < MAX_LIGHTS
+        {
+            lighting.lights.push(GpuLight::hemisphere(
+                hemi.up,
+                hemi.sky_color,
+                hemi.ground_color,
+                hemi.intensity,
+            ));
         }
 
+        let unshadowed_start = lighting.lights.len();
+        self.collect_point_lights(scene, fit, false, lighting, assignments, assignment_count);
+        if lighting.lights.len() > unshadowed_start + 1 {
+            // Depth-sort unshadowed point lights along the view axis (stable on ties) so
+            // Z-binned 32-bit/8-bit cluster masks pack active lights into contiguous slots at
+            // each depth while keeping identical accumulation order whether culling is on/off.
+            let fwd = shadow_camera.forward();
+            lighting.lights[unshadowed_start..].sort_by(|a, b| {
+                let da = a.pos_kind[0] * fwd.x + a.pos_kind[1] * fwd.y + a.pos_kind[2] * fwd.z;
+                let db = b.pos_kind[0] * fwd.x + b.pos_kind[1] * fwd.y + b.pos_kind[2] * fwd.z;
+                da.total_cmp(&db)
+            });
+        }
+    }
+
+    fn collect_point_lights(
+        &self,
+        scene: &Scene,
+        fit: Option<(Vec3, f32)>,
+        want_shadow: bool,
+        lighting: &mut SceneLighting,
+        assignments: &mut [ShadowAssignment; MAX_SHADOW_MAPS],
+        assignment_count: &mut usize,
+    ) {
+        #[cfg(feature = "dynamic-bounce")]
+        let point_lights = scene
+            .point_lights()
+            .iter()
+            .chain(scene.dynamic_bounce_lights())
+            .chain(self.lit_frame.dynamic_bounce_lights.iter());
+        #[cfg(not(feature = "dynamic-bounce"))]
+        let point_lights = scene.point_lights().iter();
+        for light in point_lights {
+            if light.cast_shadow != want_shadow || light.intensity <= 0.0 {
+                continue;
+            }
+            if lighting.lights.len() >= MAX_LIGHTS {
+                break;
+            }
+            let mut gpu_light =
+                GpuLight::point(light.position, light.color, light.intensity, light.range);
+            if want_shadow && fit.is_some() && *assignment_count < MAX_SHADOW_MAPS {
+                let slot = *assignment_count;
+                let far = if light.range > 0.0 {
+                    light.range.max(1.0)
+                } else {
+                    32.0
+                };
+                let pcss_uv_radius = if light.shadow_light_radius > 0.0 {
+                    (light.shadow_light_radius / far).clamp(0.0, 0.08)
+                } else {
+                    0.0
+                };
+                assignments[slot] = ShadowAssignment {
+                    view_proj: Mat4::IDENTITY,
+                    bias: light.shadow_bias,
+                    pcss_uv_radius,
+                    is_directional: false,
+                    is_cascade: false,
+                    octa_point: Some((light.position, far)),
+                };
+                *assignment_count += 1;
+                gpu_light = gpu_light.with_point_shadow_slots(slot);
+            }
+            lighting.lights.push(gpu_light);
+        }
+    }
+
+    fn upload_shadow_assignments(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: Option<&mut wgpu::CommandEncoder>,
+        lighting: &mut SceneLighting,
+        assignments: &[ShadowAssignment],
+    ) -> [Frustum; MAX_SHADOW_MAPS] {
         let mut shadow_frustums = [Frustum::from_view_proj(Mat4::IDENTITY); MAX_SHADOW_MAPS];
         self.shadow_is_octa = [false; MAX_SHADOW_MAPS];
-        let count = assignment_count;
+        let count = assignments.len();
         if count > 0 {
-            let mut uploader = crate::upload::BufferUploader::new(
-                &mut self.staging_belt,
-                encoder.as_deref_mut(),
-                queue,
-            );
+            let mut uploader =
+                crate::upload::BufferUploader::new(&mut self.staging_belt, encoder, queue);
             let shadow_pass = self
                 .shadow_pass
                 .get_or_insert_with(|| ShadowPass::new(device));
-            for (slot, a) in assignments[..count].iter().enumerate() {
+            for (slot, a) in assignments.iter().enumerate() {
                 lighting.shadow_light_radii[slot] =
                     self.shadow_quality.encode_pcss_radius(a.pcss_uv_radius);
                 if let Some((pos, far)) = a.octa_point {
@@ -535,7 +659,25 @@ impl Renderer {
         }
         lighting.shadow_count = count as u32;
         self.shadow_count = count;
+        shadow_frustums
+    }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "finalizes clustered lighting, irradiance volume, spotlight gobos, and volumetric light lists"
+    )]
+    fn finalize_lit_frame_bindings(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut encoder: Option<&mut wgpu::CommandEncoder>,
+        scene: &Scene,
+        camera: &Camera,
+        right_camera: Option<&Camera>,
+        target_size: Option<[u32; 2]>,
+        pending_gobos: &[PendingSpotGobo],
+        lighting: &mut SceneLighting,
+    ) -> LitFrameBindings {
         // Only a frame encoded into a known target has fragment coordinates the grid can address.
         let clusters = match target_size {
             Some(size) if self.light_culling => {
@@ -570,16 +712,16 @@ impl Renderer {
             queue,
             encoder,
             &self.textures,
-            &pending_gobos,
+            pending_gobos,
             &mut lighting.gobos,
             &mut lighting.light_gobo_slots,
         );
         self.lit_frame.gobo_binding = gobo.clone();
-        self.shaft_lights = LightShaftLights::from_lighting(&lighting);
-        self.lit_frame.froxel_lights = FroxelFogLights::from_lighting(&lighting);
+        self.shaft_lights = LightShaftLights::from_lighting(lighting);
+        self.lit_frame.froxel_lights = FroxelFogLights::from_lighting(lighting);
         // Offscreen views render at their own resolution, unbiased.
         let main_view = self.offscreen.pass.is_none();
-        let frame = LitFrameBindings {
+        LitFrameBindings {
             clusters,
             irradiance,
             gobo,
@@ -590,8 +732,7 @@ impl Renderer {
                 0.0
             },
             grab_max_mip: (!self.scene_capture.needs_mips()).then_some(0.0),
-        };
-        (lighting, shadow_frustums, frame)
+        }
     }
 
     /// Rebinds `shared_lighting` and `shared_lit` (already prepared during the left eye of a

@@ -122,30 +122,36 @@ pub(super) fn paint_skin(p: &HumanoidBodyParams, lm: &Landmarks, field: &SdfFiel
     });
 
     let mut color = vec![255; WIDTH * HEIGHT * 4];
+    let mut surface_map = vec![255; WIDTH * HEIGHT * 4];
+    let plain_rgb = Texel::PLAIN.tint.map(encode_srgb);
+    let plain_rough = byte(Texel::PLAIN.roughness);
     for_each_chunk(&mut color, WIDTH * 4, |row, out| {
-        for (out, t) in out
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(&texels[row * WIDTH..])
-        {
-            let [r, g, b] = t.tint.map(encode_srgb);
-            *out = [r, g, b, 255];
+        if row < head_rows {
+            for (out, t) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&texels[row * WIDTH..])
+            {
+                let [r, g, b] = t.tint.map(encode_srgb);
+                *out = [r, g, b, 255];
+            }
+        } else {
+            let fill = [plain_rgb[0], plain_rgb[1], plain_rgb[2], 255];
+            out.as_chunks_mut::<4>().0.fill(fill);
         }
     });
-    let mut surface_map = vec![255; WIDTH * HEIGHT * 4];
     for_each_chunk(&mut surface_map, WIDTH * 4, |row, out| {
-        let row = row * WIDTH;
-        for (i, out) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let (t, spot) = (&texels[row + i], &spots[row + i]);
-            let on_head = smoothstep(LOW, LOW + 0.03, spot.point.y);
-            let on_head = if row < head_rows * WIDTH {
-                on_head
-            } else {
-                0.0
-            };
-            let open = 1.0 + (spot.open - 1.0) * on_head;
-            *out = [byte(open), byte(t.roughness), 0, 255];
+        if row < head_rows {
+            let base = row * WIDTH;
+            for (i, out) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (t, spot) = (&texels[base + i], &spots[base + i]);
+                let on_head = smoothstep(LOW, LOW + 0.03, spot.point.y);
+                let open = 1.0 + (spot.open - 1.0) * on_head;
+                *out = [byte(open), byte(t.roughness), 0, 255];
+            }
+        } else {
+            out.as_chunks_mut::<4>().0.fill([255, plain_rough, 0, 255]);
         }
     });
     let mut normal = vec![255; WIDTH * HEIGHT * 4];
@@ -358,14 +364,15 @@ impl Column {
 /// normal, at a few distances (Evans, *Fast Approximations for Global Illumination*, 2006).
 fn openness(field: &SdfField, p: Vec3, hs: f32) -> f32 {
     let n = field.normal_at(p, 0.0010 * hs);
+    const TAPS: [(f32, f32); 4] = [(0.0025, 0.22), (0.006, 0.30), (0.014, 0.32), (0.030, 0.26)];
+    let reaches = TAPS.map(|(r, _)| r * hs);
+    let points = reaches.map(|r| p + n * r);
+    let dists = field.eval_near_band_lanes(points, 2.0 * reaches[3]);
     let mut closed = 0.0;
-    for (reach, weight) in [(0.0025, 0.22), (0.006, 0.30), (0.014, 0.32), (0.030, 0.26)] {
-        let reach = reach * hs;
-        let free = field
-            .eval_near_band(p + n * reach, 2.0 * reach)
-            .0
-            .min(reach);
-        closed += weight * (1.0 - (free / reach).max(0.0));
+    for i in 0..4 {
+        let reach = reaches[i];
+        let free = dists[i].min(reach);
+        closed += TAPS[i].1 * (1.0 - (free / reach).max(0.0));
     }
     (1.0 - 0.95 * closed).clamp(0.15, 1.0)
 }

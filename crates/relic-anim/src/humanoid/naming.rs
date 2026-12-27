@@ -114,19 +114,73 @@ pub(super) fn detect_name_side(tokens: &[&str]) -> Option<Side> {
     None
 }
 
+struct BoneTokens<'a> {
+    norm: &'a str,
+    tokens: [&'a str; 16],
+    len: usize,
+}
+
+impl<'a> BoneTokens<'a> {
+    fn parse(norm: &'a str) -> Self {
+        let mut tokens = [""; 16];
+        let mut len = 0;
+        for t in norm.split('_').filter(|t| !t.is_empty()) {
+            if len < tokens.len() {
+                tokens[len] = t;
+                len += 1;
+            }
+        }
+        Self { norm, tokens, len }
+    }
+
+    #[inline]
+    fn slice(&self) -> &[&'a str] {
+        &self.tokens[..self.len]
+    }
+
+    #[inline]
+    fn has(&self, word: &str) -> bool {
+        self.slice().contains(&word)
+    }
+
+    #[inline]
+    fn any(&self, words: &[&str]) -> bool {
+        let slice = self.slice();
+        words.iter().any(|w| slice.contains(w))
+    }
+}
+
 pub(super) fn match_bone_score(target: HumanoidBone, norm: &str) -> u32 {
-    let tokens: Vec<&str> = norm.split('_').filter(|t| !t.is_empty()).collect();
-    if target.side() != detect_name_side(&tokens) {
+    let bt = BoneTokens::parse(norm);
+    if target.side() != detect_name_side(bt.slice()) {
         return 0;
     }
-    let has = |w: &str| tokens.contains(&w);
-    let any = |ws: &[&str]| ws.iter().any(|w| tokens.contains(w));
+    match target {
+        HumanoidBone::Hips | HumanoidBone::Spine | HumanoidBone::Chest => score_torso(target, &bt),
+        HumanoidBone::Neck | HumanoidBone::Head => score_head(target, &bt),
+        HumanoidBone::LeftUpperArm
+        | HumanoidBone::RightUpperArm
+        | HumanoidBone::LeftForearm
+        | HumanoidBone::RightForearm
+        | HumanoidBone::LeftTwist
+        | HumanoidBone::RightTwist
+        | HumanoidBone::LeftHand
+        | HumanoidBone::RightHand => score_arm(target, &bt),
+        HumanoidBone::LeftThigh
+        | HumanoidBone::RightThigh
+        | HumanoidBone::LeftCalf
+        | HumanoidBone::RightCalf
+        | HumanoidBone::LeftFoot
+        | HumanoidBone::RightFoot => score_leg(target, &bt),
+    }
+}
 
+fn score_torso(target: HumanoidBone, bt: &BoneTokens<'_>) -> u32 {
     match target {
         HumanoidBone::Hips => {
-            if matches!(norm, "hips" | "pelvis") {
+            if matches!(bt.norm, "hips" | "pelvis") {
                 100
-            } else if any(&["hips", "pelvis", "hip"]) {
+            } else if bt.any(&["hips", "pelvis", "hip"]) {
                 85
             } else {
                 0
@@ -134,102 +188,120 @@ pub(super) fn match_bone_score(target: HumanoidBone, norm: &str) -> u32 {
         }
         HumanoidBone::Spine => {
             if matches!(
-                norm,
+                bt.norm,
                 "spine" | "spine1" | "spine_1" | "spine_01" | "spine01"
             ) {
                 100
-            } else if any(&["abdomen", "waist"]) {
+            } else if bt.any(&["abdomen", "waist"]) {
                 85
             } else {
                 0
             }
         }
         HumanoidBone::Chest => {
-            if matches!(norm, "chest" | "upper_chest" | "thorax") {
+            if matches!(bt.norm, "chest" | "upper_chest" | "thorax") {
                 100
             } else if matches!(
-                norm,
+                bt.norm,
                 "spine2" | "spine_2" | "spine_02" | "spine02" | "spine3" | "spine_03"
             ) {
                 92
-            } else if has("chest") {
+            } else if bt.has("chest") {
                 85
             } else {
                 0
             }
         }
+        _ => 0,
+    }
+}
+
+fn score_head(target: HumanoidBone, bt: &BoneTokens<'_>) -> u32 {
+    match target {
         HumanoidBone::Neck => {
-            if matches!(norm, "neck" | "neck1" | "neck_1" | "neck_01" | "neck01") {
+            if matches!(bt.norm, "neck" | "neck1" | "neck_1" | "neck_01" | "neck01") {
                 100
-            } else if has("neck") {
+            } else if bt.has("neck") {
                 80
             } else {
                 0
             }
         }
         HumanoidBone::Head => {
-            if matches!(norm, "head" | "head1" | "head_1" | "head_01") {
+            if matches!(bt.norm, "head" | "head1" | "head_1" | "head_01") {
                 100
-            } else if has("head") && !any(&["top", "end", "tip", "eye", "jaw"]) {
+            } else if bt.has("head") && !bt.any(&["top", "end", "tip", "eye", "jaw"]) {
                 80
             } else {
                 0
             }
         }
+        _ => 0,
+    }
+}
+
+fn score_arm(target: HumanoidBone, bt: &BoneTokens<'_>) -> u32 {
+    match target {
         HumanoidBone::LeftUpperArm | HumanoidBone::RightUpperArm => {
-            if any(&[
+            if bt.any(&[
                 "twist", "roll", "forearm", "fore", "lower", "lowerarm", "hand",
             ]) {
                 0
-            } else if (has("upper") && has("arm")) || any(&["upperarm", "uparm"]) {
+            } else if (bt.has("upper") && bt.has("arm")) || bt.any(&["upperarm", "uparm"]) {
                 100
-            } else if has("arm") && !any(&["collar", "clavicle"]) {
+            } else if bt.has("arm") && !bt.any(&["collar", "clavicle"]) {
                 90
             } else {
                 0
             }
         }
         HumanoidBone::LeftForearm | HumanoidBone::RightForearm => {
-            if any(&["twist", "roll", "hand", "finger", "thumb"]) {
+            if bt.any(&["twist", "roll", "hand", "finger", "thumb"]) {
                 0
-            } else if any(&["forearm", "lowerarm", "loarm"])
-                || (any(&["fore", "lower"]) && has("arm"))
+            } else if bt.any(&["forearm", "lowerarm", "loarm"])
+                || (bt.any(&["fore", "lower"]) && bt.has("arm"))
             {
                 100
-            } else if has("elbow") {
+            } else if bt.has("elbow") {
                 85
             } else {
                 0
             }
         }
         HumanoidBone::LeftTwist | HumanoidBone::RightTwist => {
-            if any(&["thigh", "calf", "leg", "upperarm"]) || (has("upper") && has("arm")) {
+            if bt.any(&["thigh", "calf", "leg", "upperarm"]) || (bt.has("upper") && bt.has("arm")) {
                 0
-            } else if any(&["twist", "roll"]) {
+            } else if bt.any(&["twist", "roll"]) {
                 100
             } else {
                 0
             }
         }
         HumanoidBone::LeftHand | HumanoidBone::RightHand => {
-            if any(&[
+            if bt.any(&[
                 "twist", "roll", "thumb", "index", "middle", "ring", "pinky", "finger", "end",
             ]) {
                 0
-            } else if has("hand") {
+            } else if bt.has("hand") {
                 100
-            } else if has("wrist") {
+            } else if bt.has("wrist") {
                 90
             } else {
                 0
             }
         }
+        _ => 0,
+    }
+}
+
+fn score_leg(target: HumanoidBone, bt: &BoneTokens<'_>) -> u32 {
+    match target {
         HumanoidBone::LeftThigh | HumanoidBone::RightThigh => {
-            if any(&["twist", "roll", "calf", "shin", "lower", "foot"]) {
+            if bt.any(&["twist", "roll", "calf", "shin", "lower", "foot"]) {
                 0
-            } else if has("thigh")
-                || any(&["upleg", "upperleg"])
-                || (any(&["up", "upper"]) && has("leg"))
+            } else if bt.has("thigh")
+                || bt.any(&["upleg", "upperleg"])
+                || (bt.any(&["up", "upper"]) && bt.has("leg"))
             {
                 100
             } else {
@@ -237,28 +309,29 @@ pub(super) fn match_bone_score(target: HumanoidBone, norm: &str) -> u32 {
             }
         }
         HumanoidBone::LeftCalf | HumanoidBone::RightCalf => {
-            if any(&[
+            if bt.any(&[
                 "twist", "roll", "thigh", "up", "upper", "upleg", "foot", "toe",
             ]) {
                 0
-            } else if any(&["calf", "shin", "lowerleg"]) || (has("lower") && has("leg")) {
+            } else if bt.any(&["calf", "shin", "lowerleg"]) || (bt.has("lower") && bt.has("leg")) {
                 100
-            } else if has("leg") || has("knee") {
+            } else if bt.has("leg") || bt.has("knee") {
                 88
             } else {
                 0
             }
         }
         HumanoidBone::LeftFoot | HumanoidBone::RightFoot => {
-            if any(&["toe", "toes", "ball", "end", "ik"]) {
+            if bt.any(&["toe", "toes", "ball", "end", "ik"]) {
                 0
-            } else if has("foot") {
+            } else if bt.has("foot") {
                 100
-            } else if has("ankle") {
+            } else if bt.has("ankle") {
                 90
             } else {
                 0
             }
         }
+        _ => 0,
     }
 }
