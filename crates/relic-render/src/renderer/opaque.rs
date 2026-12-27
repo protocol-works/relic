@@ -29,7 +29,7 @@ use super::material_cache::MatTexId;
 use super::scratch::{
     CachedGeoSlot, CachedResolvedMat, PrepareScratch, VisibleCaster, materialize_cached_instance,
 };
-use super::{GeoBatch, MeshDraw, Renderer};
+use super::{MeshDraw, Renderer};
 use crate::mesh::MeshPipelineKey;
 
 /// Number of coarse logarithmic front-to-back depth zones (`0..=7`) in the opaque draw sort key.
@@ -331,8 +331,14 @@ struct OpaqueRun {
     draw: MeshDraw,
     res: CachedResolvedMat,
     cutout: Option<(MatTexId, bool)>,
-    /// Whether the last draw is of this run, and extends to the next instance.
+    origin_centered: bool,
+    /// Whether the last draw in `opaque_draws` is of this run, and accumulates in registers below.
     drawn: bool,
+    range_end: u32,
+    depth_bucket: u16,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+    all_bounded: bool,
 }
 
 impl OpaqueRun {
@@ -358,7 +364,395 @@ impl OpaqueRun {
             cutout: res
                 .alpha_masked
                 .then_some((res.tex, res.pipeline.double_sided)),
+            origin_centered: geo.origin_centered,
             drawn: false,
+            range_end: 0,
+            depth_bucket: u16::MAX,
+            aabb_min: Vec3::splat(f32::INFINITY),
+            aabb_max: Vec3::splat(f32::NEG_INFINITY),
+            all_bounded: false,
+        }
+    }
+
+    #[inline]
+    fn flush_into(&mut self, opaque_draws: &mut [MeshDraw]) {
+        if !self.drawn {
+            return;
+        }
+        if let Some(last) = opaque_draws.last_mut() {
+            last.range.end = self.range_end;
+            last.depth_bucket = self.depth_bucket;
+            last.coarse_depth_bucket = coarse_opaque_depth_bucket(self.depth_bucket);
+            last.world_aabb = self
+                .all_bounded
+                .then(|| Aabb::new(self.aabb_min, self.aabb_max));
+        }
+        self.drawn = false;
+    }
+
+    #[inline]
+    fn begin_or_merge(
+        &mut self,
+        opaque_draws: &mut Vec<MeshDraw>,
+        start: u32,
+        depth_bucket: u16,
+        bounded: bool,
+        center: Vec3,
+        half: Vec3,
+    ) {
+        let lo = center - half;
+        let hi = center + half;
+        if let Some(last) = opaque_draws.last_mut()
+            && !last.is_gpu_indirect()
+            && last.range.end == start
+            && last.batch_id == self.draw.batch_id
+            && last.pipeline == self.draw.pipeline
+            && last.profile == self.draw.profile
+            && last.tex == self.draw.tex
+            && last.tbdr_tier == self.draw.tbdr_tier
+            && last.solid == self.draw.solid
+        {
+            self.range_end = start + 1;
+            self.depth_bucket = last.depth_bucket.min(depth_bucket);
+            match (last.world_aabb, bounded) {
+                (Some(prev), true) => {
+                    self.aabb_min = prev.min.min(lo);
+                    self.aabb_max = prev.max.max(hi);
+                    self.all_bounded = true;
+                }
+                _ => {
+                    self.all_bounded = false;
+                }
+            }
+        } else {
+            opaque_draws.push(MeshDraw {
+                range: start..start + 1,
+                coarse_depth_bucket: coarse_opaque_depth_bucket(depth_bucket),
+                depth_bucket,
+                world_aabb: bounded.then(|| Aabb::new(lo, hi)),
+                ..self.draw.clone()
+            });
+            self.range_end = start + 1;
+            self.depth_bucket = depth_bucket;
+            self.aabb_min = lo;
+            self.aabb_max = hi;
+            self.all_bounded = bounded;
+        }
+        self.drawn = true;
+    }
+
+    #[inline]
+    fn extend(&mut self, start: u32, depth_bucket: u16, bounded: bool, center: Vec3, half: Vec3) {
+        self.range_end = start + 1;
+        if depth_bucket < self.depth_bucket {
+            self.depth_bucket = depth_bucket;
+        }
+        if self.all_bounded {
+            if bounded {
+                self.aabb_min = self.aabb_min.min(center - half);
+                self.aabb_max = self.aabb_max.max(center + half);
+            } else {
+                self.all_bounded = false;
+            }
+        }
+    }
+}
+
+#[inline]
+fn untextured_mat_key_prefix(res: &CachedResolvedMat, samples: u32) -> u64 {
+    let tier = classify_opaque_tbdr_tier(res.solid, res.pipeline, samples) as u64;
+    (tier << 62)
+        | ((u64::from(res.pipeline_bucket) & 0x7fff) << 45)
+        | (u64::from(res.solid) << 18)
+        | (u64::from(res.pipeline.alpha_to_coverage) << 17)
+}
+
+#[inline]
+fn textured_mat_key_parts(res: &CachedResolvedMat, samples: u32) -> (u64, u64) {
+    let tier = classify_opaque_tbdr_tier(res.solid, res.pipeline, samples) as u64;
+    let hi = (tier << 48) | (u64::from(res.pipeline_bucket) << 32) | u64::from(res.tex.raw());
+    let lo_flags = (u64::from(res.solid) << 18) | (u64::from(res.pipeline.alpha_to_coverage) << 17);
+    (hi, lo_flags)
+}
+
+fn build_and_sort_untextured_order(scratch: &mut PrepareScratch, samples: u32) {
+    let total_items = scratch.opaque_cached.len() + scratch.opaque.len();
+    scratch.opaque_order_fast.clear();
+    scratch.opaque_order_fast.reserve(total_items);
+    let mut first_key: Option<u64> = None;
+    let mut or_diff = 0_u64;
+    {
+        let entries = &scratch.mesh_cache.entries;
+        let mat_slots = &scratch.mesh_cache.mat_slots;
+        let mut cached_mat: Option<(u32, u64)> = None;
+        for (i, cref) in scratch.opaque_cached.iter().enumerate() {
+            let meta = entries[cref.entry_idx as usize];
+            let prefix = match cached_mat {
+                Some((slot, p)) if slot == meta.mat_slot => p,
+                _ => {
+                    let Some(res) = mat_slots[meta.mat_slot as usize].resolved else {
+                        continue;
+                    };
+                    let p = untextured_mat_key_prefix(&res, samples);
+                    cached_mat = Some((meta.mat_slot, p));
+                    p
+                }
+            };
+            let key = prefix
+                | ((u64::from(cref.batch_order) & 0x03ff_ffff) << 19)
+                | (u64::from(!meta.cast_shadow()) << 16)
+                | u64::from(cref.depth_bucket);
+            let fk = *first_key.get_or_insert(key);
+            or_diff |= key ^ fk;
+            scratch.opaque_order_fast.push((key, i as u32));
+        }
+    }
+    for (i, item) in scratch.opaque.iter().enumerate() {
+        let tier = classify_opaque_tbdr_tier(item.solid, item.pipeline, samples) as u64;
+        let batch_tail = ((item.batch_order as u64 & 0x03ff_ffff) << 19)
+            | (u64::from(item.solid) << 18)
+            | (u64::from(item.pipeline.alpha_to_coverage) << 17)
+            | (u64::from(!item.cast_shadow) << 16)
+            | u64::from(item.depth_bucket);
+        let key = (tier << 62) | ((u64::from(item.pipeline_bucket) & 0x7fff) << 45) | batch_tail;
+        let fk = *first_key.get_or_insert(key);
+        or_diff |= key ^ fk;
+        scratch
+            .opaque_order_fast
+            .push((key, (i as u32) | OPAQUE_UNCACHED_TAG));
+    }
+    if scratch.opaque_order_fast.len() >= 128 && (or_diff >> 22) == 0 {
+        radix_sort_22bit(
+            &mut scratch.opaque_order_fast,
+            &mut scratch.opaque_order_fast_alt,
+        );
+    } else {
+        scratch.opaque_order_fast.sort_unstable_by_key(|&(k, _)| k);
+    }
+}
+
+fn build_and_sort_textured_order(scratch: &mut PrepareScratch, samples: u32) {
+    let total_items = scratch.opaque_cached.len() + scratch.opaque.len();
+    scratch.opaque_order_tex.clear();
+    scratch.opaque_order_tex.reserve(total_items);
+    {
+        let entries = &scratch.mesh_cache.entries;
+        let mat_slots = &scratch.mesh_cache.mat_slots;
+        let mut cached_mat: Option<(u32, u64, u64)> = None;
+        for (i, cref) in scratch.opaque_cached.iter().enumerate() {
+            let meta = entries[cref.entry_idx as usize];
+            let (hi, lo_flags) = match cached_mat {
+                Some((slot, h, lf)) if slot == meta.mat_slot => (h, lf),
+                _ => {
+                    let Some(res) = mat_slots[meta.mat_slot as usize].resolved else {
+                        continue;
+                    };
+                    let (h, lf) = textured_mat_key_parts(&res, samples);
+                    cached_mat = Some((meta.mat_slot, h, lf));
+                    (h, lf)
+                }
+            };
+            let lo = ((u64::from(cref.batch_order) & 0x1fff_ffff) << 19)
+                | lo_flags
+                | (u64::from(!meta.cast_shadow()) << 16)
+                | u64::from(cref.depth_bucket);
+            scratch.opaque_order_tex.push((hi, lo, i as u32));
+        }
+    }
+    for (i, item) in scratch.opaque.iter().enumerate() {
+        let tier = classify_opaque_tbdr_tier(item.solid, item.pipeline, samples) as u64;
+        let hi = (tier << 48) | (u64::from(item.pipeline_bucket) << 32) | u64::from(item.tex.raw());
+        let lo = ((item.batch_order as u64 & 0x1fff_ffff) << 19)
+            | (u64::from(item.solid) << 18)
+            | (u64::from(item.pipeline.alpha_to_coverage) << 17)
+            | (u64::from(!item.cast_shadow) << 16)
+            | u64::from(item.depth_bucket);
+        scratch
+            .opaque_order_tex
+            .push((hi, lo, (i as u32) | OPAQUE_UNCACHED_TAG));
+    }
+    scratch
+        .opaque_order_tex
+        .sort_unstable_by_key(|&(hi, lo, _)| (hi, lo));
+}
+
+struct OpaqueEmitState<'a> {
+    batches: &'a mut super::batch_arena::BatchArena,
+    motion: &'a mut super::motion::MotionHistory,
+    track_motion: bool,
+    outline_mesh_draws: &'a mut Vec<(BatchId, std::ops::Range<u32>)>,
+    opaque_draws: &'a mut Vec<MeshDraw>,
+    samples: u32,
+    collect_shadow_casters: bool,
+    run: Option<OpaqueRun>,
+}
+
+impl OpaqueEmitState<'_> {
+    #[inline]
+    fn flush_run(&mut self) {
+        if let Some(run) = &mut self.run {
+            run.flush_into(self.opaque_draws);
+        }
+    }
+
+    #[inline]
+    fn emit_cached(&mut self, scratch: &mut PrepareScratch, idx: usize) {
+        let cref = scratch.opaque_cached[idx];
+        let ei = cref.entry_idx as usize;
+        let meta = scratch.mesh_cache.entries[ei];
+        let slots = (meta.geo_slot, meta.mat_slot);
+        let run = match &mut self.run {
+            Some(run) if run.slots == slots => run,
+            slot_opt => {
+                if let Some(prev) = slot_opt.as_mut() {
+                    prev.flush_into(self.opaque_draws);
+                }
+                let geo = &scratch.mesh_cache.geo_slots[meta.geo_slot as usize];
+                let Some(res) = scratch.mesh_cache.mat_slots[meta.mat_slot as usize].resolved
+                else {
+                    *slot_opt = None;
+                    return;
+                };
+                slot_opt.insert(OpaqueRun::new(slots, geo, res, self.samples))
+            }
+        };
+        let batch_id = run.draw.batch_id;
+        let Some(batch) = self.batches.get_id_mut(batch_id) else {
+            return;
+        };
+        let cx = scratch.mesh_cache.cx[ei];
+        let cy = scratch.mesh_cache.cy[ei];
+        let cz = scratch.mesh_cache.cz[ei];
+        let pos = if run.origin_centered {
+            [cx, cy, cz]
+        } else {
+            scratch
+                .mesh_cache
+                .graph_worlds
+                .get(meta.node.index())
+                .map_or([0.0; 3], |w| w.w_axis.truncate().to_array())
+        };
+        let start = batch.instances.len() as u32;
+        batch.instances.push(materialize_cached_instance(
+            &run.res,
+            pos,
+            &scratch.mesh_cache.trs[ei],
+        ));
+        if self.track_motion {
+            self.motion.record(
+                run.draw.key,
+                start,
+                meta.node,
+                &batch.instances[start as usize],
+            );
+        }
+        if cref.outlined {
+            Renderer::push_outline_mesh_draw(self.outline_mesh_draws, batch_id, start);
+        }
+        let bounded = meta.is_frustum_culled();
+        let center = Vec3::new(cx, cy, cz);
+        let half = Vec3::new(
+            scratch.mesh_cache.hx[ei],
+            scratch.mesh_cache.hy[ei],
+            scratch.mesh_cache.hz[ei],
+        );
+        if self.collect_shadow_casters && meta.cast_shadow() {
+            scratch.visible_casters.push(VisibleCaster {
+                batch_id,
+                batch_order: cref.batch_order,
+                inst_idx: start,
+                cutout: run.cutout,
+                bounded,
+                center,
+                half,
+            });
+        }
+        if run.drawn {
+            run.extend(start, cref.depth_bucket, bounded, center, half);
+        } else {
+            run.begin_or_merge(
+                self.opaque_draws,
+                start,
+                cref.depth_bucket,
+                bounded,
+                center,
+                half,
+            );
+        }
+    }
+
+    fn emit_uncached(&mut self, scratch: &mut PrepareScratch, idx: usize) {
+        self.flush_run();
+        self.run = None;
+        let item = scratch.opaque[idx];
+        let Some(batch) = self.batches.get_id_mut(item.batch_id) else {
+            return;
+        };
+        let start = batch.instances.len() as u32;
+        batch.instances.push(item.instance);
+        if self.track_motion {
+            self.motion
+                .record(item.key, start, item.node, &item.instance);
+        }
+        if item.outlined {
+            Renderer::push_outline_mesh_draw(self.outline_mesh_draws, item.batch_id, start);
+        }
+        if self.collect_shadow_casters && item.cast_shadow {
+            let (bounded, center, half) = match item.world_aabb {
+                Some(wb) if item.frustum_culled => {
+                    (true, (wb.min + wb.max) * 0.5, (wb.max - wb.min) * 0.5)
+                }
+                _ => (false, Vec3::ZERO, Vec3::ZERO),
+            };
+            scratch.visible_casters.push(VisibleCaster {
+                batch_id: item.batch_id,
+                batch_order: item.batch_order as u32,
+                inst_idx: start,
+                cutout: item
+                    .alpha_masked
+                    .then_some((item.tex, item.pipeline.double_sided)),
+                bounded,
+                center,
+                half,
+            });
+        }
+        let tbdr_tier = classify_opaque_tbdr_tier(item.solid, item.pipeline, self.samples);
+        let item_bounds = if item.frustum_culled {
+            item.world_aabb
+        } else {
+            None
+        };
+        match self.opaque_draws.last_mut() {
+            Some(last)
+                if !last.is_gpu_indirect()
+                    && last.range.end == start
+                    && last.batch_id == item.batch_id
+                    && last.pipeline == item.pipeline
+                    && last.profile == item.profile
+                    && last.tex == item.tex
+                    && last.tbdr_tier == tbdr_tier
+                    && last.solid == item.solid =>
+            {
+                last.range.end = start + 1;
+                last.depth_bucket = last.depth_bucket.min(item.depth_bucket);
+                last.coarse_depth_bucket = coarse_opaque_depth_bucket(last.depth_bucket);
+                last.world_aabb = union_opt_aabb(last.world_aabb, item_bounds);
+            }
+            _ => self.opaque_draws.push(MeshDraw {
+                batch_id: item.batch_id,
+                key: item.key,
+                range: start..start + 1,
+                pipeline: item.pipeline,
+                profile: item.profile,
+                pipeline_bucket: item.pipeline_bucket,
+                tex: item.tex,
+                tbdr_tier,
+                coarse_depth_bucket: coarse_opaque_depth_bucket(item.depth_bucket),
+                depth_bucket: item.depth_bucket,
+                solid: item.solid,
+                world_aabb: item_bounds,
+                gpu_indirect: GpuIndirectKind::Direct,
+            }),
         }
     }
 }
@@ -383,6 +777,16 @@ impl Renderer {
         &self.opaque_draws[self.solid_opaque_count..]
     }
 
+    fn finalize_opaque_draws(&mut self) {
+        self.opaque_draws.sort_unstable_by_key(opaque_draw_sort_key);
+        self.solid_opaque_count = self
+            .opaque_draws
+            .partition_point(|d| d.tbdr_tier == OpaqueTbdrTier::Solid);
+        self.coverage_opaque_end = self
+            .opaque_draws
+            .partition_point(|d| d.tbdr_tier <= OpaqueTbdrTier::AlphaToCoverage);
+    }
+
     /// Assigns contiguous per-batch instance ranges for `scratch.opaque` (preserving 100% static
     /// auto-instancing across identical `(tbdr_tier, pipeline_bucket, tex, batch_order)` items
     /// while ordering instances front-to-back within each batch), then sorts and partitions
@@ -397,310 +801,67 @@ impl Renderer {
         if self.carry_opaque_assignment(scratch)
             || (scratch.opaque.is_empty() && scratch.opaque_cached.is_empty())
         {
-            self.opaque_draws.sort_unstable_by_key(opaque_draw_sort_key);
-            self.solid_opaque_count = self
-                .opaque_draws
-                .partition_point(|d| d.tbdr_tier == OpaqueTbdrTier::Solid);
-            self.coverage_opaque_end = self
-                .opaque_draws
-                .partition_point(|d| d.tbdr_tier <= OpaqueTbdrTier::AlphaToCoverage);
+            self.finalize_opaque_draws();
             return;
         }
         let samples = self.formats.samples;
         let all_untextured = !scratch.has_textured_opaque;
-        let total_items = scratch.opaque_cached.len() + scratch.opaque.len();
         if all_untextured {
-            scratch.opaque_order_fast.clear();
-            scratch.opaque_order_fast.reserve(total_items);
-            let mut first_key: Option<u64> = None;
-            let mut or_diff = 0_u64;
-            {
-                let entries = &scratch.mesh_cache.entries;
-                let mat_slots = &scratch.mesh_cache.mat_slots;
-                for (i, cref) in scratch.opaque_cached.iter().enumerate() {
-                    let meta = entries[cref.entry_idx as usize];
-                    let Some(res) = mat_slots[meta.mat_slot as usize].resolved else {
-                        continue;
-                    };
-                    let tier = classify_opaque_tbdr_tier(res.solid, res.pipeline, samples) as u64;
-                    let batch_tail = ((u64::from(cref.batch_order) & 0x03ff_ffff) << 19)
-                        | (u64::from(res.solid) << 18)
-                        | (u64::from(res.pipeline.alpha_to_coverage) << 17)
-                        | (u64::from(!meta.cast_shadow()) << 16)
-                        | u64::from(cref.depth_bucket);
-                    let key = (tier << 62)
-                        | ((u64::from(res.pipeline_bucket) & 0x7fff) << 45)
-                        | batch_tail;
-                    let fk = *first_key.get_or_insert(key);
-                    or_diff |= key ^ fk;
-                    scratch.opaque_order_fast.push((key, i as u32));
-                }
-            }
-            for (i, item) in scratch.opaque.iter().enumerate() {
-                let tier = classify_opaque_tbdr_tier(item.solid, item.pipeline, samples) as u64;
-                let batch_tail = ((item.batch_order as u64 & 0x03ff_ffff) << 19)
-                    | (u64::from(item.solid) << 18)
-                    | (u64::from(item.pipeline.alpha_to_coverage) << 17)
-                    | (u64::from(!item.cast_shadow) << 16)
-                    | u64::from(item.depth_bucket);
-                let key =
-                    (tier << 62) | ((u64::from(item.pipeline_bucket) & 0x7fff) << 45) | batch_tail;
-                let fk = *first_key.get_or_insert(key);
-                or_diff |= key ^ fk;
-                scratch
-                    .opaque_order_fast
-                    .push((key, (i as u32) | OPAQUE_UNCACHED_TAG));
-            }
-            if scratch.opaque_order_fast.len() >= 128 && (or_diff >> 22) == 0 {
-                radix_sort_22bit(
-                    &mut scratch.opaque_order_fast,
-                    &mut scratch.opaque_order_fast_alt,
-                );
-            } else {
-                scratch.opaque_order_fast.sort_unstable_by_key(|&(k, _)| k);
-            }
+            build_and_sort_untextured_order(scratch, samples);
         } else {
-            scratch.opaque_order_tex.clear();
-            scratch.opaque_order_tex.reserve(total_items);
-            {
-                let entries = &scratch.mesh_cache.entries;
-                let mat_slots = &scratch.mesh_cache.mat_slots;
-                for (i, cref) in scratch.opaque_cached.iter().enumerate() {
-                    let meta = entries[cref.entry_idx as usize];
-                    let Some(res) = mat_slots[meta.mat_slot as usize].resolved else {
-                        continue;
-                    };
-                    let tier = classify_opaque_tbdr_tier(res.solid, res.pipeline, samples) as u64;
-                    let hi = (tier << 48)
-                        | (u64::from(res.pipeline_bucket) << 32)
-                        | u64::from(res.tex.raw());
-                    let lo = ((u64::from(cref.batch_order) & 0x1fff_ffff) << 19)
-                        | (u64::from(res.solid) << 18)
-                        | (u64::from(res.pipeline.alpha_to_coverage) << 17)
-                        | (u64::from(!meta.cast_shadow()) << 16)
-                        | u64::from(cref.depth_bucket);
-                    scratch.opaque_order_tex.push((hi, lo, i as u32));
-                }
-            }
-            for (i, item) in scratch.opaque.iter().enumerate() {
-                let tier = classify_opaque_tbdr_tier(item.solid, item.pipeline, samples) as u64;
-                let hi = (tier << 48)
-                    | (u64::from(item.pipeline_bucket) << 32)
-                    | u64::from(item.tex.raw());
-                let lo = ((item.batch_order as u64 & 0x1fff_ffff) << 19)
-                    | (u64::from(item.solid) << 18)
-                    | (u64::from(item.pipeline.alpha_to_coverage) << 17)
-                    | (u64::from(!item.cast_shadow) << 16)
-                    | u64::from(item.depth_bucket);
-                scratch
-                    .opaque_order_tex
-                    .push((hi, lo, (i as u32) | OPAQUE_UNCACHED_TAG));
-            }
-            scratch
-                .opaque_order_tex
-                .sort_unstable_by_key(|&(hi, lo, _)| (hi, lo));
+            build_and_sort_textured_order(scratch, samples);
         }
 
-        {
-            let batches = &mut self.batches;
-            let motion = &mut self.motion;
-            let track_motion = motion.is_enabled();
-            let outline_mesh_draws = &mut self.outline_mesh_draws;
-            let opaque_draws = &mut self.opaque_draws;
-            let graph_worlds = &scratch.mesh_cache.graph_worlds;
-            let mut run: Option<OpaqueRun> = None;
-            let mut active_id: Option<BatchId> = None;
-            let mut active_batch: Option<&mut GeoBatch> = None;
-            let count = if all_untextured {
+        let track_motion = self.motion.is_enabled();
+        if collect_shadow_casters {
+            let total = if all_untextured {
                 scratch.opaque_order_fast.len()
             } else {
                 scratch.opaque_order_tex.len()
             };
+            scratch.visible_casters.reserve(total);
+        }
+        let mut emit = OpaqueEmitState {
+            batches: &mut self.batches,
+            motion: &mut self.motion,
+            track_motion,
+            outline_mesh_draws: &mut self.outline_mesh_draws,
+            opaque_draws: &mut self.opaque_draws,
+            samples,
+            collect_shadow_casters,
+            run: None,
+        };
+        if all_untextured && scratch.opaque.is_empty() {
+            let count = scratch.opaque_order_fast.len();
             for ord in 0..count {
-                let tagged = if all_untextured {
-                    scratch.opaque_order_fast[ord].1
-                } else {
-                    scratch.opaque_order_tex[ord].2
-                };
+                let idx = scratch.opaque_order_fast[ord].1 as usize;
+                emit.emit_cached(scratch, idx);
+            }
+        } else if all_untextured {
+            let count = scratch.opaque_order_fast.len();
+            for ord in 0..count {
+                let tagged = scratch.opaque_order_fast[ord].1;
                 if (tagged & OPAQUE_UNCACHED_TAG) == 0 {
-                    let cref = scratch.opaque_cached[tagged as usize];
-                    let ei = cref.entry_idx as usize;
-                    let meta = scratch.mesh_cache.entries[ei];
-                    let slots = (meta.geo_slot, meta.mat_slot);
-                    let run = match &mut run {
-                        Some(run) if run.slots == slots => run,
-                        _ => {
-                            let geo = &scratch.mesh_cache.geo_slots[meta.geo_slot as usize];
-                            let Some(res) =
-                                scratch.mesh_cache.mat_slots[meta.mat_slot as usize].resolved
-                            else {
-                                continue;
-                            };
-                            run.insert(OpaqueRun::new(slots, geo, res, samples))
-                        }
-                    };
-                    let batch_id = run.draw.batch_id;
-                    if active_id != Some(batch_id) {
-                        active_id = Some(batch_id);
-                        active_batch = batches.get_id_mut(batch_id);
-                    }
-                    let Some(batch) = active_batch.as_deref_mut() else {
-                        continue;
-                    };
-                    let start = batch.instances.len() as u32;
-                    let pos = graph_worlds
-                        .get(meta.node.index())
-                        .map_or([0.0; 3], |w| w.w_axis.truncate().to_array());
-                    let inst =
-                        materialize_cached_instance(&run.res, pos, &scratch.mesh_cache.trs[ei]);
-                    batch.instances.push(inst);
-                    if track_motion {
-                        motion.record(run.draw.key, start, meta.node, &inst);
-                    }
-                    if cref.outlined {
-                        Self::push_outline_mesh_draw(outline_mesh_draws, batch_id, start);
-                    }
-                    let bounded = meta.is_frustum_culled();
-                    let center = Vec3::new(
-                        scratch.mesh_cache.cx[ei],
-                        scratch.mesh_cache.cy[ei],
-                        scratch.mesh_cache.cz[ei],
-                    );
-                    let half = Vec3::new(
-                        scratch.mesh_cache.hx[ei],
-                        scratch.mesh_cache.hy[ei],
-                        scratch.mesh_cache.hz[ei],
-                    );
-                    if collect_shadow_casters && meta.cast_shadow() {
-                        scratch.visible_casters.push(VisibleCaster {
-                            batch_id,
-                            batch_order: cref.batch_order,
-                            inst_idx: start,
-                            cutout: run.cutout,
-                            bounded,
-                            center,
-                            half,
-                        });
-                    }
-                    let item_bounds = bounded.then(|| Aabb::new(center - half, center + half));
-                    match opaque_draws.last_mut() {
-                        Some(last)
-                            if run.drawn
-                                || (!last.is_gpu_indirect()
-                                    && last.range.end == start
-                                    && last.batch_id == batch_id
-                                    && last.pipeline == run.draw.pipeline
-                                    && last.profile == run.draw.profile
-                                    && last.tex == run.draw.tex
-                                    && last.tbdr_tier == run.draw.tbdr_tier
-                                    && last.solid == run.draw.solid) =>
-                        {
-                            last.range.end = start + 1;
-                            if cref.depth_bucket < last.depth_bucket {
-                                last.depth_bucket = cref.depth_bucket;
-                                last.coarse_depth_bucket =
-                                    coarse_opaque_depth_bucket(cref.depth_bucket);
-                            }
-                            last.world_aabb = union_opt_aabb(last.world_aabb, item_bounds);
-                        }
-                        _ => opaque_draws.push(MeshDraw {
-                            range: start..start + 1,
-                            coarse_depth_bucket: coarse_opaque_depth_bucket(cref.depth_bucket),
-                            depth_bucket: cref.depth_bucket,
-                            world_aabb: item_bounds,
-                            ..run.draw.clone()
-                        }),
-                    }
-                    run.drawn = true;
-                    continue;
-                }
-
-                run = None;
-                let idx = (tagged & !OPAQUE_UNCACHED_TAG) as usize;
-                let item = &scratch.opaque[idx];
-                if active_id != Some(item.batch_id) {
-                    active_id = Some(item.batch_id);
-                    active_batch = batches.get_id_mut(item.batch_id);
-                }
-                let Some(batch) = active_batch.as_deref_mut() else {
-                    continue;
-                };
-                let start = batch.instances.len() as u32;
-                batch.instances.push(item.instance);
-                if track_motion {
-                    motion.record(item.key, start, item.node, &item.instance);
-                }
-                if item.outlined {
-                    Self::push_outline_mesh_draw(outline_mesh_draws, item.batch_id, start);
-                }
-                if collect_shadow_casters && item.cast_shadow {
-                    let (bounded, center, half) = match item.world_aabb {
-                        Some(wb) if item.frustum_culled => {
-                            (true, (wb.min + wb.max) * 0.5, (wb.max - wb.min) * 0.5)
-                        }
-                        _ => (false, Vec3::ZERO, Vec3::ZERO),
-                    };
-                    scratch.visible_casters.push(VisibleCaster {
-                        batch_id: item.batch_id,
-                        batch_order: item.batch_order as u32,
-                        inst_idx: start,
-                        cutout: item
-                            .alpha_masked
-                            .then_some((item.tex, item.pipeline.double_sided)),
-                        bounded,
-                        center,
-                        half,
-                    });
-                }
-                let tbdr_tier = classify_opaque_tbdr_tier(item.solid, item.pipeline, samples);
-                let item_bounds = if item.frustum_culled {
-                    item.world_aabb
+                    emit.emit_cached(scratch, tagged as usize);
                 } else {
-                    None
-                };
-                match opaque_draws.last_mut() {
-                    Some(last)
-                        if !last.is_gpu_indirect()
-                            && last.range.end == start
-                            && last.batch_id == item.batch_id
-                            && last.pipeline == item.pipeline
-                            && last.profile == item.profile
-                            && last.tex == item.tex
-                            && last.tbdr_tier == tbdr_tier
-                            && last.solid == item.solid =>
-                    {
-                        last.range.end = start + 1;
-                        last.depth_bucket = last.depth_bucket.min(item.depth_bucket);
-                        last.coarse_depth_bucket = coarse_opaque_depth_bucket(last.depth_bucket);
-                        last.world_aabb = union_opt_aabb(last.world_aabb, item_bounds);
-                    }
-                    _ => opaque_draws.push(MeshDraw {
-                        batch_id: item.batch_id,
-                        key: item.key,
-                        range: start..start + 1,
-                        pipeline: item.pipeline,
-                        profile: item.profile,
-                        pipeline_bucket: item.pipeline_bucket,
-                        tex: item.tex,
-                        tbdr_tier,
-                        coarse_depth_bucket: coarse_opaque_depth_bucket(item.depth_bucket),
-                        depth_bucket: item.depth_bucket,
-                        solid: item.solid,
-                        world_aabb: item_bounds,
-                        gpu_indirect: GpuIndirectKind::Direct,
-                    }),
+                    emit.emit_uncached(scratch, (tagged & !OPAQUE_UNCACHED_TAG) as usize);
+                }
+            }
+        } else {
+            let count = scratch.opaque_order_tex.len();
+            for ord in 0..count {
+                let tagged = scratch.opaque_order_tex[ord].2;
+                if (tagged & OPAQUE_UNCACHED_TAG) == 0 {
+                    emit.emit_cached(scratch, tagged as usize);
+                } else {
+                    emit.emit_uncached(scratch, (tagged & !OPAQUE_UNCACHED_TAG) as usize);
                 }
             }
         }
+        emit.flush_run();
 
         self.record_opaque_assignment(first_draw, first_outline, scratch);
-        self.opaque_draws.sort_unstable_by_key(opaque_draw_sort_key);
-        self.solid_opaque_count = self
-            .opaque_draws
-            .partition_point(|d| d.tbdr_tier == OpaqueTbdrTier::Solid);
-        self.coverage_opaque_end = self
-            .opaque_draws
-            .partition_point(|d| d.tbdr_tier <= OpaqueTbdrTier::AlphaToCoverage);
+        self.finalize_opaque_draws();
     }
 }
 

@@ -252,95 +252,124 @@ impl fmt::Debug for Font {
     }
 }
 
+fn resolve_sfnt_directory(r: Reader<'_>) -> Result<usize, FontError> {
+    match &r.tag(0)? {
+        [0, 1, 0, 0] | b"true" => Ok(0),
+        b"ttcf" => {
+            if r.u32(8)? == 0 {
+                return Err(FontError::Malformed("font collection contains no faces"));
+            }
+            let face = r.u32(12)? as usize;
+            match &r.tag(face)? {
+                [0, 1, 0, 0] | b"true" => Ok(face),
+                b"OTTO" => Err(FontError::UnsupportedOutlines("OpenType CFF")),
+                _ => Err(FontError::InvalidMagic),
+            }
+        }
+        b"OTTO" => Err(FontError::UnsupportedOutlines("OpenType CFF")),
+        b"wOFF" | b"wOF2" => Err(FontError::UnsupportedOutlines("compressed WOFF")),
+        _ => Err(FontError::InvalidMagic),
+    }
+}
+
+struct SfntDirectory<'a> {
+    r: Reader<'a>,
+    offset: usize,
+}
+
+impl<'a> SfntDirectory<'a> {
+    fn find(&self, tag: &[u8; 4]) -> Result<Option<usize>, FontError> {
+        let tables = usize::from(self.r.u16(offset(self.offset, 4)?)?);
+        for i in 0..tables {
+            let record = offset(self.offset, 12 + i * 16)?;
+            if &self.r.tag(record)? == tag {
+                let start = self.r.u32(record + 8)? as usize;
+                return if start < self.r.len() {
+                    Ok(Some(start))
+                } else {
+                    Err(FontError::Truncated)
+                };
+            }
+        }
+        Ok(None)
+    }
+
+    fn require(&self, tag: &[u8; 4], name: &'static str) -> Result<usize, FontError> {
+        self.find(tag)?.ok_or(FontError::MissingTable(name))
+    }
+}
+
+fn parse_head_table(r: Reader<'_>, head: usize) -> Result<(u16, bool), FontError> {
+    let units_per_em = r.u16(head + 18)?;
+    if units_per_em == 0 {
+        return Err(FontError::Malformed("head declares zero units per em"));
+    }
+    let long_loca = match r.i16(head + 50)? {
+        0 => false,
+        1 => true,
+        _ => return Err(FontError::Malformed("head declares an unknown loca format")),
+    };
+    Ok((units_per_em, long_loca))
+}
+
+fn parse_loca_table(
+    r: Reader<'_>,
+    loca_table: usize,
+    glyph_count: u16,
+    long_loca: bool,
+) -> Result<Vec<u32>, FontError> {
+    let entries = usize::from(glyph_count) + 1;
+    let mut loca = Vec::with_capacity(entries);
+    for i in 0..entries {
+        loca.push(if long_loca {
+            r.u32(offset(loca_table, i * 4)?)?
+        } else {
+            u32::from(r.u16(offset(loca_table, i * 2)?)?) * 2
+        });
+    }
+    Ok(loca)
+}
+
 impl Font {
     /// Parses a TrueType font (or the first face of a TrueType collection) from memory.
     pub fn from_bytes(data: impl Into<Arc<[u8]>>) -> Result<Self, FontError> {
         let data: Arc<[u8]> = data.into();
         let r = Reader::new(&data);
-        let directory = match &r.tag(0)? {
-            [0, 1, 0, 0] | b"true" => 0,
-            b"ttcf" => {
-                if r.u32(8)? == 0 {
-                    return Err(FontError::Malformed("font collection contains no faces"));
-                }
-                let face = r.u32(12)? as usize;
-                match &r.tag(face)? {
-                    [0, 1, 0, 0] | b"true" => face,
-                    b"OTTO" => return Err(FontError::UnsupportedOutlines("OpenType CFF")),
-                    _ => return Err(FontError::InvalidMagic),
-                }
-            }
-            b"OTTO" => return Err(FontError::UnsupportedOutlines("OpenType CFF")),
-            b"wOFF" | b"wOF2" => return Err(FontError::UnsupportedOutlines("compressed WOFF")),
-            _ => return Err(FontError::InvalidMagic),
+        let dir = SfntDirectory {
+            r,
+            offset: resolve_sfnt_directory(r)?,
         };
 
-        let find = |tag: &[u8; 4]| -> Result<Option<usize>, FontError> {
-            let tables = usize::from(r.u16(offset(directory, 4)?)?);
-            for i in 0..tables {
-                let record = offset(directory, 12 + i * 16)?;
-                if &r.tag(record)? == tag {
-                    let start = r.u32(record + 8)? as usize;
-                    return if start < r.len() {
-                        Ok(Some(start))
-                    } else {
-                        Err(FontError::Truncated)
-                    };
-                }
-            }
-            Ok(None)
-        };
-        let require = |tag: &[u8; 4], name: &'static str| -> Result<usize, FontError> {
-            find(tag)?.ok_or(FontError::MissingTable(name))
-        };
-
-        let head = require(b"head", "head")?;
-        let units_per_em = r.u16(head + 18)?;
-        if units_per_em == 0 {
-            return Err(FontError::Malformed("head declares zero units per em"));
-        }
-        let long_loca = match r.i16(head + 50)? {
-            0 => false,
-            1 => true,
-            _ => return Err(FontError::Malformed("head declares an unknown loca format")),
-        };
-
-        let glyph_count = r.u16(require(b"maxp", "maxp")? + 4)?;
+        let (units_per_em, long_loca) = parse_head_table(r, dir.require(b"head", "head")?)?;
+        let glyph_count = r.u16(dir.require(b"maxp", "maxp")? + 4)?;
         if glyph_count == 0 {
             return Err(FontError::Malformed("maxp declares no glyphs"));
         }
 
-        let hhea = require(b"hhea", "hhea")?;
+        let hhea = dir.require(b"hhea", "hhea")?;
         let em = f32::from(units_per_em);
         let ascent = f32::from(r.i16(hhea + 4)?) / em;
         let descent = f32::from(r.i16(hhea + 6)?) / em;
         let line_gap = f32::from(r.i16(hhea + 8)?) / em;
         let metric_count = r.u16(hhea + 34)?;
         let advances =
-            tables::parse_advances(r, require(b"hmtx", "hmtx")?, metric_count, glyph_count)?;
+            tables::parse_advances(r, dir.require(b"hmtx", "hmtx")?, metric_count, glyph_count)?;
 
-        let Some(glyf) = find(b"glyf")? else {
-            return Err(if find(b"CFF ")?.is_some() || find(b"CFF2")?.is_some() {
-                FontError::UnsupportedOutlines("OpenType CFF")
-            } else {
-                FontError::MissingTable("glyf")
-            });
+        let Some(glyf) = dir.find(b"glyf")? else {
+            return Err(
+                if dir.find(b"CFF ")?.is_some() || dir.find(b"CFF2")?.is_some() {
+                    FontError::UnsupportedOutlines("OpenType CFF")
+                } else {
+                    FontError::MissingTable("glyf")
+                },
+            );
         };
-        let loca_table = require(b"loca", "loca")?;
-        let entries = usize::from(glyph_count) + 1;
-        let mut loca = Vec::with_capacity(entries);
-        for i in 0..entries {
-            loca.push(if long_loca {
-                r.u32(offset(loca_table, i * 4)?)?
-            } else {
-                u32::from(r.u16(offset(loca_table, i * 2)?)?) * 2
-            });
-        }
-
-        let cmap = tables::parse_cmap(r, require(b"cmap", "cmap")?, glyph_count)?;
+        let loca = parse_loca_table(r, dir.require(b"loca", "loca")?, glyph_count, long_loca)?;
+        let cmap = tables::parse_cmap(r, dir.require(b"cmap", "cmap")?, glyph_count)?;
         // Kerning is optional polish: a missing, misplaced, or damaged table degrades to
         // "no kerning" instead of rejecting the font.
-        let kerning = find(b"kern")
+        let kerning = dir
+            .find(b"kern")
             .ok()
             .flatten()
             .and_then(|kern| tables::parse_kerning(r, kern).ok())
