@@ -80,11 +80,24 @@ fn fs_hiz_mip0(in: FsOut) -> @location(0) vec4<f32> {
     let base = vec2<i32>(in.position.xy) * 2;
     let odd = (src_dims & vec2<i32>(1));
     let extra = odd * vec2<i32>(i32(src_dims.x > 1), i32(src_dims.y > 1));
-    var closest = 1.0;
-    for (var dy: i32 = 0; dy < 2 + extra.y; dy = dy + 1) {
-        for (var dx: i32 = 0; dx < 2 + extra.x; dx = dx + 1) {
-            let px = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), max_px);
-            closest = min(closest, load_depth(px));
+    let d00 = load_depth(clamp(base, vec2<i32>(0), max_px));
+    let d10 = load_depth(clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_px));
+    let d01 = load_depth(clamp(base + vec2<i32>(0, 1), vec2<i32>(0), max_px));
+    let d11 = load_depth(clamp(base + vec2<i32>(1, 1), vec2<i32>(0), max_px));
+    var closest = min(min(d00, d10), min(d01, d11));
+    if extra.x != 0 {
+        closest = min(closest, min(
+            load_depth(clamp(base + vec2<i32>(2, 0), vec2<i32>(0), max_px)),
+            load_depth(clamp(base + vec2<i32>(2, 1), vec2<i32>(0), max_px)),
+        ));
+    }
+    if extra.y != 0 {
+        closest = min(closest, min(
+            load_depth(clamp(base + vec2<i32>(0, 2), vec2<i32>(0), max_px)),
+            load_depth(clamp(base + vec2<i32>(1, 2), vec2<i32>(0), max_px)),
+        ));
+        if extra.x != 0 {
+            closest = min(closest, load_depth(clamp(base + vec2<i32>(2, 2), vec2<i32>(0), max_px)));
         }
     }
     return vec4<f32>(closest, 0.0, 0.0, 1.0);
@@ -103,11 +116,24 @@ fn fs_hiz_down(in: FsOut) -> @location(0) vec4<f32> {
     let base = vec2<i32>(in.position.xy) * 2;
     let odd = (src_dims & vec2<i32>(1));
     let extra = odd * vec2<i32>(i32(src_dims.x > 1), i32(src_dims.y > 1));
-    var closest = 1.0;
-    for (var dy: i32 = 0; dy < 2 + extra.y; dy = dy + 1) {
-        for (var dx: i32 = 0; dx < 2 + extra.x; dx = dx + 1) {
-            let px = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), max_px);
-            closest = min(closest, textureLoad(src_tex, px, 0).r);
+    let d00 = textureLoad(src_tex, clamp(base, vec2<i32>(0), max_px), 0).r;
+    let d10 = textureLoad(src_tex, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_px), 0).r;
+    let d01 = textureLoad(src_tex, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), max_px), 0).r;
+    let d11 = textureLoad(src_tex, clamp(base + vec2<i32>(1, 1), vec2<i32>(0), max_px), 0).r;
+    var closest = min(min(d00, d10), min(d01, d11));
+    if extra.x != 0 {
+        closest = min(closest, min(
+            textureLoad(src_tex, clamp(base + vec2<i32>(2, 0), vec2<i32>(0), max_px), 0).r,
+            textureLoad(src_tex, clamp(base + vec2<i32>(2, 1), vec2<i32>(0), max_px), 0).r,
+        ));
+    }
+    if extra.y != 0 {
+        closest = min(closest, min(
+            textureLoad(src_tex, clamp(base + vec2<i32>(0, 2), vec2<i32>(0), max_px), 0).r,
+            textureLoad(src_tex, clamp(base + vec2<i32>(1, 2), vec2<i32>(0), max_px), 0).r,
+        ));
+        if extra.x != 0 {
+            closest = min(closest, textureLoad(src_tex, clamp(base + vec2<i32>(2, 2), vec2<i32>(0), max_px), 0).r);
         }
     }
     return vec4<f32>(closest, 0.0, 0.0, 1.0);
@@ -216,18 +242,23 @@ fn trace(
     let toward = d.xy > vec2<f32>(0.0);
     let step01 = select(vec2<f32>(0.0), vec2<f32>(1.0), toward);
     let nudge = select(vec2<f32>(-0.01), vec2<f32>(0.01), toward);
+    let inv_d = vec2<f32>(1.0) / d.xy;
+    let o_inv_d = o.xy * inv_d;
+    let dz_pos = d.z > 0.0;
+    let inv_dz = select(0.0, 1.0 / max(d.z, 1e-7), dz_pos);
 
-    let screen_exit = (select(vec2<f32>(0.0), size, toward) - o.xy) / d.xy;
+    let screen_exit = select(vec2<f32>(0.0), size, toward) * inv_d - o_inv_d;
     var t_max = min(1.0, min(screen_exit.x, screen_exit.y));
-    if d.z > 0.0 {
-        t_max = min(t_max, (0.99999 - o.z) / d.z);
+    if dz_pos {
+        t_max = min(t_max, (0.99999 - o.z) * inv_dz);
     }
 
     let max_level = i32(u.params2.y);
     let thickness = u.params.y;
 
-    let start_cell = f32((1u << u32(min_level)));
-    let first = ((floor(o.xy / start_cell) + step01) * start_cell + nudge - o.xy) / d.xy;
+    var cell_size = f32((1u << u32(min_level)));
+    var inv_cell_size = 1.0 / cell_size;
+    let first = ((floor(o.xy * inv_cell_size) + step01) * cell_size + nudge) * inv_d - o_inv_d;
     var t = max(min(first.x, first.y), 0.0);
     var level: i32 = min_level;
 
@@ -236,17 +267,18 @@ fn trace(
             return miss;
         }
         let p = o + d * t;
-        let cell_size = f32((1u << u32(level)));
-        let cell = floor(p.xy / cell_size);
+        let cell = floor(p.xy * inv_cell_size);
         let closest = load_hiz(vec2<i32>(cell), level, full_max_px);
 
         let boundary = (cell + step01) * cell_size + nudge;
-        let exit = (boundary - o.xy) / d.xy;
+        let exit = boundary * inv_d - o_inv_d;
         let t_exit = min(exit.x, exit.y);
 
         if p.z >= closest {
             if level > min_level {
                 level = level - 1;
+                cell_size *= 0.5;
+                inv_cell_size *= 2.0;
                 continue;
             }
             if linear_dist(p.z) - linear_dist(closest) <= thickness {
@@ -255,42 +287,58 @@ fn trace(
             t = t_exit;
             continue;
         }
-        if d.z > 0.0 {
-            let t_depth = (closest - o.z) / d.z;
+        if dz_pos {
+            let t_depth = (closest - o.z) * inv_dz;
             if t_depth < t_exit {
                 t = max(t_depth, t);
                 if level == min_level {
                     return vec4<f32>((o + d * t).xy, closest, 1.0);
                 }
                 level = level - 1;
+                cell_size *= 0.5;
+                inv_cell_size *= 2.0;
                 continue;
             }
         }
         t = t_exit;
-        level = min(level + 1, max_level);
+        if level < max_level {
+            level = level + 1;
+            cell_size *= 2.0;
+            inv_cell_size *= 0.5;
+        }
     }
     return miss;
 }
 
-fn is_valid_receiver(px: vec2<i32>, max_roughness: f32) -> bool {
+struct ReceiverSample {
+    surface: vec4<f32>,
+    depth: f32,
+    valid: bool,
+};
+
+fn load_valid_receiver(px: vec2<i32>, max_roughness: f32) -> ReceiverSample {
+    let invalid = ReceiverSample(vec4<f32>(0.0), 1.0, false);
     let depth = load_depth(px);
     if depth >= 0.99999 {
-        return false;
+        return invalid;
     }
     let surface = textureLoad(surface_nr_tex, px, 0);
     if surface.a < 0.5 || surface.b >= max_roughness {
-        return false;
+        return invalid;
     }
     let surface_f0 = textureLoad(surface_f0_tex, px, 0);
     if surface_f0.a <= 1e-3 {
-        return false;
+        return invalid;
     }
     let s_depth = textureLoad(surface_depth_tex, px, 0);
     if abs(s_depth - depth) <= 1e-5 {
-        return true;
+        return ReceiverSample(surface, depth, true);
     }
     let dist = linear_dist(depth);
-    return abs(linear_dist(s_depth) - dist) <= 0.02 * dist + 0.005;
+    if abs(linear_dist(s_depth) - dist) <= 0.02 * dist + 0.005 {
+        return ReceiverSample(surface, depth, true);
+    }
+    return invalid;
 }
 
 @fragment
@@ -305,24 +353,25 @@ fn fs_ssr_trace(in: FsOut) -> @location(0) vec4<f32> {
     // on normal-mapped / grout-lined floors from jumping between glossy tile and dry grout at 60 Hz.
     let sub_seed = u32(half_px.x) ^ (u32(half_px.y) * 3u);
     var px = clamp(base_px + quad_subpixel(sub_seed), vec2<i32>(0), full_max);
-    if !is_valid_receiver(px, max_roughness) {
-        var found = false;
+    var rec = load_valid_receiver(px, max_roughness);
+    if !rec.valid {
         for (var alt: u32 = 1u; alt < 4u; alt = alt + 1u) {
             let cand = clamp(base_px + quad_subpixel(sub_seed + alt), vec2<i32>(0), full_max);
-            if is_valid_receiver(cand, max_roughness) {
+            let cand_rec = load_valid_receiver(cand, max_roughness);
+            if cand_rec.valid {
                 px = cand;
-                found = true;
+                rec = cand_rec;
                 break;
             }
         }
-        if !found {
+        if !rec.valid {
             return vec4<f32>(0.0);
         }
     }
 
-    let surface = textureLoad(surface_nr_tex, px, 0);
+    let surface = rec.surface;
     let roughness = surface.b;
-    let depth = load_depth(px);
+    let depth = rec.depth;
     let dist = linear_dist(depth);
     let uv = (vec2<f32>(px) + vec2<f32>(0.5)) * u.viewport.zw;
     let p = view_pos(uv, depth);
@@ -336,6 +385,10 @@ fn fs_ssr_trace(in: FsOut) -> @location(0) vec4<f32> {
     var r = reflect(v, h);
     if dot(n, r) <= 1e-3 {
         r = reflect(v, n);
+    }
+    // Rays pointing back toward the camera have zero `1.0 - smoothstep(0.3, 0.7, r.z)` confidence.
+    if r.z >= 0.7 {
+        return vec4<f32>(0.0);
     }
 
     let px_size = select(1.0, dist, is_persp) * 2.0 / max(abs(u.proj[1][1]) * u.viewport.y, 1e-4);
@@ -414,25 +467,35 @@ fn clip_to_box(lo: vec3<f32>, hi: vec3<f32>, history: vec3<f32>) -> vec3<f32> {
     return center + offset / max(max(units.x, max(units.y, units.z)), 1.0);
 }
 
-fn is_valid_receiver(px: vec2<i32>, max_roughness: f32) -> bool {
+struct FilterReceiver {
+    surface: vec4<f32>,
+    depth: f32,
+    valid: bool,
+};
+
+fn load_valid_filter_receiver(px: vec2<i32>, max_roughness: f32) -> FilterReceiver {
+    let invalid = FilterReceiver(vec4<f32>(0.0), 1.0, false);
     let depth = load_depth(px);
     if depth >= 0.99999 {
-        return false;
+        return invalid;
     }
     let surface = textureLoad(surface_nr_tex, px, 0);
     if surface.a < 0.5 || surface.b >= max_roughness {
-        return false;
+        return invalid;
     }
     let surface_f0 = textureLoad(surface_f0_tex, px, 0);
     if surface_f0.a <= 1e-3 {
-        return false;
+        return invalid;
     }
     let s_depth = textureLoad(surface_depth_tex, px, 0);
     if abs(s_depth - depth) <= 1e-5 {
-        return true;
+        return FilterReceiver(surface, depth, true);
     }
     let dist = linear_dist(depth);
-    return abs(linear_dist(s_depth) - dist) <= 0.02 * dist + 0.005;
+    if abs(linear_dist(s_depth) - dist) <= 0.02 * dist + 0.005 {
+        return FilterReceiver(surface, depth, true);
+    }
+    return invalid;
 }
 
 fn sample_prefiltered_hdr(hit_uv: vec2<f32>, cone_lod: f32) -> vec3<f32> {
@@ -476,24 +539,25 @@ fn fs_ssr_filter(in: FsOut) -> @location(0) vec4<f32> {
     // on normal-mapped / grout-lined floors from jumping between glossy tile and dry grout at 60 Hz.
     let sub_seed = u32(half_px.x) ^ (u32(half_px.y) * 3u);
     var px = clamp(base_px + quad_subpixel(sub_seed), vec2<i32>(0), full_max);
-    if !is_valid_receiver(px, max_roughness) {
-        var found = false;
+    var rec = load_valid_filter_receiver(px, max_roughness);
+    if !rec.valid {
         for (var alt: u32 = 1u; alt < 4u; alt = alt + 1u) {
             let cand = clamp(base_px + quad_subpixel(sub_seed + alt), vec2<i32>(0), full_max);
-            if is_valid_receiver(cand, max_roughness) {
+            let cand_rec = load_valid_filter_receiver(cand, max_roughness);
+            if cand_rec.valid {
                 px = cand;
-                found = true;
+                rec = cand_rec;
                 break;
             }
         }
-        if !found {
+        if !rec.valid {
             return vec4<f32>(0.0);
         }
     }
 
-    let surface = textureLoad(surface_nr_tex, px, 0);
+    let surface = rec.surface;
     let roughness = surface.b;
-    let depth = load_depth(px);
+    let depth = rec.depth;
     let dist = linear_dist(depth);
     let uv = (vec2<f32>(px) + vec2<f32>(0.5)) * u.viewport.zw;
     let p = view_pos(uv, depth);
@@ -501,7 +565,10 @@ fn fs_ssr_filter(in: FsOut) -> @location(0) vec4<f32> {
     let is_persp = u.proj[3][3] < 0.5;
     let v = select(vec3<f32>(0.0, 0.0, -1.0), normalize(p), is_persp);
 
-    let eff_alpha = max(roughness * roughness, 0.012);
+    let rough2 = roughness * roughness;
+    let eff_alpha = max(rough2, 0.012);
+    let cone_scale = rough2 * 0.4;
+    let karis_scale = 0.18 * roughness;
     let px_center = vec2<f32>(px) + vec2<f32>(0.5);
 
     var sum_rad = vec3<f32>(0.0);
@@ -553,11 +620,11 @@ fn fs_ssr_filter(in: FsOut) -> @location(0) vec4<f32> {
         let w_ggx = clamp(d_ggx(ndoth, eff_alpha) * max(ndotl, 0.05), 1e-3, 24.0);
         let w = w_spatial * w_ggx;
 
-        let cone_px = (roughness * roughness) * distance(hit.xy * u.viewport.xy, px_center) * 0.4;
+        let cone_px = cone_scale * distance(hit.xy * u.viewport.xy, px_center);
         let cone_lod = log2(max(cone_px, 1.0));
         let tap_rgb = sample_prefiltered_hdr(hit.xy, cone_lod);
         let tap_lum = dot(tap_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let karis = 1.0 / (1.0 + tap_lum * (0.18 * roughness));
+        let karis = 1.0 / (1.0 + tap_lum * karis_scale);
         let wk = w * karis;
 
         sum_rad += tap_rgb * wk;

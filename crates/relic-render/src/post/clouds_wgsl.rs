@@ -121,36 +121,41 @@ fn remap(val: f32, lo0: f32, hi0: f32, lo1: f32, hi1: f32) -> f32 {
     return mix(lo1, hi1, t);
 }
 
+// Loop-invariant ray parameters hoisted out of `sample_cloud_density`.
+struct CloudRayParams {
+    advect: vec3<f32>,
+    wind_dir: vec2<f32>,
+    cov_thresh: f32,
+    cov_hi_cheap: f32,
+    cov_hi_full: f32,
+    density_cheap: f32,
+    density_full: f32,
+    billow_fold: f32,
+    detail_weight: f32,
+    time_detail: f32,
+};
+
 // Isotropic 3D cumulus billow density with Nyquist-bandlimited ridges and C1-continuous detail fade.
-fn sample_cloud_density(pos: vec3<f32>, h: f32, cheap: bool, step_len: f32) -> f32 {
+fn sample_cloud_density(pos: vec3<f32>, h: f32, cheap: bool, cp: CloudRayParams) -> f32 {
     // Classic cumulus profile: crisp flat base, full mid-body, softly rounded dome top.
     let height_grad = smoothstep(0.0, 0.14, h) * smoothstep(1.0, 0.56, h);
     if height_grad <= 0.001 {
         return 0.0;
     }
 
-    let time = u.camera_pos_time.w;
-    let wind_xz = u.shell_wind.zw;
-    let wind_len = length(wind_xz);
-    let wind_dir = select(vec2<f32>(1.0, 0.0), wind_xz / max(wind_len, 1e-4), wind_len > 1e-4);
-    let coverage = u.sky_zenith_cov.w;
-    let density_scale = u.sky_horizon_dens.w;
-
     // Gentle advection + bounded direction-only shear so fast winds never stretch clouds.
-    let advect = vec3<f32>(wind_xz.x, 0.0, wind_xz.y) * (time * 3.5);
-    let shear = vec3<f32>(wind_dir.x, 0.0, wind_dir.y) * (h * 120.0);
-    let p_base = (pos + advect + shear) * vec3<f32>(0.00040, 0.00052, 0.00040);
+    let shear = vec3<f32>(cp.wind_dir.x, 0.0, cp.wind_dir.y) * (h * 120.0);
+    let p_base = (pos + cp.advect + shear) * vec3<f32>(0.00040, 0.00052, 0.00040);
 
     let n0 = value_noise_3d(p_base);
-    let cov_thresh = 1.0 - clamp(coverage, 0.0, 1.0) * 0.78;
     if cheap {
         let shape = n0 * height_grad;
-        let d = smoothstep(cov_thresh, min(cov_thresh + 0.42, 1.0), shape);
-        return d * density_scale * 0.0014;
+        let d = smoothstep(cp.cov_thresh, cp.cov_hi_cheap, shape);
+        return d * cp.density_cheap;
     }
 
     // Early-out before 2nd/3rd octaves when macro noise cannot reach coverage threshold.
-    if (n0 * 0.64 + 0.36) * height_grad <= cov_thresh {
+    if (n0 * 0.64 + 0.36) * height_grad <= cp.cov_thresh {
         return 0.0;
     }
 
@@ -159,34 +164,32 @@ fn sample_cloud_density(pos: vec3<f32>, h: f32, cheap: bool, step_len: f32) -> f
     let p1 = rotate_octave(p_base) * 2.05 + vec3<f32>(17.1, 31.7, 11.3);
     let n1 = value_noise_3d(p1);
     let puff = 1.0 - abs(n1 * 2.0 - 1.0);
-    let billow_fold = smoothstep(540.0, 180.0, step_len);
-    let billow = mix(n1, 0.30 * n1 + 0.70 * puff * puff, billow_fold);
+    let billow = mix(n1, 0.30 * n1 + 0.70 * puff * puff, cp.billow_fold);
     let macro_shape = (n0 * 0.64 + billow * 0.36) * height_grad;
 
     // Smooth density ramp prevents discrete raymarch shell contour rings on cloud undersides.
-    var d = smoothstep(cov_thresh, min(cov_thresh + 0.40, 1.0), macro_shape);
+    var d = smoothstep(cp.cov_thresh, cp.cov_hi_full, macro_shape);
     if d <= 0.002 {
         return 0.0;
     }
 
     // Nyquist-safe 3rd-octave detail erosion blended toward identity (`mix(d, eroded, w)`) so
     // `detail_weight -> 0` never introduces a `smoothstep(0, 1, d) != d` horizontal sky seam.
-    let detail_weight = smoothstep(380.0, 120.0, step_len);
-    if detail_weight > 0.001 {
-        let p_detail = rotate_octave(p1) * 1.95 + vec3<f32>(0.0, time * 0.06, 23.4);
+    if cp.detail_weight > 0.001 {
+        let p_detail = rotate_octave(p1) * 1.95 + vec3<f32>(0.0, cp.time_detail, 23.4);
         let detail_n = value_noise_3d(p_detail);
         let erode = (1.0 - detail_n) * mix(0.22, 0.34, 1.0 - h);
         let eroded = smoothstep(erode * (1.0 - d * 0.5), 1.0, d);
-        d = mix(d, eroded, detail_weight);
+        d = mix(d, eroded, cp.detail_weight);
     }
 
-    return d * density_scale * 0.00145;
+    return d * cp.density_full;
 }
 
 fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     let g2 = g * g;
     let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-3);
-    return (1.0 - g2) / (4.0 * CLOUD_PI * pow(denom, 1.5));
+    return (1.0 - g2) * (0.25 / CLOUD_PI) * inverseSqrt(denom) / denom;
 }
 
 fn cloud_phase(cos_theta: f32, silver_lining: f32) -> f32 {
@@ -289,31 +292,56 @@ fn fs_clouds_march(in: FsOut) -> @location(0) vec4<f32> {
 
     let inv_2r = 0.5 / PLANET_RADIUS;
     let inv_thick = 1.0 / shell_thick;
+    let time = u.camera_pos_time.w;
+    let wind_xz = u.shell_wind.zw;
+    let wind_len = length(wind_xz);
+    let wind_dir = select(vec2<f32>(1.0, 0.0), wind_xz / max(wind_len, 1e-4), wind_len > 1e-4);
+    let cov_thresh = 1.0 - clamp(u.sky_zenith_cov.w, 0.0, 1.0) * 0.78;
+    let density_scale = u.sky_horizon_dens.w;
+    let cp = CloudRayParams(
+        vec3<f32>(wind_xz.x, 0.0, wind_xz.y) * (time * 3.5),
+        wind_dir,
+        cov_thresh,
+        min(cov_thresh + 0.42, 1.0),
+        min(cov_thresh + 0.40, 1.0),
+        density_scale * 0.0014,
+        density_scale * 0.00145,
+        smoothstep(540.0, 180.0, step_len),
+        smoothstep(380.0, 120.0, step_len),
+        time * 0.06,
+    );
+    let s0 = light_step_base * 1.1;
+    let s1 = s0 * 2.8;
+    let sun_off0 = sun_dir * s0;
+    let sun_off1 = sun_dir * s1;
+    let sun_w0 = s0 * 0.9;
+    let sun_w1 = s1 * 0.75;
+    let sun_phase_scale = sun_col * (phase * 0.68);
+
     var accum_light = vec3<f32>(0.0);
     var transmittance = 1.0;
     var t = t_start + jitter * step_len;
+    var pos = ro + rd * t;
+    let dpos = rd * step_len;
 
     for (var i: i32 = 0; i < steps; i = i + 1) {
         if transmittance < 0.03 || t > t_end {
             break;
         }
-        let pos = ro + rd * t;
         // Parabolic spherical-shell altitude approximation (exact to <0.05% within 36 km, zero sqrt).
         let alt = pos.y + dot(pos.xz, pos.xz) * inv_2r;
         let h = clamp((alt - alt_bot) * inv_thick, 0.0, 1.0);
         let span_fade = select(1.0, smoothstep(t_end, t_start + max_span * 0.70, t), capped_span);
-        let sigma_t = sample_cloud_density(pos, h, false, step_len) * span_fade;
+        let sigma_t = sample_cloud_density(pos, h, false, cp) * span_fade;
 
         if sigma_t > 1e-6 {
             // 2-step sun shadow march with exponentially increasing strides.
-            let s0 = light_step_base * 1.1;
-            let l_pos0 = pos + sun_dir * s0;
+            let l_pos0 = pos + sun_off0;
             let l_h0 = clamp((l_pos0.y + dot(l_pos0.xz, l_pos0.xz) * inv_2r - alt_bot) * inv_thick, 0.0, 1.0);
-            let s1 = s0 * 2.8;
-            let l_pos1 = pos + sun_dir * s1;
+            let l_pos1 = pos + sun_off1;
             let l_h1 = clamp((l_pos1.y + dot(l_pos1.xz, l_pos1.xz) * inv_2r - alt_bot) * inv_thick, 0.0, 1.0);
-            let tau_sun = sample_cloud_density(l_pos0, l_h0, true, 0.0) * (s0 * 0.9)
-                + sample_cloud_density(l_pos1, l_h1, true, 0.0) * (s1 * 0.75);
+            let tau_sun = sample_cloud_density(l_pos0, l_h0, true, cp) * sun_w0
+                + sample_cloud_density(l_pos1, l_h1, true, cp) * sun_w1;
 
             let beer = exp(-tau_sun * 1.15);
             let multi_scatter = 0.22 * exp(-tau_sun * 0.22);
@@ -322,7 +350,7 @@ fn fs_clouds_march(in: FsOut) -> @location(0) vec4<f32> {
 
             let amb_sky = mix(sky_horizon * 0.42, sky_zenith * 0.78, smoothstep(0.0, 0.85, h));
             let amb_atten = (0.30 + 0.70 * h) * (0.35 + 0.65 * exp(-tau_sun * 0.4));
-            let luminance = sun_col * (sun_atten * phase * 0.68)
+            let luminance = sun_phase_scale * sun_atten
                 + amb_sky * (amb_scale * amb_atten * 0.52);
 
             let step_trans = exp(-sigma_t * step_len);
@@ -331,6 +359,7 @@ fn fs_clouds_march(in: FsOut) -> @location(0) vec4<f32> {
         }
         // Uniform step size (macro early-out keeps empty air cheap without skipping thin cloud edges).
         t = t + step_len;
+        pos = pos + dpos;
     }
 
     let horizon_fade = smoothstep(0.01, 0.14, rd.y);
