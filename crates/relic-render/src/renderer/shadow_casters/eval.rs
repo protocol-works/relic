@@ -222,6 +222,10 @@ impl Renderer {
 
             h.mix_u64(casters.count);
             h.mix_u64(casters.sum);
+            #[cfg(feature = "meshlets")]
+            if let Some(mp) = &self.meshlet_pass {
+                h.write_bool(mp.has_draws());
+            }
             let sig = h.finish();
             self.shadow_cache.pending_signatures[slot] = sig;
             let is_clean =

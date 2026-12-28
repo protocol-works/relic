@@ -1162,6 +1162,8 @@ impl Renderer {
         output_target: EyeTarget<'_>,
         precomputed_prepass: Option<bool>,
     ) {
+        #[cfg(feature = "volumetric-fog")]
+        composer.note_scene_volumetric_fog(scene.volumetric_fog_active());
         let cfg = *composer.config();
         let keep_depth = cfg.ssao.active()
             || composer.needs_scene_depth()
@@ -1182,6 +1184,8 @@ impl Renderer {
         );
         self.feed_light_shafts(composer);
         self.feed_froxel_fog(composer);
+        #[cfg(feature = "volumetric-fog")]
+        self.feed_volumetric_fog(composer, scene);
         if cfg.taa.enabled {
             self.encode_taa_velocity(composer, device, queue, encoder, scene, jittered_camera);
         }

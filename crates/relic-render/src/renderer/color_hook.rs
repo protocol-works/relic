@@ -64,6 +64,8 @@ impl Renderer {
             clouds: scene
                 .volumetric_clouds
                 .is_some_and(|clouds| clouds.sanitized().active()),
+            #[cfg(feature = "volumetric-fog")]
+            volumetric_fog: scene.volumetric_fog_active(),
         };
         composer.feed_color_hook(self.color_hook.as_ref(), hooked);
     }
@@ -105,6 +107,12 @@ impl Renderer {
         #[cfg(feature = "vat")]
         {
             self.vat_pass = None;
+        }
+        #[cfg(feature = "meshlets")]
+        if hook_changed {
+            self.meshlet_pass = None;
+        } else if let Some(mp) = &mut self.meshlet_pass {
+            mp.ensure_formats(formats);
         }
         if let Some(shader_pass) = &mut self.shader_pass {
             shader_pass.ensure_formats_with_multiview(formats, multiview_mask);
@@ -162,6 +170,10 @@ impl Renderer {
         #[cfg(feature = "dust-motes")]
         {
             self.dust_motes = None;
+        }
+        #[cfg(feature = "meshlets")]
+        {
+            self.meshlet_pass = None;
         }
     }
 }

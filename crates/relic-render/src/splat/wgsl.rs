@@ -301,6 +301,15 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     return vec4<f32>(vec3<f32>(c0.x, c0.y, c1.x) * alpha, alpha);
 }
 
+@fragment
+fn fs_taa_mask(in: VertOut) -> @location(0) vec4<f32> {
+    let e2 = dot(in.local, in.local);
+    let c1 = unpack2x16float(in.color_packed.y);
+    let raw = __F__(c1.y) * exp2(-e2);
+    let w = select(clamp(f32(raw) * 1.15, 0.0, 0.95), 0.0, e2 > MAX_E2 || raw < MIN_ALPHA);
+    return vec4<f32>(w, 0.0, 0.0, 1.0);
+}
+
 struct OitOut {
     @location(0) accum: vec4<f32>,
     @location(1) reveal: f32,

@@ -305,9 +305,13 @@ impl Renderer {
         #[cfg(not(feature = "skinned"))]
         let has_skinned_casters = false;
         #[cfg(feature = "vat")]
-        let has_vat_casters = !scene.vat_meshes().is_empty();
+        let base_vat_casters = !scene.vat_meshes().is_empty();
         #[cfg(not(feature = "vat"))]
-        let has_vat_casters = false;
+        let base_vat_casters = false;
+        #[cfg(feature = "meshlets")]
+        let has_vat_casters = base_vat_casters || !scene.meshlet_meshes().is_empty();
+        #[cfg(not(feature = "meshlets"))]
+        let has_vat_casters = base_vat_casters;
         let instanced_sig = if main_view {
             self.instanced_shadow_casters_signature(scene)
         } else {

@@ -23,6 +23,8 @@ use super::contact::{OcclusionIblSources, OcclusionStage};
 use super::froxel::FroxelFogSources;
 #[cfg(feature = "compute")]
 use super::froxel::{FroxelStage, supports_froxel_compute};
+#[cfg(feature = "volumetric-fog")]
+use super::froxel_fog::{FroxelFogPass, VolumetricFogSources};
 #[cfg(feature = "lens-flare")]
 use super::lens_flare::LensFlareStage;
 #[cfg(feature = "compute")]
@@ -65,7 +67,9 @@ const AERIAL_BIT: u16 = 1 << 8;
 const SSS_BIT: u16 = 1 << 9;
 #[cfg(feature = "weather-rain")]
 const RAIN_BIT: u16 = 1 << 10;
-// `render_pass.rs` has the next two.
+// `render_pass.rs` uses `1 << 11` and `1 << 12`.
+#[cfg(feature = "volumetric-fog")]
+const VOLUMETRIC_FOG_BIT: u16 = 1 << 13;
 
 /// Lazily created stage state owned by [`EffectComposer`].
 #[derive(Debug, Default)]
@@ -83,6 +87,8 @@ pub(super) struct LazyStages {
     pub(super) shafts: Option<Box<ShaftStage>>,
     #[cfg(feature = "compute")]
     pub(super) froxel: Option<Box<FroxelStage>>,
+    #[cfg(feature = "volumetric-fog")]
+    pub(super) froxel_fog: Option<Box<FroxelFogPass>>,
     #[cfg(feature = "postfx-extended")]
     pub(super) bokeh: Option<Box<BokehStage>>,
     #[cfg(feature = "postfx-extended")]
@@ -115,6 +121,12 @@ pub(super) struct LazyStages {
     /// Sky, sun, and wind parameters for procedural volumetric clouds.
     #[cfg(feature = "volumetric-clouds")]
     cloud_sources: Option<VolumetricCloudSources>,
+    /// Scene configuration, local volumes, lights, and shadows for `160×90×64` froxel fog.
+    #[cfg(feature = "volumetric-fog")]
+    pub(super) volumetric_fog_sources: Option<VolumetricFogSources>,
+    /// Pre-scene-pass flag keeping scene depth alive when `Scene::volumetric_fog_active()` holds.
+    #[cfg(feature = "volumetric-fog")]
+    pub(super) volumetric_fog_wanted: bool,
     /// Whether the SSR surface prepass was prepared since the last [`EffectComposer::encode_post`].
     ssr_surface_stamped: bool,
     /// HDR chain stages that ran last frame.
@@ -155,6 +167,10 @@ impl LazyStages {
         }
         #[cfg(feature = "compute")]
         if let Some(stage) = &mut self.froxel {
+            stage.release();
+        }
+        #[cfg(feature = "volumetric-fog")]
+        if let Some(stage) = &mut self.froxel_fog {
             stage.release();
         }
         #[cfg(feature = "postfx-extended")]
@@ -239,7 +255,20 @@ impl LazyStages {
         let rain = self.rain.as_ref().map_or(0, |s| s.bytes());
         #[cfg(not(feature = "weather-rain"))]
         let rain = 0;
-        base + extended + froxel + rc + cinematic + clouds + lens_flare + aerial + sss + rain
+        #[cfg(feature = "volumetric-fog")]
+        let vol_fog = self.froxel_fog.as_ref().map_or(0, |s| s.bytes());
+        #[cfg(not(feature = "volumetric-fog"))]
+        let vol_fog = 0;
+        base + extended
+            + froxel
+            + rc
+            + cinematic
+            + clouds
+            + lens_flare
+            + aerial
+            + sss
+            + rain
+            + vol_fog
     }
 }
 
@@ -351,6 +380,11 @@ impl EffectComposer {
         let rain_depth = self.config.rain_active();
         #[cfg(not(feature = "weather-rain"))]
         let rain_depth = false;
+        #[cfg(feature = "volumetric-fog")]
+        let vol_fog_depth =
+            self.lazy.volumetric_fog_wanted || self.lazy.volumetric_fog_sources.is_some();
+        #[cfg(not(feature = "volumetric-fog"))]
+        let vol_fog_depth = false;
         (self.config.contact_shadows.active() && self.lazy.light_dir.is_some())
             || self.config.ssao.bent_normals_active()
             || self.radiance_cascades_active()
@@ -365,6 +399,7 @@ impl EffectComposer {
             || aerial_depth
             || sss_depth
             || rain_depth
+            || vol_fog_depth
     }
 
     /// Lazily allocates the screen-space reflection surface prepass targets and compiles
@@ -564,6 +599,10 @@ impl EffectComposer {
         let rain = self.lazy.rain.is_some();
         #[cfg(not(feature = "weather-rain"))]
         let rain = false;
+        #[cfg(feature = "volumetric-fog")]
+        let vol_fog = self.lazy.froxel_fog.is_some();
+        #[cfg(not(feature = "volumetric-fog"))]
+        let vol_fog = false;
         base || extended
             || froxel
             || rc
@@ -573,6 +612,7 @@ impl EffectComposer {
             || aerial
             || sss
             || rain
+            || vol_fog
     }
 
     /// Frees the targets of every lazy stage the current config disables.
@@ -598,6 +638,11 @@ impl EffectComposer {
         let rain_active = cfg.rain_active();
         #[cfg(not(feature = "weather-rain"))]
         let rain_active = false;
+        #[cfg(feature = "volumetric-fog")]
+        let vol_fog_active =
+            self.lazy.volumetric_fog_wanted || self.lazy.volumetric_fog_sources.is_some();
+        #[cfg(not(feature = "volumetric-fog"))]
+        let vol_fog_active = false;
 
         let hdr_reader = rc_active
             || cfg.ssr.active()
@@ -609,7 +654,8 @@ impl EffectComposer {
             || clouds_active
             || aerial_active
             || sss_active
-            || rain_active;
+            || rain_active
+            || vol_fog_active;
 
         let mut chain_freed = false;
         chain_freed |= release_if_disabled(
@@ -706,6 +752,15 @@ impl EffectComposer {
             chain_freed |= release_if_disabled(
                 rain_active,
                 &mut self.lazy.rain,
+                |s| s.has_attachments(),
+                |s| s.release(),
+            );
+        }
+        #[cfg(feature = "volumetric-fog")]
+        {
+            chain_freed |= release_if_disabled(
+                vol_fog_active,
+                &mut self.lazy.froxel_fog,
                 |s| s.has_attachments(),
                 |s| s.release(),
             );

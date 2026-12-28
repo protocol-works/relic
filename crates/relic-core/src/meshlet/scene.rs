@@ -1,0 +1,218 @@
+//! [`MeshletMesh`] scene builder and [`MeshletMeshEntry`] stored on [`crate::Scene`].
+
+use std::sync::Arc;
+
+use glam::{Quat, Vec3};
+
+use crate::camera::Camera;
+use crate::material::StandardMaterial;
+use crate::raycast::Aabb;
+use crate::scene::{NodeId, Transform};
+
+use super::{DEFAULT_LOD_ERROR_THRESHOLD_PX, MeshletDag};
+
+/// High-poly virtualized mesh rendered via continuous [`MeshletDag`] LOD and per-cluster frustum,
+/// normal-cone backface, and GPU Hi-Z occlusion culling.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshletMesh {
+    /// Optional debug label.
+    pub name: String,
+    /// Shared hierarchical meshlet cluster DAG.
+    pub dag: Arc<MeshletDag>,
+    /// Surface PBR / physical material.
+    pub material: StandardMaterial,
+    /// Local transform relative to parent group (or world root).
+    pub transform: Transform,
+    /// Maximum tolerable projected simplification error in screen pixels (default `1.5`).
+    pub lod_error_threshold_px: f32,
+    /// Replaces material albedo with deterministic per-cluster / per-LOD debug colors while
+    /// preserving directional/IBL surface shading and [`crate::ColorHookValues`].
+    pub debug_cluster_colors: bool,
+    /// Optional frozen camera override used for DAG LOD cut, frustum, normal-cone, and Hi-Z
+    /// culling while the live render camera orbits freely around the frozen cut.
+    pub cull_camera: Option<Camera>,
+    /// Disables backface culling and normal-cone backface cluster rejection (`false` by default).
+    pub double_sided: bool,
+    /// Whether this mesh casts shadows into the shadow atlas (default `true`).
+    pub cast_shadow: bool,
+    /// Whether this mesh receives shadows from shadow-casting lights (default `true`).
+    pub receive_shadow: bool,
+    /// Whether camera frustum culling applies to this mesh and its clusters (default `true`).
+    pub frustum_culled: bool,
+}
+
+impl MeshletMesh {
+    /// Creates a PBR-shaded [`MeshletMesh`] at [`Transform::IDENTITY`] with
+    /// [`DEFAULT_LOD_ERROR_THRESHOLD_PX`] (`1.5` px).
+    pub fn new(dag: Arc<MeshletDag>, material: impl Into<StandardMaterial>) -> Self {
+        Self {
+            name: String::from("meshlet_mesh"),
+            dag,
+            material: material.into(),
+            transform: Transform::IDENTITY,
+            lod_error_threshold_px: DEFAULT_LOD_ERROR_THRESHOLD_PX,
+            debug_cluster_colors: false,
+            cull_camera: None,
+            double_sided: false,
+            cast_shadow: true,
+            receive_shadow: true,
+            frustum_culled: true,
+        }
+    }
+
+    /// Sets the debug name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Replaces the [`MeshletDag`].
+    #[must_use]
+    pub fn with_dag(mut self, dag: Arc<MeshletDag>) -> Self {
+        self.dag = dag;
+        self
+    }
+
+    /// Replaces the surface [`StandardMaterial`].
+    #[must_use]
+    pub fn with_material(mut self, material: impl Into<StandardMaterial>) -> Self {
+        self.material = material.into();
+        self
+    }
+
+    /// Replaces the local transform.
+    #[must_use]
+    pub fn with_transform(mut self, transform: Transform) -> Self {
+        self.transform = transform;
+        self
+    }
+
+    /// Sets local position.
+    #[must_use]
+    pub fn with_position(mut self, position: Vec3) -> Self {
+        self.transform.position = position;
+        self
+    }
+
+    /// Sets local `(x, y, z)` position.
+    #[must_use]
+    pub fn with_xyz(mut self, x: f32, y: f32, z: f32) -> Self {
+        self.transform.position = Vec3::new(x, y, z);
+        self
+    }
+
+    /// Sets local rotation.
+    #[must_use]
+    pub fn with_rotation(mut self, rotation: Quat) -> Self {
+        self.transform.rotation = rotation;
+        self
+    }
+
+    /// Sets local non-uniform scale.
+    #[must_use]
+    pub fn with_scale(mut self, scale: Vec3) -> Self {
+        self.transform.scale = scale;
+        self
+    }
+
+    /// Sets local uniform scale across all three axes.
+    #[must_use]
+    pub fn with_uniform_scale(mut self, s: f32) -> Self {
+        self.transform.scale = Vec3::splat(s);
+        self
+    }
+
+    /// Sets the maximum projected screen-space LOD error threshold in pixels (`>= 0.0`).
+    #[must_use]
+    pub fn with_lod_error_threshold_px(mut self, threshold_px: f32) -> Self {
+        self.lod_error_threshold_px = if threshold_px.is_finite() {
+            threshold_px.max(0.0)
+        } else {
+            DEFAULT_LOD_ERROR_THRESHOLD_PX
+        };
+        self
+    }
+
+    /// Enables or disables deterministic per-cluster debug color visualization.
+    #[must_use]
+    pub fn with_debug_cluster_colors(mut self, enabled: bool) -> Self {
+        self.debug_cluster_colors = enabled;
+        self
+    }
+
+    /// Overrides (freezes) the camera used for cluster culling and LOD cut selection (`None` uses
+    /// the active render camera).
+    #[must_use]
+    pub fn with_cull_camera(mut self, camera: Option<Camera>) -> Self {
+        self.cull_camera = camera;
+        self
+    }
+
+    /// Controls double-sided rendering (`false` by default).
+    #[must_use]
+    pub fn with_double_sided(mut self, double_sided: bool) -> Self {
+        self.double_sided = double_sided;
+        self
+    }
+
+    /// Controls whether this mesh casts real-time shadows into shadow maps.
+    #[must_use]
+    pub fn with_cast_shadow(mut self, cast_shadow: bool) -> Self {
+        self.cast_shadow = cast_shadow;
+        self
+    }
+
+    /// Controls whether this mesh receives shadows from shadow-casting lights.
+    #[must_use]
+    pub fn with_receive_shadow(mut self, receive_shadow: bool) -> Self {
+        self.receive_shadow = receive_shadow;
+        self
+    }
+
+    /// Controls whether camera frustum culling applies to this mesh and its clusters.
+    #[must_use]
+    pub fn with_frustum_culled(mut self, frustum_culled: bool) -> Self {
+        self.frustum_culled = frustum_culled;
+        self
+    }
+}
+
+/// Stored [`MeshletMesh`] attachment for a node in [`crate::Scene`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshletMeshEntry {
+    /// Owning scene-graph node.
+    pub node: NodeId,
+    /// Shared hierarchical meshlet cluster DAG.
+    pub dag: Arc<MeshletDag>,
+    /// Surface PBR / physical material.
+    pub material: StandardMaterial,
+    /// Maximum tolerable projected simplification error in screen pixels.
+    pub lod_error_threshold_px: f32,
+    /// Whether per-cluster debug colors are shown instead of material albedo.
+    pub debug_cluster_colors: bool,
+    /// Optional frozen culling camera override (`None` uses the active render camera).
+    pub cull_camera: Option<Camera>,
+    /// Double-sided rendering toggle.
+    pub double_sided: bool,
+    /// Whether this mesh casts shadows.
+    pub cast_shadow: bool,
+    /// Whether this mesh receives shadows.
+    pub receive_shadow: bool,
+    /// Whether camera frustum culling applies to this mesh.
+    pub frustum_culled: bool,
+}
+
+impl MeshletMeshEntry {
+    /// Effective double-sided flag (`self.double_sided || self.material.double_sided`).
+    #[inline]
+    pub fn is_double_sided(&self) -> bool {
+        self.double_sided || self.material.double_sided
+    }
+
+    /// Local-space [`Aabb`] of the meshlet hierarchy, if non-empty.
+    #[inline]
+    pub fn local_bounds(&self) -> Option<Aabb> {
+        self.dag.local_aabb
+    }
+}

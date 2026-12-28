@@ -109,7 +109,8 @@ Toolchain: Rust `1.99.1`, edition `2024` (`rust-toolchain.toml`).
   regression tests.
 - Visual, physics, or animation changes are verified headlessly (`--out` / `--snap`, using
   multi-timestamp `--snap t0.png` and `--snap t3.png --at 3.0` whenever motion or physics is active).
-- User-visible changes are recorded concisely under `[Unreleased]` in `CHANGELOG.md`.
+- User-visible changes are recorded concisely in a dedicated changeset file under `changelog.d/`
+  (one file per PR; see `changelog.d/README.md`).
 
 ## Documentation
 

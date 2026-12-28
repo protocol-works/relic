@@ -8,9 +8,13 @@ use wgpu::util::DeviceExt;
 use super::shaders::{FULLSCREEN_VS_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL};
 use super::{create_2d_attachment, create_fullscreen_pipeline};
 use crate::color_hook::ColorHookBinding;
-#[cfg(any(feature = "aerial-perspective", feature = "volumetric-clouds"))]
+#[cfg(any(
+    feature = "aerial-perspective",
+    feature = "volumetric-clouds",
+    feature = "volumetric-fog"
+))]
 use crate::color_hook::HookShader;
-#[cfg(feature = "compute")]
+#[cfg(any(feature = "compute", feature = "volumetric-fog"))]
 use crate::timing::sub_compute_pass_writes;
 use crate::timing::{PassTimer, pass_writes, sub_pass_writes};
 
@@ -89,7 +93,7 @@ impl StageCx<'_> {
     /// Timestamp writes for a compute sub-pass, recording `coarse` in
     /// [`crate::GpuTimingDetail::Coarse`] mode and `detailed` in
     /// [`crate::GpuTimingDetail::Detailed`] mode.
-    #[cfg(feature = "compute")]
+    #[cfg(any(feature = "compute", feature = "volumetric-fog"))]
     pub(crate) fn sub_compute_timestamps(
         &self,
         coarse: &'static str,
@@ -216,7 +220,11 @@ pub(crate) fn fullscreen_shader(
 }
 
 /// Like [`fullscreen_shader`], woven with `hook`.
-#[cfg(any(feature = "aerial-perspective", feature = "volumetric-clouds"))]
+#[cfg(any(
+    feature = "aerial-perspective",
+    feature = "volumetric-clouds",
+    feature = "volumetric-fog"
+))]
 pub(crate) fn hooked_fullscreen_shader(
     device: &wgpu::Device,
     label: &str,

@@ -106,6 +106,8 @@ kept_by_value!(
     WaterEntry,
     relic_core::DecalEntry
 );
+#[cfg(feature = "meshlets")]
+kept_by_value!(relic_core::MeshletMeshEntry);
 
 impl Kept for RibbonCurve {
     fn same(&self, other: &Self) -> bool {
@@ -198,6 +200,8 @@ pub(super) struct ContentWatch {
     meshes_stamp: u64,
     skinned: Vec<SkinnedMeshEntry>,
     vats: Vec<VatMeshEntry>,
+    #[cfg(feature = "meshlets")]
+    meshlets: Vec<relic_core::MeshletMeshEntry>,
     lods: Vec<LodEntry>,
     sprites: Vec<SpriteEntry>,
     reflectors: Vec<ReflectorEntry>,
@@ -236,6 +240,10 @@ impl ContentWatch {
         }
         changed |= sync_entries(&mut self.skinned, scene.skinned_meshes());
         changed |= sync_entries(&mut self.vats, scene.vat_meshes());
+        #[cfg(feature = "meshlets")]
+        {
+            changed |= sync_entries(&mut self.meshlets, scene.meshlet_meshes());
+        }
         changed |= sync_entries(&mut self.lods, scene.lods());
         changed |= sync_entries(&mut self.sprites, scene.sprites());
         changed |= sync_entries(&mut self.reflectors, scene.reflectors());
@@ -376,6 +384,10 @@ fn sync_other_placements(kept: &mut Vec<(NodeId, Mat4, bool)>, scene: &Scene) ->
         }
     }
     for e in scene.vat_meshes() {
+        sync.push(e.node);
+    }
+    #[cfg(feature = "meshlets")]
+    for e in scene.meshlet_meshes() {
         sync.push(e.node);
     }
     for e in scene.lods() {

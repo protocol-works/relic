@@ -100,6 +100,8 @@ pub mod math;
 pub mod mesh_opt;
 #[cfg(test)]
 pub(crate) mod mesh_tests;
+#[cfg(feature = "meshlets")]
+pub mod meshlet;
 pub mod offscreen;
 mod parallel;
 pub mod ply;
@@ -119,6 +121,8 @@ pub mod terrain;
 pub mod text;
 pub mod texture;
 pub mod view;
+#[cfg(feature = "volumetric-fog")]
+pub mod volumetric_fog;
 pub mod water;
 #[cfg(feature = "foliage-wind")]
 pub mod wind;
@@ -226,6 +230,13 @@ pub use material::{
     blend_detail_normal, decode_detail_normal, detail_albedo_factor,
 };
 pub use mesh_opt::{FORSYTH_CACHE_SIZE, compute_acmr, optimize_vertex_cache_indices};
+#[cfg(feature = "meshlets")]
+pub use meshlet::{
+    DEFAULT_LOD_ERROR_THRESHOLD_PX, DagCutResult, MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES,
+    MeshletCluster, MeshletCullParams, MeshletDag, MeshletGroup, MeshletMesh, MeshletMeshEntry,
+    MeshletStats, build_meshlet_dag, build_meshlet_dag_indexed, decompose_world_cull_scale,
+    is_cluster_backfacing, projected_sphere_error_px, select_dag_cut,
+};
 pub use offscreen::{
     CUBE_CAMERA_FACES, CubeCamera, CubeCameraId, Reflector, ReflectorEntry, RefreshPolicy,
     RenderTarget, RenderTargetId, ShadowMaterial, mirror_camera,
@@ -277,6 +288,8 @@ pub use view::{
     BackgroundClickHandler, CameraView, Cx3d, HitEvent, HitHandler, HoverChangeHandler, Key3d,
     OrbitSpec, PointerOutcome, SceneHost,
 };
+#[cfg(feature = "volumetric-fog")]
+pub use volumetric_fog::{FogVolume, FogVolumeShape, MAX_FOG_VOLUMES, VolumetricFogConfig};
 #[cfg(feature = "water-ripples")]
 pub use water::{DEFAULT_RIPPLE_DAMPING, WaterRippleImpulse};
 pub use water::{Water, WaterEntry, WaterSurface, WaveLayer, ripple_normal_map};

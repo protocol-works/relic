@@ -805,6 +805,10 @@ pub(super) struct PrepareScratch {
     pub(super) offscreen_vat_casters: Vec<VatItem>,
     #[cfg(feature = "vat")]
     pub(super) assigned_vat_casters: Vec<AssignedVatCaster>,
+    #[cfg(feature = "meshlets")]
+    pub(super) collected_meshlets: Vec<super::meshlets::CollectedMeshlet>,
+    #[cfg(feature = "meshlets")]
+    pub(super) shadow_frustums: Vec<relic_core::Frustum>,
     pub(super) shader_items: Vec<ShaderItem>,
     pub(super) shader_tri_counts: Vec<u64>,
     pub(super) transmissive: Vec<TransmissiveItem>,
@@ -839,6 +843,11 @@ impl PrepareScratch {
             self.opaque_vat.clear();
             self.offscreen_vat_casters.clear();
             self.assigned_vat_casters.clear();
+        }
+        #[cfg(feature = "meshlets")]
+        {
+            self.collected_meshlets.clear();
+            self.shadow_frustums.clear();
         }
         self.shader_items.clear();
         self.shader_tri_counts.clear();

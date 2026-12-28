@@ -751,6 +751,12 @@ impl PointsPass {
         }
     }
 
+    /// Returns `(disc_vb, instance_vb, count)` for TAA reactive mask stamping.
+    #[inline]
+    pub(crate) fn reactive_buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer, u32) {
+        (&self.disc_vertex_buf, &self.instance_buf, self.count)
+    }
+
     fn pipeline(&self, key: PointsPipelineKey) -> &wgpu::RenderPipeline {
         let PointsPipelineKey {
             probe,

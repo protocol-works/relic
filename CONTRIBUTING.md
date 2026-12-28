@@ -27,7 +27,8 @@ default, explicit `dt`, nothing costly in the frame loop.
    hygiene and Rune-pin guardrails, then `fmt`, `clippy -D warnings`, tests and docs across the
    default workspace, the `compute`, `image`, `ktx2` and `webp` features, and the Rune crates. GPU
    tests skip when no adapter exists.
-5. Add a line under `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md) for any user-visible change.
+5. Add a changeset file under [`changelog.d/`](changelog.d/README.md) (one file per PR) for any
+   user-visible change.
 6. Open a pull request against `main` and fill in the template.
 
 ## Commit messages

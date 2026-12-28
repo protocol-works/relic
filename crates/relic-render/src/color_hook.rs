@@ -440,6 +440,18 @@ impl ColorHookBinding {
         entries
     }
 
+    /// `entries` of a compute pass's bind group layout, and with a hook the block's visible to
+    /// [`wgpu::ShaderStages::COMPUTE`].
+    #[cfg(feature = "volumetric-fog")]
+    pub(crate) fn with_compute_layout_entry(
+        hook: Option<&Self>,
+        entries: &[wgpu::BindGroupLayoutEntry],
+    ) -> Vec<wgpu::BindGroupLayoutEntry> {
+        let mut entries = entries.to_vec();
+        entries.extend(hook.map(|_| uniform_entry(BINDING, wgpu::ShaderStages::COMPUTE)));
+        entries
+    }
+
     /// `entries` of a pass's scene bind group, and with a hook the block's.
     pub(crate) fn with_entry<'a>(
         hook: Option<&'a Self>,

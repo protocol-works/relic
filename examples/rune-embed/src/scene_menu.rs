@@ -90,14 +90,13 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
         SceneKind::Feature(id) => match id.info().id {
             "area-lights" | "light-shafts" | "baked-light" | "vbgi-atmosphere" | "sky-clouds"
             | "wet-reflections" | "aerial-gtso" | "rain-storm" | "dynamic-bounce"
-            | "dust-motes" => SceneCategory::Lighting,
+            | "dust-motes" | "froxel-fog" => SceneCategory::Lighting,
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
             | "grass-meadow" | "dispersion-decals" | "subsurface-sss" | "velvet-strand" => {
                 SceneCategory::Materials
             }
-            "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod" => {
-                SceneCategory::Geometry
-            }
+            "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod"
+            | "meshlet-lod" => SceneCategory::Geometry,
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
             | "stereo-xr" | "character-rig" | "character-lab" => SceneCategory::Systems,
             _ => SceneCategory::Systems,
@@ -125,6 +124,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "rain-storm" => "Depth-occluded rain streaks & puddle ripples",
             "dynamic-bounce" => "1-bounce flashlight & spotlight VPL GI",
             "dust-motes" => "Illuminated Mie-sparkling dust motes in sunbeams",
+            "froxel-fog" => "160x90x64 3D froxel volumetric fog & mist banks",
             "fine-detail" => "Micro-normal & parallax relief detail",
             "surface-detail" => "Layered roughness & normal maps",
             "pbr-papers" => "Sheen, anisotropy & iridescence BRDFs",
@@ -140,6 +140,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "instancing" => "50K+ GPU-instanced columns & culling",
             "batching" => "Multi-mesh draw-call batching",
             "terrain-cdlod" => "GPU CDLOD clipmap heightfield terrain",
+            "meshlet-lod" => "Nanite-lite meshlet DAG LOD & GPU Hi-Z culling",
             "camera-rigs" => "Orbit, map, fly & spring camera rigs",
             "reflections" => "Planar mirror & live portal views",
             "splats" => "3D Gaussian splatting renderer",
@@ -171,6 +172,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "rain-storm",
             "dynamic-bounce",
             "dust-motes",
+            "froxel-fog",
         ],
         SceneCategory::Materials => &[
             "fine-detail",
@@ -190,6 +192,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "instancing",
             "batching",
             "terrain-cdlod",
+            "meshlet-lod",
         ],
         SceneCategory::Systems => &[
             "camera-rigs",
@@ -680,9 +683,9 @@ mod tests {
             );
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
-        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 10);
+        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 11);
         assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 9);
-        assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 6);
+        assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 7);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 8);
     }
 

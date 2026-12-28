@@ -10,6 +10,8 @@ use relic_core::{
     AmbientLight, AtmosphereConfig, ColorHookValues, DirectionalLight, EnvironmentConfig, Fog,
     HemisphereLight, PointLight, RectAreaLight, Scene, SpotLight,
 };
+#[cfg(feature = "volumetric-fog")]
+use relic_core::{FogVolume, VolumetricFogConfig};
 
 #[cfg(feature = "pbr-sss")]
 use super::SubsurfaceConfig;
@@ -141,6 +143,10 @@ pub(super) struct SceneWatch {
     points: Vec<PointLight>,
     spots: Vec<SpotLight>,
     areas: Vec<RectAreaLight>,
+    #[cfg(feature = "volumetric-fog")]
+    volumetric_fog: Option<VolumetricFogConfig>,
+    #[cfg(feature = "volumetric-fog")]
+    fog_volumes: Vec<FogVolume>,
 }
 
 /// Stores `current` into `kept` and returns whether it differed.
@@ -221,6 +227,11 @@ impl SceneWatch {
         changed |= update_list(&mut self.points, scene.point_lights());
         changed |= update_list(&mut self.spots, scene.spot_lights());
         changed |= update_list(&mut self.areas, scene.rect_area_lights());
+        #[cfg(feature = "volumetric-fog")]
+        {
+            changed |= update(&mut self.volumetric_fog, scene.volumetric_fog);
+            changed |= update_list(&mut self.fog_volumes, scene.fog_volumes());
+        }
         let first = !std::mem::replace(&mut self.seen, true);
         SceneChange {
             changed: changed && !first,

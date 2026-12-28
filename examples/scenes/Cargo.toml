@@ -25,6 +25,8 @@ weather-rain = ["relic-core/weather-rain"]
 dynamic-bounce = ["relic-core/dynamic-bounce"]
 dust-motes = ["relic-core/dust-motes"]
 pbr-strand = ["relic-core/pbr-strand"]
+meshlets = ["relic-core/meshlets"]
+volumetric-fog = ["relic-core/volumetric-fog"]
 anim = ["dep:relic-anim"]
 character = ["dep:relic-character", "anim"]
 

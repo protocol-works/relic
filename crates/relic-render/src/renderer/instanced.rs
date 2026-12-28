@@ -648,6 +648,19 @@ impl Renderer {
             self.stats.instances += visible;
             self.stats.culled_meshes += count as u32 - visible;
 
+            if main_view && opaque && visible > 0 && self.motion.is_enabled() {
+                self.motion.record_instanced_part(
+                    scene.id(),
+                    key,
+                    index,
+                    mesh.matrices,
+                    mesh.version,
+                    world,
+                    base_scale(mesh.geometry),
+                    &ranges,
+                );
+            }
+
             if opaque && part.cast_shadow {
                 match world_aabb {
                     Some(aabb) if matches!(mesh.geometry, Geometry::Plane(_)) => {

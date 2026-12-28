@@ -45,6 +45,8 @@ mod contact;
 mod contact_wgsl;
 mod film;
 mod froxel;
+#[cfg(feature = "volumetric-fog")]
+mod froxel_fog;
 mod froxel_sources;
 mod fused_wgsl;
 mod introspect;
@@ -107,11 +109,18 @@ pub use froxel::{
     FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z, FroxelFogLights, FroxelFogSources,
     MAX_FROXEL_LIGHTS,
 };
+#[cfg(feature = "volumetric-fog")]
+pub use froxel_fog::{
+    FroxelFogPass, VOLUMETRIC_FROXEL_X, VOLUMETRIC_FROXEL_Y, VOLUMETRIC_FROXEL_Z,
+    VolumetricFogSources, supports_froxel_fog_compute,
+};
 pub use outline_mask::OutlineMaskPipeline;
 #[cfg(feature = "weather-rain")]
 pub use relic_core::RainConfig;
 #[cfg(feature = "pbr-sss")]
 pub use relic_core::{DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig};
+#[cfg(feature = "volumetric-fog")]
+pub use relic_core::{FogVolume, FogVolumeShape, MAX_FOG_VOLUMES, VolumetricFogConfig};
 #[cfg(feature = "lens-flare")]
 pub use relic_core::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
 #[cfg(feature = "volumetric-clouds")]
@@ -132,10 +141,10 @@ pub use ssao_bent::{bent_specular_occlusion, specular_occlusion};
 pub use ssr::{MAX_SSR_STEPS, SsrConfig};
 pub(crate) use ssr_surface::ActiveSurfaceDrawState;
 pub use ssr_surface::SsrSurfacePipeline;
-#[cfg(feature = "compute")]
+#[cfg(any(feature = "compute", feature = "volumetric-fog"))]
 pub(crate) use taa::is_camera_cut;
 pub use taa::{MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES, TAA_REACTIVE_MASK_FORMAT, TaaConfig};
-pub(crate) use taa_velocity::TaaPrevInstance;
+pub(crate) use taa_velocity::{TaaPrevInstance, TaaVelocityPipeline};
 pub use upscale::{DEFAULT_UPSCALE_SHARPNESS, SpatialUpscalePass, UpscaleConfig, UpscaleFilter};
 pub(crate) use upscale::{sanitize_render_scale, scaled_extent};
 
