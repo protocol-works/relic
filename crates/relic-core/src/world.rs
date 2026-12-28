@@ -36,6 +36,8 @@ use crate::skin::{
 use crate::terrain::TerrainConfig;
 use crate::texture::{Texture2D, TextureId};
 use crate::view::Key3d;
+#[cfg(feature = "volumetric-fog")]
+use crate::volumetric_fog::{FogVolume, VolumetricFogConfig};
 #[cfg(feature = "foliage-wind")]
 use crate::wind::WindConfig;
 
@@ -172,6 +174,12 @@ pub struct Scene {
     /// Optional GPU instanced illuminated volumetric dust motes (`--features dust-motes`).
     #[cfg(feature = "dust-motes")]
     pub dust_motes: Option<DustMotesConfig>,
+    /// Optional 3D froxel volumetric fog configuration (`--features volumetric-fog`).
+    #[cfg(feature = "volumetric-fog")]
+    pub volumetric_fog: Option<VolumetricFogConfig>,
+    /// Local world-space box/sphere fog and mist volumes (`--features volumetric-fog`).
+    #[cfg(feature = "volumetric-fog")]
+    pub(crate) fog_volumes: Vec<FogVolume>,
 }
 
 impl Default for Scene {
@@ -243,6 +251,10 @@ impl Scene {
             grass: None,
             #[cfg(feature = "dust-motes")]
             dust_motes: None,
+            #[cfg(feature = "volumetric-fog")]
+            volumetric_fog: None,
+            #[cfg(feature = "volumetric-fog")]
+            fog_volumes: Vec::new(),
         }
     }
 

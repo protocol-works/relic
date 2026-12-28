@@ -10,6 +10,8 @@ use super::CLOUDS_BIT;
 use super::RAIN_BIT;
 #[cfg(feature = "pbr-sss")]
 use super::SSS_BIT;
+#[cfg(feature = "volumetric-fog")]
+use super::VOLUMETRIC_FOG_BIT;
 #[cfg(feature = "postfx-extended")]
 use super::{BOKEH_BIT, SHAFT_BIT, SSR_BIT};
 use super::{EffectComposer, LazyStages, OCCLUSION_BIT, TAA_BIT};
@@ -31,6 +33,8 @@ use crate::post::bokeh::BokehStage;
 use crate::post::clouds::{CloudStage, VolumetricCloudSources};
 #[cfg(feature = "compute")]
 use crate::post::froxel::FroxelStage;
+#[cfg(feature = "volumetric-fog")]
+use crate::post::froxel_fog::{FroxelFogPass, VolumetricFogSources};
 #[cfg(feature = "compute")]
 use crate::post::radiance_cascades::RadianceCascadesStage;
 #[cfg(feature = "weather-rain")]
@@ -59,6 +63,8 @@ struct HdrChainPlan {
     shafts: bool,
     #[cfg(feature = "compute")]
     froxel: bool,
+    #[cfg(feature = "volumetric-fog")]
+    volumetric_fog: bool,
     #[cfg(feature = "weather-rain")]
     rain: bool,
     #[cfg(feature = "postfx-extended")]
@@ -171,7 +177,11 @@ impl EffectComposer {
         #[cfg(not(feature = "postfx-extended"))]
         let shafts = false;
 
-        let froxel = self.froxel_fog_active();
+        #[cfg(feature = "volumetric-fog")]
+        let volumetric_fog = self.lazy.volumetric_fog_sources.is_some();
+        #[cfg(not(feature = "volumetric-fog"))]
+        let volumetric_fog = false;
+        let froxel = !volumetric_fog && self.froxel_fog_active();
         let rc = self.radiance_cascades_active();
         #[cfg(feature = "postfx-extended")]
         let bokeh = cfg.bokeh.active();
@@ -204,6 +214,7 @@ impl EffectComposer {
             || ssr
             || shafts
             || froxel
+            || volumetric_fog
             || rain
             || bokeh
             || taa
@@ -229,6 +240,8 @@ impl EffectComposer {
             | (u16::from(bokeh) * BOKEH_BIT);
         #[cfg(feature = "weather-rain")]
         let mask = mask | (u16::from(rain) * RAIN_BIT);
+        #[cfg(feature = "volumetric-fog")]
+        let mask = mask | (u16::from(volumetric_fog) * VOLUMETRIC_FOG_BIT);
 
         HdrChainPlan {
             occlusion,
@@ -248,6 +261,8 @@ impl EffectComposer {
             shafts,
             #[cfg(feature = "compute")]
             froxel,
+            #[cfg(feature = "volumetric-fog")]
+            volumetric_fog,
             #[cfg(feature = "weather-rain")]
             rain,
             #[cfg(feature = "postfx-extended")]
@@ -279,6 +294,11 @@ impl EffectComposer {
         let cloud_sources = self.lazy.cloud_sources.take();
         #[cfg(feature = "aerial-perspective")]
         let aerial_sources = self.lazy.aerial_sources.take();
+        #[cfg(feature = "volumetric-fog")]
+        let volumetric_fog_sources = {
+            self.lazy.volumetric_fog_wanted = false;
+            self.lazy.volumetric_fog_sources.take()
+        };
         let occlusion_ibl = self.lazy.occlusion_ibl.take();
         let Some(depth) = self.hdr_target.depth_view().filter(|_| mask != 0) else {
             return;
@@ -340,6 +360,8 @@ impl EffectComposer {
             shaft_sources.as_ref(),
             #[cfg(feature = "compute")]
             froxel_sources.as_ref(),
+            #[cfg(feature = "volumetric-fog")]
+            volumetric_fog_sources.as_ref(),
         );
 
         let passes = &mut self.lazy.passes;
@@ -378,6 +400,8 @@ fn release_inactive_hdr_stages(lazy: &mut LazyStages, plan: &HdrChainPlan) {
         release_if_inactive(plan.rc, &mut lazy.radiance_cascades, |s| s.release());
         release_if_inactive(plan.froxel, &mut lazy.froxel, |s| s.release());
     }
+    #[cfg(feature = "volumetric-fog")]
+    release_if_inactive(plan.volumetric_fog, &mut lazy.froxel_fog, |s| s.release());
     #[cfg(feature = "postfx-extended")]
     {
         release_if_inactive(plan.ssr, &mut lazy.ssr, |s| s.release());
@@ -473,7 +497,8 @@ fn prepare_lighting_stages(
     #[cfg(not(any(
         feature = "compute",
         feature = "postfx-extended",
-        feature = "weather-rain"
+        feature = "weather-rain",
+        feature = "volumetric-fog"
     )))]
     let _ = (lazy, cx, plan, cfg);
 
@@ -520,6 +545,16 @@ fn prepare_lighting_stages(
         lazy.froxel
             .get_or_insert_with(|| Box::new(FroxelStage::new(cx.device)))
             .prepare(cx, &color, froxel_sources)
+    } else {
+        color
+    };
+    #[cfg(feature = "volumetric-fog")]
+    let color = if plan.volumetric_fog
+        && let Some(sources) = &lazy.volumetric_fog_sources
+    {
+        lazy.froxel_fog
+            .get_or_insert_with(|| Box::new(FroxelFogPass::new(cx.device)))
+            .prepare(cx, &color, sources)
     } else {
         color
     };
@@ -610,11 +645,13 @@ fn encode_lighting_stages(
         &crate::post::shafts::LightShaftSources,
     >,
     #[cfg(feature = "compute")] froxel_sources: Option<&crate::post::froxel::FroxelFogSources>,
+    #[cfg(feature = "volumetric-fog")] volumetric_fog_sources: Option<&VolumetricFogSources>,
 ) {
     #[cfg(not(any(
         feature = "compute",
         feature = "postfx-extended",
-        feature = "weather-rain"
+        feature = "weather-rain",
+        feature = "volumetric-fog"
     )))]
     let _ = (lazy, cx, mask, encoder, &mut belt, cfg);
 
@@ -646,6 +683,12 @@ fn encode_lighting_stages(
         && let (Some(stage), Some(froxel_cfg)) = (&mut lazy.froxel, &cfg.froxel_fog)
     {
         stage.encode(cx, encoder, belt.as_deref_mut(), froxel_cfg, froxel_sources);
+    }
+    #[cfg(feature = "volumetric-fog")]
+    if mask & VOLUMETRIC_FOG_BIT != 0
+        && let (Some(stage), Some(sources)) = (&mut lazy.froxel_fog, volumetric_fog_sources)
+    {
+        stage.encode(cx, encoder, belt.as_deref_mut(), sources);
     }
     #[cfg(feature = "weather-rain")]
     if mask & RAIN_BIT != 0

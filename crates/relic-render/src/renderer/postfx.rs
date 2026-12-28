@@ -9,6 +9,8 @@ use super::Renderer;
 use super::opaque::GpuIndirectKind;
 #[cfg(feature = "volumetric-clouds")]
 use crate::post::VolumetricCloudSources;
+#[cfg(feature = "volumetric-fog")]
+use crate::post::VolumetricFogSources;
 use crate::post::{EffectComposer, FroxelFogSources, LightShaftSources, OcclusionIblSources};
 use crate::target::OffscreenTarget;
 
@@ -121,6 +123,8 @@ impl Renderer {
         composer.set_contact_shadow_light(contact_shadow_light(scene));
         #[cfg(feature = "volumetric-clouds")]
         composer.set_volumetric_clouds(VolumetricCloudSources::from_scene(scene));
+        #[cfg(feature = "volumetric-fog")]
+        composer.note_scene_volumetric_fog(scene.volumetric_fog_active());
         #[cfg(feature = "aerial-perspective")]
         self.feed_aerial_perspective(composer, device, queue, encoder, scene);
         let depth_reader = composer.needs_scene_depth();
@@ -153,6 +157,8 @@ impl Renderer {
         }
         self.feed_light_shafts(composer);
         self.feed_froxel_fog(composer);
+        #[cfg(feature = "volumetric-fog")]
+        self.feed_volumetric_fog(composer, scene);
         self.feed_occlusion_ibl(composer, scene);
         self.encode_taa_velocity(composer, device, queue, encoder, scene, &jittered);
         self.encode_ssr_surface_if_needed(composer, device, queue, encoder, &jittered);
@@ -247,6 +253,20 @@ impl Renderer {
             )
             .with_spot_gobo(self.lit_frame.gobo_binding.clone())
         }));
+    }
+
+    /// Hands `composer` this frame's `160 × 90 × 64` 3D froxel volumetric fog configuration,
+    /// local [`relic_core::FogVolume`]s, shadow atlas, spotlight gobo atlas, and scene lights
+    /// (`--features volumetric-fog`).
+    #[cfg(feature = "volumetric-fog")]
+    pub(super) fn feed_volumetric_fog(&self, composer: &mut EffectComposer, scene: &Scene) {
+        let atlas = (self.shadow_count > 0 && self.shadow_atlas.has_atlas())
+            .then(|| self.shadow_atlas.view().clone());
+        let sampler = atlas.is_some().then(|| self.shadow_atlas.sampler().clone());
+        let sources =
+            VolumetricFogSources::from_scene(scene, atlas, sampler, self.lit_frame.froxel_lights)
+                .map(|s| s.with_spot_gobo(self.lit_frame.gobo_binding.clone()));
+        composer.set_volumetric_fog(sources);
     }
 
     /// Hands `composer` this frame's active IBL cubemaps and ambient terms when bent-normal GTSO

@@ -50,6 +50,8 @@ dust-motes = []
 pbr-strand = []
 # Opt-in Nanite-lite spatial meshlet clustering, QEM continuous simplification DAG LOD, and cluster culling (`MeshletDag`, `MeshletMesh`).
 meshlets = []
+# Opt-in 3D froxel volumetric fog and local world-space fog volumes (`VolumetricFogConfig`, `FogVolume` on `Scene`).
+volumetric-fog = []
 
 [dependencies]
 bytemuck.workspace = true

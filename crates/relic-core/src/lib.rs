@@ -121,6 +121,8 @@ pub mod terrain;
 pub mod text;
 pub mod texture;
 pub mod view;
+#[cfg(feature = "volumetric-fog")]
+pub mod volumetric_fog;
 pub mod water;
 #[cfg(feature = "foliage-wind")]
 pub mod wind;
@@ -286,6 +288,8 @@ pub use view::{
     BackgroundClickHandler, CameraView, Cx3d, HitEvent, HitHandler, HoverChangeHandler, Key3d,
     OrbitSpec, PointerOutcome, SceneHost,
 };
+#[cfg(feature = "volumetric-fog")]
+pub use volumetric_fog::{FogVolume, FogVolumeShape, MAX_FOG_VOLUMES, VolumetricFogConfig};
 #[cfg(feature = "water-ripples")]
 pub use water::{DEFAULT_RIPPLE_DAMPING, WaterRippleImpulse};
 pub use water::{Water, WaterEntry, WaterSurface, WaveLayer, ripple_normal_map};

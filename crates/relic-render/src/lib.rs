@@ -177,6 +177,12 @@ pub use post::{
 pub use post::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
 #[cfg(feature = "pbr-sss")]
 pub use post::{DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig};
+#[cfg(feature = "volumetric-fog")]
+pub use post::{
+    FogVolume, FogVolumeShape, FroxelFogPass, MAX_FOG_VOLUMES, VOLUMETRIC_FROXEL_X,
+    VOLUMETRIC_FROXEL_Y, VOLUMETRIC_FROXEL_Z, VolumetricFogConfig, VolumetricFogSources,
+    supports_froxel_fog_compute,
+};
 #[cfg(feature = "lens-flare")]
 pub use post::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
 #[cfg(feature = "volumetric-clouds")]

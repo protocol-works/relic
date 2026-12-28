@@ -18,6 +18,7 @@ mod dispersion_decals;
 mod dust_motes;
 mod dynamic_bounce;
 mod fine_detail;
+mod froxel_fog;
 mod geometry;
 mod gltf_export;
 mod grass_meadow;
@@ -61,6 +62,7 @@ pub use dispersion_decals::DispersionDecals;
 pub use dust_motes::DustMotesAtrium;
 pub use dynamic_bounce::DynamicBounce;
 pub use fine_detail::FineDetail;
+pub use froxel_fog::FroxelFogHall;
 pub use geometry::ProceduralGeometry;
 pub use gltf_export::GltfRoundTrip;
 pub use grass_meadow::GrassMeadow;
@@ -229,6 +231,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: DustMotesAtrium::INFO,
         build: || Box::new(DustMotesAtrium::new()),
+    },
+    FeatureEntry {
+        info: FroxelFogHall::INFO,
+        build: || Box::new(FroxelFogHall::new()),
     },
     FeatureEntry {
         info: VelvetStrand::INFO,

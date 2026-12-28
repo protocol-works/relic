@@ -220,6 +220,10 @@ mod tests {
         {
             scene.volumetric_clouds = Some(relic_core::VolumetricCloudConfig::new());
         }
+        #[cfg(feature = "volumetric-fog")]
+        {
+            scene.set_volumetric_fog(Some(relic_core::VolumetricFogConfig::new()));
+        }
         scene
     }
 

@@ -64,6 +64,8 @@ impl Renderer {
             clouds: scene
                 .volumetric_clouds
                 .is_some_and(|clouds| clouds.sanitized().active()),
+            #[cfg(feature = "volumetric-fog")]
+            volumetric_fog: scene.volumetric_fog_active(),
         };
         composer.feed_color_hook(self.color_hook.as_ref(), hooked);
     }

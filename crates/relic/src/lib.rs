@@ -507,6 +507,12 @@ pub mod prelude {
         StereoDisplayMode, StereoMultiviewAttachments, StereoOffscreenTargets,
         StereoSwapchainAttachments, StereoTarget,
     };
+    #[cfg(feature = "volumetric-fog")]
+    pub use relic_render::{
+        FogVolume, FogVolumeShape, FroxelFogPass, MAX_FOG_VOLUMES, VOLUMETRIC_FROXEL_X,
+        VOLUMETRIC_FROXEL_Y, VOLUMETRIC_FROXEL_Z, VolumetricFogConfig, VolumetricFogSources,
+        supports_froxel_fog_compute,
+    };
     #[cfg(feature = "audio-reactive")]
     pub use relic_render::{GpuAudioSpectrum, RelicAudioUniform, SHADER_AUDIO_WGSL};
     #[cfg(feature = "skinned")]

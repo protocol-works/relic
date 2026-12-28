@@ -6,6 +6,8 @@ use super::chain::LazyStages;
 use super::clouds::CloudStage;
 use super::contact::OcclusionStage;
 use super::contact_wgsl::OcclusionKey;
+#[cfg(feature = "volumetric-fog")]
+use super::froxel_fog::FroxelFogPass;
 use super::stage::StageHook;
 use super::{EffectComposer, PostProcessConfig};
 #[cfg(feature = "aerial-perspective")]
@@ -22,6 +24,8 @@ pub(crate) struct HookedScene {
     pub(crate) aerial: bool,
     #[cfg(feature = "volumetric-clouds")]
     pub(crate) clouds: bool,
+    #[cfg(feature = "volumetric-fog")]
+    pub(crate) volumetric_fog: bool,
 }
 
 impl HookedScene {
@@ -32,6 +36,8 @@ impl HookedScene {
         aerial: true,
         #[cfg(feature = "volumetric-clouds")]
         clouds: true,
+        #[cfg(feature = "volumetric-fog")]
+        volumetric_fog: true,
     };
 }
 
@@ -67,6 +73,10 @@ impl LazyStages {
         #[cfg(feature = "volumetric-clouds")]
         {
             self.clouds = None;
+        }
+        #[cfg(feature = "volumetric-fog")]
+        {
+            self.froxel_fog = None;
         }
         #[cfg(feature = "postfx-extended")]
         {
@@ -134,6 +144,18 @@ impl LazyStages {
             unit(cold, &mut || {
                 stage
                     .get_or_insert_with(|| Box::new(CloudStage::new(device)))
+                    .ensure_pipelines(device, hdr_format, msaa, hook);
+            });
+        }
+        #[cfg(feature = "volumetric-fog")]
+        if scene.volumetric_fog {
+            let stage = &mut self.froxel_fog;
+            let cold = stage
+                .as_ref()
+                .is_none_or(|stage| !stage.is_warm(device, hdr_format, msaa));
+            unit(cold, &mut || {
+                stage
+                    .get_or_insert_with(|| Box::new(FroxelFogPass::new(device)))
                     .ensure_pipelines(device, hdr_format, msaa, hook);
             });
         }

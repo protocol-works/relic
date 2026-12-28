@@ -95,6 +95,10 @@ impl EffectComposer {
         if let Some(froxel) = &mut self.lazy.froxel {
             froxel.reset_history();
         }
+        #[cfg(feature = "volumetric-fog")]
+        if let Some(froxel_fog) = &mut self.lazy.froxel_fog {
+            froxel_fog.reset_history();
+        }
         #[cfg(feature = "volumetric-clouds")]
         if let Some(clouds) = &mut self.lazy.clouds {
             clouds.reset_history();
