@@ -295,8 +295,32 @@ fn ff_distance_attenuation(dist2: f32, cutoff_range: f32) -> f32 {
     return inv_sq * window * window;
 }
 
-// Spatially uniform per-slice temporal golden-ratio Z jitter: supersamples each depth slice over
-// time without injecting 9x9-pixel XY polka-dot/checkerboard aliasing into the 160x90 froxel grid.
+// Spatially uniform per-frame Halton (2, 3) sub-froxel XY jitter so temporal accumulation
+// anti-aliases diagonal sunbeam mullions and spot cones smoothly without XY polka-dot aliasing.
+fn ff_halton(index_in: u32, base: u32) -> f32 {
+    var f = 1.0;
+    var r = 0.0;
+    var i = index_in;
+    for (var k: u32 = 0u; k < 6u; k = k + 1u) {
+        if i == 0u {
+            break;
+        }
+        f = f / f32(base);
+        r = r + f * f32(i % base);
+        i = i / base;
+    }
+    return r;
+}
+
+fn ff_xy_jitter(frame: u32, scale: f32) -> vec2<f32> {
+    if scale <= 0.0 {
+        return vec2<f32>(0.0);
+    }
+    let idx = (frame & 15u) + 1u;
+    return (vec2<f32>(ff_halton(idx, 2u), ff_halton(idx, 3u)) - vec2<f32>(0.5)) * scale;
+}
+
+// Spatially uniform per-slice temporal golden-ratio Z jitter.
 fn ff_ign_jitter(gid: vec3<u32>, frame: u32) -> f32 {
     return fract(0.5 + f32(gid.z) * 0.3819660113 + f32(frame & 63u) * 0.6180339887) - 0.5;
 }
@@ -331,7 +355,8 @@ fn cs_froxel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / u.grid_dims.xy;
+    let xy_jitter = ff_xy_jitter(u.counts.w, u.temporal_params.w);
+    let uv = clamp((vec2<f32>(gid.xy) + vec2<f32>(0.5) + xy_jitter) / u.grid_dims.xy, vec2<f32>(0.0), vec2<f32>(1.0));
     let p_near = ff_world_at_clip(uv, 0.0);
     let p_far = ff_world_at_clip(uv, 1.0);
     let ray_vec = p_far - p_near;
@@ -341,14 +366,15 @@ fn cs_froxel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let near_d = u.depth_range.x;
     let ratio = u.depth_ratio.x;
     let inv_z = u.grid_dims.w;
-    // Use un-jittered slice center for smooth analytical density/volumes, and gentle temporal
-    // jitter (±0.25 slice) only for shadow-map sampling so coarse 160x90 froxels never form
-    // polka-dot patterns along sharp mist or spotlight boundaries.
     let s_center = (f32(gid.z) + 0.5) * inv_z;
-    let jitter = ff_ign_jitter(gid, u.counts.w) * u.temporal_params.w;
+    let jitter = ff_ign_jitter(gid, u.counts.w) * (u.temporal_params.w * 0.5);
     let s_jittered = clamp(s_center + jitter * inv_z, 0.0, 1.0);
+    let s_tap_a = clamp(s_center + (jitter - 0.25) * inv_z, 0.0, 1.0);
+    let s_tap_b = clamp(s_center + (jitter + 0.25) * inv_z, 0.0, 1.0);
     var d_center = ff_slice_depth(s_center, near_d, ratio);
     var d_sample = ff_slice_depth(s_jittered, near_d, ratio);
+    var d_tap_a = ff_slice_depth(s_tap_a, near_d, ratio);
+    var d_tap_b = ff_slice_depth(s_tap_b, near_d, ratio);
 
     if u.bounds_min.w > 0.5 {
         let origin = ff_world_at_linear_depth(p_near, p_far, 0.0);
@@ -365,10 +391,14 @@ fn cs_froxel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         d_center = clamp(d_center * ray_len_scale, clip_t0, clip_t1) / ray_len_scale;
         d_sample = clamp(d_sample * ray_len_scale, clip_t0, clip_t1) / ray_len_scale;
+        d_tap_a = clamp(d_tap_a * ray_len_scale, clip_t0, clip_t1) / ray_len_scale;
+        d_tap_b = clamp(d_tap_b * ray_len_scale, clip_t0, clip_t1) / ray_len_scale;
     }
 
     let density_pos = ff_world_at_linear_depth(p_near, p_far, d_center);
     let world_pos = ff_world_at_linear_depth(p_near, p_far, d_sample);
+    let shadow_pos_a = ff_world_at_linear_depth(p_near, p_far, d_tap_a);
+    let shadow_pos_b = ff_world_at_linear_depth(p_near, p_far, d_tap_b);
 
     let base_density = u.global_fog.x;
     let height_falloff = u.global_fog.y;
@@ -418,7 +448,10 @@ fn cs_froxel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
                 var vis = 1.0;
                 if has_shadow {
                     let cascades = clamp(u32(light.spot_shadow.x + 0.5), 1u, 4u);
-                    vis = ff_directional_shadow(slot, cascades, world_pos);
+                    vis = 0.5 * (
+                        ff_directional_shadow(slot, cascades, shadow_pos_a)
+                        + ff_directional_shadow(slot, cascades, shadow_pos_b)
+                    );
                 }
                 if vis > 0.0 {
                     irradiance += radiance * (sun_scale * vis * ff_phase_hg(dot(ray, l), g));
@@ -500,13 +533,13 @@ fn cs_froxel_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     let coord = vec3<i32>(gid);
     let max_xy = vec2<i32>(dims.xy) - vec2<i32>(1);
     let c0 = textureLoad(raw_tex, coord, 0);
-    // Gentle 5-tap in-slice spatial pre-filter eliminates IGN froxel checkerboard dots on
-    // sharp spotlight cones, shadow edges, and camera-motion disocclusions.
+    // Light 5-tap in-slice pre-filter (`0.72` center, `0.07` neighbors) keeps diagonal sunbeams
+    // crisp while smoothing residual sub-froxel aliasing during fast camera motion.
     let cx0 = textureLoad(raw_tex, vec3<i32>(max(coord.x - 1, 0), coord.y, coord.z), 0);
     let cx1 = textureLoad(raw_tex, vec3<i32>(min(coord.x + 1, max_xy.x), coord.y, coord.z), 0);
     let cy0 = textureLoad(raw_tex, vec3<i32>(coord.x, max(coord.y - 1, 0), coord.z), 0);
     let cy1 = textureLoad(raw_tex, vec3<i32>(coord.x, min(coord.y + 1, max_xy.y), coord.z), 0);
-    let current = c0 * 0.5 + (cx0 + cx1 + cy0 + cy1) * 0.125;
+    let current = c0 * 0.72 + (cx0 + cx1 + cy0 + cy1) * 0.07;
 
     let blend = u.temporal_params.x;
     let has_history = u.temporal_params.y;

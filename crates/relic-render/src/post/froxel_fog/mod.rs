@@ -30,14 +30,14 @@ use crate::color_hook::ColorHookBinding;
 use crate::context::DEPTH_FORMAT;
 use crate::irradiance_volume::SpotGoboBinding;
 
-/// Horizontal resolution of the 3D froxel volumetric fog grid (`160` columns).
-pub const VOLUMETRIC_FROXEL_X: u32 = 160;
+/// Horizontal resolution of the 3D froxel volumetric fog grid (`200` columns).
+pub const VOLUMETRIC_FROXEL_X: u32 = 200;
 
-/// Vertical resolution of the 3D froxel volumetric fog grid (`90` rows).
-pub const VOLUMETRIC_FROXEL_Y: u32 = 90;
+/// Vertical resolution of the 3D froxel volumetric fog grid (`112` rows).
+pub const VOLUMETRIC_FROXEL_Y: u32 = 112;
 
-/// Exponential depth slice count of the 3D froxel volumetric fog grid (`64` slices).
-pub const VOLUMETRIC_FROXEL_Z: u32 = 64;
+/// Exponential depth slice count of the 3D froxel volumetric fog grid (`80` slices).
+pub const VOLUMETRIC_FROXEL_Z: u32 = 80;
 
 pub(super) const VOLUME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
@@ -395,7 +395,7 @@ impl FroxelFogPass {
         let temporal_blend = cfg.temporal_blend.clamp(0.0, 0.95);
         let use_history =
             self.history_valid && !camera_cut && !hook_changed && !cfg_cut && temporal_blend > 0.0;
-        let jitter_scale = if use_history { 0.45 } else { 0.0 };
+        let jitter_scale = if use_history { 0.85 } else { 0.0 };
 
         let lights = &sources.lights;
         let mut light_gobo_slots = [[-1_i32; 4]; MAX_FROXEL_LIGHTS / 4];

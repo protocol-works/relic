@@ -406,7 +406,7 @@ mod volumetric_fog_pass_tests {
                 VOLUMETRIC_FROXEL_Y,
                 VOLUMETRIC_FROXEL_Z
             ],
-            [160, 90, 64]
+            [200, 112, 80]
         );
         let (w, h) = (160_u32, 96_u32);
         let out = OffscreenTarget::new(&gpu.device, w, h, TargetFormats::single_sample());
