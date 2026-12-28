@@ -48,7 +48,8 @@ relic = { path = "../relic", version = "0.1.0-dev", default-features = false, fe
 # Keep Rune's optional features (SVG, Hunspell, media/video, image codecs, embedded fonts, etc.)
 # opt-in so downstream apps — especially size-sensitive `wasm32` builds — can choose their own
 # `rune` feature set without Cargo feature unification pulling them all in unconditionally.
-rune = { git = "https://github.com/anomalyco/rune", rev = "d52c617800d8a46055f634ce9efdf6862a4feda7", default-features = false }
+# Temporary fork pin carrying upstream fixes tracked in anomalyco/rune#13284..#13288.
+rune = { git = "https://github.com/brxs/rune", rev = "0e088abd11bb344df58881f7c18ea5232ff5e60d", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -15,12 +15,13 @@ description = "Zero-copy Relic 3D + Rune Compositor<S> integration example"
 relic = { path = "../../crates/relic", features = ["compute", "wide-lines", "postfx-cinematic", "foliage-wind", "water-caustics", "water-ripples", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps", "grass-blades", "lens-flare", "aerial-perspective", "pbr-dispersion", "pbr-sss", "weather-rain", "dynamic-bounce", "dust-motes", "pbr-strand", "meshlets", "volumetric-fog", "dynamic-gi", "virtual-shadows", "anim", "character"] }
 relic-example-scenes = { path = "../scenes", features = ["wide-lines", "foliage-wind", "water-caustics", "water-ripples", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps", "grass-blades", "lens-flare", "aerial-perspective", "pbr-dispersion", "pbr-sss", "weather-rain", "dynamic-bounce", "dust-motes", "pbr-strand", "meshlets", "volumetric-fog", "dynamic-gi", "virtual-shadows", "anim", "character"] }
 relic-rune = { path = "../../crates/relic-rune", features = ["tooling", "water-ripples", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps", "grass-blades", "lens-flare", "aerial-perspective", "pbr-dispersion", "pbr-sss", "weather-rain", "dynamic-bounce", "dust-motes", "pbr-strand", "meshlets", "volumetric-fog", "dynamic-gi", "virtual-shadows"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "d52c617800d8a46055f634ce9efdf6862a4feda7", features = ["tooling"] }
+# Temporary fork pin carrying upstream fixes tracked in anomalyco/rune#13284..#13288.
+rune = { git = "https://github.com/brxs/rune", rev = "0e088abd11bb344df58881f7c18ea5232ff5e60d", features = ["tooling"] }
 
 # Native Open / Save panels are desktop-only: Rune rejects `native-file-dialog` on wasm32, where the
 # feature scenes' import / export buttons report "no dialog" instead.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "d52c617800d8a46055f634ce9efdf6862a4feda7", features = ["native-file-dialog"] }
+rune = { git = "https://github.com/brxs/rune", rev = "0e088abd11bb344df58881f7c18ea5232ff5e60d", features = ["native-file-dialog"] }
 
 # The browser has no font files to read: the page hands the lettering font to the app as bytes.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
