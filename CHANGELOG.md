@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Wave 23: `1M SplatPass` Hi-T Occlusion Culling, Fused Bloom+Tonemap & Volumetric/SSR GPU Acceleration (`relic-render`)
+
+- **`1M SplatPass` Fused Scatter-Projection, Hi-T Occlusion Culling & Stream Compaction (`crates/relic-render/src/splat*`):**
+  - Switched `project_corner` to direct hardware `log2` opacity cutoff on the default path; under `--features compute`, fused 3D→2D covariance projection into sequential scatter (`vs_projected`, 1× vs 6× invocations) and added 8-slice Hierarchical Transmittance (`Hi-T`) occlusion culling + 3-pass GPU stream compaction (`1M SplatPass` still camera `50.84 → 30.70 ms`, **-39.6% / 1.66× faster**; moving camera **-12.7%**, **PSNR 73.6 dB**).
+- **Fused Bloom Final Upsample + Tonemap Composite (`crates/relic-render/src/post.rs`, `post/warm.rs`, `post/fused_wgsl.rs`):**
+  - Fused the final `half_w × half_h` `Rgba16Float` bloom upsample directly into tone-mapping composite when no lens flare or TAA skip is active (`bloom:up` **-68.0%**, `bloom:up + tone map + fxaa` **-12.6% to -19.5%**, **PSNR > 55 dB**, pre-warmed in `post/warm.rs`).
+- **Light Shafts, SSR, Water & Volumetric Clouds (`crates/relic-render/src/post/{shafts*,ssr*,clouds_wgsl.rs}`, `water/wgsl*.rs`):**
+  - Unrolled even-dimension Hi-Z mip generation (`ssr:hiz` **-54.4%**), precomputed loop-invariant Hi-Z reciprocals + early-out `r.z >= 0.7` (`SSR` full frame **-7.0% 4× MSAA / -10.2% 1× MSAA**), split ortho vs persp shaft marches + hoisted spot gobo projection + opt-in `f16` shaft/SSR composite (`shafts` total **-9.2%**, `blur-v-temporal` `f16` **-28.4%**), and hoisted `CloudRayParams` + algebraic water `pow`/underwater-tap dot products.
+
 ### Performance — Wave 22: GPU Frame-Time Optimization across VAT, Cloth/Particles/Points, PostFX & Core PBR/POM (`relic-render`)
 
 - **VAT GPU Specialization, Strip-Tiled `Uint16` Carriers & Bicubic ALU (`crates/relic-render/src/vat*`, `renderer/vat_encode.rs`):**
