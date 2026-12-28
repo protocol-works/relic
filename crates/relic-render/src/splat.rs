@@ -13,7 +13,7 @@
 //!   mesh transform changes, and the GPU sort also when the camera moves along its view axis
 //!   or its depth range changes. The comparison is exact, so a camera aimed anew at the same
 //!   direction sorts again if rounding lands it one bit away.
-//! * By default the order comes from the CPU radix sort ([`SplatDepthSorter`]). With
+//! * By default the order comes from the CPU radix sort (`SplatDepthSorter`). With
 //!   `--features compute` on a device that supports it, a compute pass sorts on the GPU and
 //!   writes straight into the instance buffer, with no upload and no readback.
 //!
@@ -48,31 +48,36 @@
 //! # }
 //! ```
 
+mod cpu_sort;
+mod cull;
+mod footprint;
 #[cfg(feature = "compute")]
 mod gpu_sort;
 mod oit;
+mod pack;
 mod pipeline;
 #[cfg(test)]
 mod tests;
 mod wgsl;
 
+pub use footprint::SplatFootprint;
 pub use oit::SplatOitTargets;
+pub use pipeline::SplatUniforms;
 pub use relic_core::SplatTransparencyMode;
 
-use bytemuck::{Pod, Zeroable};
-use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
-use relic_core::{Aabb, Camera, GaussianSplatCloud, SplatDepthSorter};
+use bytemuck::Zeroable;
+use glam::Mat4;
+use relic_core::{Aabb, Camera, GaussianSplatCloud};
 use wgpu::util::DeviceExt;
 
 use crate::color_hook::ColorHookBinding;
 use crate::context::{RenderError, TargetFormats, uniform_entry};
+use cpu_sort::CpuSplatSorter;
+use cull::{CpuSplatData, classify_aabb_frustum, extract_side_planes, hash_u32_slice};
+use pack::{capacity_for, data_extent, pack_splats};
 use pipeline::{HOOK_GROUP, create_pipeline};
 use wgsl::SplatCutoff;
 
-/// Texels of the compact `Rgba32Uint` data texture one splat occupies (32 bytes/splat).
-const TEXELS_PER_SPLAT: u32 = 2;
-/// Widest data texture used; clouds that need more texels grow in height instead.
-const MAX_DATA_WIDTH: u32 = 4096;
 /// Blur added to every projected covariance, in square pixels, so a splat never shrinks below a
 /// pixel and aliases. Matches `LOW_PASS` in the shader.
 const LOW_PASS: f32 = 0.3;
@@ -105,365 +110,22 @@ pub enum SplatSort {
     Skipped,
 }
 
-/// Uniform block for [`SplatPass`] (160 bytes, 16-byte aligned).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
-pub struct SplatUniforms {
-    /// Model → view matrix (`view * model`).
-    pub view_model: [[f32; 4]; 4],
-    /// View → clip matrix.
-    pub proj: [[f32; 4]; 4],
-    /// `x`, `y` = viewport size in pixels.
-    pub viewport: [f32; 4],
-    /// `x` = data texture width in texels, `y` = splat count, `z` = transparency mode
-    /// (`0` = sorted, `1` = weighted OIT, `2` = hybrid OIT).
-    pub dims: [u32; 4],
-}
-
-const _: () = assert!(std::mem::size_of::<SplatUniforms>() == 160);
-
-impl SplatUniforms {
-    /// Uniforms for drawing `count` splats stored in a data texture `data_width` texels wide.
-    pub fn new(
-        view_model: &Mat4,
-        proj: &Mat4,
-        viewport: [f32; 2],
-        data_width: u32,
-        count: u32,
-    ) -> Self {
-        Self::with_transparency_mode(
-            view_model,
-            proj,
-            viewport,
-            data_width,
-            count,
-            SplatTransparencyMode::Sorted,
-        )
-    }
-
-    /// Uniforms with an explicit [`SplatTransparencyMode`].
-    pub fn with_transparency_mode(
-        view_model: &Mat4,
-        proj: &Mat4,
-        viewport: [f32; 2],
-        data_width: u32,
-        count: u32,
-        mode: SplatTransparencyMode,
-    ) -> Self {
-        Self::with_mode_and_min_opacity(
-            view_model,
-            proj,
-            viewport,
-            data_width,
-            count,
-            mode,
-            DEFAULT_SPLAT_MIN_OPACITY,
-        )
-    }
-
-    pub(crate) fn with_mode_and_min_opacity(
-        view_model: &Mat4,
-        proj: &Mat4,
-        viewport: [f32; 2],
-        data_width: u32,
-        count: u32,
-        mode: SplatTransparencyMode,
-        min_opacity: f32,
-    ) -> Self {
-        let mode_id = match mode {
-            SplatTransparencyMode::Sorted => 0,
-            SplatTransparencyMode::WeightedOit => 1,
-            SplatTransparencyMode::Hybrid => 2,
-        };
-        let w = data_width.max(1);
-        let w_shift = if w.is_power_of_two() {
-            w.trailing_zeros()
-        } else {
-            0
-        };
-        Self {
-            view_model: view_model.to_cols_array_2d(),
-            proj: proj.to_cols_array_2d(),
-            viewport: [
-                viewport[0].max(1.0),
-                viewport[1].max(1.0),
-                min_opacity.max(0.0),
-                0.0,
-            ],
-            dims: [w, count, mode_id, w_shift],
-        }
-    }
-}
-
-/// Where one splat lands on screen: the CPU mirror of the vertex shader's projection.
-///
-/// Useful for picking, screen-space bounds, and for checking rendered output. Pixels have their
-/// origin at the top-left with `+y` down.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SplatFootprint {
-    /// Projected center in pixels.
-    pub center: Vec2,
-    /// One-standard-deviation half-axis along the ellipse's long direction, in pixels.
-    pub major: Vec2,
-    /// One-standard-deviation half-axis along the short direction, perpendicular to `major`.
-    pub minor: Vec2,
-}
-
-impl SplatFootprint {
-    /// Projects a splat with model-space `center` and `covariance` through `view_model` and
-    /// `proj` onto a `viewport` (in pixels).
-    ///
-    /// Returns `None` when the center is outside the near/far range. The footprint includes the
-    /// same sub-pixel blur the renderer adds. The renderer draws each splat out to three sigma.
-    pub fn project(
-        view_model: &Mat4,
-        proj: &Mat4,
-        viewport: Vec2,
-        center: Vec3,
-        covariance: Mat3,
-    ) -> Option<Self> {
-        let clip = *proj * (*view_model * center.extend(1.0));
-        if clip.w.is_nan() || clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w {
-            return None;
-        }
-        let ndc = clip.truncate().truncate() / clip.w;
-        // Linearize far off-axis splats at the edge of a slightly enlarged frustum.
-        let at = ndc.clamp(Vec2::splat(-1.3), Vec2::splat(1.3));
-        let half_viewport = viewport * 0.5;
-        let row_w = proj.row(3).truncate();
-        let jx = (proj.row(0).truncate() - at.x * row_w) * (half_viewport.x / clip.w);
-        let jy = (proj.row(1).truncate() - at.y * row_w) * (half_viewport.y / clip.w);
-
-        let basis = Mat3::from_mat4(*view_model);
-        let view_cov = basis * covariance * basis.transpose();
-        let a = jx.dot(view_cov * jx) + LOW_PASS;
-        let b = jx.dot(view_cov * jy);
-        let c = jy.dot(view_cov * jy) + LOW_PASS;
-
-        let mid = 0.5 * (a + c);
-        let radius = Vec2::new(0.5 * (a - c), b).length();
-        let lambda_major = mid + radius;
-        let lambda_minor = (mid - radius).max(0.5 * LOW_PASS);
-        let axis = Vec2::new(b, lambda_major - a)
-            .try_normalize()
-            .unwrap_or(if a >= c { Vec2::X } else { Vec2::Y });
-
-        // The Jacobian is in pixels with +y up; flip to the +y down pixel frame.
-        let flip = Vec2::new(1.0, -1.0);
-        Some(Self {
-            center: (ndc * flip * 0.5 + 0.5) * viewport,
-            major: axis * flip * lambda_major.sqrt(),
-            minor: axis.perp() * flip * lambda_minor.sqrt(),
-        })
-    }
-}
-
-/// Size of the data texture for `count` splats, or `None` when they do not fit.
-fn data_extent(count: usize, max_dimension: u32) -> Option<(u32, u32)> {
-    let limit = max_dimension.min(MAX_DATA_WIDTH) & !(TEXELS_PER_SPLAT - 1);
-    if limit == 0 {
-        return None;
-    }
-    let texels = count.max(1) as u64 * u64::from(TEXELS_PER_SPLAT);
-    // Roughly square, and a multiple of four wide so no splat straddles two rows.
-    let side = (texels as f64).sqrt().ceil() as u32;
-    let width = side.next_power_of_two().max(TEXELS_PER_SPLAT).min(limit);
-    let height = texels.div_ceil(u64::from(width));
-    (height <= u64::from(max_dimension)).then_some((width, height as u32))
-}
-
-/// Most splats one mesh can hold when textures are limited to `max_dimension` texels a side.
-fn capacity_for(max_dimension: u32) -> usize {
-    let width = max_dimension.min(MAX_DATA_WIDTH) & !(TEXELS_PER_SPLAT - 1);
-    (u64::from(width) * u64::from(max_dimension) / u64::from(TEXELS_PER_SPLAT)) as usize
-}
-
-/// Packs two `f32` values into one `u32` as IEEE-754 `f16` (low 16 bits = `a`, high 16 bits = `b`),
-/// matching WGSL `unpack2x16float`.
-#[inline]
-fn pack_f16x2(a: f32, b: f32) -> u32 {
-    let lo = u32::from(crate::encode_f16(a));
-    let hi = u32::from(crate::encode_f16(b));
-    lo | (hi << 16)
-}
-
-/// Packs a non-negative HDR RGB color into unsigned shared-exponent `RGB9E5` (9-bit mantissa per
-/// channel, 5-bit shared exponent, range `[0, 65408]`).
-#[inline]
-fn pack_rgb9e5(rgb: [f32; 3]) -> u32 {
-    const MAX_RGB9E5: f32 = 65_408.0;
-    let r = rgb[0].clamp(0.0, MAX_RGB9E5);
-    let g = rgb[1].clamp(0.0, MAX_RGB9E5);
-    let b = rgb[2].clamp(0.0, MAX_RGB9E5);
-    let max_c = r.max(g).max(b);
-    if max_c < 1.525_878_9e-5 {
-        return 0;
-    }
-    let mut exp_shared = ((max_c.log2().floor() as i32) + 16).clamp(0, 31);
-    let mut denom = 2.0_f32.powi(exp_shared - 24);
-    if (max_c / denom).round() >= 512.0 && exp_shared < 31 {
-        exp_shared += 1;
-        denom *= 2.0;
-    }
-    let inv_denom = 1.0 / denom;
-    let rm = ((r * inv_denom).round() as u32).min(511);
-    let gm = ((g * inv_denom).round() as u32).min(511);
-    let bm = ((b * inv_denom).round() as u32).min(511);
-    rm | (gm << 9) | (bm << 18) | ((exp_shared as u32) << 27)
-}
-
-/// Packs `cloud` into `width × height` `Rgba32Uint` texels, two per splat (32 bytes/splat):
-/// - Texel 0: `(bitcast<u32>(x), bitcast<u32>(y), bitcast<u32>(z), f16x2(max_scale, opacity))`
-/// - Texel 1: `(f16x2(n_xx, n_xy), f16x2(n_xz, n_yy), f16x2(n_yz, n_zz), rgb9e5(r, g, b))`
-///
-/// Covariance entries are normalized by `max_scale^2` (using the quantized `f16` `max_scale`) so
-/// every entry lies in `[-1, 1]` with full `f16` mantissa precision across 10+ orders of magnitude.
-/// Splats with non-finite values are stored as all-zero texels so they are never drawn.
-fn pack_splats(cloud: &GaussianSplatCloud, width: u32, height: u32) -> Vec<u32> {
-    let mut texels = vec![0u32; width as usize * height as usize * 4];
-    for (splat, out) in cloud.splats.iter().zip(texels.as_chunks_mut::<8>().0) {
-        let cov = splat.covariance();
-        let raw_scale = splat.scale.abs().max_element();
-        let opacity = splat.opacity.clamp(0.0, 1.0);
-        let finite = splat.position.is_finite()
-            && raw_scale.is_finite()
-            && splat.opacity.is_finite()
-            && cov.is_finite()
-            && splat.color.iter().all(|v| v.is_finite());
-        if !finite {
-            continue;
-        }
-        let s_quant = crate::decode_f16(crate::encode_f16(raw_scale.min(65_504.0)));
-        let inv_s2 = if s_quant > 0.0 {
-            1.0 / (s_quant * s_quant)
-        } else {
-            0.0
-        };
-        *out = [
-            splat.position.x.to_bits(),
-            splat.position.y.to_bits(),
-            splat.position.z.to_bits(),
-            pack_f16x2(s_quant, opacity),
-            pack_f16x2(cov.x_axis.x * inv_s2, cov.y_axis.x * inv_s2),
-            pack_f16x2(cov.z_axis.x * inv_s2, cov.y_axis.y * inv_s2),
-            pack_f16x2(cov.z_axis.y * inv_s2, cov.z_axis.z * inv_s2),
-            pack_rgb9e5(splat.color),
-        ];
-    }
-    texels
-}
-
-/// Extracts four normalized model-space side frustum planes (left, right, bottom, top) from
-/// `clip_from_model`, padded outward by 2 pixels to cover the `LOW_PASS` sub-pixel blur kernel.
-fn extract_side_planes(clip_from_model: &Mat4, viewport: [f32; 2]) -> [Vec4; 4] {
-    let min_dim = viewport[0].min(viewport[1]).max(1.0);
-    let pad = 1.0 + 4.0 / min_dim;
-    let r0 = clip_from_model.row(0);
-    let r1 = clip_from_model.row(1);
-    let r3 = clip_from_model.row(3) * pad;
-    let raw = [r3 + r0, r3 - r0, r3 + r1, r3 - r1];
-    raw.map(|p| {
-        let len = p.truncate().length();
-        if len > 1e-8 && len.is_finite() {
-            p / len
-        } else {
-            Vec4::new(0.0, 0.0, 0.0, 1.0)
-        }
-    })
-}
-
-/// Deterministic 64-bit FNV-1a hash of a slice of `u32` words for view-dependent sort cache keys.
-fn hash_u32_slice(words: &[u32]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &w in words {
-        h ^= u64::from(w);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-/// Classifies an AABB against the near/far planes of `clip_from_model` and the four side planes.
-/// Returns `(any_visible, all_inside)`.
-fn classify_aabb_frustum(
-    bounds: Aabb,
-    max_radius: f32,
-    clip_from_model: &Mat4,
-    side_planes: &[Vec4; 4],
-) -> (bool, bool) {
-    let pad = Vec3::splat(max_radius);
-    let min = bounds.min - pad;
-    let max = bounds.max + pad;
-    let mut all_inside = true;
-    for plane in side_planes {
-        let px = if plane.x >= 0.0 { max.x } else { min.x };
-        let py = if plane.y >= 0.0 { max.y } else { min.y };
-        let pz = if plane.z >= 0.0 { max.z } else { min.z };
-        if plane.x * px + plane.y * py + plane.z * pz + plane.w < 0.0 {
-            return (false, false);
-        }
-        let nx = if plane.x >= 0.0 { min.x } else { max.x };
-        let ny = if plane.y >= 0.0 { min.y } else { max.y };
-        let nz = if plane.z >= 0.0 { min.z } else { max.z };
-        if plane.x * nx + plane.y * ny + plane.z * nz + plane.w < 0.0 {
-            all_inside = false;
-        }
-    }
-    // Check near (clip.z >= 0, clip.w > 0) and far (clip.w - clip.z >= 0) against the 8 center corners.
-    let r2 = clip_from_model.row(2);
-    let r3 = clip_from_model.row(3);
-    let mut any_depth_ok = false;
-    for corner in 0..8u32 {
-        let p = Vec4::new(
-            if corner & 1 == 0 {
-                bounds.min.x
-            } else {
-                bounds.max.x
-            },
-            if corner & 2 == 0 {
-                bounds.min.y
-            } else {
-                bounds.max.y
-            },
-            if corner & 4 == 0 {
-                bounds.min.z
-            } else {
-                bounds.max.z
-            },
-            1.0,
-        );
-        let cz = r2.dot(p);
-        let cw = r3.dot(p);
-        if cw > 0.0 && cz >= 0.0 && cz <= cw {
-            any_depth_ok = true;
-        } else {
-            all_inside = false;
-        }
-    }
-    (any_depth_ok || !all_inside, all_inside)
-}
-
 /// A [`GaussianSplatCloud`] uploaded to the GPU, drawn by [`SplatPass::draw`].
 ///
 /// Create one with [`SplatPass::upload`]. The splat data is immutable; the transform and the
 /// draw order are not.
 #[derive(Debug)]
 pub struct SplatMesh {
-    /// Model-space centers (`xyz`) and conservative 3σ bounding radii (`w`), kept for CPU pre-cull
+    /// SoA model-space centers, conservative 3σ bounding radii, and opacities for CPU pre-cull
     /// and depth sorting.
-    positions_radii: Vec<Vec4>,
-    /// Per-splat clamped opacities in `[0, 1]`, kept for CPU min-opacity pre-culling.
-    opacities: Vec<f32>,
-    /// Minimum opacity across all splats in the cloud (used to fast-path when all pass).
-    min_cloud_opacity: f32,
-    /// Maximum 3σ radius across all splats in the cloud (used for coarse AABB frustum test).
-    max_radius: f32,
+    cpu_data: CpuSplatData,
     bounds: Option<Aabb>,
     transform: Mat4,
     sort_mode: SplatSortMode,
     transparency_mode: SplatTransparencyMode,
     frustum_cull: bool,
     min_opacity: f32,
-    sorter: SplatDepthSorter,
+    sorter: CpuSplatSorter,
     /// Cache key for the current draw order (view-direction / frustum hash + cull config).
     sorted_for: Option<[u32; 8]>,
     /// Whether `prepare` has written the uniforms at least once.
@@ -843,36 +505,17 @@ impl SplatPass {
             usage: order_usage,
         });
 
-        let mut positions_radii = Vec::with_capacity(cloud.len());
-        let mut opacities = Vec::with_capacity(cloud.len());
-        let mut min_cloud_opacity = 1.0_f32;
-        let mut max_radius = 0.0_f32;
-        for splat in &cloud.splats {
-            let r = 3.0 * splat.scale.abs().max_element();
-            let r = if r.is_finite() { r } else { 0.0 };
-            let op = if splat.opacity.is_finite() && splat.position.is_finite() {
-                splat.opacity.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            positions_radii.push(splat.position.extend(r));
-            opacities.push(op);
-            min_cloud_opacity = min_cloud_opacity.min(op);
-            max_radius = max_radius.max(r);
-        }
+        let cpu_data = CpuSplatData::from_cloud(cloud);
 
         Ok(SplatMesh {
-            positions_radii,
-            opacities,
-            min_cloud_opacity,
-            max_radius,
+            cpu_data,
             bounds: cloud.aabb(),
             transform: Mat4::IDENTITY,
             sort_mode: SplatSortMode::default(),
             transparency_mode: cloud.transparency_mode(),
             frustum_cull: true,
             min_opacity: DEFAULT_SPLAT_MIN_OPACITY,
-            sorter: SplatDepthSorter::new(),
+            sorter: CpuSplatSorter::new(),
             sorted_for: None,
             prepared: false,
             data_width: width,
@@ -989,14 +632,15 @@ impl SplatPass {
             mesh.use_indirect_draw = false;
         }
 
-        let (any_visible, all_inside) = if mesh.frustum_cull {
-            mesh.bounds.map_or((true, false), |b| {
-                classify_aabb_frustum(b, mesh.max_radius, &clip_from_model, &side_planes)
+        let (any_visible, clip_mask) = if mesh.frustum_cull {
+            mesh.bounds.map_or((true, 0x1F), |b| {
+                classify_aabb_frustum(b, mesh.cpu_data.max_radius, &clip_from_model, &side_planes)
             })
         } else {
-            (true, true)
+            (true, 0)
         };
-        let needs_opacity_filter = mesh.min_cloud_opacity < mesh.min_opacity;
+        let all_inside = clip_mask == 0;
+        let needs_opacity_filter = mesh.cpu_data.min_cloud_opacity < mesh.min_opacity;
 
         let key = if mesh.frustum_cull && !all_inside {
             let mut words = [0u32; 19];
@@ -1021,55 +665,16 @@ impl SplatPass {
             return SplatSort::Cpu;
         }
 
-        let order = if all_inside && !needs_opacity_filter {
-            mesh.sorter.sort_indexed(
-                mesh.positions_radii
-                    .iter()
-                    .enumerate()
-                    .map(|(i, pr)| (i as u32, depth_row.dot(pr.truncate().extend(1.0)))),
-            )
-        } else {
-            let min_op = mesh.min_opacity;
-            let r0 = clip_from_model.row(0);
-            let r1 = clip_from_model.row(1);
-            let r2 = clip_from_model.row(2);
-            let r3 = clip_from_model.row(3);
-            let cull_frustum = mesh.frustum_cull && !all_inside;
-            let [p0, p1, p2, p3] = side_planes;
-            mesh.sorter.sort_indexed(
-                mesh.positions_radii
-                    .iter()
-                    .zip(&mesh.opacities)
-                    .enumerate()
-                    .filter_map(|(i, (pr, &op))| {
-                        if op < min_op {
-                            return None;
-                        }
-                        let c = pr.truncate();
-                        let c4 = c.extend(1.0);
-                        if cull_frustum {
-                            let cw = r3.dot(c4);
-                            let cz = r2.dot(c4);
-                            if cw <= 0.0 || cz < 0.0 || cz > cw {
-                                return None;
-                            }
-                            let cx = r0.dot(c4);
-                            let cy = r1.dot(c4);
-                            if cx.abs() > cw || cy.abs() > cw {
-                                let neg_r = -pr.w;
-                                if p0.dot(c4) < neg_r
-                                    || p1.dot(c4) < neg_r
-                                    || p2.dot(c4) < neg_r
-                                    || p3.dot(c4) < neg_r
-                                {
-                                    return None;
-                                }
-                            }
-                        }
-                        Some((i as u32, depth_row.dot(c4)))
-                    }),
-            )
-        };
+        let order = mesh.sorter.sort(
+            &mesh.cpu_data,
+            depth_row,
+            &proj,
+            &clip_from_model,
+            &side_planes,
+            clip_mask,
+            needs_opacity_filter,
+            mesh.min_opacity,
+        );
         mesh.visible_count = order.len() as u32;
         if !order.is_empty() {
             queue.write_buffer(&mesh.order_buf, 0, bytemuck::cast_slice(order));

@@ -422,18 +422,27 @@ fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 // Radiance `.hdr` (RGBE) Parser & Writer
 // ============================================================================
 
+const fn build_rgbe_scale_lut() -> [f64; 256] {
+    let mut lut = [0.0_f64; 256];
+    let mut e = 1_usize;
+    while e < 256 {
+        // Exact IEEE-754 representation of `2.0_f64.powi(e - 128 - 8)` (`e + 887` in `888..=1142`).
+        lut[e] = f64::from_bits(((e as u64) + 887) << 52);
+        e += 1;
+    }
+    lut
+}
+
+const RGBE_SCALE_LUT: [f64; 256] = build_rgbe_scale_lut();
+
 #[inline]
 fn rgbe_to_rgb([r, g, b, e]: [u8; 4]) -> [f32; 3] {
-    if e == 0 {
-        [0.0, 0.0, 0.0]
-    } else {
-        let scale = 2.0_f64.powi(i32::from(e) - 128 - 8);
-        [
-            ((f64::from(r) + 0.5) * scale) as f32,
-            ((f64::from(g) + 0.5) * scale) as f32,
-            ((f64::from(b) + 0.5) * scale) as f32,
-        ]
-    }
+    let scale = RGBE_SCALE_LUT[usize::from(e)];
+    [
+        ((f64::from(r) + 0.5) * scale) as f32,
+        ((f64::from(g) + 0.5) * scale) as f32,
+        ((f64::from(b) + 0.5) * scale) as f32,
+    ]
 }
 
 #[inline]
@@ -481,16 +490,19 @@ fn read_hdr_ascii_line<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<&'a st
     })
 }
 
-/// Decodes a Radiance `.hdr` (`32-bit_rle_rgbe`) byte buffer into a linear HDR [`EnvironmentMap`].
-///
-/// Supports `#?RADIANCE` and `#?RGBE` headers, both `\n` and `\r\n` line endings, `-Y`/`+Y` and
-/// `+X`/`-X` resolution lines, adaptive 4-channel scanline RLE, and uncompressed flat RGBE pixels.
-pub fn parse_hdr(bytes: &[u8]) -> Result<EnvironmentMap, AssetError> {
+struct HdrResolution {
+    width: u32,
+    height: u32,
+    flip_x: bool,
+    flip_y: bool,
+    total_pixels: usize,
+}
+
+fn parse_hdr_header(bytes: &[u8], cursor: &mut usize) -> Result<(), AssetError> {
     if bytes.is_empty() {
         return Err(AssetError::MalformedHdr(String::from("empty HDR input")));
     }
 
-    let mut cursor = 0usize;
     let mut line_count = 0usize;
     let mut saw_signature = false;
 
@@ -500,7 +512,7 @@ pub fn parse_hdr(bytes: &[u8]) -> Result<EnvironmentMap, AssetError> {
                 "Radiance HDR header exceeds maximum line limit without blank separator",
             )));
         }
-        let line = read_hdr_ascii_line(bytes, &mut cursor)?;
+        let line = read_hdr_ascii_line(bytes, cursor)?;
         if line.is_empty() {
             if line_count == 0 {
                 return Err(AssetError::MalformedHdr(String::from(
@@ -515,17 +527,15 @@ pub fn parse_hdr(bytes: &[u8]) -> Result<EnvironmentMap, AssetError> {
             saw_signature = true;
         } else if !line.starts_with('#')
             && let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("FORMAT")
         {
-            let k = key.trim();
             let v = value.trim();
-            if k.eq_ignore_ascii_case("FORMAT") {
-                if v.eq_ignore_ascii_case("32-bit_rle_rgbe") {
-                    saw_signature = true;
-                } else {
-                    return Err(AssetError::MalformedHdr(format!(
-                        "unsupported Radiance HDR FORMAT '{v}'"
-                    )));
-                }
+            if v.eq_ignore_ascii_case("32-bit_rle_rgbe") {
+                saw_signature = true;
+            } else {
+                return Err(AssetError::MalformedHdr(format!(
+                    "unsupported Radiance HDR FORMAT '{v}'"
+                )));
             }
         }
     }
@@ -535,9 +545,12 @@ pub fn parse_hdr(bytes: &[u8]) -> Result<EnvironmentMap, AssetError> {
             "missing #?RADIANCE/#?RGBE signature or FORMAT=32-bit_rle_rgbe header",
         )));
     }
+    Ok(())
+}
 
+fn parse_hdr_resolution(bytes: &[u8], cursor: &mut usize) -> Result<HdrResolution, AssetError> {
     // Parse resolution line: e.g. `-Y 512 +X 1024` or `+Y 32 +X 64`.
-    let res_line = read_hdr_ascii_line(bytes, &mut cursor)?;
+    let res_line = read_hdr_ascii_line(bytes, cursor)?;
     let mut parts = res_line.split_whitespace();
     let (Some(y_tag), Some(h_str), Some(x_tag), Some(w_str)) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -583,112 +596,166 @@ pub fn parse_hdr(bytes: &[u8]) -> Result<EnvironmentMap, AssetError> {
         )));
     }
 
-    let w_usize = width as usize;
-    let h_usize = height as usize;
-    let total_pixels = w_usize
-        .checked_mul(h_usize)
+    let total_pixels = (width as usize)
+        .checked_mul(height as usize)
         .filter(|&n| n <= MAX_HDR_PIXELS)
         .ok_or_else(|| {
             AssetError::MalformedHdr(format!("HDR dimensions {width}x{height} exceed limit"))
         })?;
 
-    let mut pixels = vec![[0.0_f32; 3]; total_pixels];
-    let mut scanline_rgbe = vec![[0u8; 4]; w_usize];
+    Ok(HdrResolution {
+        width,
+        height,
+        flip_x,
+        flip_y,
+        total_pixels,
+    })
+}
+
+fn is_adaptive_rle_scanline(bytes: &[u8], cursor: usize, width: u32) -> Result<bool, AssetError> {
+    let Some(&[b0, b1, b2, b3]) = bytes
+        .get(cursor..cursor + 4)
+        .and_then(|s| s.first_chunk::<4>())
+    else {
+        return Ok(false);
+    };
+    if b0 == 2 && b1 == 2 && (b2 & 0x80) == 0 {
+        let encoded_w = (u32::from(b2) << 8) | u32::from(b3);
+        if encoded_w != width {
+            return Err(AssetError::MalformedHdr(format!(
+                "RLE scanline width {encoded_w} does not match header width {width}"
+            )));
+        }
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+fn decode_rle_channel(bytes: &[u8], cursor: &mut usize, dst: &mut [u8]) -> Result<(), AssetError> {
+    let w = dst.len();
+    let mut x = 0usize;
+    while x < w {
+        let code = *bytes.get(*cursor).ok_or_else(|| {
+            AssetError::MalformedHdr(String::from("truncated HDR RLE control byte"))
+        })?;
+        *cursor += 1;
+
+        if code > 128 {
+            let count = usize::from(code - 128);
+            if x + count > w {
+                return Err(AssetError::MalformedHdr(String::from(
+                    "HDR RLE repeat run overflows scanline width",
+                )));
+            }
+            let val = *bytes.get(*cursor).ok_or_else(|| {
+                AssetError::MalformedHdr(String::from("truncated HDR RLE repeat value"))
+            })?;
+            *cursor += 1;
+            dst[x..x + count].fill(val);
+            x += count;
+        } else {
+            let count = usize::from(code);
+            if count == 0 || x + count > w {
+                return Err(AssetError::MalformedHdr(String::from(
+                    "invalid or overflowing HDR RLE literal run length",
+                )));
+            }
+            let literals = bytes.get(*cursor..*cursor + count).ok_or_else(|| {
+                AssetError::MalformedHdr(String::from("truncated HDR RLE literal payload"))
+            })?;
+            *cursor += count;
+            dst[x..x + count].copy_from_slice(literals);
+            x += count;
+        }
+    }
+    Ok(())
+}
+
+fn decode_rle_scanline_into(
+    bytes: &[u8],
+    cursor: &mut usize,
+    planar: &mut [u8],
+    dst_slice: &mut [[f32; 3]],
+    flip_x: bool,
+) -> Result<(), AssetError> {
+    let w = dst_slice.len();
+    *cursor += 4;
+    let (ch_r, rest) = planar.split_at_mut(w);
+    let (ch_g, rest) = rest.split_at_mut(w);
+    let (ch_b, ch_e) = rest.split_at_mut(w);
+    decode_rle_channel(bytes, cursor, ch_r)?;
+    decode_rle_channel(bytes, cursor, ch_g)?;
+    decode_rle_channel(bytes, cursor, ch_b)?;
+    decode_rle_channel(bytes, cursor, ch_e)?;
+
+    if flip_x {
+        for x in 0..w {
+            dst_slice[w - 1 - x] = rgbe_to_rgb([ch_r[x], ch_g[x], ch_b[x], ch_e[x]]);
+        }
+    } else {
+        for x in 0..w {
+            dst_slice[x] = rgbe_to_rgb([ch_r[x], ch_g[x], ch_b[x], ch_e[x]]);
+        }
+    }
+    Ok(())
+}
+
+fn decode_flat_scanline_into(
+    bytes: &[u8],
+    cursor: &mut usize,
+    dst_slice: &mut [[f32; 3]],
+    flip_x: bool,
+) -> Result<(), AssetError> {
+    let w = dst_slice.len();
+    let row_bytes_len = w
+        .checked_mul(4)
+        .ok_or_else(|| AssetError::MalformedHdr(String::from("HDR scanline byte size overflow")))?;
+    let raw = bytes.get(*cursor..*cursor + row_bytes_len).ok_or_else(|| {
+        AssetError::MalformedHdr(String::from("truncated uncompressed RGBE scanline"))
+    })?;
+    *cursor += row_bytes_len;
+
+    let chunks = raw.as_chunks::<4>().0;
+    if flip_x {
+        for (x, &rgbe) in chunks.iter().enumerate() {
+            dst_slice[w - 1 - x] = rgbe_to_rgb(rgbe);
+        }
+    } else {
+        for (dst, &rgbe) in dst_slice.iter_mut().zip(chunks) {
+            *dst = rgbe_to_rgb(rgbe);
+        }
+    }
+    Ok(())
+}
+
+/// Decodes a Radiance `.hdr` (`32-bit_rle_rgbe`) byte buffer into a linear HDR [`EnvironmentMap`].
+///
+/// Supports `#?RADIANCE` and `#?RGBE` headers, both `\n` and `\r\n` line endings, `-Y`/`+Y` and
+/// `+X`/`-X` resolution lines, adaptive 4-channel scanline RLE, and uncompressed flat RGBE pixels.
+pub fn parse_hdr(bytes: &[u8]) -> Result<EnvironmentMap, AssetError> {
+    let mut cursor = 0usize;
+    parse_hdr_header(bytes, &mut cursor)?;
+    let res = parse_hdr_resolution(bytes, &mut cursor)?;
+
+    let w_usize = res.width as usize;
+    let h_usize = res.height as usize;
+    let mut pixels = vec![[0.0_f32; 3]; res.total_pixels];
+    let mut planar = vec![0u8; w_usize * 4];
 
     for row in 0..h_usize {
-        let is_adaptive_rle = if let Some(&[b0, b1, b2, b3]) = bytes
-            .get(cursor..cursor + 4)
-            .and_then(|s| s.first_chunk::<4>())
-        {
-            if b0 == 2 && b1 == 2 && (b2 & 0x80) == 0 {
-                let encoded_w = (u32::from(b2) << 8) | u32::from(b3);
-                if encoded_w != width {
-                    return Err(AssetError::MalformedHdr(format!(
-                        "RLE scanline width {encoded_w} does not match header width {width}"
-                    )));
-                }
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        if is_adaptive_rle {
-            cursor += 4;
-            for chan in 0..4 {
-                let mut x = 0usize;
-                while x < w_usize {
-                    let code = *bytes.get(cursor).ok_or_else(|| {
-                        AssetError::MalformedHdr(String::from("truncated HDR RLE control byte"))
-                    })?;
-                    cursor += 1;
-
-                    if code > 128 {
-                        let count = usize::from(code - 128);
-                        if x + count > w_usize {
-                            return Err(AssetError::MalformedHdr(String::from(
-                                "HDR RLE repeat run overflows scanline width",
-                            )));
-                        }
-                        let val = *bytes.get(cursor).ok_or_else(|| {
-                            AssetError::MalformedHdr(String::from("truncated HDR RLE repeat value"))
-                        })?;
-                        cursor += 1;
-                        for px in &mut scanline_rgbe[x..x + count] {
-                            px[chan] = val;
-                        }
-                        x += count;
-                    } else {
-                        let count = usize::from(code);
-                        if count == 0 || x + count > w_usize {
-                            return Err(AssetError::MalformedHdr(String::from(
-                                "invalid or overflowing HDR RLE literal run length",
-                            )));
-                        }
-                        let literals = bytes.get(cursor..cursor + count).ok_or_else(|| {
-                            AssetError::MalformedHdr(String::from(
-                                "truncated HDR RLE literal payload",
-                            ))
-                        })?;
-                        cursor += count;
-                        for (px, &val) in scanline_rgbe[x..x + count].iter_mut().zip(literals) {
-                            px[chan] = val;
-                        }
-                        x += count;
-                    }
-                }
-            }
-        } else {
-            let row_bytes_len = w_usize.checked_mul(4).ok_or_else(|| {
-                AssetError::MalformedHdr(String::from("HDR scanline byte size overflow"))
-            })?;
-            let raw = bytes.get(cursor..cursor + row_bytes_len).ok_or_else(|| {
-                AssetError::MalformedHdr(String::from("truncated uncompressed RGBE scanline"))
-            })?;
-            cursor += row_bytes_len;
-            for (px, chunk) in scanline_rgbe.iter_mut().zip(raw.as_chunks::<4>().0) {
-                *px = *chunk;
-            }
-        }
-
-        let dst_row = if flip_y { h_usize - 1 - row } else { row };
+        let dst_row = if res.flip_y { h_usize - 1 - row } else { row };
         let dst_slice = &mut pixels[dst_row * w_usize..(dst_row + 1) * w_usize];
-        if flip_x {
-            for (x, &rgbe) in scanline_rgbe.iter().enumerate() {
-                dst_slice[w_usize - 1 - x] = rgbe_to_rgb(rgbe);
-            }
+        if is_adaptive_rle_scanline(bytes, cursor, res.width)? {
+            decode_rle_scanline_into(bytes, &mut cursor, &mut planar, dst_slice, res.flip_x)?;
         } else {
-            for (dst, &rgbe) in dst_slice.iter_mut().zip(&scanline_rgbe) {
-                *dst = rgbe_to_rgb(rgbe);
-            }
+            decode_flat_scanline_into(bytes, &mut cursor, dst_slice, res.flip_x)?;
         }
     }
 
     Ok(EnvironmentMap {
-        width,
-        height,
+        width: res.width,
+        height: res.height,
         pixels: Arc::from(pixels),
         content_id: next_env_content_id(),
     })

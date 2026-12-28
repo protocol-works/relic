@@ -1,5 +1,4 @@
 # <path> <ceiling>: non-test line ceilings for files above 1500. Ceilings only go down.
 # Refresh with scripts/file-size.sh --update-exceptions.
-crates/relic-physics/src/collide.rs 1516
 examples/demo/src/main.rs 1537
 examples/rune-embed/src/main.rs 3006

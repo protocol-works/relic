@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance & Architecture — Wave 21: Physics Joints & 6k-Body Scaling, 3.58× Faster `1M SplatPass` CPU Sort & 50k-Mesh Cull/Opaque Tightening (`relic-physics`, `relic-render`, `relic-core`)
+
+- **Physics Joints, 6k-Body Scaling & `collide.rs` Split (`crates/relic-physics/src/{joints*,solver,world*,broadphase,collide*}.rs`):**
+  - Precomputed SIMD `Mat3A`/`Vec3A` joint Jacobians reusing `SolverMass`, added out-of-line `PreparedTwist`, `O(J)` dependency-preserving topological wave scheduling (bit-exact with creation order), and flat `PreparedPositionJoint` direct 3×3 cofactor solves (`5f. 1,400 joints in 100 chains`: `3.76 → 2.10 ms/step`, **-44.0% / 1.79× faster**).
+  - Added `StaticBroadphaseCache` (sorted wide-split static SoA swept in `O(dynamic)` setup) and persistent static solver slots skipping all static bodies in steady state (`5d. 50 awake among 5,000 statics`: `821 → 87 µs/step`, **-89.4% / 9.4× faster**; `5e. 1,000 awake over 5,000 props`: `1,697 → 970 µs/step`, **-42.8% / 1.75× faster**, 100% bit-exact).
+  - Split `collide.rs` (`1,516 → 571` lines) into `collide/{primitives,box_box,trimesh}.rs` (all `< 800` lines, removing the last library crate from `file-size-exceptions.txt`).
+- **`1M SplatPass` CPU Re-Sort & `splat.rs` Decomposition (`crates/relic-render/src/splat*`):**
+  - Switched CPU splat data to SoA with 4-wide `Vec4` SIMD projection, per-plane AABB `clip_mask`, fused 2-pass 10+12-bit LSD radix sort, and bit-exact native `std::thread::scope` parallel bucketing (`7. 1M SplatPass CPU re-sort + upload`: `5.98 → 1.67 ms/sort`, **-72.1% / 3.58× faster**), while decomposing `splat.rs` (`1,110 → 717` lines).
+- **Top-CC Decomposition & 50k-Mesh Opaque/Cull Optimization (`crates/relic-render/src/renderer/{cull/cache,opaque}.rs`, `crates/relic-core/src/{environment,world/occlusion,font*}.rs`):**
+  - Slashed cyclomatic complexity across `sync_and_cull_mesh_cache` (`64 → 20`), `assign_and_sort_opaque_draws` (`59 → 13`), `parse_hdr` (`63 → 9`), `is_anchor_occluded` (`62 → 8`), `parse_cmap` (`61 → 12`), and `Font::from_bytes` (`57 → 23`).
+  - Cached `mat_slot` key prefixes, eliminated 17.5k/frame random `graph_worlds` cache misses for origin-centered geometries, and accumulated `OpaqueRun` bounds in registers (`50k mesh nodes, every prop`: **-16.1% frame / -35.5% sort**), plus added a branchless 256-entry `RGBE_SCALE_LUT` and planar RLE `slice::fill` in `parse_hdr`.
+
 ### Performance & Architecture — Wave 20: Complexity Reduction & Hot-Path Optimization (`relic-core`, `relic-render`, `relic-character`, `relic-anim`, `relic-rune`)
 
 - **Core Assets & Animation (`crates/relic-core/src/assets/**`, `animation.rs`):**

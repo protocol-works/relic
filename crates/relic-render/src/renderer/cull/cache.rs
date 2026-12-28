@@ -270,48 +270,47 @@ pub(super) fn rebuild_mesh_cache(
     cache.bounds_dirty = true;
 }
 
-/// Synchronizes [`MeshPrepCache`] against `scene`, `worlds`, and `visible_nodes` AND evaluates
-/// SIMD `camera_frustum` visibility in `cache.in_camera[..n]` before scanning `scene.meshes()`, so
-/// `scene.meshes()` is streamed sequentially at most once per frame and off-camera culled meshes
-/// skip 47-field [`StandardMaterial`] equality checks unless their shadow-caster or cutout state
-/// changed.
-///
-/// `carried` entries stay visible while no node changed (see
-/// [`OpaqueReuse::carried_visibility`](crate::renderer::opaque_reuse::OpaqueReuse)).
-pub(super) fn sync_and_cull_mesh_cache(
+fn cull_cache_frustum(cache: &mut MeshPrepCache, n: usize, camera_frustum: &Frustum) {
+    camera_frustum.intersects_aabbs_batch(
+        (&cache.cx[..n], &cache.cy[..n], &cache.cz[..n]),
+        (&cache.hx[..n], &cache.hy[..n], &cache.hz[..n]),
+        &mut cache.in_camera[..n],
+    );
+    for &raw_idx in &cache.non_default_indices {
+        let idx = raw_idx as usize;
+        cache.in_camera[idx] = cache.entries[idx].is_active();
+    }
+}
+
+fn rebuild_and_cull_mesh_cache(
     cache: &mut MeshPrepCache,
     scene: &Scene,
     worlds: &[Mat4],
     visible_nodes: &[bool],
-    (camera_frustum, carried): (&Frustum, Option<&[bool]>),
+    camera_frustum: &Frustum,
     formats_generation: u64,
     samples: u32,
     batch_eviction_gen: u64,
 ) {
-    let meshes = scene.meshes();
-    let n = meshes.len();
-    if !cache.valid || cache.scene_id != scene.id() || cache.entries.len() != n {
-        rebuild_mesh_cache(
-            cache,
-            scene,
-            worlds,
-            visible_nodes,
-            formats_generation,
-            samples,
-            batch_eviction_gen,
-        );
-        camera_frustum.intersects_aabbs_batch(
-            (&cache.cx[..n], &cache.cy[..n], &cache.cz[..n]),
-            (&cache.hx[..n], &cache.hy[..n], &cache.hz[..n]),
-            &mut cache.in_camera[..n],
-        );
-        for &raw_idx in &cache.non_default_indices {
-            let idx = raw_idx as usize;
-            cache.in_camera[idx] = cache.entries[idx].is_active();
-        }
-        return;
-    }
+    rebuild_mesh_cache(
+        cache,
+        scene,
+        worlds,
+        visible_nodes,
+        formats_generation,
+        samples,
+        batch_eviction_gen,
+    );
+    cull_cache_frustum(cache, scene.meshes().len(), camera_frustum);
+}
 
+fn sync_cache_invalidation(
+    cache: &mut MeshPrepCache,
+    scene: &Scene,
+    formats_generation: u64,
+    samples: u32,
+    batch_eviction_gen: u64,
+) -> bool {
     let tex_slice = scene.textures();
     let textures_match = tex_slice.len() == cache.texture_content_ids.len()
         && tex_slice
@@ -340,6 +339,215 @@ pub(super) fn sync_and_cull_mesh_cache(
         }
         cache.batch_eviction_gen = batch_eviction_gen;
     }
+    textures_match
+}
+
+enum VerifyOutcome {
+    Rebuild,
+    Synced {
+        entries_unchanged: bool,
+        flags_dirty: bool,
+    },
+}
+
+struct EntryDiff {
+    cur_vis: bool,
+    geo_ok: bool,
+    mat_ok: bool,
+    need_full_mat_check: bool,
+}
+
+fn update_changed_mesh_entry(
+    cache: &mut MeshPrepCache,
+    i: usize,
+    entry: &MeshEntry,
+    meta: CachedEntryMeta,
+    diff: EntryDiff,
+    worlds: &[Mat4],
+    camera_frustum: &Frustum,
+) -> bool {
+    let EntryDiff {
+        cur_vis,
+        geo_ok,
+        mat_ok,
+        need_full_mat_check,
+    } = diff;
+    let new_geo_slot = if geo_ok {
+        meta.geo_slot
+    } else {
+        let slot = cache.geo_slots.len() as u32;
+        cache.geo_slots.push(make_geo_slot(&entry.geometry));
+        slot
+    };
+    let new_mat_slot = if mat_ok {
+        meta.mat_slot
+    } else {
+        cache.update_entry_material(i, &entry.material, entry.receive_shadow)
+    };
+    let new_gs = &cache.geo_slots[new_geo_slot as usize];
+    let new_flags = pack_entry_flags(entry, cur_vis, new_gs);
+    let flags_changed = new_flags != meta.flags;
+    if !geo_ok {
+        let w = worlds
+            .get(entry.node.index())
+            .copied()
+            .unwrap_or(Mat4::IDENTITY);
+        let (c, h) = match new_gs.local_aabb {
+            Some(b) => transform_aabb_center_half(b, w),
+            None => (w.w_axis.truncate(), Vec3::ZERO),
+        };
+        cache.cx[i] = c.x;
+        cache.cy[i] = c.y;
+        cache.cz[i] = c.z;
+        cache.hx[i] = h.x;
+        cache.hy[i] = h.y;
+        cache.hz[i] = h.z;
+        cache.inst_state[i] = CachedInstState::Unbuilt;
+    }
+    let new_meta = CachedEntryMeta {
+        node: entry.node,
+        geo_slot: new_geo_slot,
+        mat_slot: new_mat_slot,
+        flags: new_flags,
+    };
+    cache.entries[i] = new_meta;
+    if !geo_ok || flags_changed {
+        cache.in_camera[i] = if !new_meta.is_active() {
+            false
+        } else if !new_meta.is_frustum_culled() {
+            true
+        } else {
+            let c = Vec3::new(cache.cx[i], cache.cy[i], cache.cz[i]);
+            let h = Vec3::new(cache.hx[i], cache.hy[i], cache.hz[i]);
+            camera_frustum.intersects_aabb(&Aabb::new(c - h, c + h))
+        };
+        // If geometry expanded this entry into view and we skipped full material check above,
+        // verify material equality now that it is visible.
+        if cache.in_camera[i] && !need_full_mat_check {
+            let ms_now = &cache.mat_slots[new_meta.mat_slot as usize];
+            if entry.receive_shadow != ms_now.receive_shadow || entry.material != ms_now.material {
+                let fixed_mat =
+                    cache.update_entry_material(i, &entry.material, entry.receive_shadow);
+                cache.entries[i].mat_slot = fixed_mat;
+            }
+        }
+    }
+    cache.bounds_dirty = true;
+    flags_changed
+}
+
+fn verify_mesh_entries(
+    cache: &mut MeshPrepCache,
+    meshes: &[MeshEntry],
+    worlds: &[Mat4],
+    visible_nodes: &[bool],
+    camera_frustum: &Frustum,
+    settle: bool,
+) -> VerifyOutcome {
+    let mut entries_unchanged = true;
+    let mut flags_dirty = false;
+    for (i, entry) in meshes.iter().enumerate() {
+        let meta = cache.entries[i];
+        if entry.node != meta.node {
+            return VerifyOutcome::Rebuild;
+        }
+        let is_fb = is_fallback_entry(entry);
+        if is_fb != meta.is_fallback() {
+            return VerifyOutcome::Rebuild;
+        }
+        if is_fb {
+            if entry_is_opaque_shadow_caster(entry) {
+                cache.has_no_uncached_casters = false;
+            }
+            continue;
+        }
+        let gs = &cache.geo_slots[meta.geo_slot as usize];
+        let geo_ok = GeoKey::of(&entry.geometry) == gs.raw_key
+            && base_scale(&entry.geometry) == gs.geom_scale;
+        let entry_opaque_caster = !entry.material.wireframe
+            && !entry.material.is_transparent()
+            && !entry.material.is_transmissive();
+        let entry_alpha_masked = entry.material.is_alpha_masked();
+        let ms = &cache.mat_slots[meta.mat_slot as usize];
+        let need_full_mat_check = settle
+            || cache.in_camera[i]
+            || entry.receive_shadow != ms.receive_shadow
+            || entry_opaque_caster != ms.is_opaque_caster_mat
+            || entry_alpha_masked
+            || ms.is_alpha_masked;
+        let mat_ok = !need_full_mat_check
+            || (entry.receive_shadow == ms.receive_shadow && entry.material == ms.material);
+        let cur_vis = visible_nodes
+            .get(entry.node.index())
+            .copied()
+            .unwrap_or(false);
+        let expected_flags = pack_entry_flags(entry, cur_vis, gs);
+        if geo_ok && mat_ok && expected_flags == meta.flags {
+            continue;
+        }
+        entries_unchanged = false;
+        flags_dirty |= update_changed_mesh_entry(
+            cache,
+            i,
+            entry,
+            meta,
+            EntryDiff {
+                cur_vis,
+                geo_ok,
+                mat_ok,
+                need_full_mat_check,
+            },
+            worlds,
+            camera_frustum,
+        );
+    }
+    VerifyOutcome::Synced {
+        entries_unchanged,
+        flags_dirty,
+    }
+}
+
+/// Synchronizes [`MeshPrepCache`] against `scene`, `worlds`, and `visible_nodes` AND evaluates
+/// SIMD `camera_frustum` visibility in `cache.in_camera[..n]` before scanning `scene.meshes()`, so
+/// `scene.meshes()` is streamed sequentially at most once per frame and off-camera culled meshes
+/// skip 47-field [`StandardMaterial`] equality checks unless their shadow-caster or cutout state
+/// changed.
+///
+/// `carried` entries stay visible while no node changed (see
+/// [`OpaqueReuse::carried_visibility`](crate::renderer::opaque_reuse::OpaqueReuse)).
+pub(super) fn sync_and_cull_mesh_cache(
+    cache: &mut MeshPrepCache,
+    scene: &Scene,
+    worlds: &[Mat4],
+    visible_nodes: &[bool],
+    (camera_frustum, carried): (&Frustum, Option<&[bool]>),
+    formats_generation: u64,
+    samples: u32,
+    batch_eviction_gen: u64,
+) {
+    let meshes = scene.meshes();
+    let n = meshes.len();
+    if !cache.valid || cache.scene_id != scene.id() || cache.entries.len() != n {
+        rebuild_and_cull_mesh_cache(
+            cache,
+            scene,
+            worlds,
+            visible_nodes,
+            camera_frustum,
+            formats_generation,
+            samples,
+            batch_eviction_gen,
+        );
+        return;
+    }
+
+    let textures_match = sync_cache_invalidation(
+        cache,
+        scene,
+        formats_generation,
+        samples,
+        batch_eviction_gen,
+    );
 
     // 1. Update visibility & world AABBs FIRST so camera frustum culling runs on current bounds.
     let placement_stamp = scene.graph().placement_stamp();
@@ -353,37 +561,21 @@ pub(super) fn sync_and_cull_mesh_cache(
         )
     };
     if !cache.valid {
-        rebuild_mesh_cache(
+        rebuild_and_cull_mesh_cache(
             cache,
             scene,
             worlds,
             visible_nodes,
+            camera_frustum,
             formats_generation,
             samples,
             batch_eviction_gen,
         );
-        camera_frustum.intersects_aabbs_batch(
-            (&cache.cx[..n], &cache.cy[..n], &cache.cz[..n]),
-            (&cache.hx[..n], &cache.hy[..n], &cache.hz[..n]),
-            &mut cache.in_camera[..n],
-        );
-        for &raw_idx in &cache.non_default_indices {
-            let idx = raw_idx as usize;
-            cache.in_camera[idx] = cache.entries[idx].is_active();
-        }
         return;
     }
 
     // 2. Pure SIMD SoA frustum cull (~48 us for 50k AABBs).
-    camera_frustum.intersects_aabbs_batch(
-        (&cache.cx[..n], &cache.cy[..n], &cache.cz[..n]),
-        (&cache.hx[..n], &cache.hy[..n], &cache.hz[..n]),
-        &mut cache.in_camera[..n],
-    );
-    for &raw_idx in &cache.non_default_indices {
-        let idx = raw_idx as usize;
-        cache.in_camera[idx] = cache.entries[idx].is_active();
-    }
+    cull_cache_frustum(cache, n, camera_frustum);
 
     if vis_unchanged
         && xform_unchanged
@@ -405,145 +597,29 @@ pub(super) fn sync_and_cull_mesh_cache(
     let settle = entries_stamp == cache.compared_stamp;
     cache.entries_stamp = 0;
     cache.compared_stamp = entries_stamp;
-    let mut need_full_rebuild = false;
-    let mut entries_unchanged = true;
-    let mut flags_dirty = false;
-    for (i, entry) in meshes.iter().enumerate() {
-        let meta = cache.entries[i];
-        if entry.node != meta.node {
-            need_full_rebuild = true;
-            break;
-        }
-        let is_fb = is_fallback_entry(entry);
-        if is_fb != meta.is_fallback() {
-            need_full_rebuild = true;
-            break;
-        }
-        if is_fb {
-            if entry_is_opaque_shadow_caster(entry) {
-                cache.has_no_uncached_casters = false;
-            }
-            continue;
-        }
-        let gs = &cache.geo_slots[meta.geo_slot as usize];
-        let geo_ok = GeoKey::of(&entry.geometry) == gs.raw_key
-            && base_scale(&entry.geometry) == gs.geom_scale;
-        let entry_opaque_caster = !entry.material.wireframe
-            && !entry.material.is_transparent()
-            && !entry.material.is_transmissive();
-        let entry_alpha_masked = entry.material.is_alpha_masked();
-        let ms = &cache.mat_slots[meta.mat_slot as usize];
-        let need_full_mat_check = settle
-            || cache.in_camera[i]
-            || entry.receive_shadow != ms.receive_shadow
-            || entry_opaque_caster != ms.is_opaque_caster_mat
-            || entry_alpha_masked != ms.is_alpha_masked
-            || entry_alpha_masked;
-        let mat_ok = !need_full_mat_check
-            || (entry.receive_shadow == ms.receive_shadow && entry.material == ms.material);
-        let cur_vis = visible_nodes
-            .get(entry.node.index())
-            .copied()
-            .unwrap_or(false);
-        let expected_flags = pack_entry_flags(entry, cur_vis, gs);
-        if geo_ok && mat_ok && expected_flags == meta.flags {
-            continue;
-        }
-        entries_unchanged = false;
-        let new_geo_slot = if geo_ok {
-            meta.geo_slot
-        } else {
-            let slot = cache.geo_slots.len() as u32;
-            cache.geo_slots.push(make_geo_slot(&entry.geometry));
-            slot
-        };
-        let new_mat_slot = if mat_ok {
-            meta.mat_slot
-        } else {
-            cache.update_entry_material(i, &entry.material, entry.receive_shadow)
-        };
-        let new_gs = &cache.geo_slots[new_geo_slot as usize];
-        let new_flags = pack_entry_flags(entry, cur_vis, new_gs);
-        if new_flags != meta.flags {
-            flags_dirty = true;
-        }
-        if !geo_ok {
-            let w = worlds
-                .get(entry.node.index())
-                .copied()
-                .unwrap_or(Mat4::IDENTITY);
-            let (c, h) = match new_gs.local_aabb {
-                Some(b) => transform_aabb_center_half(b, w),
-                None => (w.w_axis.truncate(), Vec3::ZERO),
-            };
-            cache.cx[i] = c.x;
-            cache.cy[i] = c.y;
-            cache.cz[i] = c.z;
-            cache.hx[i] = h.x;
-            cache.hy[i] = h.y;
-            cache.hz[i] = h.z;
-            cache.inst_state[i] = CachedInstState::Unbuilt;
-        }
-        let new_meta = CachedEntryMeta {
-            node: entry.node,
-            geo_slot: new_geo_slot,
-            mat_slot: new_mat_slot,
-            flags: new_flags,
-        };
-        cache.entries[i] = new_meta;
-        if !geo_ok || new_flags != meta.flags {
-            cache.in_camera[i] = if !new_meta.is_active() {
-                false
-            } else if !new_meta.is_frustum_culled() {
-                true
-            } else {
-                let c = Vec3::new(cache.cx[i], cache.cy[i], cache.cz[i]);
-                let h = Vec3::new(cache.hx[i], cache.hy[i], cache.hz[i]);
-                camera_frustum.intersects_aabb(&Aabb::new(c - h, c + h))
-            };
-            // If geometry expanded this entry into view and we skipped full material check above,
-            // verify material equality now that it is visible.
-            if cache.in_camera[i] && !need_full_mat_check {
-                let ms_now = &cache.mat_slots[new_meta.mat_slot as usize];
-                if entry.receive_shadow != ms_now.receive_shadow
-                    || entry.material != ms_now.material
-                {
-                    let fixed_mat =
-                        cache.update_entry_material(i, &entry.material, entry.receive_shadow);
-                    cache.entries[i].mat_slot = fixed_mat;
-                }
-            }
-        }
-        cache.bounds_dirty = true;
-    }
-
-    if need_full_rebuild {
-        rebuild_mesh_cache(
+    match verify_mesh_entries(cache, meshes, worlds, visible_nodes, camera_frustum, settle) {
+        VerifyOutcome::Rebuild => rebuild_and_cull_mesh_cache(
             cache,
             scene,
             worlds,
             visible_nodes,
+            camera_frustum,
             formats_generation,
             samples,
             batch_eviction_gen,
-        );
-        camera_frustum.intersects_aabbs_batch(
-            (&cache.cx[..n], &cache.cy[..n], &cache.cz[..n]),
-            (&cache.hx[..n], &cache.hy[..n], &cache.hz[..n]),
-            &mut cache.in_camera[..n],
-        );
-        for &raw_idx in &cache.non_default_indices {
-            let idx = raw_idx as usize;
-            cache.in_camera[idx] = cache.entries[idx].is_active();
+        ),
+        VerifyOutcome::Synced {
+            entries_unchanged,
+            flags_dirty,
+        } => {
+            if flags_dirty {
+                cache.rebuild_non_default_indices();
+            }
+            if settle {
+                cache.entries_stamp = entries_stamp;
+            }
+            cache.unchanged_this_view =
+                entries_unchanged && vis_unchanged && xform_unchanged && textures_match;
         }
-        return;
     }
-    if flags_dirty {
-        cache.rebuild_non_default_indices();
-    }
-    if settle {
-        cache.entries_stamp = entries_stamp;
-    }
-    cache.unchanged_this_view =
-        entries_unchanged && vis_unchanged && xform_unchanged && textures_match;
 }
