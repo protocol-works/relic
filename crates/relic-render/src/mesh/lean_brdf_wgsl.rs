@@ -178,10 +178,9 @@ fn eval_lean_direct_brdf(
     ndotl: f32,
     radiance: vec3<f32>,
 ) -> vec3<f32> {
-    let vdotl = dot(surf.v, l);
-    let inv_s = inverseSqrt(max(2.0 + 2.0 * vdotl, 1e-8));
-    let ndoth = min((surf.ndotv + ndotl) * inv_s, 1.0);
-    let vdoth = clamp((1.0 + vdotl) * inv_s, 0.0, 1.0);
+    let h = normalize(surf.v + l);
+    let ndoth = max(dot(surf.n, h), 0.0);
+    let vdoth = max(dot(surf.v, h), 0.0);
 
     let denom = ndoth * ndoth * (surf.a2 - 1.0) + 1.0;
     let omk = 1.0 - surf.k_direct;

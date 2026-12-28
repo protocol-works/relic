@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance — Wave 22: GPU Frame-Time Optimization across VAT, Cloth/Particles/Points, PostFX & Core PBR/POM (`relic-render`)
+
+- **VAT GPU Specialization, Strip-Tiled `Uint16` Carriers & Bicubic ALU (`crates/relic-render/src/vat*`, `renderer/vat_encode.rs`):**
+  - Added automatic `VatFragmentProfile` specialization (`LeanUntextured`, `LeanTexturedSolid`/`LeanTextured`, `FullPhysicalSolid`/`FullPhysical`, omitting `discard` for Apple TBDR Early-Z on solid draws), vertical 8-quad `Uint16` strip-tiled carrier grids, and hoisted/unrolled Catmull-Rom dequantization (`24 VAT sheets` `scene` GPU pass `6.61 → 2.49 ms`, **-62.4% / 2.66× faster**; full frame **-27.8%**, `PSNR >= 60 dB`).
+- **GPU Particles, Cloth PBD/Draw, Points & Lines (`crates/relic-render/src/compute/{particles*,cloth*,colliders*}.rs`, `points.rs`, `line.rs`):**
+  - Switched `GpuParticleSystem` billboards to 3-vertex circumscribing equilateral triangles (`-25%` VS invocations, `-50%` primitives, zero index buffer) + opt-in `f16` fragment math (`1.05M particles + cloth` **-5.4% med / -17.7% p90**).
+  - Added squared-distance early-out + `inverseSqrt` across `cloth:pbd` (`-29.0% med / -44.1% p90`), exact integer-knot (`5` vs `16` loads) + branchless interior cell + `f16` fragment shader in `cloth:draw` (`subdiv=1/2/4` **-22.5% to -29.3%**), and lean vertex-fog `POINTS_DISC_LEAN_WGSL` + `f16` line/point variants (`250k PointsPass` **-9.1%**).
+- **PostFX GPU Bandwidth & Shader Tightening (`crates/relic-render/src/post/**`):**
+  - Switched FXAA 3.11 contrast early-out to `textureLoad` + 2 `textureGather` ops (**-21.0%** at 1440p, `-19.1%` at 67%), restructured wide `n=2` bloom prefilter into top/bottom strips (`91 → 28` live scalars, **-6.8%**), added TAA upscaling unbounded fast path, vectorized SGSR+RCAS Lanczos2, and switched SSAO bilateral blur to `exp2` (**-5.9%**).
+- **Core PBR Direct BRDF, POM March, CSM Bias & Light-Cluster Loops (`crates/relic-render/src/mesh/**`, `light_clusters/**`):**
+  - Applied analytical `(n·v)(n·l)` visibility cancellation + half-vector elimination in `f32` point-light BRDFs, unified culled/unculled cluster bitmask loops (~50% smaller `fs_main` light-loop footprint, `128 lights` `scene opaque` **-3.8%**), and precomputed per-pixel `pom_lod` with `textureSampleLevel` inside `parallax_march` (`11b. Floor + wall detail + POM` **-7.6%**, isolated detail+POM overhead **-27.6%**).
+
 ### Performance & Architecture — Wave 21: Physics Joints & 6k-Body Scaling, 3.58× Faster `1M SplatPass` CPU Sort & 50k-Mesh Cull/Opaque Tightening (`relic-physics`, `relic-render`, `relic-core`)
 
 - **Physics Joints, 6k-Body Scaling & `collide.rs` Split (`crates/relic-physics/src/{joints*,solver,world*,broadphase,collide*}.rs`):**

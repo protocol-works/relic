@@ -263,12 +263,43 @@ impl VatFrameState {
     }
 }
 
+/// Classifies the [`VatFragmentProfile`] that `entry` will use at draw time for pre-warming.
+pub(super) fn vat_fragment_profile_for_entry(
+    entry: &relic_core::VatMeshEntry,
+    pipeline: MeshPipelineKey,
+) -> VatFragmentProfile {
+    let inst = InstanceData::for_material(
+        &entry.material,
+        entry.receive_shadow,
+        glam::Vec3::ZERO,
+        (glam::Vec3::ONE, glam::Vec3::ONE),
+        glam::Quat::IDENTITY,
+    );
+    let has_tex = entry.material.albedo_map.is_some()
+        || entry.material.normal_map.is_some()
+        || entry.material.roughness_map.is_some()
+        || entry.material.emissive_map.is_some()
+        || entry.material.ao_map.is_some()
+        || entry.lightmap.is_some()
+        || entry.material.has_surface_detail();
+    vat_fragment_profile(&inst, pipeline, has_tex)
+}
+
 /// Classifies the leanest exact [`VatFragmentProfile`] for a VAT instance.
 #[inline]
 fn vat_fragment_profile_for_instance(
     inst: &InstanceData,
     pipeline: MeshPipelineKey,
     tex: MatTexId,
+) -> VatFragmentProfile {
+    vat_fragment_profile(inst, pipeline, tex != super::material_cache::NO_TEXTURES)
+}
+
+#[inline]
+fn vat_fragment_profile(
+    inst: &InstanceData,
+    pipeline: MeshPipelineKey,
+    has_textures: bool,
 ) -> VatFragmentProfile {
     let lod_fade = decode_lod_fade(inst.shadow_flags[0]);
     let solid =
@@ -301,7 +332,7 @@ fn vat_fragment_profile_for_instance(
         && !aniso;
 
     if lean {
-        if solid && tex == super::material_cache::NO_TEXTURES && inst.material_params[3] == 0.0 {
+        if solid && !has_textures && inst.material_params[3] == 0.0 {
             VatFragmentProfile::LeanUntextured
         } else if solid {
             VatFragmentProfile::LeanTexturedSolid

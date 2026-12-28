@@ -573,16 +573,26 @@ impl VatMeshPass {
         key.index() + profile.shader_slot(coverage, eval_mode) * MeshPipelineKey::KEY_COUNT
     }
 
-    /// Whether the lit pipeline for `key` is compiled.
-    pub(crate) fn has_pipeline(&self, key: MeshPipelineKey, eval_mode: VatEvalMode) -> bool {
-        self.pipelines[self.pipeline_slot(key, eval_mode, VatFragmentProfile::FullPhysical)]
+    /// Whether the lit pipeline for `(key, eval_mode, profile)` is compiled.
+    pub(crate) fn has_pipeline(
+        &self,
+        key: MeshPipelineKey,
+        eval_mode: VatEvalMode,
+        profile: VatFragmentProfile,
+    ) -> bool {
+        self.pipelines[self.pipeline_slot(key, eval_mode, profile)]
             .get()
             .is_some()
     }
 
-    /// Compiles the lit pipeline for `key` ahead of its first draw.
-    pub(crate) fn warm_pipeline(&self, key: MeshPipelineKey, eval_mode: VatEvalMode) {
-        let _ = self.pipeline_for_profile(key, eval_mode, VatFragmentProfile::FullPhysical);
+    /// Compiles the lit pipeline for `(key, eval_mode, profile)` ahead of its first draw.
+    pub(crate) fn warm_pipeline(
+        &self,
+        key: MeshPipelineKey,
+        eval_mode: VatEvalMode,
+        profile: VatFragmentProfile,
+    ) {
+        let _ = self.pipeline_for_profile(key, eval_mode, profile);
     }
 
     fn pipeline_for_profile(
