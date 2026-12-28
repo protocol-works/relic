@@ -1,0 +1,418 @@
+//! Compute dispatch, scene depth/color capture, and fullscreen/debug-probe render encoding for
+//! [`super::DynamicGiPass`].
+
+use glam::{Mat3, Quat, Vec3};
+#[cfg(feature = "compute")]
+use relic_core::MAX_DYNAMIC_GI_RAYS_PER_PROBE;
+
+use super::DynamicGiPass;
+#[cfg(feature = "compute")]
+use super::{GpuGiProxy, resources::ComputeResources};
+use crate::target::OffscreenTarget;
+use crate::timing::PassTimer;
+#[cfg(feature = "compute")]
+use crate::timing::sub_compute_pass_writes;
+
+impl DynamicGiPass {
+    #[cfg(feature = "compute")]
+    pub(super) fn prepare_compute_buffers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> bool {
+        let Some(comp) = &mut self.compute else {
+            return false;
+        };
+        let Some(atlases) = &self.atlases else {
+            return false;
+        };
+
+        let proxies = self.extractor.proxies();
+        if proxies.len() > comp.proxy_capacity {
+            let new_cap = proxies.len().next_power_of_two().max(64);
+            comp.proxy_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("relic-ddgi-proxy-buf"),
+                size: (new_cap * std::mem::size_of::<GpuGiProxy>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            comp.proxy_capacity = new_cap;
+            comp.bind_groups = None;
+        }
+        if !proxies.is_empty() {
+            queue.write_buffer(&comp.proxy_buf, 0, bytemuck::cast_slice(proxies));
+        }
+
+        let max_total_rays = atlases.probe_count * MAX_DYNAMIC_GI_RAYS_PER_PROBE;
+        if comp
+            .ray_buf
+            .as_ref()
+            .is_none_or(|(cap, _)| *cap < max_total_rays)
+        {
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("relic-ddgi-ray-results-buf"),
+                size: u64::from(max_total_rays.max(64)) * 16,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            comp.ray_buf = Some((max_total_rays.max(64), buf));
+            comp.bind_groups = None;
+        }
+
+        if comp.bind_groups.is_none()
+            && let Some((_, ray_buf)) = &comp.ray_buf
+        {
+            let trace_bgs = std::array::from_fn(|dst| {
+                let prev = 1 - dst;
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("relic-ddgi-trace-bg"),
+                    layout: &comp.trace_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: comp.proxy_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: ray_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&atlases.irr_view[prev]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(&atlases.mom_view[prev]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                        },
+                    ],
+                })
+            });
+            let update_bgs = std::array::from_fn(|dst| {
+                let prev = 1 - dst;
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("relic-ddgi-update-bg"),
+                    layout: &comp.update_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: ray_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&atlases.irr_view[prev]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&atlases.mom_view[prev]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(&atlases.irr_view[dst]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::TextureView(&atlases.mom_view[dst]),
+                        },
+                    ],
+                })
+            });
+            comp.bind_groups = Some((trace_bgs, update_bgs));
+        }
+        true
+    }
+
+    /// Records GPU compute probe raytracing and octahedral irradiance + Chebyshev moments updates
+    /// onto `encoder` ahead of the opaque scene pass.
+    pub(crate) fn encode_probe_update(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        belt: &mut wgpu::util::StagingBelt,
+        timer: Option<&PassTimer>,
+    ) {
+        #[cfg(not(feature = "compute"))]
+        {
+            let _ = (device, queue, encoder, belt, timer);
+        }
+        #[cfg(feature = "compute")]
+        {
+            let _ = device;
+            let Some(cfg) = self.pending_config else {
+                return;
+            };
+            let (Some(comp), Some(atlases)) = (&self.compute, &mut self.atlases) else {
+                return;
+            };
+            let Some((trace_bgs, update_bgs)) = &comp.bind_groups else {
+                return;
+            };
+
+            let total_rays = atlases.probe_count * cfg.rays_per_probe;
+            let trace_groups = total_rays.div_ceil(64);
+            let probe_groups = atlases.probe_count;
+
+            if self.pending_cold_start {
+                // Deterministic 3-bounce cold-start bootstrap (`dst0 -> dst1 -> dst0`, `hyst = 0`)
+                // so Frame 0 immediately reaches multi-bounce steady state with bit-exact replay.
+                let dst0 = 1 - atlases.active_slot;
+                let mut u_boot = self.pending_uniforms;
+                u_boot.grid_min_hysteresis[3] = 0.0;
+                u_boot.prev_grid_min_valid[3] = 0.0;
+                crate::upload::write_buffer_maybe_belt(
+                    queue,
+                    encoder,
+                    Some(belt),
+                    &self.uniform_buf,
+                    0,
+                    bytemuck::bytes_of(&u_boot),
+                );
+                Self::dispatch_one_iteration(
+                    encoder,
+                    comp,
+                    &trace_bgs[dst0],
+                    &update_bgs[dst0],
+                    trace_groups,
+                    probe_groups,
+                    timer,
+                );
+
+                u_boot.prev_grid_min_valid = [
+                    u_boot.grid_min_hysteresis[0],
+                    u_boot.grid_min_hysteresis[1],
+                    u_boot.grid_min_hysteresis[2],
+                    1.0,
+                ];
+                crate::upload::write_buffer_maybe_belt(
+                    queue,
+                    encoder,
+                    Some(belt),
+                    &self.uniform_buf,
+                    0,
+                    bytemuck::bytes_of(&u_boot),
+                );
+                let dst1 = 1 - dst0;
+                Self::dispatch_one_iteration(
+                    encoder,
+                    comp,
+                    &trace_bgs[dst1],
+                    &update_bgs[dst1],
+                    trace_groups,
+                    probe_groups,
+                    timer,
+                );
+                Self::dispatch_one_iteration(
+                    encoder,
+                    comp,
+                    &trace_bgs[dst0],
+                    &update_bgs[dst0],
+                    trace_groups,
+                    probe_groups,
+                    timer,
+                );
+
+                crate::upload::write_buffer_maybe_belt(
+                    queue,
+                    encoder,
+                    Some(belt),
+                    &self.uniform_buf,
+                    0,
+                    bytemuck::bytes_of(&self.pending_uniforms),
+                );
+                atlases.active_slot = dst0;
+                atlases.history_valid = true;
+                atlases.prev_grid_min = Vec3::new(
+                    self.pending_uniforms.grid_min_hysteresis[0],
+                    self.pending_uniforms.grid_min_hysteresis[1],
+                    self.pending_uniforms.grid_min_hysteresis[2],
+                );
+                self.pending_cold_start = false;
+            } else if atlases.settle_frames_remaining > 0 {
+                atlases.settle_frames_remaining -= 1;
+                let dst = 1 - atlases.active_slot;
+                crate::upload::write_buffer_maybe_belt(
+                    queue,
+                    encoder,
+                    Some(belt),
+                    &self.uniform_buf,
+                    0,
+                    bytemuck::bytes_of(&self.pending_uniforms),
+                );
+                Self::dispatch_one_iteration(
+                    encoder,
+                    comp,
+                    &trace_bgs[dst],
+                    &update_bgs[dst],
+                    trace_groups,
+                    probe_groups,
+                    timer,
+                );
+                atlases.active_slot = dst;
+                atlases.history_valid = true;
+                atlases.prev_grid_min = Vec3::new(
+                    self.pending_uniforms.grid_min_hysteresis[0],
+                    self.pending_uniforms.grid_min_hysteresis[1],
+                    self.pending_uniforms.grid_min_hysteresis[2],
+                );
+            } else {
+                // Static converged scene: upload camera/view composite uniforms only (0 compute ms).
+                crate::upload::write_buffer_maybe_belt(
+                    queue,
+                    encoder,
+                    Some(belt),
+                    &self.uniform_buf,
+                    0,
+                    bytemuck::bytes_of(&self.pending_uniforms),
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "compute")]
+    fn dispatch_one_iteration(
+        encoder: &mut wgpu::CommandEncoder,
+        comp: &ComputeResources,
+        trace_bg: &wgpu::BindGroup,
+        update_bg: &wgpu::BindGroup,
+        trace_groups: u32,
+        probe_groups: u32,
+        timer: Option<&PassTimer>,
+    ) {
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("relic-ddgi-trace-pass"),
+                timestamp_writes: sub_compute_pass_writes(timer, "dynamic gi", "ddgi:trace"),
+            });
+            pass.set_pipeline(&comp.trace_pipeline);
+            pass.set_bind_group(0, trace_bg, &[]);
+            pass.dispatch_workgroups(trace_groups, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("relic-ddgi-update-irr-pass"),
+                timestamp_writes: sub_compute_pass_writes(timer, "dynamic gi", "ddgi:irradiance"),
+            });
+            pass.set_pipeline(&comp.update_irr_pipeline);
+            pass.set_bind_group(0, update_bg, &[]);
+            pass.dispatch_workgroups(probe_groups, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("relic-ddgi-update-mom-pass"),
+                timestamp_writes: sub_compute_pass_writes(timer, "dynamic gi", "ddgi:moments"),
+            });
+            pass.set_pipeline(&comp.update_mom_pipeline);
+            pass.set_bind_group(0, update_bg, &[]);
+            pass.dispatch_workgroups(probe_groups, 1, 1);
+        }
+    }
+
+    /// Captures single-sample copies of `target`'s opaque depth and resolved opaque color between
+    /// the opaque render pass and the continuation load pass.
+    pub(crate) fn capture_scene(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &OffscreenTarget,
+    ) {
+        if !self.has_draws() {
+            return;
+        }
+        if self.active_composite {
+            self.depth_copy.capture(device, encoder, target);
+            if let Some((size, fmt, dst_tex, _)) = &self.color_copy
+                && (target.width(), target.height()) == *size
+                && target.formats().color == *fmt
+            {
+                encoder.copy_texture_to_texture(
+                    target.resolve_texture().as_image_copy(),
+                    dst_tex.as_image_copy(),
+                    wgpu::Extent3d {
+                        width: size.0,
+                        height: size.1,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Draws the fullscreen trilinear Chebyshev-weighted indirect diffuse composite into `pass`.
+    pub(crate) fn draw_composite(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if !self.active_composite {
+            return;
+        }
+        let (Some(bgs), Some(atlases)) = (&self.render_bgs, &self.atlases) else {
+            return;
+        };
+        pass.set_pipeline(&self.composite_pipeline);
+        pass.set_bind_group(0, &bgs[atlases.active_slot], &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Draws hardware-instanced 3D debug probe spheres into `pass` when `debug_probes` is enabled.
+    pub(crate) fn draw_debug_probes(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.active_debug_probes == 0 {
+            return;
+        }
+        let (Some(bgs), Some(atlases)) = (&self.render_bgs, &self.atlases) else {
+            return;
+        };
+        pass.set_pipeline(&self.debug_pipeline);
+        pass.set_bind_group(0, &bgs[atlases.active_slot], &[]);
+        pass.set_vertex_buffer(0, self.debug_sphere.vertex_buf.slice(..));
+        pass.set_index_buffer(
+            self.debug_sphere.index_buf.slice(..),
+            wgpu::IndexFormat::Uint16,
+        );
+        pass.draw_indexed(
+            0..self.debug_sphere.index_count,
+            0,
+            0..self.active_debug_probes,
+        );
+    }
+}
+
+/// Generates a deterministic low-discrepancy `3 × 3` orthonormal rotation matrix from `frame`
+/// using the 3D plastic/R3 quasi-random sequence (`0` clocks, `0` global RNG).
+pub(super) fn frame_ray_rotation(frame: u32) -> [Vec3; 3] {
+    if frame == 0 {
+        return [Vec3::X, Vec3::Y, Vec3::Z];
+    }
+    let f = (frame % 64) as f32;
+    let u1 = (f * 0.754_877_7).fract();
+    let u2 = (f * 0.569_840_3).fract();
+    let u3 = (f * 0.430_159_7).fract();
+    let s1 = (1.0 - u1).sqrt();
+    let s2 = u1.sqrt();
+    let tau = std::f32::consts::TAU;
+    let q = Quat::from_xyzw(
+        s1 * (tau * u2).sin(),
+        s1 * (tau * u2).cos(),
+        s2 * (tau * u3).sin(),
+        s2 * (tau * u3).cos(),
+    )
+    .normalize();
+    let m = Mat3::from_quat(q);
+    [
+        Vec3::new(m.x_axis.x, m.y_axis.x, m.z_axis.x),
+        Vec3::new(m.x_axis.y, m.y_axis.y, m.z_axis.y),
+        Vec3::new(m.x_axis.z, m.y_axis.z, m.z_axis.z),
+    ]
+}

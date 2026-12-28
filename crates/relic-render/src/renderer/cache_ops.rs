@@ -65,6 +65,10 @@ impl Renderer {
         if let Some(dust_motes) = &mut self.dust_motes {
             dust_motes.clear_frame();
         }
+        #[cfg(feature = "dynamic-gi")]
+        if let Some(dynamic_gi) = &mut self.dynamic_gi {
+            dynamic_gi.clear_frame();
+        }
         self.points_draws.clear();
         self.line_verts.clear();
         self.sprite_instances.clear();

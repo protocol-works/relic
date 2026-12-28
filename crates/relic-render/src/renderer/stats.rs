@@ -237,6 +237,10 @@ impl Renderer {
         self.transmission_grab = None;
         self.offscreen.release(&mut self.textures);
         self.release_gpu_cull_transient_targets();
+        #[cfg(feature = "dynamic-gi")]
+        if let Some(dynamic_gi) = &mut self.dynamic_gi {
+            dynamic_gi.release_transient_targets();
+        }
     }
 
     /// Number of shadow-atlas slots rendered for the most recently prepared frame.
@@ -558,6 +562,10 @@ impl Renderer {
         #[cfg(feature = "dust-motes")]
         if let Some(dust_motes) = &self.dust_motes {
             tally.add_uniform_pass(dust_motes.draw_count(), dust_motes.triangle_count());
+        }
+        #[cfg(feature = "dynamic-gi")]
+        if let Some(dynamic_gi) = &self.dynamic_gi {
+            tally.add_uniform_pass(dynamic_gi.draw_count(), dynamic_gi.triangle_count());
         }
         if self.backdrop.is_active() {
             tally.add_draw(1);

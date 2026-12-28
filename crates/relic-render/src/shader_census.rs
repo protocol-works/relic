@@ -150,6 +150,8 @@ fn outdoor_surfaces() {
         crate::GrassPass::with_hook(device, formats, hook);
         #[cfg(feature = "dust-motes")]
         crate::DustMotesPass::with_hook(device, formats, hook);
+        #[cfg(feature = "dynamic-gi")]
+        crate::DynamicGiPass::with_hook(device, formats, hook);
         let _ = (device, formats, hook);
     });
 }

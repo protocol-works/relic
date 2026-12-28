@@ -123,6 +123,10 @@ fn everything() -> Scene {
     {
         scene.dust_motes = Some(relic_core::DustMotesConfig::new());
     }
+    #[cfg(feature = "dynamic-gi")]
+    {
+        scene.dynamic_gi = Some(relic_core::DynamicGiConfig::new());
+    }
     scene
 }
 

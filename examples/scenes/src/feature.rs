@@ -17,6 +17,7 @@ mod character_rig;
 mod dispersion_decals;
 mod dust_motes;
 mod dynamic_bounce;
+mod dynamic_gi;
 mod fine_detail;
 mod geometry;
 mod gltf_export;
@@ -59,6 +60,7 @@ pub use character_rig::CharacterRig;
 pub use dispersion_decals::DispersionDecals;
 pub use dust_motes::DustMotesAtrium;
 pub use dynamic_bounce::DynamicBounce;
+pub use dynamic_gi::DynamicWorldGi;
 pub use fine_detail::FineDetail;
 pub use geometry::ProceduralGeometry;
 pub use gltf_export::GltfRoundTrip;
@@ -227,6 +229,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: DustMotesAtrium::INFO,
         build: || Box::new(DustMotesAtrium::new()),
+    },
+    FeatureEntry {
+        info: DynamicWorldGi::INFO,
+        build: || Box::new(DynamicWorldGi::new()),
     },
     FeatureEntry {
         info: VelvetStrand::INFO,

@@ -33,6 +33,7 @@ weather-rain = ["relic/weather-rain"]
 dynamic-bounce = ["relic/dynamic-bounce"]
 dust-motes = ["relic/dust-motes"]
 pbr-strand = ["relic/pbr-strand"]
+dynamic-gi = ["relic/dynamic-gi"]
 tooling = ["rune/tooling"]
 
 [dependencies]

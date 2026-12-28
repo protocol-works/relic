@@ -64,10 +64,17 @@ pub mod compute;
 pub mod context;
 #[cfg(feature = "decals")]
 pub mod decal;
-#[cfg(any(feature = "water", feature = "decals", feature = "dust-motes"))]
+#[cfg(any(
+    feature = "water",
+    feature = "decals",
+    feature = "dust-motes",
+    feature = "dynamic-gi"
+))]
 mod depth_copy;
 #[cfg(feature = "dust-motes")]
 pub mod dust_motes;
+#[cfg(feature = "dynamic-gi")]
+pub mod dynamic_gi;
 #[cfg(feature = "grass-blades")]
 pub mod grass;
 pub mod ibl;
@@ -138,6 +145,13 @@ pub use decal::{DecalGpu, DecalPass, DecalUniforms};
 pub use dust_motes::{
     DUST_MOTE_TRIANGLES, DUST_MOTE_VERTICES, DustMotesPass, DustMotesUniforms, MAX_DUST_MOTE_SPOTS,
 };
+#[cfg(all(feature = "dynamic-gi", feature = "compute"))]
+pub use dynamic_gi::supports_dynamic_gi_compute;
+#[cfg(feature = "dynamic-gi")]
+pub use dynamic_gi::{
+    DynamicGiPass, DynamicGiStats, DynamicGiUniforms, GpuGiLight, GpuGiProxy,
+    MAX_DYNAMIC_GI_LIGHTS, MAX_DYNAMIC_GI_PROXIES,
+};
 #[cfg(feature = "grass-blades")]
 pub use grass::{GRASS_BLADE_TRIANGLES, GRASS_BLADE_VERTICES, GrassPass, GrassUniforms};
 pub use ibl::{
@@ -193,6 +207,12 @@ pub use relic_core::{
 pub use relic_core::{
     DEFAULT_DUST_MOTE_COUNT, DEFAULT_DUST_MOTE_TINT_HEX, DustMotesConfig, MAX_DUST_MOTE_SIZE,
     MAX_DUST_MOTES, MIN_DUST_MOTE_SIZE,
+};
+#[cfg(feature = "dynamic-gi")]
+pub use relic_core::{
+    DEFAULT_DYNAMIC_GI_GRID_DIMS, DYNAMIC_GI_IRRADIANCE_OCT_SIZE, DYNAMIC_GI_MOMENTS_OCT_SIZE,
+    DynamicGiConfig, MAX_DYNAMIC_GI_AXIS, MAX_DYNAMIC_GI_PROBES, MAX_DYNAMIC_GI_RAYS_PER_PROBE,
+    MIN_DYNAMIC_GI_AXIS, MIN_DYNAMIC_GI_RAYS_PER_PROBE,
 };
 #[cfg(feature = "skinned")]
 pub use relic_core::{DualQuat, SkinningMode};

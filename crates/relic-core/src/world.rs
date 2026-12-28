@@ -17,6 +17,8 @@ use crate::color::{hex_rgb, srgb_to_linear};
 use crate::color_hook::ColorHookValues;
 #[cfg(feature = "dust-motes")]
 use crate::dust_motes::DustMotesConfig;
+#[cfg(feature = "dynamic-gi")]
+use crate::dynamic_gi::DynamicGiConfig;
 use crate::environment::EnvironmentConfig;
 #[cfg(feature = "grass-blades")]
 use crate::grass::GrassFieldConfig;
@@ -168,6 +170,9 @@ pub struct Scene {
     /// Optional GPU instanced illuminated volumetric dust motes (`--features dust-motes`).
     #[cfg(feature = "dust-motes")]
     pub dust_motes: Option<DustMotesConfig>,
+    /// Optional dynamic world-space DDGI-lite irradiance probe GI (`--features dynamic-gi`).
+    #[cfg(feature = "dynamic-gi")]
+    pub dynamic_gi: Option<DynamicGiConfig>,
 }
 
 impl Default for Scene {
@@ -237,6 +242,8 @@ impl Scene {
             grass: None,
             #[cfg(feature = "dust-motes")]
             dust_motes: None,
+            #[cfg(feature = "dynamic-gi")]
+            dynamic_gi: None,
         }
     }
 

@@ -90,7 +90,7 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
         SceneKind::Feature(id) => match id.info().id {
             "area-lights" | "light-shafts" | "baked-light" | "vbgi-atmosphere" | "sky-clouds"
             | "wet-reflections" | "aerial-gtso" | "rain-storm" | "dynamic-bounce"
-            | "dust-motes" => SceneCategory::Lighting,
+            | "dust-motes" | "dynamic-gi" => SceneCategory::Lighting,
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
             | "grass-meadow" | "dispersion-decals" | "subsurface-sss" | "velvet-strand" => {
                 SceneCategory::Materials
@@ -125,6 +125,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "rain-storm" => "Depth-occluded rain streaks & puddle ripples",
             "dynamic-bounce" => "1-bounce flashlight & spotlight VPL GI",
             "dust-motes" => "Illuminated Mie-sparkling dust motes in sunbeams",
+            "dynamic-gi" => "World-space DDGI probes & Chebyshev wall guard",
             "fine-detail" => "Micro-normal & parallax relief detail",
             "surface-detail" => "Layered roughness & normal maps",
             "pbr-papers" => "Sheen, anisotropy & iridescence BRDFs",
@@ -171,6 +172,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "rain-storm",
             "dynamic-bounce",
             "dust-motes",
+            "dynamic-gi",
         ],
         SceneCategory::Materials => &[
             "fine-detail",
@@ -680,7 +682,7 @@ mod tests {
             );
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
-        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 10);
+        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 11);
         assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 9);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 8);

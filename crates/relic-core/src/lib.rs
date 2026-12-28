@@ -75,6 +75,8 @@ mod draws_like;
 pub mod dust_motes;
 #[cfg(feature = "dynamic-bounce")]
 pub mod dynamic_bounce;
+#[cfg(feature = "dynamic-gi")]
+pub mod dynamic_gi;
 pub mod environment;
 pub mod extrude;
 pub mod font;
@@ -179,6 +181,12 @@ pub use dust_motes::{
 pub use dynamic_bounce::{
     BounceEmitter, BounceLightSample, DEFAULT_BOUNCE_DAMPING, DEFAULT_BOUNCE_NORMAL_OFFSET,
     DynamicBounceConfig, DynamicBounceSolver, MAX_BOUNCE_CONE_RAYS, MAX_DYNAMIC_BOUNCE_LIGHTS,
+};
+#[cfg(feature = "dynamic-gi")]
+pub use dynamic_gi::{
+    DEFAULT_DYNAMIC_GI_GRID_DIMS, DYNAMIC_GI_IRRADIANCE_OCT_SIZE, DYNAMIC_GI_MOMENTS_OCT_SIZE,
+    DynamicGiConfig, MAX_DYNAMIC_GI_AXIS, MAX_DYNAMIC_GI_PROBES, MAX_DYNAMIC_GI_RAYS_PER_PROBE,
+    MIN_DYNAMIC_GI_AXIS, MIN_DYNAMIC_GI_RAYS_PER_PROBE,
 };
 pub use environment::{
     EnvPreset, EnvironmentConfig, EnvironmentMap, cubemap_face_direction, load_hdr_from_path,

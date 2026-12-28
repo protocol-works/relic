@@ -84,6 +84,14 @@ impl Renderer {
                 device, formats, hook,
             ));
         }
+        #[cfg(feature = "dynamic-gi")]
+        if units.take(
+            self.dynamic_gi.is_none() && scene.dynamic_gi.as_ref().is_some_and(|g| g.active()),
+        ) {
+            self.dynamic_gi = Some(crate::dynamic_gi::DynamicGiPass::with_hook(
+                device, formats, hook,
+            ));
+        }
         #[cfg(feature = "vat")]
         self.warm_hooked_vat(device, scene, &mut units);
         (units.compiled, units.remaining)
@@ -176,6 +184,10 @@ mod tests {
         #[cfg(feature = "dust-motes")]
         {
             scene.dust_motes = Some(relic_core::DustMotesConfig::new());
+        }
+        #[cfg(feature = "dynamic-gi")]
+        {
+            scene.dynamic_gi = Some(relic_core::DynamicGiConfig::new());
         }
         #[cfg(feature = "atmosphere")]
         scene.set_atmosphere(Some(relic_core::AtmosphereConfig::golden_hour()));

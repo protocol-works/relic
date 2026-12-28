@@ -48,6 +48,8 @@ dynamic-bounce = []
 dust-motes = []
 # Opt-in dual-lobe anisotropic velvet / hair / brushed microfiber strand shading (`StrandParams`).
 pbr-strand = []
+# Opt-in dynamic world-space DDGI-lite irradiance probe GI (`DynamicGiConfig` on `Scene`).
+dynamic-gi = []
 
 [dependencies]
 bytemuck.workspace = true

@@ -433,6 +433,8 @@ pub mod prelude {
     };
     #[cfg(feature = "weather-rain")]
     pub use relic_render::RainConfig;
+    #[cfg(all(feature = "dynamic-gi", feature = "compute"))]
+    pub use relic_render::supports_dynamic_gi_compute;
     pub use relic_render::wgpu;
     #[cfg(feature = "aerial-perspective")]
     pub use relic_render::{
@@ -486,6 +488,13 @@ pub mod prelude {
         DEFAULT_DUST_MOTE_COUNT, DEFAULT_DUST_MOTE_TINT_HEX, DUST_MOTE_TRIANGLES,
         DUST_MOTE_VERTICES, DustMotesConfig, DustMotesPass, DustMotesUniforms, MAX_DUST_MOTE_SIZE,
         MAX_DUST_MOTE_SPOTS, MAX_DUST_MOTES, MIN_DUST_MOTE_SIZE,
+    };
+    #[cfg(feature = "dynamic-gi")]
+    pub use relic_render::{
+        DEFAULT_DYNAMIC_GI_GRID_DIMS, DYNAMIC_GI_IRRADIANCE_OCT_SIZE, DYNAMIC_GI_MOMENTS_OCT_SIZE,
+        DynamicGiConfig, DynamicGiPass, DynamicGiStats, DynamicGiUniforms, GpuGiLight, GpuGiProxy,
+        MAX_DYNAMIC_GI_AXIS, MAX_DYNAMIC_GI_LIGHTS, MAX_DYNAMIC_GI_PROBES, MAX_DYNAMIC_GI_PROXIES,
+        MAX_DYNAMIC_GI_RAYS_PER_PROBE, MIN_DYNAMIC_GI_AXIS, MIN_DYNAMIC_GI_RAYS_PER_PROBE,
     };
     #[cfg(feature = "pbr-sss")]
     pub use relic_render::{
