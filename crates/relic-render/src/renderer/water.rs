@@ -192,6 +192,11 @@ impl WaterState {
         self.draws.len() as u32
     }
 
+    /// Nodes of the water surfaces drawn in the view last prepared.
+    pub(super) fn drawn_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.draws.iter().map(|&(node, _)| node)
+    }
+
     pub(super) fn compiled_pipeline_count(&self) -> usize {
         let base = usize::from(self.pass.is_some());
         #[cfg(feature = "water-ripples")]

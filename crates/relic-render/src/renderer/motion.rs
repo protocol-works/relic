@@ -1,24 +1,26 @@
-//! Previous-frame placements of opaque instanced meshes for the temporal anti-aliasing velocity
-//! prepass, and the prepass itself.
-//!
-//! While TAA is on, every opaque mesh drawn in the main view records where its node was last
-//! frame. When any of them moved, the previous placements are uploaded beside each batch's
-//! instance buffer and the instances that moved are redrawn into the composer's velocity target.
-//! Every edit of the scene, placements included, is also a content change
-//! ([`ContentWatch`](super::taa_signature::ContentWatch)): motion vectors keep moving meshes
-//! sharp, but their shadows, reflections and what they uncover are not reprojected, so
-//! accumulation starts over once the scene holds still. Nothing is recorded, compared or
-//! allocated while TAA is off.
+//! Previous-frame placements of opaque meshes (`MeshEntry`, `LodEntry`, `InstancedMesh`,
+//! `BatchedMesh`, and `SkinnedMesh`) for the temporal anti-aliasing velocity prepass, and built-in
+//! scene reactive mask stamping (`Water`, transmissive glass, alpha-blended meshes/sprites/points,
+//! and moving thin cutouts).
 
 use std::ops::Range;
 
-use relic_core::{Camera, NodeId};
+use glam::{Mat4, Vec3};
+use relic_core::{Camera, InstanceBvh, NodeId, Scene};
 
-use super::taa_signature::ContentWatch;
-
-use super::Renderer;
 use super::geo_key::GeoKey;
+#[cfg(feature = "skinned")]
+use super::scratch::SkinnedPaletteUniforms;
+use super::taa_signature::ContentWatch;
+use super::{Renderer, SortedDraw, TransmissiveDraw};
 use crate::mesh::InstanceData;
+#[cfg(feature = "skinned")]
+use crate::motion::SkinnedMotionTracker;
+#[cfg(feature = "water")]
+use crate::motion::WaterReactiveInstance;
+use crate::motion::{
+    InstancedMotionTracker, MOTION_EVICTION_HORIZON, ReactiveMaskPass, placed_differently,
+};
 use crate::post::{EffectComposer, TaaPrevInstance};
 
 /// Previous placements of one batch, indexed like its instance buffer.
@@ -28,6 +30,10 @@ struct BatchMotion {
     /// Instance indices that moved this frame, ascending.
     moved: Vec<u32>,
     buffer: Option<wgpu::Buffer>,
+    /// Whether `buffer` already holds valid finite data across its allocated capacity so sparse
+    /// moved-run writes need not touch unmoved slots.
+    initialized_len: usize,
+    last_used_frame: u64,
     used: bool,
 }
 
@@ -40,31 +46,21 @@ struct RecordedPlacement {
     placement: TaaPrevInstance,
 }
 
-/// Whether two instances are placed differently. Only the placement counts: the content
-/// signature sees every other edit, including what the fourth position and scale lanes pack.
-#[inline]
-fn placed_differently(a: &TaaPrevInstance, b: &TaaPrevInstance) -> bool {
-    let a: &[f32; 12] = bytemuck::cast_ref(a);
-    let b: &[f32; 12] = bytemuck::cast_ref(b);
-    let mut diff = 0;
-    for lane in 0..12 {
-        // Adding zero turns -0.0 into 0.0 and changes nothing else.
-        let lanes = (a[lane] + 0.0).to_bits() ^ (b[lane] + 0.0).to_bits();
-        diff |= if lane == 3 || lane == 7 { 0 } else { lanes };
-    }
-    diff != 0
-}
-
-/// Per-node instances of the last two frames and the per-batch upload buffers.
+/// Per-node, per-instanced-batch, and per-skinned-character previous-frame state plus reactive mask
+/// pipelines.
 #[derive(Debug, Default)]
 pub(super) struct MotionHistory {
     enabled: bool,
+    scene_id: u64,
+    frame: u64,
     /// Stamp of entries valid in `prev`.
     prev_stamp: u64,
     /// Stamp of entries valid in `cur`.
     cur_stamp: u64,
     /// Next monotonic non-zero stamp.
     next_stamp: u64,
+    /// Highest `NodeId::index()` recorded in the current view, for bounded vector shrinking.
+    max_cur_node_idx: usize,
     /// Placements drawn last frame, densely indexed by `NodeId::index()`.
     prev: Vec<RecordedPlacement>,
     /// Placements drawn this frame, densely indexed by `NodeId::index()`.
@@ -72,6 +68,13 @@ pub(super) struct MotionHistory {
     batches: super::FastHashMap<GeoKey, BatchMotion>,
     /// Batch keys that recorded at least one moved instance in the current view.
     dirty_batches: Vec<GeoKey>,
+    /// Per-instance previous-frame transform tracker for `InstancedMesh` and `BatchedMesh`.
+    pub(super) instanced: InstancedMotionTracker,
+    /// Previous-frame world & 64-bone palette tracker for `SkinnedMesh`.
+    #[cfg(feature = "skinned")]
+    pub(super) skinned: SkinnedMotionTracker,
+    /// Lazy depth-tested scene reactive mask pipelines.
+    pub(super) reactive_mask: ReactiveMaskPass,
     /// Whether any mesh drawn this view moved since the last frame.
     moved: bool,
     /// Whether an `InstancedMesh` or `BatchedMesh` was rewritten this frame.
@@ -118,7 +121,7 @@ impl MotionHistory {
     }
 
     /// Starts a frame: this frame's instances become the previous ones. Turning TAA off frees
-    /// everything.
+    /// everything immediately.
     pub(super) fn begin_frame(&mut self, enabled: bool) {
         if !enabled {
             if self.enabled {
@@ -127,10 +130,25 @@ impl MotionHistory {
             return;
         }
         self.enabled = true;
+        self.frame = self.frame.wrapping_add(1);
         self.changed = false;
+        // Shrink dense node vectors if transient high-index nodes were deleted long ago.
+        let active_bound = self.max_cur_node_idx.saturating_add(1);
+        if self.cur.len() > active_bound.max(1024) * 4 {
+            self.cur.truncate(active_bound);
+            self.cur.shrink_to(active_bound.max(1024));
+        }
         self.prev_stamp = self.cur_stamp;
         std::mem::swap(&mut self.prev, &mut self.cur);
         self.bump_cur_stamp();
+
+        let frame = self.frame;
+        self.batches.retain(|_, b| {
+            b.used || frame.saturating_sub(b.last_used_frame) <= MOTION_EVICTION_HORIZON
+        });
+        self.instanced.evict_stale(frame);
+        #[cfg(feature = "skinned")]
+        self.skinned.evict_stale(frame);
     }
 
     /// Starts one view of the frame. Offscreen views are drawn before the main view, so what the
@@ -141,6 +159,9 @@ impl MotionHistory {
         }
         self.bump_cur_stamp();
         self.moved = false;
+        self.max_cur_node_idx = 0;
+        #[cfg(feature = "skinned")]
+        self.skinned.begin_view();
         for key in self.dirty_batches.drain(..) {
             if let Some(batch) = self.batches.get_mut(&key) {
                 batch.prev.clear();
@@ -150,6 +171,21 @@ impl MotionHistory {
         }
     }
 
+    /// Ensures cross-scene `NodeId` slots never alias when a renderer switches scenes without an
+    /// explicit history reset.
+    pub(super) fn check_scene(&mut self, scene_id: u64) {
+        if !self.enabled {
+            return;
+        }
+        if self.scene_id != 0 && self.scene_id != scene_id {
+            self.prev_stamp = 0;
+            self.instanced.reset();
+            #[cfg(feature = "skinned")]
+            self.skinned.reset();
+        }
+        self.scene_id = scene_id;
+    }
+
     /// Names the placements recorded in the current view, for [`Self::carry_view`]: `Some(None)`
     /// while TAA is off, and `None` if a mesh moved, because the next view must record it again.
     pub(super) fn still_view(&self) -> Option<Option<u64>> {
@@ -157,8 +193,7 @@ impl MotionHistory {
     }
 
     /// Lets the placements of view `stamp` stand for the current view, instead of recording equal
-    /// ones again: nothing may be recorded in the current view before or after. Works only if
-    /// `stamp` was the last frame's view; otherwise returns `false` and changes nothing.
+    /// ones again.
     pub(super) fn carry_view(&mut self, stamp: Option<u64>) -> bool {
         if !self.enabled {
             return true;
@@ -168,24 +203,46 @@ impl MotionHistory {
         }
         std::mem::swap(&mut self.prev, &mut self.cur);
         self.cur_stamp = self.prev_stamp;
-        // The placements before those are gone. No view has stamp zero.
         self.prev_stamp = 0;
         true
     }
 
-    /// Notes a change that motion vectors do not carry, such as an updated `InstancedMesh`.
+    /// Notes a change that motion vectors do not carry completely (such as shadows/reflections of
+    /// an updated `InstancedMesh`).
     pub(super) fn note_change(&mut self) {
         self.changed |= self.enabled;
     }
 
     /// Whether this frame moved a mesh the main view draws, and whether `scene` changed since
-    /// the last frame. Call it once per frame, after the main view. Does nothing while TAA is off.
-    fn frame_changes(&mut self, scene: &relic_core::Scene) -> (bool, bool) {
+    /// the last frame.
+    fn frame_changes(&mut self, scene: &Scene) -> (bool, bool) {
         if !self.enabled {
             return (false, false);
         }
         let content = self.content.observe(scene);
         (self.moved, self.changed || content)
+    }
+
+    fn push_moved_batch_slot(&mut self, key: GeoKey, slot: u32, prev: TaaPrevInstance) {
+        self.moved = true;
+        let frame = self.frame;
+        let batch = self.batches.entry(key).or_default();
+        batch.last_used_frame = frame;
+        if !batch.used {
+            batch.used = true;
+            self.dirty_batches.push(key);
+        }
+        let idx = slot as usize;
+        if batch.prev.len() <= idx {
+            batch.prev.resize(idx + 1, prev);
+        } else {
+            batch.prev[idx] = prev;
+        }
+        if batch.moved.last().is_none_or(|&last| last < slot) {
+            batch.moved.push(slot);
+        } else if let Err(pos) = batch.moved.binary_search(&slot) {
+            batch.moved.insert(pos, slot);
+        }
     }
 
     /// Records that instance `index` of batch `key` draws `node` with `instance` this frame.
@@ -201,6 +258,7 @@ impl MotionHistory {
         }
         let now = TaaPrevInstance::of(instance);
         let node_idx = node.index();
+        self.max_cur_node_idx = self.max_cur_node_idx.max(node_idx);
         let (prev, cur_inst, moved) = match self.prev.get(node_idx) {
             Some(last) if last.stamp == self.prev_stamp && last.node == node => {
                 let moved = placed_differently(&last.placement, &now);
@@ -212,7 +270,6 @@ impl MotionHistory {
             }
             _ => (now, now, false),
         };
-        self.moved |= moved;
         if self.cur.len() <= node_idx {
             let nothing = RecordedPlacement {
                 stamp: 0,
@@ -227,21 +284,119 @@ impl MotionHistory {
             placement: cur_inst,
         };
         if moved {
-            let batch = self.batches.entry(key).or_default();
-            if !batch.used {
-                batch.used = true;
-                self.dirty_batches.push(key);
-            }
-            let index = index as usize;
-            if batch.prev.len() <= index {
-                batch.prev.resize(index + 1, cur_inst);
-            }
-            batch.prev[index] = prev;
-            batch.moved.push(index as u32);
+            self.push_moved_batch_slot(key, index, prev);
         }
     }
 
-    /// Whether any opaque instanced mesh moved since the previous frame.
+    /// Records per-instance and node-level motion for a retained `InstancedMesh` or `BatchedMesh`
+    /// part drawn on the main view.
+    pub(super) fn record_instanced_part(
+        &mut self,
+        scene_id: u64,
+        key: GeoKey,
+        index: &InstanceBvh,
+        matrices: &[Mat4],
+        version: u64,
+        world: Mat4,
+        geom_scale: Vec3,
+        visible_ranges: &[Range<u32>],
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let frame = self.frame;
+        let mut instanced = std::mem::take(&mut self.instanced);
+        instanced.record_visible(
+            scene_id,
+            key,
+            index,
+            matrices,
+            version,
+            world,
+            geom_scale,
+            visible_ranges,
+            frame,
+            |slot, prev| self.push_moved_batch_slot(key, slot, prev),
+        );
+        self.instanced = instanced;
+    }
+
+    /// Records a single visible instance of a multi-LOD `InstancedMesh` bucketed into `tier_key`
+    /// at `tier_slot`.
+    pub(super) fn record_instanced_lod_slot(
+        &mut self,
+        scene_id: u64,
+        part_key: GeoKey,
+        tier_key: GeoKey,
+        inst_idx: usize,
+        tier_slot: u32,
+        tier_geom_scale: Vec3,
+        curr_instance: &InstanceData,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let curr = TaaPrevInstance::of(curr_instance);
+        if let Some(prev) =
+            self.instanced
+                .check_lod_instance(scene_id, part_key, inst_idx, tier_geom_scale, &curr)
+        {
+            self.push_moved_batch_slot(tier_key, tier_slot, prev);
+        }
+    }
+
+    /// Commits retained matrices for a multi-LOD `InstancedMesh` after all tiers are emitted.
+    pub(super) fn commit_instanced_lod_part(
+        &mut self,
+        scene_id: u64,
+        part_key: GeoKey,
+        index_id: u64,
+        matrices: &[Mat4],
+        version: u64,
+        world: Mat4,
+        base_geom_scale: Vec3,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        self.instanced.commit_lod_part(
+            scene_id,
+            part_key,
+            index_id,
+            matrices,
+            version,
+            world,
+            base_geom_scale,
+            self.frame,
+        );
+    }
+
+    /// Records an opaque `SkinnedMesh` drawn at `draw_index` of `SkinnedMeshPass` on the main view.
+    #[cfg(feature = "skinned")]
+    pub(super) fn record_skinned(
+        &mut self,
+        scene_id: u64,
+        node: NodeId,
+        node_world: Mat4,
+        revision: u64,
+        uniforms: &SkinnedPaletteUniforms,
+        draw_index: usize,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let moved = match uniforms {
+            SkinnedPaletteUniforms::LinearBlend(u) => self.skinned.record_lbs(
+                scene_id, node, node_world, revision, &u.joints, draw_index, self.frame,
+            ),
+            SkinnedPaletteUniforms::DualQuaternion(u) => self.skinned.record_dqs(
+                scene_id, node, node_world, revision, &u.joints, draw_index, self.frame,
+            ),
+        };
+        self.moved |= moved;
+    }
+
+    /// Whether any opaque mesh moved since the previous frame.
     #[cfg(feature = "xr")]
     #[inline]
     pub(super) const fn has_moved(&self) -> bool {
@@ -252,7 +407,7 @@ impl MotionHistory {
     #[cfg(feature = "xr")]
     pub(super) fn upload_with_queue(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let mut uploader = crate::upload::BufferUploader::from_queue(queue);
-        self.upload(device, &mut uploader);
+        self.upload(device, &mut uploader, None);
     }
 
     /// Returns the uploaded previous-instance buffer and ascending moved instance indices for
@@ -267,11 +422,14 @@ impl MotionHistory {
         Some((buf, batch.moved.as_slice()))
     }
 
-    /// Uploads the recorded placements of batches with motion, bounding idle buffer retention.
-    fn upload(&mut self, device: &wgpu::Device, uploader: &mut crate::upload::BufferUploader<'_>) {
-        if self.batches.len() > 64 {
-            self.batches.retain(|_, b| b.used);
-        }
+    /// Uploads the recorded placements of batches (and skeletal palettes) with motion.
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut crate::upload::BufferUploader<'_>,
+        prev_skin_bgl: Option<&wgpu::BindGroupLayout>,
+    ) {
+        let stride = std::mem::size_of::<TaaPrevInstance>();
         for key in &self.dirty_batches {
             let Some(batch) = self.batches.get_mut(key) else {
                 continue;
@@ -279,60 +437,102 @@ impl MotionHistory {
             if batch.moved.is_empty() {
                 continue;
             }
-            let bytes: &[u8] = bytemuck::cast_slice(&batch.prev);
+            let prev_len = batch.prev.len();
+            let needed_bytes = (prev_len * stride) as u64;
             let fits = batch
                 .buffer
                 .as_ref()
-                .is_some_and(|b| b.size() >= bytes.len() as u64);
+                .is_some_and(|b| b.size() >= needed_bytes);
             if !fits {
                 batch.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("relic-taa-prev-instances"),
-                    size: (bytes.len() as u64).next_power_of_two().max(256),
+                    size: needed_bytes.next_power_of_two().max(256),
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }));
+                batch.initialized_len = 0;
             }
             if let Some(buffer) = &batch.buffer {
-                uploader.write_buffer(buffer, 0, bytes);
+                if batch.initialized_len < prev_len {
+                    uploader.write_buffer(buffer, 0, bytemuck::cast_slice(&batch.prev));
+                    batch.initialized_len = prev_len;
+                } else {
+                    for run in runs_within(&batch.moved, 0..prev_len as u32) {
+                        let offset = u64::from(run.start) * stride as u64;
+                        let slice = &batch.prev[run.start as usize..run.end as usize];
+                        uploader.write_buffer(buffer, offset, bytemuck::cast_slice(slice));
+                    }
+                }
             }
         }
+        #[cfg(feature = "skinned")]
+        if !self.skinned.moved_draws().is_empty()
+            && let Some(bgl) = prev_skin_bgl
+        {
+            self.skinned.upload(device, uploader, bgl);
+        }
+        #[cfg(not(feature = "skinned"))]
+        let _ = prev_skin_bgl;
     }
 }
 
 impl Renderer {
     /// Starts motion tracking for a frame rendered through `composer`.
-    pub(super) fn begin_motion_frame(&mut self, composer: &EffectComposer) {
-        self.motion.begin_frame(composer.config().taa.enabled);
+    pub(super) fn begin_motion_frame(&mut self, composer: &EffectComposer, scene_id: u64) {
+        let on = composer.config().taa.enabled;
+        if !on {
+            self.motion.reactive_mask.release_attachments();
+        }
+        self.motion.begin_frame(on);
+        self.motion.check_scene(scene_id);
     }
 
-    /// Tells `composer` whether an opaque instanced mesh moved this frame and, if one did, stamps
-    /// the moved meshes' motion into its velocity target. `camera` is the jittered camera the
-    /// scene was drawn with.
+    /// Tells `composer` whether an opaque mesh (regular, LOD, `InstancedMesh`, `BatchedMesh`, or
+    /// `SkinnedMesh`) moved this frame and, if one did, stamps the moved meshes' motion into its
+    /// `1× Rg16Float` velocity target. `camera` is the jittered camera the scene was drawn with.
     pub(super) fn encode_taa_velocity(
         &mut self,
         composer: &mut EffectComposer,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        scene: &relic_core::Scene,
+        scene: &Scene,
         camera: &Camera,
     ) {
         let (moved, changed) = self.motion.frame_changes(scene);
+        let prev_skin_bgl = composer.taa_prev_skin_bgl();
         {
             let mut uploader =
                 crate::upload::BufferUploader::from_belt(&mut self.staging_belt, encoder, queue);
             if !composer.prepare_taa_velocity_with(device, &mut uploader, camera, moved, changed) {
                 return;
             }
-            self.motion.upload(device, &mut uploader);
+            self.motion
+                .upload(device, &mut uploader, prev_skin_bgl.as_ref());
         }
-        let Some(pipeline) = composer.taa_velocity_pipeline() else {
+        if composer.taa_velocity_pipeline().is_none() {
+            return;
+        }
+        if let Some((pipeline, mut prev_pass)) = composer.begin_taa_prev_motion_depth(encoder) {
+            self.draw_moved_velocity_batches(pipeline, &mut prev_pass, true);
+        }
+        let (Some(pipeline), Some(mut pass)) = (
+            composer.taa_velocity_pipeline(),
+            composer.begin_taa_velocity(encoder),
+        ) else {
             return;
         };
-        let Some(mut pass) = composer.begin_taa_velocity(encoder) else {
-            return;
-        };
-        // Only the instances that moved: the rest keep the camera's motion.
+        self.draw_moved_velocity_batches(pipeline, &mut pass, false);
+    }
+
+    fn draw_moved_velocity_batches<'a>(
+        &'a self,
+        pipeline: &'a crate::post::TaaVelocityPipeline,
+        pass: &mut wgpu::RenderPass<'a>,
+        prev_only: bool,
+    ) {
+        let defaults = &self.mesh_shared.resources().defaults;
+        // Only the instances that moved: static pixels keep the camera's reprojection at 0 cost.
         for draw in &self.opaque_draws {
             let (Some(batch), Some(motion)) = (
                 self.batches.get_id(draw.batch_id),
@@ -343,10 +543,177 @@ impl Renderer {
             let Some(prev) = motion.buffer.as_ref() else {
                 continue;
             };
-            for run in runs_within(&motion.moved, draw.range.clone()) {
-                pipeline.draw_instanced(&mut pass, &batch.pass, prev, run);
+            if draw.solid {
+                for run in runs_within(&motion.moved, draw.range.clone()) {
+                    pipeline.draw_instanced(pass, prev_only, &batch.pass, prev, run);
+                }
+            } else {
+                let mat_bg = self
+                    .material_bgs
+                    .get(draw.tex)
+                    .unwrap_or_else(|| defaults.bind_group());
+                for run in runs_within(&motion.moved, draw.range.clone()) {
+                    pipeline.draw_instanced_cutout(
+                        pass,
+                        prev_only,
+                        &batch.pass,
+                        &defaults.layout,
+                        mat_bg,
+                        prev,
+                        run,
+                    );
+                }
             }
         }
+        #[cfg(feature = "skinned")]
+        if let Some(skinned_pass) = &self.skinned_pass {
+            for moved_skin in self.motion.skinned.moved_draws() {
+                let Some((is_dqs, curr_bgl, curr_bg, vb, ib, idx_count)) =
+                    skinned_pass.prepared_velocity_draw(moved_skin.draw_index)
+                else {
+                    continue;
+                };
+                if is_dqs != moved_skin.is_dqs {
+                    continue;
+                }
+                let Some(prev_bg) = self
+                    .motion
+                    .skinned
+                    .prev_bind_group(moved_skin.is_dqs, moved_skin.prev_pool_slot)
+                else {
+                    continue;
+                };
+                pipeline.draw_skinned(
+                    pass, prev_only, is_dqs, curr_bgl, curr_bg, prev_bg, vb, ib, idx_count,
+                );
+            }
+        }
+    }
+
+    /// Whether the prepared view contains any built-in reactive surface (`Water`, transmissive
+    /// glass, alpha-blended mesh/sprite/point, or alpha cutout).
+    pub(super) fn has_builtin_reactive_draws(&self) -> bool {
+        #[cfg(feature = "water")]
+        let has_water = self.offscreen.water.draw_count() > 0;
+        #[cfg(not(feature = "water"))]
+        let has_water = false;
+
+        has_water
+            || !self.transmissive_draws.is_empty()
+            || !self.sorted_draws.is_empty()
+            || !self.points_draws.is_empty()
+            || !self.nonsolid_opaque_draws().is_empty()
+    }
+
+    /// Prepares uniform and water-quad buffers for stamping built-in reactive surfaces into
+    /// `composer`'s `1× R8Unorm` reactive mask.
+    pub(super) fn prepare_builtin_reactive_mask(
+        &mut self,
+        composer: &EffectComposer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        jittered_camera: &Camera,
+    ) -> Option<u32> {
+        let hdr = composer.hdr_target();
+        let depth_view = hdr.depth_view()?;
+        let depth_msaa = hdr.formats().samples > 1;
+        let viewport = (hdr.width(), hdr.height());
+
+        let mut waters = std::mem::take(self.motion.reactive_mask.water_scratch_mut());
+        waters.clear();
+        #[cfg(feature = "water")]
+        for node in self.offscreen.water.drawn_nodes() {
+            if let Some(entry) = scene.waters().iter().find(|w| w.node == node) {
+                waters.push(WaterReactiveInstance {
+                    world: scene.world_matrix(node).to_cols_array_2d(),
+                    size_weight: [entry.size.x, entry.size.y, 0.88, 0.0],
+                });
+            }
+        }
+        #[cfg(not(feature = "water"))]
+        let _ = scene;
+        let water_count = waters.len() as u32;
+        {
+            let mut uploader =
+                crate::upload::BufferUploader::from_belt(&mut self.staging_belt, encoder, queue);
+            self.motion.reactive_mask.prepare(
+                device,
+                &mut uploader,
+                jittered_camera,
+                viewport,
+                depth_view,
+                depth_msaa,
+                &waters,
+            );
+        }
+        *self.motion.reactive_mask.water_scratch_mut() = waters;
+        Some(water_count)
+    }
+
+    /// Stamps all prepared built-in reactive surfaces into `pass` (`relic-taa-reactive-pass`).
+    pub(super) fn draw_builtin_reactive_mask<'a>(
+        &'a self,
+        device: &wgpu::Device,
+        depth_msaa: bool,
+        water_count: u32,
+        pass: &mut wgpu::RenderPass<'a>,
+    ) -> bool {
+        let mask = &self.motion.reactive_mask;
+        let mut drew = false;
+        if water_count > 0 {
+            mask.draw_waters(device, depth_msaa, pass, water_count);
+            drew = true;
+        }
+        for draw in &self.transmissive_draws {
+            if let TransmissiveDraw::Mesh(mesh) = draw
+                && let Some(batch) = self.batches.get_id(mesh.batch_id)
+            {
+                mask.draw_meshes(device, depth_msaa, pass, &batch.pass, mesh.range.clone());
+                drew = true;
+            }
+        }
+        for draw in &self.sorted_draws {
+            match draw {
+                SortedDraw::Mesh(mesh) => {
+                    if let Some(batch) = self.batches.get_id(mesh.batch_id) {
+                        mask.draw_meshes(device, depth_msaa, pass, &batch.pass, mesh.range.clone());
+                        drew = true;
+                    }
+                }
+                SortedDraw::Sprite(sprite) => {
+                    if let Some(sprites) = &self.sprites {
+                        let (qvb, qib, ivb, count) = sprites.reactive_buffers();
+                        let end = sprite.range.end.min(count);
+                        let start = sprite.range.start.min(end);
+                        if start < end {
+                            mask.draw_sprites(device, depth_msaa, pass, qvb, qib, ivb, start..end);
+                            drew = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(points) = &self.points {
+            let (dvb, ivb, count) = points.reactive_buffers();
+            for draw in &self.points_draws {
+                let end = draw.range.end.min(count);
+                let start = draw.range.start.min(end);
+                if start < end {
+                    mask.draw_points(device, depth_msaa, pass, dvb, ivb, start..end);
+                    drew = true;
+                }
+            }
+        }
+        for draw in self.nonsolid_opaque_draws() {
+            if let Some(batch) = self.batches.get_id(draw.batch_id) {
+                mask.draw_meshes(device, depth_msaa, pass, &batch.pass, draw.range.clone());
+                drew = true;
+            }
+        }
+        drew
     }
 }
 

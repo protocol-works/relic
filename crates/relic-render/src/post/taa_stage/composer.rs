@@ -78,6 +78,8 @@ impl EffectComposer {
         if let Some(stage) = &mut self.lazy.taa {
             stage.history.reset();
             stage.prev_camera = None;
+            stage.stamped_last = false;
+            stage.reactive_last = false;
             stage.watch.reset();
         }
         self.reset_ssao_history();
@@ -131,6 +133,7 @@ impl EffectComposer {
         };
         stage.objects_moved = objects_moved;
         stage.content_changed = content_changed;
+        stage.active_stamped = false;
         if !objects_moved {
             return false;
         }
@@ -141,6 +144,8 @@ impl EffectComposer {
             .velocity
             .upload_camera_with(uploader, camera.view_proj(), unjittered, prev);
         stage.stamped = true;
+        stage.active_stamped = true;
+        stage.active_motion_depth_slot = stage.motion_depth_slot & 1;
         true
     }
 
@@ -212,12 +217,58 @@ impl EffectComposer {
         }))
     }
 
-    /// Records whether custom draws marked moving content in the reactive mask this frame: the
-    /// resolve then takes the current frame where they did, and the frame counts as a content
-    /// change, so TAA keeps settling while they move.
-    pub(crate) fn note_taa_reactive(&mut self, marked: bool) {
+    /// Records whether custom draws (`custom_marked`, counting as a content change) and/or
+    /// built-in reactive surfaces (`builtin_marked`, reducing history persistence during active
+    /// camera or scene motion without forcing a content restart) wrote into TAA's reactive mask.
+    pub(crate) fn note_taa_reactive_masks(&mut self, custom_marked: bool, builtin_marked: bool) {
         if let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) {
-            stage.reactive = marked;
+            stage.reactive = custom_marked;
+            stage.builtin_reactive = builtin_marked;
+        }
+    }
+
+    /// Whether built-in reactive surfaces (`Water`, transmissive glass, alpha-blended meshes,
+    /// sprites, particles, and thin cutouts) should be stamped into TAA's reactive mask this frame:
+    /// `true` whenever TAA has an active history frame and either the camera or the scene is in
+    /// motion, and `false` on converged/still frames so scenes at rest pay `0.000 ms` and converge
+    /// to exact supersampling.
+    pub(crate) fn taa_wants_builtin_reactive(&self, jittered_camera: &Camera) -> bool {
+        if !self.config.taa.enabled {
+            return false;
+        }
+        let Some(stage) = self.lazy.taa.as_ref() else {
+            return false;
+        };
+        let unjittered = jittered_camera.with_jitter(Vec2::ZERO);
+        let Some(prev) = stage.prev_camera else {
+            return false;
+        };
+        if super::super::taa::is_camera_cut(&prev, &unjittered) {
+            return false;
+        }
+        stage.objects_moved
+            || stage.content_changed
+            || stage.external_change
+            || stage.scene.changed
+            || !super::matrices_close(prev.view_proj(), unjittered.view_proj())
+    }
+
+    /// `@group(2)` bind-group layout for previous-frame skeletal joint palettes in the velocity
+    /// prepass, when TAA is active.
+    pub(crate) fn taa_prev_skin_bgl(&self) -> Option<wgpu::BindGroupLayout> {
+        #[cfg(feature = "skinned")]
+        {
+            if !self.config.taa.enabled {
+                return None;
+            }
+            self.lazy
+                .taa
+                .as_ref()
+                .map(|s| s.velocity.prev_skin_bind_group_layout().clone())
+        }
+        #[cfg(not(feature = "skinned"))]
+        {
+            None
         }
     }
 
@@ -226,13 +277,47 @@ impl EffectComposer {
         self.lazy.taa.as_ref().map(|s| &s.velocity)
     }
 
+    /// When a dynamic object starts moving from rest (`stamped && !stamped_last`), opens a
+    /// depth-only pass on the previous `motion_depth` slot so the object's at-rest silhouette is
+    /// seeded for first-frame disocclusion detection without paying any cost while idle.
+    pub(crate) fn begin_taa_prev_motion_depth<'e>(
+        &'e mut self,
+        encoder: &'e mut wgpu::CommandEncoder,
+    ) -> Option<(&'e TaaVelocityPipeline, wgpu::RenderPass<'e>)> {
+        let stage = self.lazy.taa.as_mut()?;
+        if !stage.stamped || stage.stamped_last || stage.prev_camera.is_none() {
+            return None;
+        }
+        stage.stamped_last = true;
+        let t = stage.targets.as_ref()?;
+        let prev_md_slot = 1 - (stage.motion_depth_slot & 1);
+        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("relic-taa-prev-motion-depth-pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &t.motion_depth[prev_md_slot].view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        Some((&stage.velocity, pass))
+    }
+
     /// Begins the velocity prepass, clearing motion to zero and depth to the far plane. Returns
-    /// `None` before [`Self::prepare_taa_velocity`] allocated the targets.
+    /// `None` before [`Self::prepare_taa_velocity_with`] allocated the targets.
     pub(crate) fn begin_taa_velocity<'e>(
         &'e self,
         encoder: &'e mut wgpu::CommandEncoder,
     ) -> Option<wgpu::RenderPass<'e>> {
-        let t = self.lazy.taa.as_ref()?.targets.as_ref()?;
+        let stage = self.lazy.taa.as_ref()?;
+        let t = stage.targets.as_ref()?;
+        let md_slot = stage.motion_depth_slot & 1;
         Some(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("relic-taa-velocity-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -245,7 +330,7 @@ impl EffectComposer {
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &t.motion_depth.view,
+                view: &t.motion_depth[md_slot].view,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Store,

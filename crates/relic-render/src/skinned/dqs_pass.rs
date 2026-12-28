@@ -447,4 +447,38 @@ impl SkinnedMeshPass {
         self.use_lit_scene_bg = true;
         self.upload_batch_draw_list(device, uploader, calls);
     }
+
+    /// Returns `(is_dqs, skin_bgl, curr_skin_bg, vertex_buf, index_buf, index_count)` for a
+    /// prepared skinned draw at `draw_index`, used by the TAA velocity prepass.
+    pub(crate) fn prepared_velocity_draw(
+        &self,
+        draw_index: usize,
+    ) -> Option<(
+        bool,
+        &wgpu::BindGroupLayout,
+        &wgpu::BindGroup,
+        &wgpu::Buffer,
+        &wgpu::Buffer,
+        u32,
+    )> {
+        let item = self.prepared.get(draw_index)?;
+        let mesh = self.meshes.get(&item.mesh_id)?;
+        if mesh.index_count == 0 {
+            return None;
+        }
+        let (is_dqs, bg) = match item.palette {
+            PreparedSkinPalette::LinearBlend(slot) => (false, &self.draw_pool[slot].bind_group),
+            PreparedSkinPalette::DualQuaternion(slot) => {
+                (true, &self.dqs_draw_pool[slot].bind_group)
+            }
+        };
+        Some((
+            is_dqs,
+            &self.skin_bgl,
+            bg,
+            &mesh.vertex_buf,
+            &mesh.index_buf,
+            mesh.index_count,
+        ))
+    }
 }

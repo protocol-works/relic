@@ -1,71 +1,20 @@
-//! WGSL for [`super::taa`]: the velocity prepass and the history resolve.
+//! WGSL for [`super::taa`]: history resolve (`fs_taa`), fading-restart present (`fs_taa_present`),
+//! and temporal upscaling (`fs_taa_upscale`).
 //!
-//! The resolve reads every texture with `textureLoad` or `textureSampleLevel`, so it needs no
-//! derivatives and stays valid under WebGPU's uniformity rules.
+//! The resolve reads every texture with `textureLoad`, `textureGather`, or `textureSampleLevel`,
+//! never wrapping `textureLoad` inside `select()`, so it needs no derivatives and stays valid
+//! under WebGPU's uniformity rules.
 
-/// Instanced velocity prepass: rasterized with the jittered matrix so its depth matches the
-/// scene's, and measures motion between the unjittered current and previous matrices.
-pub(super) const TAA_VELOCITY_WGSL: &str = r#"
-struct VelocityCamera {
-    jittered_view_proj: mat4x4<f32>,
-    view_proj: mat4x4<f32>,
-    prev_view_proj: mat4x4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> cam: VelocityCamera;
-
-struct VertIn {
-    @location(0) pos: vec3<f32>,
-    @location(3) inst_pos: vec4<f32>,
-    @location(4) inst_scale: vec4<f32>,
-    @location(5) inst_rot: vec4<f32>,
-    @location(6) prev_pos: vec4<f32>,
-    @location(7) prev_scale: vec4<f32>,
-    @location(8) prev_rot: vec4<f32>,
-};
-
-struct VertOut {
-    @builtin(position) position: vec4<f32>,
-    @location(0) cur_clip: vec4<f32>,
-    @location(1) prev_clip: vec4<f32>,
-};
-
-fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
-    let t = 2.0 * cross(q.xyz, v);
-    return v + q.w * t + cross(q.xyz, t);
-}
-
-@vertex
-fn vs_velocity(v: VertIn) -> VertOut {
-    let world = v.inst_pos.xyz + quat_rotate(v.inst_rot, v.pos * v.inst_scale.xyz);
-    let prev_world = v.prev_pos.xyz + quat_rotate(v.prev_rot, v.pos * v.prev_scale.xyz);
-    var out: VertOut;
-    out.position = cam.jittered_view_proj * vec4<f32>(world, 1.0);
-    out.cur_clip = cam.view_proj * vec4<f32>(world, 1.0);
-    out.prev_clip = cam.prev_view_proj * vec4<f32>(prev_world, 1.0);
-    return out;
-}
-
-@fragment
-fn fs_velocity(in: VertOut) -> @location(0) vec4<f32> {
-    let cur = in.cur_clip.xy / max(in.cur_clip.w, 1e-6);
-    // A point behind the previous camera gets a huge motion, which sends its history lookup
-    // off screen so the resolve takes the current frame.
-    let prev = in.prev_clip.xy / max(in.prev_clip.w, 1e-6);
-    let motion_uv = (cur - prev) * vec2<f32>(0.5, -0.5);
-    return vec4<f32>(motion_uv, 0.0, 1.0);
-}
-"#;
-
-/// History resolve: reprojects the history by velocity, clips it to the current 3×3
-/// neighbourhood in YCoCg, and blends with luminance-weighted HDR weights; and the present pass
-/// of a fading restart. Expects the shared
-/// fullscreen vertex stage and the scene `load_depth` declaration at binding `1`.
+/// History resolve: reprojects history by closest-depth 3×3 dilated per-object velocity (or camera
+/// reprojection on static/sky pixels), detects trailing-edge disocclusions against previous-frame
+/// motion depth, scales history weight smoothly by `(1.0 - reactive)` on water/glass/particles/cutouts,
+/// clips to the current 3×3 neighbourhood in YCoCg, and blends with firefly-weighted HDR weights.
+/// Expects the shared fullscreen vertex stage and the scene `load_depth` declaration at binding `1`.
 pub(super) const TAA_RESOLVE_WGSL: &str = r#"
 struct TaaUniforms {
     reproject: mat4x4<f32>,
     viewport: vec4<f32>,
-    /// `[still weight, motion weight, object motion, reset]`.
+    /// `[still weight, motion weight, bit0=stamped_curr | bit1=stamped_prev, reset]`.
     params: vec4<f32>,
     /// `[clip box size in standard deviations, clip to neighbourhood bounds, firefly
     /// suppression, share of the history in the presented image]`.
@@ -91,6 +40,7 @@ struct TaaUniforms {
 @group(0) @binding(9) var reactive_prev_tex: texture_2d<f32>;
 // Depth may not be read through a filtering sampler: browsers refuse the pipeline.
 @group(0) @binding(10) var depth_sampler: sampler;
+@group(0) @binding(11) var prev_motion_depth_tex: texture_depth_2d;
 
 fn clamp_px(px: vec2<i32>) -> vec2<i32> {
     let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
@@ -150,46 +100,69 @@ fn sample_history(
     return catmull_rom(history_tex, history_uv, out_size);
 }
 
-/// Resolves screen-space UV motion around `center_px` over the `3×3` neighbourhood.
-/// Skips `4×` MSAA scene depth reads on static tiles when the camera is stationary and skips
-/// `motion_depth_tex` / `velocity_tex` reads when no instanced meshes moved.
-fn check_closest_depth(q: vec2<i32>, best_d: ptr<function, f32>, best_px: ptr<function, vec2<i32>>) {
-    let d = load_depth(q);
-    if d < *best_d {
-        *best_d = d;
-        *best_px = q;
-    }
+struct ResolvedMotion {
+    motion: vec2<f32>,
+    closest_depth: f32,
+    is_dynamic: bool,
+};
+
+fn motion_depth_tol(d: f32) -> f32 {
+    return 0.02 * max(1.0 - d, 1e-4) + 1e-5;
 }
 
-fn check_stamped_depth(
+fn check_closest_depth_val(
     q: vec2<i32>,
-    md: f32,
+    d: f32,
     best_d: ptr<function, f32>,
     best_px: ptr<function, vec2<i32>>,
-    best_md: ptr<function, f32>,
 ) {
-    let d = load_depth(q);
     if d < *best_d {
         *best_d = d;
         *best_px = q;
-        *best_md = md;
     }
 }
 
+fn check_unoccluded_motion(
+    q: vec2<i32>,
+    md: f32,
+    best_md: ptr<function, f32>,
+    best_mpx: ptr<function, vec2<i32>>,
+) {
+    if md < *best_md {
+        let d = load_depth(q);
+        if md <= d + motion_depth_tol(d) {
+            *best_md = md;
+            *best_mpx = q;
+        }
+    }
+}
+
+fn check_unoccluded_motion_known_d(
+    q: vec2<i32>,
+    d: f32,
+    md: f32,
+    best_md: ptr<function, f32>,
+    best_mpx: ptr<function, vec2<i32>>,
+) {
+    if md < *best_md && md <= d + motion_depth_tol(d) {
+        *best_md = md;
+        *best_mpx = q;
+    }
+}
+
+/// Closest-depth 3×3 velocity dilation over dynamic objects and static scene geometry.
 fn resolve_motion(
-    bx: i32,
-    by: i32,
     x0: i32,
     x1: i32,
     x2: i32,
     y0: i32,
     y1: i32,
     y2: i32,
-) -> vec2<f32> {
+) -> ResolvedMotion {
     let cam_reprojects = u.flags.w > 0.5;
-    let has_stamped = u.params.z > 0.5;
+    let has_stamped = (u32(u.params.z + 0.5) & 1u) != 0u;
     if !cam_reprojects && !has_stamped {
-        return vec2<f32>(0.0);
+        return ResolvedMotion(vec2<f32>(0.0), -1.0, false);
     }
 
     let p00 = vec2<i32>(x0, y0);
@@ -203,70 +176,156 @@ fn resolve_motion(
     let p22 = vec2<i32>(x2, y2);
 
     if !cam_reprojects {
-        let uv_tl = vec2<f32>(f32(bx), f32(by)) * u.viewport.zw;
-        let uv_br = vec2<f32>(f32(bx + 1), f32(by + 1)) * u.viewport.zw;
+        let uv_tl = vec2<f32>(f32(x1), f32(y1)) * u.viewport.zw;
+        let uv_br = vec2<f32>(f32(x1 + 1), f32(y1 + 1)) * u.viewport.zw;
         let g_tl = textureGather(motion_depth_tex, depth_sampler, uv_tl);
         let g_tr = textureGather(motion_depth_tex, depth_sampler, vec2<f32>(uv_br.x, uv_tl.y));
         let g_bl = textureGather(motion_depth_tex, depth_sampler, vec2<f32>(uv_tl.x, uv_br.y));
         let g_br = textureGather(motion_depth_tex, depth_sampler, uv_br);
         let min4 = min(min(g_tl, g_tr), min(g_bl, g_br));
         if min(min(min4.x, min4.y), min(min4.z, min4.w)) >= 1.0 {
-            return vec2<f32>(0.0);
+            return ResolvedMotion(vec2<f32>(0.0), -1.0, false);
         }
-        let m00 = g_tl.w;
-        let m10 = g_tl.z;
-        let m20 = g_tr.z;
-        let m01 = g_tl.x;
-        let m11 = g_tl.y;
-        let m21 = g_tr.y;
-        let m02 = g_bl.x;
-        let m12 = g_bl.y;
-        let m22 = g_br.y;
-        var closest_depth = load_depth(p11);
-        var closest_px = p11;
-        var closest_md = m11;
-        check_stamped_depth(p00, m00, &closest_depth, &closest_px, &closest_md);
-        check_stamped_depth(p10, m10, &closest_depth, &closest_px, &closest_md);
-        check_stamped_depth(p20, m20, &closest_depth, &closest_px, &closest_md);
-        check_stamped_depth(p01, m01, &closest_depth, &closest_px, &closest_md);
-        check_stamped_depth(p21, m21, &closest_depth, &closest_px, &closest_md);
-        check_stamped_depth(p02, m02, &closest_depth, &closest_px, &closest_md);
-        check_stamped_depth(p12, m12, &closest_depth, &closest_px, &closest_md);
-        check_stamped_depth(p22, m22, &closest_depth, &closest_px, &closest_md);
-        if closest_md < 1.0
-            && abs(closest_md - closest_depth) <= 0.02 * max(1.0 - closest_depth, 1e-4) + 1e-6
-        {
-            return textureLoad(velocity_tex, closest_px, 0).xy;
+        let d11 = load_depth(p11);
+        var best_md = 1.0;
+        var best_mpx = p11;
+        check_unoccluded_motion_known_d(p11, d11, g_tl.y, &best_md, &best_mpx);
+        check_unoccluded_motion(p00, g_tl.w, &best_md, &best_mpx);
+        check_unoccluded_motion(p10, g_tl.z, &best_md, &best_mpx);
+        check_unoccluded_motion(p20, g_tr.z, &best_md, &best_mpx);
+        check_unoccluded_motion(p01, g_tl.x, &best_md, &best_mpx);
+        check_unoccluded_motion(p21, g_tr.y, &best_md, &best_mpx);
+        check_unoccluded_motion(p02, g_bl.x, &best_md, &best_mpx);
+        check_unoccluded_motion(p12, g_bl.y, &best_md, &best_mpx);
+        check_unoccluded_motion(p22, g_br.y, &best_md, &best_mpx);
+        if best_md < 1.0 && best_md <= d11 + motion_depth_tol(d11) {
+            return ResolvedMotion(textureLoad(velocity_tex, best_mpx, 0).xy, -1.0, true);
         }
-        return vec2<f32>(0.0);
+        return ResolvedMotion(vec2<f32>(0.0), -1.0, false);
     }
 
-    var closest_depth = load_depth(p00);
+    let d00 = load_depth(p00);
+    let d10 = load_depth(p10);
+    let d20 = load_depth(p20);
+    let d01 = load_depth(p01);
+    let d11 = load_depth(p11);
+    let d21 = load_depth(p21);
+    let d02 = load_depth(p02);
+    let d12 = load_depth(p12);
+    let d22 = load_depth(p22);
+
+    if has_stamped {
+        let uv_tl = vec2<f32>(f32(x1), f32(y1)) * u.viewport.zw;
+        let uv_br = vec2<f32>(f32(x1 + 1), f32(y1 + 1)) * u.viewport.zw;
+        let g_tl = textureGather(motion_depth_tex, depth_sampler, uv_tl);
+        let g_tr = textureGather(motion_depth_tex, depth_sampler, vec2<f32>(uv_br.x, uv_tl.y));
+        let g_bl = textureGather(motion_depth_tex, depth_sampler, vec2<f32>(uv_tl.x, uv_br.y));
+        let g_br = textureGather(motion_depth_tex, depth_sampler, uv_br);
+        let min4 = min(min(g_tl, g_tr), min(g_bl, g_br));
+        if min(min(min4.x, min4.y), min(min4.z, min4.w)) < 1.0 {
+            var best_md = 1.0;
+            var best_mpx = p11;
+            check_unoccluded_motion_known_d(p11, d11, g_tl.y, &best_md, &best_mpx);
+            check_unoccluded_motion_known_d(p00, d00, g_tl.w, &best_md, &best_mpx);
+            check_unoccluded_motion_known_d(p10, d10, g_tl.z, &best_md, &best_mpx);
+            check_unoccluded_motion_known_d(p20, d20, g_tr.z, &best_md, &best_mpx);
+            check_unoccluded_motion_known_d(p01, d01, g_tl.x, &best_md, &best_mpx);
+            check_unoccluded_motion_known_d(p21, d21, g_tr.y, &best_md, &best_mpx);
+            check_unoccluded_motion_known_d(p02, d02, g_bl.x, &best_md, &best_mpx);
+            check_unoccluded_motion_known_d(p12, d12, g_bl.y, &best_md, &best_mpx);
+            check_unoccluded_motion_known_d(p22, d22, g_br.y, &best_md, &best_mpx);
+            if best_md < 1.0 && best_md <= d11 + motion_depth_tol(d11) {
+                return ResolvedMotion(textureLoad(velocity_tex, best_mpx, 0).xy, d11, true);
+            }
+        }
+    }
+
+    var closest_depth = d00;
     var closest_px = p00;
-    check_closest_depth(p10, &closest_depth, &closest_px);
-    check_closest_depth(p20, &closest_depth, &closest_px);
-    check_closest_depth(p01, &closest_depth, &closest_px);
-    check_closest_depth(p11, &closest_depth, &closest_px);
-    check_closest_depth(p21, &closest_depth, &closest_px);
-    check_closest_depth(p02, &closest_depth, &closest_px);
-    check_closest_depth(p12, &closest_depth, &closest_px);
-    check_closest_depth(p22, &closest_depth, &closest_px);
+    check_closest_depth_val(p10, d10, &closest_depth, &closest_px);
+    check_closest_depth_val(p20, d20, &closest_depth, &closest_px);
+    check_closest_depth_val(p01, d01, &closest_depth, &closest_px);
+    check_closest_depth_val(p11, d11, &closest_depth, &closest_px);
+    check_closest_depth_val(p21, d21, &closest_depth, &closest_px);
+    check_closest_depth_val(p02, d02, &closest_depth, &closest_px);
+    check_closest_depth_val(p12, d12, &closest_depth, &closest_px);
+    check_closest_depth_val(p22, d22, &closest_depth, &closest_px);
 
     let closest_uv = (vec2<f32>(closest_px) + vec2<f32>(0.5)) * u.viewport.zw;
     let ndc = vec2<f32>(closest_uv.x * 2.0 - 1.0, 1.0 - closest_uv.y * 2.0);
     let h = u.reproject * vec4<f32>(ndc, closest_depth, 1.0);
     let history_ndc = h.xy / max(h.w, 1e-6);
     let history_closest = vec2<f32>(history_ndc.x * 0.5 + 0.5, 0.5 - history_ndc.y * 0.5);
-    var motion = select(vec2<f32>(4.0), closest_uv - history_closest, h.w > 1e-6);
-    if has_stamped {
-        let stamped_depth = textureLoad(motion_depth_tex, closest_px, 0);
-        if stamped_depth < 1.0
-            && abs(stamped_depth - closest_depth) <= 0.02 * max(1.0 - closest_depth, 1e-4) + 1e-6
-        {
-            motion = textureLoad(velocity_tex, closest_px, 0).xy;
-        }
+    let cam_motion = select(vec2<f32>(4.0), closest_uv - history_closest, h.w > 1e-6);
+    return ResolvedMotion(cam_motion, closest_depth, false);
+}
+
+/// Detects newly disoccluded background pixels where a closer dynamic object was stamped in the
+/// previous frame (`prev_motion_depth_tex`) and has now moved away.
+fn is_disoccluded_by_prev_object(
+    x0: i32,
+    x1: i32,
+    x2: i32,
+    y0: i32,
+    y1: i32,
+    y2: i32,
+    history_uv: vec2<f32>,
+    known_closest_d: f32,
+    is_dynamic: bool,
+) -> bool {
+    if is_dynamic || (u32(u.params.z + 0.5) & 3u) != 3u {
+        return false;
     }
-    return motion;
+    let half_texel = 0.5 * u.viewport.zw;
+    let gather_uv = clamp(history_uv, half_texel, vec2<f32>(1.0) - half_texel);
+    var prev_md: f32;
+    if u.upscale.z > 0.0 {
+        let uv_tl = clamp(history_uv - half_texel, half_texel, vec2<f32>(1.0) - half_texel);
+        let uv_br = clamp(history_uv + half_texel, half_texel, vec2<f32>(1.0) - half_texel);
+        let g0 = textureGather(prev_motion_depth_tex, depth_sampler, uv_tl);
+        let g1 = textureGather(prev_motion_depth_tex, depth_sampler, vec2<f32>(uv_br.x, uv_tl.y));
+        let g2 = textureGather(prev_motion_depth_tex, depth_sampler, vec2<f32>(uv_tl.x, uv_br.y));
+        let g3 = textureGather(prev_motion_depth_tex, depth_sampler, uv_br);
+        let m4 = min(min(g0, g1), min(g2, g3));
+        prev_md = min(min(m4.x, m4.y), min(m4.z, m4.w));
+    } else {
+        let g_prev = textureGather(prev_motion_depth_tex, depth_sampler, gather_uv);
+        prev_md = min(min(g_prev.x, g_prev.y), min(g_prev.z, g_prev.w));
+    }
+    if prev_md >= 1.0 {
+        return false;
+    }
+    // Reuse `resolve_motion`'s precomputed 3×3 closest depth whenever available (`known_closest_d >= 0.0`).
+    var d_curr = known_closest_d;
+    if d_curr < 0.0 {
+        let d_row0 = min(min(load_depth(vec2<i32>(x0, y0)), load_depth(vec2<i32>(x1, y0))), load_depth(vec2<i32>(x2, y0)));
+        let d_row1 = min(min(load_depth(vec2<i32>(x0, y1)), load_depth(vec2<i32>(x1, y1))), load_depth(vec2<i32>(x2, y1)));
+        let d_row2 = min(min(load_depth(vec2<i32>(x0, y2)), load_depth(vec2<i32>(x1, y2))), load_depth(vec2<i32>(x2, y2)));
+        d_curr = min(min(d_row0, d_row1), d_row2);
+    }
+    var ref_d = d_curr;
+    if u.flags.w > 0.5 {
+        let c_uv = (vec2<f32>(f32(x1), f32(y1)) + vec2<f32>(0.5)) * u.viewport.zw;
+        let c_ndc = vec2<f32>(c_uv.x * 2.0 - 1.0, 1.0 - c_uv.y * 2.0);
+        let hc = u.reproject * vec4<f32>(c_ndc, d_curr, 1.0);
+        if hc.w <= 1e-6 {
+            return true;
+        }
+        ref_d = hc.z / hc.w;
+    }
+    let tol = 0.02 * max(1.0 - ref_d, 1e-4) + 2e-3;
+    return prev_md + tol < ref_d;
+}
+
+fn read_reactive_weight(px: vec2<i32>) -> f32 {
+    if u.flags.x <= 0.5 {
+        return 0.0;
+    }
+    var r = textureLoad(reactive_tex, px, 0).r;
+    if u.flags.y > 0.5 {
+        r = max(r, textureLoad(reactive_prev_tex, px, 0).r);
+    }
+    return clamp(r, 0.0, 1.0);
 }
 
 fn accum_taa_tap(
@@ -287,9 +346,8 @@ fn accum_taa_tap(
     *alpha_lo = min(*alpha_lo, c.a);
     *alpha_hi = max(*alpha_hi, c.a);
 }
-/// Pulls `history` toward the box centre until it lies inside `[lo, hi]`. The extent has a
-/// floor: grey content has an all but empty chroma box, and half-float rounding of the history's
-/// chroma must not collapse its luma onto the centre.
+
+/// Pulls `history` toward the box centre until it lies inside `[lo, hi]`.
 fn clip_to_box(lo: vec3<f32>, hi: vec3<f32>, history: vec3<f32>) -> vec3<f32> {
     let center = 0.5 * (hi + lo);
     let extent = max(0.5 * (hi - lo), vec3<f32>(1e-3 + 1e-2 * max(center.x, 0.0)));
@@ -313,33 +371,30 @@ fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
     let y0 = max(px.y - 1, 0);
     let y1 = clamp(px.y, 0, max_px.y);
     let y2 = min(px.y + 1, max_px.y);
+    let center_px = vec2<i32>(x1, y1);
 
-    let motion = resolve_motion(px.x, px.y, x0, x1, x2, y0, y1, y2);
+    let rm = resolve_motion(x0, x1, x2, y0, y1, y2);
+    let motion = rm.motion;
     let uv = (vec2<f32>(px) + vec2<f32>(0.5)) * u.viewport.zw;
     let history_uv = uv - motion;
     let off_screen = any(history_uv < vec2<f32>(0.0)) || any(history_uv > vec2<f32>(1.0));
-    if off_screen {
+    if off_screen || is_disoccluded_by_prev_object(x0, x1, x2, y0, y1, y2, history_uv, rm.closest_depth, rm.is_dynamic) {
         let c = textureLoad(color_tex, px, 0);
         return vec4<f32>(max(c.rgb, vec3<f32>(0.0)), c.a);
     }
 
-    // Fast motion takes more of the current frame; marked reactive pixels take the current frame.
+    // Fast motion takes more of the current frame; reactive surfaces scale history weight smoothly
+    // by `(1.0 - reactive)` so water, glass, particles, and cutouts never ghost or smear.
     let motion_px = length(motion * u.viewport.xy);
-    var weight = max(u.params.x, u.params.y * clamp(motion_px, 0.0, 1.0));
-    if u.flags.x > 0.5 {
-        weight = max(weight, textureLoad(reactive_tex, px, 0).r);
-        if u.flags.y > 0.5 {
-            weight = max(weight, textureLoad(reactive_prev_tex, px, 0).r);
-        }
-    }
+    let base_weight = max(u.params.x, u.params.y * clamp(motion_px, 0.0, 1.0));
+    let reactive = read_reactive_weight(center_px);
+    let weight = 1.0 - (1.0 - base_weight) * (1.0 - reactive);
     if weight >= 1.0 {
         let c = textureLoad(color_tex, px, 0);
         return vec4<f32>(max(c.rgb, vec3<f32>(0.0)), c.a);
     }
 
-    // 3x3 colour neighbourhood: moments and bounds in YCoCg + alpha bounds.
-
-    let current = textureLoad(color_tex, vec2<i32>(x1, y1), 0);
+    let current = textureLoad(color_tex, center_px, 0);
     let cur_rgb = max(current.rgb, vec3<f32>(0.0));
     let cur_y = rgb_to_ycocg(cur_rgb);
     var m1 = cur_y;
@@ -359,8 +414,6 @@ fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
 
     let history = sample_history(px, history_uv, u.viewport, motion, false);
 
-    // Variance clipping: the moment box, kept inside the neighbourhood's bounds while anything
-    // moves and wider while everything holds still.
     let mean = m1 * (1.0 / 9.0);
     let sigma = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, vec3<f32>(0.0)));
     let bounded = u.clip.y > 0.5;
@@ -371,8 +424,6 @@ fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
     let history_rgb = max(ycocg_to_rgb(clipped), vec3<f32>(0.0));
     let history_alpha = clamp(history.a, alpha_lo, alpha_hi);
 
-    // While anything moves, a luminance-weighted blend above display white keeps a lone HDR
-    // firefly from dominating; at rest the plain mean of the jittered samples is kept.
     let firefly = u.clip.z;
     let w_cur = weight / (1.0 + firefly * max(cur_y.x - 1.0, 0.0));
     let w_hist = (1.0 - weight) / (1.0 + firefly * max(clipped.x - 1.0, 0.0));
@@ -393,8 +444,6 @@ fn fs_taa_present(in: FsOut) -> @location(0) vec4<f32> {
 /// velocity are at the input size (`u.viewport`), the history and the output at the output size
 /// (`u.output`).
 pub(super) const TAA_UPSCALE_WGSL: &str = r#"
-/// Weight of a sample at squared radial distance `r2` output pixels² from an output pixel's centre:
-/// `(1 - r²)²` within one output pixel, zero beyond.
 fn upscale_kernel_r2(r2: f32) -> f32 {
     let t = max(1.0 - r2, 0.0);
     return t * t;
@@ -421,8 +470,6 @@ fn accum_upscale_tap(
     *weight_sum = *weight_sum + w;
 }
 
-/// Unbounded accumulation path (still camera / `u.clip.y <= 0.5`): skips `textureLoad` for every
-/// tap outside the radius-1 bump kernel (`r2 >= 1.0`), avoiding 7–8 redundant HDR fetches at 50%.
 fn accum_upscale_tap_unbounded(
     q: vec2<i32>,
     r2: f32,
@@ -471,10 +518,12 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     let dy2 = oy2 * oy2;
 
     let bounded = u.clip.y > 0.5;
-    let motion = resolve_motion(base.x, base.y, x0, x1, x2, y0, y1, y2);
+    let rm = resolve_motion(x0, x1, x2, y0, y1, y2);
+    let motion = rm.motion;
     let history_uv = uv - motion;
     let off_screen = any(history_uv < vec2<f32>(0.0)) || any(history_uv > vec2<f32>(1.0));
-    let fresh = off_screen || u.params.w > 0.5;
+    let disocc = !off_screen && is_disoccluded_by_prev_object(x0, x1, x2, y0, y1, y2, history_uv, rm.closest_depth, rm.is_dynamic);
+    let fresh = off_screen || u.params.w > 0.5 || disocc;
     let history = sample_history(out_px, history_uv, u.output, motion, fresh);
     let history_ycocg = rgb_to_ycocg(history.rgb);
 
@@ -483,7 +532,6 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     var clipped = history_ycocg;
     var clip_shift = 0.0;
     if bounded {
-        // 3x3 input colour neighbourhood: unrolled in SSA registers (zero dynamic array spills).
         var m1 = vec3<f32>(0.0);
         var m2 = vec3<f32>(0.0);
         var lo = vec3<f32>(1e20);
@@ -522,14 +570,11 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     let motion_px = length(motion * u.output.xy);
     let cap = mix(u.upscale.w, min(motion_cap, u.upscale.w), clamp(motion_px, 0.0, 1.0));
     var prior = select(min(history.a, cap), 0.1 * per_frame, fresh);
-    var marked = 0.0;
-    if u.flags.x > 0.5 {
-        marked = textureLoad(reactive_tex, base_px, 0).r;
-        if u.flags.y > 0.5 {
-            marked = max(marked, textureLoad(reactive_prev_tex, base_px, 0).r);
-        }
-        marked = clamp(marked, 0.0, 1.0);
-        prior *= 1.0 - marked;
+    let marked = read_reactive_weight(base_px);
+    if marked > 1e-4 {
+        let keep = (1.0 - marked) * (1.0 - u.params.y);
+        let reactive_cap = per_frame * keep / max(1.0 - keep, 1e-3);
+        prior = min(prior, reactive_cap);
     }
 
     let rejected = select(max(clamp(2.0 * clip_shift, 0.0, 1.0), marked), 1.0, fresh);
@@ -537,8 +582,6 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     let fill = unsettled * max(per_frame - weight_sum, 0.0);
     let weight_in = weight_sum + fill;
 
-    // Only evaluate the 5-tap bicubic spatial fallback on disoccluded/reset pixels or unsettled
-    // sub-pixel sample gaps where `fill > 0`.
     let clipped_rgb = max(ycocg_to_rgb(clipped), vec3<f32>(0.0));
     var prior_rgb = clipped_rgb;
     var current: vec3<f32>;

@@ -345,6 +345,17 @@ impl Renderer {
                 {
                     caster_bounds.add_aabb(wb);
                 }
+                if !mirror_pass && self.offscreen.pass.is_none() && self.motion.is_enabled() {
+                    let draw_index = scratch.skinned_items.len();
+                    self.motion.record_skinned(
+                        scene_id,
+                        entry.node,
+                        world_of(entry.node),
+                        slot.revision,
+                        &item.uniforms,
+                        draw_index,
+                    );
+                }
                 scratch.skinned_items.push(item);
             }
         }

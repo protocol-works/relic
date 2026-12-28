@@ -54,7 +54,8 @@ use atmosphere::{ActiveBackdrop, AtmosphereState};
 pub(crate) use batch_arena::{BatchArena, BatchId, GeoBatch};
 use color_hook::clear_color;
 use edge_cache::EdgeCache;
-use geo_key::{GeoKey, base_mesh, base_scale};
+pub(crate) use geo_key::GeoKey;
+use geo_key::{base_mesh, base_scale};
 use material_cache::{MatTexId, MaterialBindCache};
 use pipeline_key::{
     is_solid_opaque, mesh_pipeline_key, mesh_shading_profile, pipeline_bucket,
@@ -89,7 +90,8 @@ const FALLBACK_VIEWPORT: [f32; 2] = [1280.0, 720.0];
 
 /// Fast deterministic `HashMap` avoiding per-lookup `SipHash-1-3` overhead on internal GPU cache
 /// keys (`GeoKey`, `MatTexKey`, `(u64, NodeId)`).
-type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<shadow_cache::DeterministicHasher>>;
+pub(crate) type FastHashMap<K, V> =
+    HashMap<K, V, BuildHasherDefault<shadow_cache::DeterministicHasher>>;
 type FastHashSet<K> = HashSet<K, BuildHasherDefault<shadow_cache::DeterministicHasher>>;
 
 /// Resolved GPU texture `content_id`s for custom `ShaderMaterial` slots (`tex0..tex3`).

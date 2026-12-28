@@ -77,6 +77,8 @@ pub mod line;
 pub mod mesh;
 #[cfg(feature = "meshlets")]
 pub mod meshlet;
+mod motion;
+mod motion_wgsl;
 mod parallel_compile;
 pub mod points;
 pub mod post;

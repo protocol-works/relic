@@ -139,6 +139,11 @@ impl Renderer {
         let eye_y = Vec4::splat(camera.eye.y);
         let eye_z = Vec4::splat(camera.eye.z);
 
+        let track_motion = main_view && opaque && self.motion.is_enabled();
+        let scene_id = scene.id();
+        let part_key = part.key;
+        let part_node = part.node;
+        let motion = &mut self.motion;
         let mut push_visible =
             |i: usize, m: Mat4, world_center: Vec3, world_radius: f32, dist: f32| {
                 let (scale, rotation, position) = m.to_scale_rotation_translation();
@@ -167,7 +172,19 @@ impl Renderer {
                     *out = material.color[channel] * tint[channel];
                 }
                 instance.set_volume_thickness(material.thickness * volume_scale(scale));
+                let tier_slot = lod_buckets[tier].len() as u32;
                 lod_buckets[tier].push(instance);
+                if track_motion {
+                    motion.record_instanced_lod_slot(
+                        scene_id,
+                        part_key,
+                        GeoKey::InstancedLod(scene_id, part_node, tier as u32),
+                        i,
+                        tier_slot,
+                        geom_scale,
+                        &instance,
+                    );
+                }
                 true
             };
 
@@ -281,6 +298,17 @@ impl Renderer {
             }
         }
 
+        if track_motion {
+            self.motion.commit_instanced_lod_part(
+                scene_id,
+                part_key,
+                index.id(),
+                matrices,
+                lod_mesh.version(),
+                world,
+                base_scale(lod_mesh.geometry()),
+            );
+        }
         self.stats.instances += visible_total;
         self.stats.culled_meshes += count as u32 - visible_total;
 

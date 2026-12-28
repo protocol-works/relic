@@ -124,22 +124,21 @@ struct TaaTargets {
     /// The image presented when a fading restart began (`TaaPhase::Fading`), allocated on the
     /// first restart: a view that converges and stays still never needs it.
     backdrop: Option<Target>,
-    /// Screen-space motion of moved instanced meshes.
+    /// Screen-space motion of moved instanced and skinned meshes (`1× Rg16Float`).
     velocity: Target,
-    /// Depth of the velocity prepass, compared with scene depth to tell whose motion a pixel
-    /// shows.
-    motion_depth: Target,
-    /// Pixels custom draws marked this frame ([`super::TAA_REACTIVE_MASK_FORMAT`]): the
-    /// resolve takes the current frame there.
+    /// Ping-pong depth targets of the velocity prepass (`[curr, prev]`), compared with scene depth
+    /// for 3×3 foreground dilation and previous-frame disocclusion detection.
+    motion_depth: [Target; 2],
+    /// Pixels marked reactive this frame ([`super::TAA_REACTIVE_MASK_FORMAT`]).
     reactive: Target,
-    /// Last frame's reactive mask: where marked content was, its history is stale too.
+    /// Last frame's reactive mask: where marked content was, its history is reduced too.
     reactive_prev: Target,
 }
 
 impl TaaTargets {
-    /// Bytes per input pixel: `Rg16Float` velocity, `Depth32Float` and two `R8Unorm` reactive
-    /// masks.
-    const INPUT_BYTES_PER_PIXEL: u64 = 4 + 4 + 1 + 1;
+    /// Bytes per input pixel: `Rg16Float` velocity (`4`), two `Depth32Float` motion-depth targets
+    /// (`8`), and two `R8Unorm` reactive masks (`2`).
+    const INPUT_BYTES_PER_PIXEL: u64 = 4 + 4 + 4 + 1 + 1;
 
     fn new(
         device: &wgpu::Device,
@@ -173,8 +172,22 @@ impl TaaTargets {
             ],
             backdrop: None,
             velocity: Target::new(device, "relic-taa-velocity", input, VELOCITY_FORMAT, none),
-            motion_depth: Target::new(device, "relic-taa-motion-depth", input, DEPTH_FORMAT, none),
-            // Drawn by custom draws over the scene, so at the scene's (input) size.
+            motion_depth: [
+                Target::new(
+                    device,
+                    "relic-taa-motion-depth-0",
+                    input,
+                    DEPTH_FORMAT,
+                    none,
+                ),
+                Target::new(
+                    device,
+                    "relic-taa-motion-depth-1",
+                    input,
+                    DEPTH_FORMAT,
+                    none,
+                ),
+            ],
             reactive: Target::new(
                 device,
                 "relic-taa-reactive",
@@ -211,6 +224,7 @@ struct TaaFramePlan {
     uniforms: TaaUniforms,
     capture_src: Option<usize>,
     src_hist_slot: usize,
+    curr_md_slot: usize,
     resolve_dst: usize,
     present_dst: Option<usize>,
 }
@@ -224,9 +238,9 @@ pub(super) struct TaaStage {
     pipeline: Option<ResolvePipeline>,
     velocity: TaaVelocityPipeline,
     targets: Option<TaaTargets>,
-    /// Cached resolve bind groups indexed by `src_hist_slot` (`0` or `1`), paired with the bound
-    /// upstream `color` view.
-    bind_groups: [Option<(wgpu::TextureView, wgpu::BindGroup)>; 2],
+    /// Cached resolve bind groups indexed by `[src_hist_slot][curr_md_slot]`, paired with the
+    /// bound upstream `color` view.
+    bind_groups: [[Option<(wgpu::TextureView, wgpu::BindGroup)>; 2]; 2],
     /// Cached present bind groups indexed by `resolve_dst` (`0` or `1`), reading
     /// `frames[resolve_dst]` as history and `backdrop`.
     present_bind_groups: [Option<wgpu::BindGroup>; 2],
@@ -234,6 +248,10 @@ pub(super) struct TaaStage {
     avg_slot: usize,
     /// Slot in `TaaTargets::frames` holding the most recently presented output.
     tail_slot: usize,
+    /// Next slot in `TaaTargets::motion_depth` to stamp in `begin_taa_velocity`.
+    motion_depth_slot: usize,
+    /// Slot in `TaaTargets::motion_depth` most recently stamped this frame (for SSR/Cinematic).
+    active_motion_depth_slot: usize,
     /// Frame plan computed in [`Self::prepare`] and consumed in [`Self::encode`].
     plan: Option<TaaFramePlan>,
     history: TaaHistory,
@@ -241,7 +259,7 @@ pub(super) struct TaaStage {
     samples: u32,
     /// Unjittered camera of the last resolved frame.
     prev_camera: Option<Camera>,
-    /// Whether an instanced mesh moved this frame.
+    /// Whether an instanced or skinned mesh moved this frame.
     objects_moved: bool,
     /// Whether the renderer saw an entry of the scene change since the last frame (its content
     /// watch, `renderer/taa_signature.rs`).
@@ -250,11 +268,17 @@ pub(super) struct TaaStage {
     upstream: Option<UpstreamConfig>,
     /// Set by [`EffectComposer::note_taa_content_changed`] for what the renderer cannot see.
     external_change: bool,
-    /// Whether the velocity prepass ran this frame.
+    /// Whether the velocity prepass ran this frame (consumed in `prepare`).
     stamped: bool,
-    /// Whether custom draws marked pixels in the reactive mask this frame.
+    /// Whether the velocity prepass ran on the active frame (retained across `prepare`..`encode`).
+    active_stamped: bool,
+    /// Whether the velocity prepass ran on the previous resolved frame.
+    stamped_last: bool,
+    /// Whether custom draws marked moving content in the reactive mask this frame.
     reactive: bool,
-    /// Whether they did in the last resolved frame, whose mask is then in `reactive_prev`.
+    /// Whether built-in scene reactive surfaces were stamped into the reactive mask this frame.
+    builtin_reactive: bool,
+    /// Whether reactive pixels were stamped in the last resolved frame (`reactive_prev`).
     reactive_last: bool,
     /// Scene-level changes since the last frame.
     watch: SceneWatch,
@@ -272,10 +296,12 @@ impl TaaStage {
             pipeline: None,
             velocity: TaaVelocityPipeline::new(device),
             targets: None,
-            bind_groups: [None, None],
+            bind_groups: [[None, None], [None, None]],
             present_bind_groups: [None, None],
             avg_slot: 0,
             tail_slot: 0,
+            motion_depth_slot: 0,
+            active_motion_depth_slot: 0,
             plan: None,
             history: TaaHistory::default(),
             samples: 0,
@@ -285,7 +311,10 @@ impl TaaStage {
             upstream: None,
             external_change: false,
             stamped: false,
+            active_stamped: false,
+            stamped_last: false,
             reactive: false,
+            builtin_reactive: false,
             reactive_last: false,
             watch: SceneWatch::default(),
             scene: SceneChange::default(),
@@ -296,7 +325,7 @@ impl TaaStage {
     /// this frame.
     #[cfg(feature = "postfx-cinematic")]
     pub(super) fn velocity_view(&self) -> Option<&wgpu::TextureView> {
-        self.stamped
+        self.active_stamped
             .then(|| self.targets.as_ref().map(|t| &t.velocity.view))
             .flatten()
     }
@@ -306,7 +335,8 @@ impl TaaStage {
     #[cfg(feature = "postfx-extended")]
     pub(super) fn motion_views(&self) -> Option<(&wgpu::TextureView, &wgpu::TextureView, bool)> {
         let t = self.targets.as_ref()?;
-        Some((&t.velocity.view, &t.motion_depth.view, self.stamped))
+        let md = &t.motion_depth[self.active_motion_depth_slot & 1].view;
+        Some((&t.velocity.view, md, self.active_stamped))
     }
 
     /// Drops the history when it cannot be reprojected into `camera` (unjittered): first frame,
@@ -318,6 +348,8 @@ impl TaaStage {
         if cut || self.targets.is_none() || self.samples != samples {
             self.history.reset();
             self.prev_camera = None;
+            self.stamped_last = false;
+            self.reactive_last = false;
             self.samples = samples;
         }
     }
@@ -348,10 +380,14 @@ impl TaaStage {
         });
         if !fits {
             self.targets = Some(TaaTargets::new(device, input, output, format));
-            self.bind_groups = [None, None];
+            self.bind_groups = [[None, None], [None, None]];
             self.present_bind_groups = [None, None];
             self.avg_slot = 0;
             self.tail_slot = 0;
+            self.motion_depth_slot = 0;
+            self.active_motion_depth_slot = 0;
+            self.stamped_last = false;
+            self.reactive_last = false;
             self.plan = None;
             self.history.reset();
             self.prev_camera = None;
@@ -380,11 +416,11 @@ impl TaaStage {
             .is_none_or(|p| p.msaa != cx.msaa || p.format != format)
         {
             self.pipeline = Some(Self::build_pipeline(cx.device, cx.msaa, format));
-            self.bind_groups = [None, None];
+            self.bind_groups = [[None, None], [None, None]];
             self.present_bind_groups = [None, None];
         }
         if cx.rebuild {
-            self.bind_groups = [None, None];
+            self.bind_groups = [[None, None], [None, None]];
             self.present_bind_groups = [None, None];
         }
         self.ensure_targets(
@@ -413,9 +449,11 @@ impl TaaStage {
             .upstream
             .replace(upstream)
             .is_some_and(|u| u != upstream);
-        let reactive = std::mem::take(&mut self.reactive);
-        let reactive_last = std::mem::replace(&mut self.reactive_last, reactive);
-        let content = reactive
+        let custom_reactive = std::mem::take(&mut self.reactive);
+        let builtin_reactive = std::mem::take(&mut self.builtin_reactive);
+        let any_reactive = custom_reactive | builtin_reactive;
+        let reactive_last = std::mem::replace(&mut self.reactive_last, any_reactive);
+        let content = custom_reactive
             | std::mem::take(&mut self.content_changed)
             | std::mem::take(&mut self.external_change)
             | self.scene.changed
@@ -428,6 +466,13 @@ impl TaaStage {
         let camera_reprojects = self.prev_camera.is_some_and(|prev| prev != camera);
         let blend = self.history.advance(samples, change);
         let stamped = std::mem::take(&mut self.stamped);
+        self.active_stamped = stamped;
+        let curr_md_slot = self.motion_depth_slot & 1;
+        self.active_motion_depth_slot = curr_md_slot;
+        if stamped {
+            self.motion_depth_slot = 1 - curr_md_slot;
+        }
+        let prev_stamped = std::mem::replace(&mut self.stamped_last, stamped) && !blend.reset;
         self.prev_camera = Some(camera);
 
         if blend.hold {
@@ -458,7 +503,8 @@ impl TaaStage {
             self.plan = None;
             return color.clone();
         };
-        let needs_bg = self.bind_groups[src_hist_slot]
+        let prev_md_slot = 1 - curr_md_slot;
+        let needs_bg = self.bind_groups[src_hist_slot][curr_md_slot]
             .as_ref()
             .is_none_or(|(v, _)| v != color);
         if needs_bg {
@@ -472,19 +518,21 @@ impl TaaStage {
                     view_entry(3, &t.frames[src_hist_slot].view),
                     sampler_bind(4, cx.sampler),
                     view_entry(5, &t.velocity.view),
-                    view_entry(6, &t.motion_depth.view),
+                    view_entry(6, &t.motion_depth[curr_md_slot].view),
                     view_entry(8, &t.reactive.view),
                     view_entry(9, &t.reactive_prev.view),
                     sampler_bind(10, &self.depth_sampler),
+                    view_entry(11, &t.motion_depth[prev_md_slot].view),
                 ],
             });
-            self.bind_groups[src_hist_slot] = Some((color.clone(), bg));
+            self.bind_groups[src_hist_slot][curr_md_slot] = Some((color.clone(), bg));
         }
 
         let output_wh = {
             let (w, h) = (t.width as f32, t.height as f32);
             [w, h, 1.0 / w, 1.0 / h]
         };
+        let motion_bits = u32::from(stamped) | (u32::from(prev_stamped) << 1);
         let uniforms = TaaUniforms {
             reproject: reprojection_matrix(cx.camera.view_proj(), prev_view_proj, cx.camera.jitter)
                 .to_cols_array_2d(),
@@ -492,7 +540,7 @@ impl TaaStage {
             params: [
                 blend.weight,
                 cfg.motion_weight(),
-                if stamped { 1.0 } else { 0.0 },
+                motion_bits as f32,
                 if blend.reset { 1.0 } else { 0.0 },
             ],
             clip: {
@@ -503,7 +551,7 @@ impl TaaStage {
             output: output_wh,
             upscale: upscale_params(cx, area, samples),
             flags: [
-                if reactive { 1.0 } else { 0.0 },
+                if any_reactive { 1.0 } else { 0.0 },
                 if reactive_last { 1.0 } else { 0.0 },
                 if change == TaaChange::None { 0.0 } else { 1.0 },
                 if camera_reprojects { 1.0 } else { 0.0 },
@@ -513,6 +561,7 @@ impl TaaStage {
             uniforms,
             capture_src: blend.capture.then_some(prev_tail),
             src_hist_slot,
+            curr_md_slot,
             resolve_dst,
             present_dst,
         });
@@ -563,7 +612,7 @@ impl TaaStage {
         let (Some(pipe), Some(t), Some((_, bind_group))) = (
             &self.pipeline,
             &self.targets,
-            self.bind_groups[plan.src_hist_slot].as_ref(),
+            self.bind_groups[plan.src_hist_slot][plan.curr_md_slot].as_ref(),
         ) else {
             return;
         };
@@ -615,10 +664,12 @@ impl TaaStage {
     /// Frees the screen-sized targets and the history (the compiled pipelines stay warm).
     pub(super) fn release(&mut self) {
         self.targets = None;
-        self.bind_groups = [None, None];
+        self.bind_groups = [[None, None], [None, None]];
         self.present_bind_groups = [None, None];
         self.avg_slot = 0;
         self.tail_slot = 0;
+        self.motion_depth_slot = 0;
+        self.active_motion_depth_slot = 0;
         self.plan = None;
         self.history.reset();
         self.prev_camera = None;
@@ -627,7 +678,10 @@ impl TaaStage {
         self.external_change = false;
         self.upstream = None;
         self.stamped = false;
+        self.active_stamped = false;
+        self.stamped_last = false;
         self.reactive = false;
+        self.builtin_reactive = false;
         self.reactive_last = false;
         self.watch.reset();
         self.scene = SceneChange::default();
@@ -674,6 +728,7 @@ impl TaaStage {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
                     ..sampler_entry(10)
                 },
+                depth_entry(11, false),
             ],
         });
         let pipeline = fullscreen_pipeline(

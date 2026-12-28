@@ -121,7 +121,7 @@ impl<'a> PrepareEyeMode<'a> {
 
 /// Fast, deterministic 64-bit FNV-1a hasher used for shadow-tile and render-bundle signatures.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DeterministicHasher {
+pub(crate) struct DeterministicHasher {
     state: u64,
 }
 

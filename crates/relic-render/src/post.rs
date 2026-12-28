@@ -143,7 +143,7 @@ pub use ssr_surface::SsrSurfacePipeline;
 #[cfg(any(feature = "compute", feature = "volumetric-fog"))]
 pub(crate) use taa::is_camera_cut;
 pub use taa::{MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES, TAA_REACTIVE_MASK_FORMAT, TaaConfig};
-pub(crate) use taa_velocity::TaaPrevInstance;
+pub(crate) use taa_velocity::{TaaPrevInstance, TaaVelocityPipeline};
 pub use upscale::{DEFAULT_UPSCALE_SHARPNESS, SpatialUpscalePass, UpscaleConfig, UpscaleFilter};
 pub(crate) use upscale::{sanitize_render_scale, scaled_extent};
 
