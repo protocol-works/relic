@@ -166,6 +166,14 @@ fn sample_index_stamp(indices: &[u16]) -> [u16; 3] {
 }
 
 impl Bvh {
+    /// Bytes the hierarchy occupies outside itself.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.nodes.capacity() * size_of::<BvhNode>()
+            + self.tri_order.capacity() * size_of::<u32>()
+            + self.leaf_tris.capacity() * size_of::<LeafTri>()
+            + self.wide.heap_bytes()
+    }
+
     /// Builds a 12-bin SAH [`Bvh`] (plus its 4-wide SoA QBVH collapse) over indexed
     /// counter-clockwise triangles `(vertices, indices)`.
     pub fn build(vertices: &[Vertex], indices: &[u16]) -> Self {

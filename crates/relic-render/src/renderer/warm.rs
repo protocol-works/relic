@@ -1111,7 +1111,7 @@ impl Renderer {
         let resident = if kind == TexWarmKind::LinearData {
             self.textures.touch_linear(tex, frame)
         } else {
-            self.textures.touch(content_id, frame)
+            self.textures.touch(tex, frame)
         };
         if resident {
             return;

@@ -6,7 +6,7 @@
 use relic_core::glam::Vec3;
 use relic_core::{
     AmbientLight, BoxGeometry, Camera, DirectionalLight, Mesh, PerspectiveCamera, Reflector, Scene,
-    StandardMaterial, Transform, Water, WaterSurface,
+    StandardMaterial, Texture2D, Transform, Water, WaterSurface,
 };
 use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
 
@@ -164,6 +164,35 @@ fn reflector_motion_threshold_caches_and_invalidates_cleanly() {
     let resized = OffscreenTarget::new(&gpu.device, W / 2, H / 2, TargetFormats::default());
     renderer.render(&gpu.device, &gpu.queue, &scene, &moved_cam, &resized);
     assert_eq!(renderer.stats().offscreen_views, 1);
+    assert_eq!(renderer.stats().cached_reflections, 0);
+}
+
+/// A mirror that shows the checkerboard of a missing texture is drawn again once it is back.
+#[test]
+fn a_missing_texture_that_comes_back_redraws_the_reflection() {
+    let Some(gpu) = gpu() else {
+        return;
+    };
+    let reflector = Reflector::new(10.0, 10.0).with_cache_motion_threshold(0.05, 0.01);
+    let (mut scene, cube) = reflector_scene(reflector);
+    let whole = Texture2D::checkerboard(8, 2, 0x00ff00, 0x00ff00);
+    let mut released = whole.clone();
+    released.release_pixels();
+    let map = scene.add_texture(released);
+    if let Some(entry) = scene.mesh_mut(cube) {
+        entry.material.albedo_map = Some(map);
+    }
+    let camera = camera_at(Vec3::new(0.0, 2.2, 6.0), Vec3::new(0.0, 0.4, 0.0));
+    let target = OffscreenTarget::new(&gpu.device, W, H, TargetFormats::default());
+    let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    for cached in [0, 1] {
+        renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
+        assert_eq!(renderer.stats().cached_reflections, cached);
+    }
+
+    scene.replace_texture(map, whole);
+    renderer.render(&gpu.device, &gpu.queue, &scene, &camera, &target);
+    assert_eq!(renderer.missing_textures(), 0);
     assert_eq!(renderer.stats().cached_reflections, 0);
 }
 

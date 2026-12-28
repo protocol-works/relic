@@ -9,14 +9,14 @@ impl Texture2D {
     /// Packs a detail albedo and a detail normal map of the same size into the one linear
     /// texture a [`DetailMap`](crate::DetailMap) reads: the albedo's luminance in red, the
     /// normal map's red and green (tangent-space `x` and `y`) in green and blue, and opaque
-    /// alpha. `None` when the sizes differ.
+    /// alpha. `None` when the sizes differ or one of them has released its pixels.
     ///
     /// The albedo bytes are used as stored, so author it around mid-grey
     /// ([`crate::DETAIL_NEUTRAL`]): brighter texels lighten the base albedo, darker ones darken
     /// it. The result repeats, keeps the albedo's anisotropy, and generates its mip chain on
     /// upload.
     pub fn pack_detail_map(albedo: &Self, normal: &Self) -> Option<Self> {
-        if (albedo.width, albedo.height) != (normal.width, normal.height) {
+        if (albedo.width, albedo.height) != (normal.width, normal.height) || !normal.has_pixels() {
             return None;
         }
         let rgba: Vec<u8> = albedo
@@ -37,13 +37,16 @@ impl Texture2D {
 
     /// This normal map with the red channel of `height` (`255` the surface, `0` the deepest
     /// point) in its alpha, where [`Parallax`](crate::Parallax) reads it. `None` when the sizes
-    /// differ.
+    /// differ or one of them has released its pixels.
     ///
     /// The normal map keeps its wrap, filter and anisotropy. Mip levels it carried and a
     /// compressed copy are dropped, since they lack the height; the chain is generated again on
     /// upload.
     pub fn with_height_in_alpha(&self, height: &Self) -> Option<Self> {
-        if (self.width, self.height) != (height.width, height.height) {
+        if (self.width, self.height) != (height.width, height.height)
+            || !self.has_pixels()
+            || !height.has_pixels()
+        {
             return None;
         }
         let rgba: Vec<u8> = self

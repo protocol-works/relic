@@ -5,7 +5,7 @@ use std::ptr;
 
 use openxr::sys;
 
-use crate::config::{XrConfig, XrPerformanceLevel};
+use crate::config::{XrConfig, XrLayerSharpening, XrPerformanceLevel};
 
 /// Optional OpenXR extensions that were available and enabled on this instance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,8 +48,17 @@ pub(super) fn enable_optional(
     active
 }
 
-/// Builds the `XrCompositionLayerSettingsFB` chain struct enabling hardware compositor quality
-/// sharpening (`QUALITY_SHARPENING`) when supported and requested.
+/// What the runtime calls the filter of `mode`.
+pub(super) const fn filter_name(mode: XrLayerSharpening) -> &'static str {
+    match mode {
+        XrLayerSharpening::Off => "none",
+        XrLayerSharpening::Normal => "NORMAL_SHARPENING",
+        XrLayerSharpening::Quality => "QUALITY_SHARPENING",
+    }
+}
+
+/// Builds the `XrCompositionLayerSettingsFB` chain struct enabling the compositor's `requested`
+/// sharpening when supported.
 ///
 /// Only a single sharpening flag is set: Meta Horizon OS treats supersampling and sharpening flags
 /// as mutually exclusive on a projection layer (`XrCompositionLayerSettingsFB` chains onto
@@ -57,15 +66,20 @@ pub(super) fn enable_optional(
 /// `XrCompositionLayerProjectionView::next`).
 pub(super) fn layer_sharpening_settings(
     extension_enabled: bool,
-    requested: bool,
+    requested: XrLayerSharpening,
 ) -> Option<sys::CompositionLayerSettingsFB> {
-    if !extension_enabled || !requested {
+    let layer_flags = match requested {
+        XrLayerSharpening::Normal => sys::CompositionLayerSettingsFlagsFB::NORMAL_SHARPENING,
+        XrLayerSharpening::Quality => sys::CompositionLayerSettingsFlagsFB::QUALITY_SHARPENING,
+        XrLayerSharpening::Off => return None,
+    };
+    if !extension_enabled {
         return None;
     }
     Some(sys::CompositionLayerSettingsFB {
         ty: sys::CompositionLayerSettingsFB::TYPE,
         next: ptr::null(),
-        layer_flags: sys::CompositionLayerSettingsFlagsFB::QUALITY_SHARPENING,
+        layer_flags,
     })
 }
 
@@ -233,10 +247,17 @@ mod tests {
     }
 
     #[test]
-    fn layer_sharpening_sets_single_quality_sharpening_flag_and_downgrades_cleanly() {
-        assert!(layer_sharpening_settings(false, true).is_none());
-        assert!(layer_sharpening_settings(true, false).is_none());
-        let mut settings = layer_sharpening_settings(true, true);
+    fn layer_sharpening_sets_one_flag_and_downgrades_cleanly() {
+        assert!(layer_sharpening_settings(false, XrLayerSharpening::Quality).is_none());
+        assert!(layer_sharpening_settings(true, XrLayerSharpening::Off).is_none());
+        let mut cheap = layer_sharpening_settings(true, XrLayerSharpening::Normal);
+        assert_eq!(
+            cheap.expect("enabled settings").layer_flags,
+            sys::CompositionLayerSettingsFlagsFB::NORMAL_SHARPENING
+        );
+        assert!(downgrade_layer_sharpening(&mut cheap));
+        assert!(cheap.is_none());
+        let mut settings = layer_sharpening_settings(true, XrLayerSharpening::Quality);
         let s = settings.expect("enabled settings");
         assert_eq!(s.ty, sys::CompositionLayerSettingsFB::TYPE);
         assert_eq!(

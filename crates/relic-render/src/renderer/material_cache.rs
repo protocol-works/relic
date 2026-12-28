@@ -8,6 +8,7 @@ use relic_core::SkinnedMeshEntry;
 use relic_core::{Lightmap, LightmapFilter, Scene, StandardMaterial, TextureFilter};
 
 use super::batch_arena::BatchId;
+use super::texture_cache::STAND_IN;
 use super::{FastHashMap, FastHashSet, Renderer};
 use crate::mesh::InstanceData;
 #[cfg(feature = "skinned")]
@@ -63,9 +64,17 @@ pub(super) struct MaterialBindCache {
     slots: Vec<Option<MaterialBindSlot>>,
     free_slots: Vec<u32>,
     by_key: FastHashMap<MatTexKey, MatTexId>,
+    eviction_generation: u64,
 }
 
 impl MaterialBindCache {
+    /// Changes whenever slots were freed. A [`MatTexId`] held from before may stand for another
+    /// material since.
+    #[inline]
+    pub(super) const fn eviction_generation(&self) -> u64 {
+        self.eviction_generation
+    }
+
     #[inline]
     pub(super) fn len(&self) -> usize {
         self.by_key.len()
@@ -124,7 +133,9 @@ impl MaterialBindCache {
 
     /// Stamps `last_used = frame` on a cached non-lightmapped, non-detail [`MatTexId`] slot and
     /// all of its referenced 2D textures in `textures`. Returns `false` if the bind group or any
-    /// underlying texture upload was evicted and must be re-resolved.
+    /// underlying texture upload was evicted and must be re-resolved, and always if the
+    /// checkerboard stands in for one of its textures: materials with different missing textures
+    /// share that slot, so each has to ask for its own.
     #[inline]
     pub(super) fn touch_id_and_textures(
         &mut self,
@@ -138,12 +149,15 @@ impl MaterialBindCache {
         let Some(Some(slot)) = self.slots.get_mut(idx) else {
             return false;
         };
+        if slot.key.has_stand_in() {
+            return false;
+        }
         if slot.last_used == frame {
             return true;
         }
         for &map_key in &slot.key.maps {
             if let Some(content_id) = map_key
-                && !textures.touch(content_id, frame)
+                && !textures.stamp(content_id, frame)
             {
                 return false;
             }
@@ -180,11 +194,13 @@ impl MaterialBindCache {
         self.slots.clear();
         self.free_slots.clear();
         self.by_key.clear();
+        self.eviction_generation = self.eviction_generation.wrapping_add(1);
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(u64) -> bool) {
         let slots = &mut self.slots;
         let free_slots = &mut self.free_slots;
+        let before = self.by_key.len();
         self.by_key.retain(|_, &mut id| {
             let Some(idx) = id.slot_index() else {
                 return false;
@@ -201,6 +217,9 @@ impl MaterialBindCache {
             }
             retain_entry
         });
+        if self.by_key.len() != before {
+            self.eviction_generation = self.eviction_generation.wrapping_add(1);
+        }
     }
 }
 
@@ -414,6 +433,12 @@ impl LightmapCache {
 }
 
 impl MatTexKey {
+    /// Whether the checkerboard is bound for a missing texture among the material's maps.
+    #[inline]
+    fn has_stand_in(&self) -> bool {
+        self.maps.contains(&Some(STAND_IN))
+    }
+
     /// Whether the bind group samples a lightmap texture, and so needs lightmap UVs.
     #[cfg(any(feature = "skinned", feature = "vat"))]
     pub(super) fn is_lightmapped(&self) -> bool {

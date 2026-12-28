@@ -209,7 +209,9 @@ pub(super) struct ContentWatch {
     instances: Vec<InstancesKey>,
     targets: Vec<TargetKey>,
     cube_cameras: Vec<(CubeCameraId, CubeCamera)>,
-    textures: Vec<u64>,
+    /// The content of each texture, and whether it is there: a released one that comes back with its
+    /// pixels has the same content, but may have been drawn as a checkerboard until then.
+    textures: Vec<(u64, bool)>,
     outlined: Vec<NodeId>,
     primitives: u64,
     /// Placements of `meshes`, and [`relic_core::SceneGraph::placement_stamp`] of the graph they
@@ -278,7 +280,7 @@ impl ContentWatch {
             scene
                 .textures()
                 .iter()
-                .map(relic_core::Texture2D::content_id),
+                .map(|t| (t.content_id(), t.has_pixels())),
         );
         changed |= sync_keys(&mut self.outlined, scene.outlined_nodes().iter().copied());
         let primitives = scene.primitives_revision();

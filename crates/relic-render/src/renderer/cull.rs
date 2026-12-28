@@ -140,6 +140,7 @@ impl Renderer {
             return res;
         }
         if let Some(res) = ms.resolved
+            && res.bind_generation == self.material_bgs.eviction_generation()
             && self
                 .material_bgs
                 .touch_id_and_textures(res.tex, &mut self.textures, frame)
@@ -177,6 +178,7 @@ impl Renderer {
             transparent,
             needs_mips,
             scales_volume_thickness: !material.is_translucent(),
+            bind_generation: self.material_bgs.eviction_generation(),
         };
         ms.resolved = Some(res);
         ms.last_touched_view = view_gen;

@@ -463,6 +463,8 @@ pub(super) struct CachedResolvedMat {
     pub(super) transparent: bool,
     pub(super) needs_mips: bool,
     pub(super) scales_volume_thickness: bool,
+    /// [`super::material_cache::MaterialBindCache::eviction_generation`] that `tex` is from.
+    pub(super) bind_generation: u64,
 }
 
 /// Interned `(StandardMaterial, receive_shadow)` descriptor in [`MeshPrepCache`].

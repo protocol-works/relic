@@ -28,7 +28,7 @@ use relic_render::HiZPyramid;
 
 #[cfg(feature = "xr")]
 use {
-    relic_core::glam::{Quat, Vec3},
+    relic_core::glam::{Mat4, Quat, Vec3},
     relic_core::math::hash,
     relic_core::{
         AmbientLight, BatchedMesh, BoxGeometry, DirectionalLight, Geometry, InstancedMesh, Mesh,
@@ -836,6 +836,170 @@ fn multiview_stereo_two_phase_hiz_achieves_above_55db_on_both_eyes_without_binoc
             "multiview {samples}x stereo two-phase Hi-Z emitted validation error"
         );
     }
+}
+
+/// What a headset draws without a depth pre-pass (the usual setting on a tile-based GPU): a roller
+/// shutter whose slats are placed again every frame and never culled, next to a culled batch.
+/// There is no depth to test occlusion against, so nothing may depend on draws the GPU counts, and
+/// the picture is the one of the CPU path, also after the pre-pass was on for a while.
+#[cfg(all(feature = "compute", feature = "xr"))]
+#[test]
+fn stereo_without_a_depth_prepass_draws_its_instances_directly() {
+    let opts = GpuContextOptions::new()
+        .with_compute(true)
+        .with_multiview(true);
+    let Ok(gpu) = GpuContext::headless_with(opts) else {
+        return;
+    };
+    if !supports_multiview(&gpu.device) {
+        return;
+    }
+    let err_scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let slat = |x: f32, i: usize| {
+        Mat4::from_translation(Vec3::new(x, (i as f32).mul_add(0.06, -0.66), 0.0))
+    };
+    let mut scene = Scene::new().with_ambient_light(AmbientLight::new(0xffffff, 1.0));
+    let sides = [(-0.8_f32, false), (0.8, true)].map(|(x, culled)| {
+        let mut slats = InstancedMesh::from_matrices(
+            BoxGeometry::new(0.7, 0.05, 0.1),
+            StandardMaterial::dielectric_hex(0xffffff, 0.8).with_double_sided(true),
+            (0..23).map(|i| slat(x, i)),
+        )
+        .with_frustum_culled(culled);
+        for i in 0..23 {
+            slats.set_color_at(i, [0.9, 0.8, 0.7]);
+        }
+        (scene.add_instanced_mesh(slats), x)
+    });
+
+    let (w, h) = (128_u32, 128_u32);
+    let formats = TargetFormats::default();
+    let array = |label, format, size: u32, usage| {
+        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 2,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        (tex, view)
+    };
+    let (color, color_view) = array(
+        "test-shutter-color",
+        formats.color,
+        w,
+        wgpu::TextureUsages::COPY_SRC,
+    );
+    let none = wgpu::TextureUsages::empty();
+    let motion_format = wgpu::TextureFormat::Rgba16Float;
+    let (_, motion) = array("test-shutter-motion", motion_format, 32, none);
+    let (_, motion_depth) = array("test-shutter-motion-depth", formats.depth, 32, none);
+    let attachments = StereoMultiviewAttachments::new(&gpu.device, w, h, formats);
+    let views = XrStereoViews::from_head_pose(
+        XrPose::from_position(Vec3::new(0.0, 0.0, 3.0)),
+        0.064,
+        1.0,
+        1.0,
+    );
+    let mut frame = |renderer: &mut Renderer| {
+        for (node, x) in sides {
+            let slats = scene.instanced_mesh_mut(node).expect("the slats are there");
+            slats.refit_matrices(|i, matrix| *matrix = slat(x, i));
+        }
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        renderer.encode_stereo_multiview_into(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &scene,
+            &views,
+            attachments.target(&color_view),
+        );
+        renderer.encode_space_warp_motion_into(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &views,
+            SpaceWarpMotionTarget::Multiview {
+                motion_array: &motion,
+                depth_array: &motion_depth,
+            },
+        );
+        gpu.queue.submit([encoder.finish()]);
+        read_multiview_color_layers(&gpu.device, &gpu.queue, &color, w, h)
+    };
+
+    let mut cpu = Renderer::new(&gpu.device, formats);
+    cpu.set_gpu_culling(false);
+    cpu.set_depth_prepass(false);
+    let (left, right) = frame(&mut cpu);
+    let lit = |rgba: &[u8], half: usize| {
+        let pixels = rgba.as_chunks::<4>().0;
+        let there = |(i, p): (usize, &[u8; 4])| (i % 128) / 64 == half && p[1] > 60;
+        pixels.iter().enumerate().filter(|&p| there(p)).count()
+    };
+    for half in 0..2 {
+        assert!(lit(&left, half) > 500 && lit(&right, half) > 500);
+    }
+
+    let mut renderer = Renderer::new(&gpu.device, formats);
+    if !renderer.gpu_culling() {
+        return;
+    }
+    renderer.set_depth_prepass(false);
+    for _ in 0..3 {
+        let (l, r) = frame(&mut renderer);
+        assert_psnr_above("shutter LEFT", &l, &left, 55.0);
+        assert_psnr_above("shutter RIGHT", &r, &right, 55.0);
+        for (node, _) in sides {
+            let counted = renderer
+                .read_instanced_gpu_cull(&gpu.device, &gpu.queue, node)
+                .expect("read the counts of the GPU");
+            assert!(
+                counted.is_none(),
+                "stereo without a depth pre-pass must not draw what the GPU counts: {counted:?}"
+            );
+        }
+    }
+    // The pre-pass brings the GPU back, and leaves nothing behind when it goes.
+    for prepass in [true, true, false, false, true, false] {
+        renderer.set_depth_prepass(prepass);
+        let (l, r) = frame(&mut renderer);
+        assert_psnr_above("shutter LEFT, pre-pass changed", &l, &left, 55.0);
+        assert_psnr_above("shutter RIGHT, pre-pass changed", &r, &right, 55.0);
+    }
+    let counted = renderer
+        .read_instanced_gpu_cull(&gpu.device, &gpu.queue, sides[0].0)
+        .expect("read the counts of the GPU");
+    assert!(counted.is_some_and(|(counts, _)| counts.total_instances == 23));
+
+    // The same with one pass for each eye.
+    let targets = StereoOffscreenTargets::new(&gpu.device, w, h, formats);
+    let pictures = [&mut cpu, &mut renderer].map(|renderer| {
+        renderer.set_depth_prepass(false);
+        renderer.render_stereo(&gpu.device, &gpu.queue, &scene, &views, &targets);
+        let eyes = targets.read_rgba(&gpu.device, &gpu.queue);
+        eyes.expect("read both eyes")
+    });
+    let [(cl, cr), (gl, gr)] = &pictures;
+    assert!(lit(cl, 0) > 500 && lit(cr, 1) > 500);
+    assert_psnr_above("shutter LEFT, a pass for each eye", gl, cl, 55.0);
+    assert_psnr_above("shutter RIGHT, a pass for each eye", gr, cr, 55.0);
+    assert!(pollster::block_on(err_scope.pop()).is_none());
 }
 
 #[cfg(feature = "xr")]

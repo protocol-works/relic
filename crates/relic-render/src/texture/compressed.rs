@@ -3,7 +3,7 @@
 
 use relic_core::{CompressedFamily, CompressedFormat, CompressedTexture, mip_extent};
 
-use super::{GpuTexture2D, GpuTextureDesc, create_sampler};
+use super::{GpuTexture2D, GpuTextureDesc, UPLOAD_USAGE, create_sampler};
 
 /// The optional [`wgpu::Features`] that let a device sample block-compressed textures:
 /// `TEXTURE_COMPRESSION_BC` and `TEXTURE_COMPRESSION_ASTC`.
@@ -133,7 +133,7 @@ impl GpuTexture2D {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu_format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: UPLOAD_USAGE,
             view_formats: &[],
         });
         for level in 0..mip_level_count {
@@ -175,6 +175,7 @@ impl GpuTexture2D {
             anisotropy,
             format: wgpu_format,
             compressed: Some(format),
+            supplied_levels: true,
             texture,
             view,
             sampler,

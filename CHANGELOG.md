@@ -185,6 +185,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`character-rig` (`"Character Rig"`) Interactive Showcase (`examples/scenes/src/feature/character_rig/`, `examples/rune-embed`):**
   - Added a multi-material 24-bone stylized Astral Wayfarer patrolling a closed twilight courtyard loop (`Walk` across flagstones, `Climb` up a 3-step stone-and-brass staircase with grounded Two-Bone Foot IK & damped pelvis tracking, `Idle` on an upper overlook gazing at an orbiting golden astrolabe wisp, and `Run` down a sloped return ramp with a 5-bone spring-physics crimson velvet cloak) driven by `AnimStateMachine` with live Inspector state-machine & Foot IK readouts, `Patrol`/`Idle`/`Walk`/`Climb`/`Run` mode selector, `DQS` vs `LBS`, Foot IK, Motion Matching, Speed, Wind, and Animate controls.
 
+### Fixed — Black Picture With TAA in Browsers
+
+- With temporal anti-aliasing on, a browser drew nothing: the resolve read the depth of moving
+  meshes through a filtering sampler, which WebGPU forbids for depth and native drivers let pass.
+  It has a sampler of its own now, and a test holds the shader to the browser's rule.
+
+### Fixed — Textures of Materials That Were Out of View
+
+- A mesh whose material was out of view for more than a few seconds, or drawn before
+  `Renderer::set_texture_budget` changed the budget, could come back with the textures of another
+  material: its cached bind group handle was used after the slot had gone to that one.
+
+### Fixed — Instances in Stereo Without a Depth Pre-Pass
+
+- Instanced and batched meshes were missing in stereo on an Adreno 740 (Quest 3): with
+  `--features compute` they were drawn from counts the GPU writes in the same frame, and those draws
+  showed nothing there. Without the depth pre-pass (`Renderer::set_depth_prepass(false)`) the GPU has
+  no occlusion to test in stereo, only the frustum, so `encode_stereo_multiview_into` and
+  `encode_stereo_into` now cull such meshes on the CPU and draw them directly. With the pre-pass
+  nothing changes: on such a device turn GPU culling off with `Renderer::set_gpu_culling(false)`.
+
+### Features — Compositor Sharpening by Choice (`relic-xr`)
+
+- Added `XrLayerSharpening` (`Off`, `Normal`, `Quality`) and `XrConfig::with_layer_sharpening_mode`:
+  the compositor's cheap filter can be chosen, which matters because it runs at the display's rate.
+  `with_layer_sharpening(bool)` stays and asks for `Quality`. **Breaking:** the field
+  `XrConfig::layer_sharpening` is an `XrLayerSharpening` now.
+
+### Features — Textures Kept on the GPU Alone
+
+- Added `Renderer::keep_textures` and `Renderer::keep_texture`: once a scene's textures are uploaded
+  (`warm_scene`), the renderer keeps its copies for as long as the textures are in use and the
+  scene drops their pixels from main memory, so a host with little of it, such as a browser with
+  its 4 GiB for a 32-bit program, can load one scene after another. Kept textures are never evicted
+  and cannot be uploaded again: a renderer without them, such as the one after a lost device, draws
+  a magenta checkerboard and counts it in `RenderStats::missing_textures` and
+  `Renderer::missing_textures`. A texture kept as colour that is later read as data, or the
+  reverse, is copied on the GPU, and several renderers can each keep the copies they have.
+  `ViewportPool` hands them on when it replaces a renderer on the same
+  device; `Renderer::{take_kept_textures, adopt_kept_textures}` do the same by hand.
+- Added `Texture2D::{release_pixels, has_pixels, has_cpu_mipmaps, life}`, `TextureLife` and
+  `Scene::release_texture_pixels`, which the renderer builds on.
+- Added `SceneFootprint` and `FootprintLedger`: the bytes scenes hold in main memory by kind,
+  counting once what they share. The ledger borrows the scenes it has counted.
+
+### Fixed — Memory of Instance Indices
+
+- `SceneFootprint::instance_bvhs` counts the sort buffer that an index over instances keeps for its
+  next build.
+
+### Changed
+
+- `InstancedMesh::set_geometry` takes over the given handle even when the geometry is equal, so
+  equal meshes can be shared afterwards. The version still changes only with the content.
+
 ### Performance — Wave 16: Instrumentation, SoA Culling & Bind Dedup, GPU Pass Tightening & Incremental Core/Physics (`relic-core`, `relic-physics`, `relic-render`)
 
 - **Instrumentation & Profiling (`crates/relic-render/src/renderer/{stats,stereo,viewport/pool}.rs`, `examples/bench_engine`):**

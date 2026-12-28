@@ -525,6 +525,7 @@ fn hash_tex(h: &mut DeterministicHasher, scene: &Scene, id: Option<TextureId>) {
             h.mix_u64(tid.index() as u64 + 1);
             if let Some(tex) = scene.texture(tid) {
                 h.mix_u64(tex.content_id());
+                h.mix_u64(u64::from(tex.has_pixels()));
             }
         }
         None => h.mix_u64(0),

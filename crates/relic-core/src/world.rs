@@ -399,6 +399,23 @@ impl Scene {
         }
     }
 
+    /// Asks `release` about every texture, releases the pixels ([`Texture2D::release_pixels`]) of
+    /// those it says yes to, and returns how many bytes of pixels this scene let go of. A texture
+    /// that was released before is asked about too: renderers call this for textures they keep a
+    /// copy of, and each of several has to know which those are.
+    pub fn release_texture_pixels(&mut self, mut release: impl FnMut(&Texture2D) -> bool) -> u64 {
+        let mut bytes = 0;
+        for texture in &mut self.textures {
+            if release(texture) && texture.has_pixels() {
+                bytes += (texture.allocations())
+                    .map(|(_, size)| size as u64)
+                    .sum::<u64>();
+                texture.release_pixels();
+            }
+        }
+        bytes
+    }
+
     /// Adds a root transform group.
     pub fn add_group(&mut self, name: impl Into<String>, transform: Transform) -> Group {
         self.graph.add_root(name, transform)
