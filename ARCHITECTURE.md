@@ -107,9 +107,13 @@ The frame then records four phases:
 3. **Transmission and transparency.** If any visible mesh transmits light, the opaque result is
    resolved into a blurred mip pyramid, and refractive meshes sample it (Snell refraction with
    roughness-driven blur). Water in view needs only the full-resolution copy and a copy of the
-   opaque depth; it draws first and writes depth. Then, back to front: translucent meshes, sprites,
-   lines, points and ribbons, and any custom draws the caller adds, such as Gaussian splats or GPU
-   cloth and particles.
+   opaque depth; it draws first and writes depth. If some of it is to be seen through refractive
+   meshes (`WaterSurface::behind_glass`) and one is in view, decals and water get a pass of their own
+   and the result is copied once more, with the mips that the first copy then goes without, before
+   the refractive meshes draw; mirrored and stereo views keep to one copy. Then, by render order and
+   back to front: translucent meshes, sprites, lines, points and ribbons, and any custom draws the
+   caller adds, such as Gaussian splats or GPU cloth and particles. The translucent instances of one
+   mesh with levels of detail are sorted among themselves, nearest first if they write depth.
 4. **Post-processing (optional).** `EffectComposer` takes the linear HDR frame through SSAO (full
    or half resolution, with optional multi-bounce coloring or Visibility-Bitmask SSGI via
    `SsaoConfig::with_vbgi`), bloom, exposure and tone mapping (ACES, AgX, PBR Neutral or Reinhard),
@@ -163,6 +167,10 @@ at rest so sub-pixel detail and HDR highlights keep their energy.
 | Post settings after the resolve: bloom, tone mapping, exposure, outline, FXAA, SMAA, film grain, vignette | cannot affect what TAA accumulates |
 | Custom draws and compute particles or cloth marked in the reactive mask (`reactive_draws` reporting motion) | the current frame where they are and were; the frame counts as an edit |
 | Custom draws, splats, compute particles, other GPU-side writes, a separate render-target scene changed in place, `Renderer::ibl_cache_mut` | `EffectComposer::note_taa_content_changed` |
+
+What blends or flows has no motion vectors either. The renderer marks it in a reactive mask, where it
+is not hidden, and TAA keeps less history there: water by `WaterSurface::taa_reactivity`, translucent
+meshes by their opacity.
 
 Custom draws carry no motion vectors, so TAA neither reprojects nor anti-aliases them unless the
 app marks moving content in the reactive mask pass (`Renderer::encode_with_composer_and_reactive_draws`,
