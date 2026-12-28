@@ -34,6 +34,9 @@ use super::super::wgsl::MESH_PLAIN_POINT_BODY_WGSL;
 use super::brdf::{
     LEAN_PERTURB_NORMAL_WGSL, LEAN_SHARED_LTC_ENV_WGSL, MESH_PLAIN_POINT_BODY_F16_WGSL,
 };
+use crate::mesh::physical_wgsl::ltc_wgsl::{
+    ltc_coated_surface_evals_f32_literal, ltc_physical_light_dispatch_literal,
+};
 
 /// `10 × vec4<f32>` (`160` B of `192` B stride) instance attributes read by
 /// [`super::MeshShadingProfile::CoatedSurface`] (`locations 3..=11` plus `location 14`
@@ -388,7 +391,8 @@ const COATED_DITHER_SHADOW_FADE_WGSL: &str = r#"    let raw_shadow_fade = in.emi
         }
     }"#;
 
-const COATED_BRDF_F32_WGSL: &str = r#"
+const COATED_BRDF_F32_WGSL: &str = concat!(
+    r#"
 fn d_ggx_a2(ndoth: f32, a2: f32) -> f32 {
     let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
     return a2 / max(PI * denom * denom, 1e-12);
@@ -523,45 +527,14 @@ fn eval_coated_direct_brdf(
     }
     return base * (radiance * ndotl);
 }
-
-fn eval_coated_rect_area_light(
-    surf: CoatedBrdfSurface,
-    roughness: f32,
-    cc_rough: f32,
-    sheen_rough: f32,
-    rel: vec3<f32>,
-    half_x: vec3<f32>,
-    half_y: vec3<f32>,
-    radiance: vec3<f32>,
-) -> vec3<f32> {
-    if (dot(cross(half_y, half_x), rel) >= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let c0 = rel + half_x + half_y;
-    let c1 = rel - half_x + half_y;
-    let c2 = rel - half_x - half_y;
-    let c3 = rel + half_x - half_y;
-    let frame = ltc_frame(surf.n, surf.v);
-
-    let diffuse = ltc_polygon(frame, c0, c1, c2, c3);
-    let spec = ltc_specular(frame, surf.ndotv, roughness, c0, c1, c2, c3);
-    let kd = vec3<f32>(1.0) - f_schlick(surf.ndotv, surf.f0);
-    var lit = kd * surf.albedo_diff * (PI * diffuse)
-        + surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y;
-
-    if (surf.sheen_inv_alpha > 0.0) {
-        let sheen_albedo = sample_brdf_lut(vec2<f32>(surf.ndotv, sheen_rough)).z;
-        lit += surf.sheen_scaled * (sheen_albedo * diffuse);
-    }
-    if (surf.clearcoat > 0.0) {
-        let coat = ltc_specular(frame, surf.ndotv, cc_rough, c0, c1, c2, c3);
-        let f_coat = 0.04 + 0.96 * pow5(clamp(1.0 - surf.ndotv, 0.0, 1.0));
-        lit = lit * (1.0 - surf.clearcoat * f_coat)
-            + vec3<f32>(surf.clearcoat * (0.04 * coat.x + 0.96 * coat.y));
-    }
-    return lit * radiance;
-}
-"#;
+"#,
+    ltc_coated_surface_evals_f32_literal!(
+        "CoatedBrdfSurface",
+        "eval_coated_rect_area_light",
+        "eval_coated_disc_area_light",
+        "eval_coated_tube_area_light"
+    ),
+);
 
 const COATED_FRAGMENT_HEAD_F32_WGSL: &str = r#"
 @fragment
@@ -686,7 +659,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
 "#;
 
-const COATED_LIGHT_BODY_F32_WGSL: &str = r#"            let light = u.lights[i];
+const COATED_LIGHT_BODY_F32_WGSL: &str = concat!(
+    r#"            let light = u.lights[i];
             let pos_kind = light.pos_kind;
             let kind = pos_kind.w;
 
@@ -823,19 +797,13 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = r#"            let light = u.lights[i];
                     let hemi_t = dot(n, light.dir_range.xyz) * 0.5 + 0.5;
                     hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
                 }
-            } else {
-                let color_int = light.color_intensity;
-                if (color_int.w > 0.0) {
-                    lo += eval_coated_rect_area_light(
-                        surf, roughness, cc_rough, sheen_rough,
-                        pos_kind.xyz - in.world_pos,
-                        light.dir_range.xyz,
-                        light.spot_shadow.xyz,
-                        color_int.rgb * color_int.w,
-                    );
-                }
-            }
-"#;
+"#,
+    ltc_physical_light_dispatch_literal!(
+        "eval_coated_rect_area_light",
+        "eval_coated_disc_area_light",
+        "eval_coated_tube_area_light"
+    ),
+);
 
 const COATED_POINT_BODY_F32_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
                             let dr = u.lights[i].dir_range;

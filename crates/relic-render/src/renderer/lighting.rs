@@ -487,29 +487,7 @@ impl Renderer {
         // Shadow-casting point lights first, then area and hemisphere lights (never casters, few
         // and global), then the unshadowed point lights as a contiguous trailing slice.
         self.collect_point_lights(scene, fit, true, lighting, assignments, assignment_count);
-        for light in scene.rect_area_lights() {
-            // The fields are public, so a panel can arrive with a size or pose its
-            // constructors would have refused; such a panel lights nothing.
-            let (half_width, half_height) = light.half_axes();
-            let well_formed = light.width > 0.0
-                && light.height > 0.0
-                && light.position.is_finite()
-                && half_width.is_finite()
-                && half_height.is_finite();
-            if light.intensity <= 0.0 || !well_formed {
-                continue;
-            }
-            if lighting.lights.len() >= MAX_LIGHTS {
-                break;
-            }
-            lighting.lights.push(GpuLight::rect_area(
-                light.position,
-                half_width,
-                half_height,
-                light.color,
-                light.intensity,
-            ));
-        }
+        crate::area_light::collect_scene_area_lights(scene, &mut lighting.lights, MAX_LIGHTS);
         if let Some(hemi) = scene.hemisphere_light
             && hemi.intensity > 0.0
             && lighting.lights.len() < MAX_LIGHTS

@@ -19,6 +19,9 @@ use crate::mesh::lean_wgsl::brdf::{
 };
 use crate::mesh::lighting_ext_wgsl::LIGHTING_EXT_WGSL;
 use crate::mesh::lightmap_wgsl::LIGHTMAP_WGSL;
+use crate::mesh::physical_wgsl::ltc_wgsl::{
+    ltc_coated_surface_evals_f16_literal, ltc_physical_light_dispatch_literal,
+};
 use crate::mesh::shadow_wgsl::SHADOW_SAMPLING_WGSL;
 
 const FULL_PHYSICAL_EXT_F16_WGSL: &str = r#"
@@ -150,7 +153,8 @@ fn translucent_ambient(n: vec3<f32>, world_pos: vec3<f32>, hemi_back: vec3<f32>)
 }
 "#;
 
-const FULL_PHYSICAL_HEAD_F16_WGSL: &str = r#"
+const FULL_PHYSICAL_HEAD_F16_WGSL: &str = concat!(
+    r#"
 fn pow5_h(x: f16) -> f16 {
     let x2 = x * x;
     return x2 * x2 * x;
@@ -378,50 +382,14 @@ fn eval_direct_light_h(
     }
     return lit;
 }
-
-fn eval_rect_area_light_h(
-    surf: BrdfSurface,
-    roughness: f32,
-    cc_rough: f32,
-    sheen_rough: f32,
-    rel: vec3<f32>,
-    half_x: vec3<f32>,
-    half_y: vec3<f32>,
-    radiance: vec3<f32>,
-) -> vec3<f32> {
-    if (dot(cross(half_y, half_x), rel) >= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let c0 = rel + half_x + half_y;
-    let c1 = rel - half_x + half_y;
-    let c2 = rel - half_x - half_y;
-    let c3 = rel + half_x - half_y;
-    let n_f = vec3<f32>(surf.n);
-    let v_f = vec3<f32>(surf.v);
-    let ndotv_f = f32(surf.ndotv);
-    let f0_f = vec3<f32>(surf.f0);
-    let frame = ltc_frame(n_f, v_f);
-
-    let diffuse = ltc_polygon(frame, c0, c1, c2, c3);
-    let spec = ltc_specular(frame, ndotv_f, roughness, c0, c1, c2, c3);
-    let kd = vec3<f32>(1.0) - f_schlick(ndotv_f, f0_f);
-    var lit = kd * vec3<f32>(surf.albedo_diff) * (PI * diffuse)
-        + f0_f * spec.x + (vec3<f32>(1.0) - f0_f) * spec.y;
-
-    if (surf.sheen_inv_alpha > 0.0h) {
-        let sheen_albedo = sample_brdf_lut(vec2<f32>(ndotv_f, sheen_rough)).z;
-        lit += vec3<f32>(surf.sheen_scaled) * (sheen_albedo * diffuse);
-    }
-    if (surf.clearcoat > 0.0h) {
-        let cc_f = f32(surf.clearcoat);
-        let coat = ltc_specular(frame, ndotv_f, cc_rough, c0, c1, c2, c3);
-        let f_coat = 0.04 + 0.96 * pow5(clamp(1.0 - ndotv_f, 0.0, 1.0));
-        lit = lit * (1.0 - cc_f * f_coat)
-            + vec3<f32>(cc_f * (0.04 * coat.x + 0.96 * coat.y));
-    }
-    return lit * radiance;
-}
-
+"#,
+    ltc_coated_surface_evals_f16_literal!(
+        "BrdfSurface",
+        "eval_rect_area_light_h",
+        "eval_disc_area_light_h",
+        "eval_tube_area_light_h"
+    ),
+    r#"
 @fragment
 fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
 /*MATERIAL_SAMPLES*/
@@ -577,9 +545,11 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         var primary_key_tint = vec3<f16>(1.0h);
         var found_dir = false;
 
-"#;
+"#,
+);
 
-const FULL_PHYSICAL_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.lights[i];
+const FULL_PHYSICAL_LIGHT_BODY_F16_WGSL: &str = concat!(
+    r#"            let light = u.lights[i];
             let pos_kind = light.pos_kind;
             let kind = pos_kind.w;
 
@@ -730,19 +700,13 @@ const FULL_PHYSICAL_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.lig
                             * color_int.w;
                     }
                 }
-            } else {
-                let color_int = light.color_intensity;
-                if (color_int.w > 0.0) {
-                    lo += eval_rect_area_light_h(
-                        surf, roughness, cc_rough, sheen_rough,
-                        pos_kind.xyz - in.world_pos,
-                        light.dir_range.xyz,
-                        light.spot_shadow.xyz,
-                        color_int.rgb * color_int.w,
-                    );
-                }
-            }
-"#;
+"#,
+    ltc_physical_light_dispatch_literal!(
+        "eval_rect_area_light_h",
+        "eval_disc_area_light_h",
+        "eval_tube_area_light_h"
+    ),
+);
 
 const FULL_UNSHADOWED_POINT_BODY_F16_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
                             let dr = u.lights[i].dir_range;

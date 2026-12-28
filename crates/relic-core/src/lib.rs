@@ -15,7 +15,7 @@
 //! * [`Curve`] / [`CurvePath`] / [`CurveFrames`] / [`Path2D`] / [`Shape2D`] / [`ShapeGeometry`] / [`ExtrudeGeometry`] / [`TubeGeometry`] / [`LatheGeometry`] — Bézier, Catmull-Rom & elliptical curves with arc-length sampling and parallel-transport frames, hole-aware triangulated 2D shapes, and beveled extrusions, tubes & lathes.
 //! * [`Font`] / [`TextLayout`] / [`TextGeometry`] / [`SdfFontAtlas`] / [`SdfTextGeometry`] — dependency-free TrueType outline parsing, kerned multi-line layout, beveled extruded 3D lettering, and signed-distance-field label quads.
 //! * [`StandardMaterial`] / [`PhysicalMaterial`] / [`ShaderMaterial`] / [`BlendMode`] / [`Texture2D`] / [`EnvironmentMap`] — PBR, physical clearcoat/refraction/absorption/sheen/anisotropy/iridescence, HDR IBL & custom shader appearance.
-//! * [`AmbientLight`] / [`HemisphereLight`] / [`DirectionalLight`] / [`PointLight`] / [`SpotLight`] / [`RectAreaLight`] / [`Fog`] / [`ColorHookValues`] — scene lighting & atmosphere, and the values of the renderer's colour hook.
+//! * [`AmbientLight`] / [`HemisphereLight`] / [`DirectionalLight`] / [`PointLight`] / [`SpotLight`] / [`RectAreaLight`] / [`DiscAreaLight`] / [`TubeAreaLight`] / [`Fog`] / [`ColorHookValues`] — scene lighting & atmosphere, and the values of the renderer's colour hook.
 //! * [`Raycaster`] / [`Bvh`] — exact rays vs. spheres, OBBs, quads, and 12-bin SAH-accelerated Möller–Trumbore triangle meshes.
 //! * [`Frustum`] / [`Lod`] — Gribb–Hartmann `0..=1` clip-depth view-frustum culling and discrete distance Level-of-Detail descriptors.
 //! * [`TransformControls`] / [`DecalGeometry`] / [`BoxHelper`] / [`SkeletonHelper`] / [`LightHelper`] / [`BvhHelper`] / [`AnchorProjection`] — interactive 3D gizmos, BVH-projected surface decals, debug helpers, and depth-tested 3D-to-2D UI anchors.
@@ -131,7 +131,7 @@ pub use animation::{
     ActionId, AnimationAction, AnimationClip, AnimationMixer, ClipId, CubicKeyframes,
     CubicMorphValues, Interpolation, KeyframeTrack, LoopMode, TrackTarget, TrackValues,
 };
-pub use area_light::RectAreaLight;
+pub use area_light::{DiscAreaLight, RectAreaLight, TubeAreaLight};
 pub use assets::{
     AssetError, GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfLoadOptions, GltfSceneInstance,
     ImageDecoder, ImportedAlphaMode, ImportedAnimation, ImportedAnimationChannel,

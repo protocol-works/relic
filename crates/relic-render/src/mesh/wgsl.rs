@@ -855,7 +855,7 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                             * color_int.w;
                     }
                 }
-            } else {
+            } else if kind < 4.5 {
                 let color_int = light.color_intensity;
                 if color_int.w > 0.0 {
                     lo += eval_rect_area_light(
@@ -863,6 +863,31 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                         pos_kind.xyz - in.world_pos,
                         light.dir_range.xyz,
                         light.spot_shadow.xyz,
+                        color_int.rgb * color_int.w,
+                    );
+                }
+            } else if kind < 5.5 {
+                let color_int = light.color_intensity;
+                if color_int.w > 0.0 {
+                    lo += eval_disc_area_light(
+                        surf, roughness, cc_rough, sheen_rough,
+                        pos_kind.xyz - in.world_pos,
+                        light.dir_range.xyz,
+                        light.spot_shadow.xyz,
+                        light.dir_range.w,
+                        color_int.rgb * color_int.w,
+                    );
+                }
+            } else {
+                let color_int = light.color_intensity;
+                if color_int.w > 0.0 {
+                    lo += eval_tube_area_light(
+                        surf, roughness, cc_rough, sheen_rough,
+                        pos_kind.xyz - in.world_pos,
+                        light.dir_range.xyz,
+                        light.dir_range.w,
+                        light.spot_shadow.xyz,
+                        light.spot_shadow.w,
                         color_int.rgb * color_int.w,
                     );
                 }

@@ -2,7 +2,13 @@
 //! and direct prefix light loop WGSL for [`super::MeshShadingProfile::LeanUntextured`] and
 //! [`super::MeshShadingProfile::LeanTextured`].
 
-pub(crate) const LEAN_SHARED_LTC_ENV_WGSL: &str = r#"
+use crate::mesh::physical_wgsl::ltc_wgsl::{
+    ltc_common_wgsl_literal, ltc_lean_light_dispatch_literal, ltc_lean_surface_evals_f16_literal,
+    ltc_lean_surface_evals_f32_literal,
+};
+
+pub(crate) const LEAN_SHARED_LTC_ENV_WGSL: &str = concat!(
+    r#"
 fn pow5(x: f32) -> f32 {
     let x2 = x * x;
     return x2 * x2 * x;
@@ -46,83 +52,12 @@ fn point_attenuation_inv(dist2: f32, inv_dist: f32, cutoff_range: f32) -> f32 {
     let window = clamp(1.0 - r2 * r2, 0.0, 1.0);
     return inv_sq * window * window;
 }
+"#,
+    ltc_common_wgsl_literal!(),
+);
 
-fn ltc_edge(v1: vec3<f32>, v2: vec3<f32>) -> vec3<f32> {
-    let x = dot(v1, v2);
-    let y = abs(x);
-    let a = 0.8543985 + (0.4965155 + 0.0145206 * y) * y;
-    let b = 3.4175940 + (4.1616724 + y) * y;
-    let v = a / b;
-    var theta_over_sin = v;
-    if x <= 0.0 {
-        theta_over_sin = 0.5 * inverseSqrt(max(1.0 - x * x, 1e-7)) - v;
-    }
-    return cross(v1, v2) * theta_over_sin;
-}
-
-fn ltc_clipped_form_factor(f: vec3<f32>) -> f32 {
-    let len = length(f);
-    if len <= 1e-7 {
-        return 0.0;
-    }
-    let cos_t = clamp(f.z / len, -1.0, 1.0);
-    let sin2_sigma = min(len, 0.9999);
-    if cos_t * cos_t >= sin2_sigma {
-        return max(f.z, 0.0);
-    }
-    let sin_t = sqrt(1.0 - cos_t * cos_t);
-    let x = sqrt(1.0 / sin2_sigma - 1.0);
-    let y = clamp(-x * (cos_t / sin_t), -1.0, 1.0);
-    let s = sin_t * sqrt(max(1.0 - y * y, 0.0));
-    return max(((cos_t * acos(y) - x * s) * sin2_sigma + atan(s / x)) / PI, 0.0);
-}
-
-fn ltc_polygon(m: mat3x3<f32>, c0: vec3<f32>, c1: vec3<f32>, c2: vec3<f32>, c3: vec3<f32>) -> f32 {
-    let l0 = normalize(m * c0);
-    let l1 = normalize(m * c1);
-    let l2 = normalize(m * c2);
-    let l3 = normalize(m * c3);
-    return ltc_clipped_form_factor(
-        ltc_edge(l0, l1) + ltc_edge(l1, l2) + ltc_edge(l2, l3) + ltc_edge(l3, l0),
-    );
-}
-
-fn ltc_frame(n: vec3<f32>, v: vec3<f32>) -> mat3x3<f32> {
-    var t1 = v - n * dot(v, n);
-    let len2 = dot(t1, t1);
-    if len2 > 1e-8 {
-        t1 = t1 * inverseSqrt(len2);
-    } else {
-        let axis = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.9);
-        t1 = normalize(axis - n * dot(axis, n));
-    }
-    return transpose(mat3x3<f32>(t1, cross(n, t1), n));
-}
-
-fn ltc_specular(
-    frame: mat3x3<f32>,
-    ndotv: f32,
-    roughness: f32,
-    c0: vec3<f32>,
-    c1: vec3<f32>,
-    c2: vec3<f32>,
-    c3: vec3<f32>,
-) -> vec2<f32> {
-    let uv = vec2<f32>(roughness, sqrt(clamp(1.0 - ndotv, 0.0, 1.0))) * (63.0 / 64.0)
-        + vec2<f32>(0.5 / 64.0);
-    let ltc_y = uv.y * 0.5;
-    let t = textureSampleLevel(brdf_ltc_lut, ibl_sampler, vec2<f32>(uv.x * 0.5, ltc_y), 1, 0.0);
-    let albedo = textureSampleLevel(brdf_ltc_lut, ibl_sampler, vec2<f32>(uv.x * 0.5 + 0.5, ltc_y), 1, 0.0).xy;
-    let m_inv = mat3x3<f32>(
-        vec3<f32>(t.x, 0.0, t.y),
-        vec3<f32>(0.0, 1.0, 0.0),
-        vec3<f32>(t.z, 0.0, t.w),
-    );
-    return albedo * ltc_polygon(m_inv * frame, c0, c1, c2, c3);
-}
-"#;
-
-pub(super) const LEAN_BRDF_CORE_WGSL: &str = r#"
+pub(super) const LEAN_BRDF_CORE_WGSL: &str = concat!(
+    r#"
 fn d_ggx_a2(ndoth: f32, a2: f32) -> f32 {
     let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
     return a2 / max(PI * denom * denom, 1e-12);
@@ -202,32 +137,9 @@ fn specular_aa_roughness(raw_roughness: f32, dn1: vec3<f32>, dn2: vec3<f32>) -> 
     let alpha = raw_roughness * raw_roughness;
     return clamp(sqrt(sqrt(alpha * alpha + kernel_alpha2)), 0.04, 1.0);
 }
-
-fn eval_lean_rect_area_light(
-    surf: LeanBrdfSurface,
-    roughness: f32,
-    rel: vec3<f32>,
-    half_x: vec3<f32>,
-    half_y: vec3<f32>,
-    radiance: vec3<f32>,
-) -> vec3<f32> {
-    if dot(cross(half_y, half_x), rel) >= 0.0 {
-        return vec3<f32>(0.0);
-    }
-    let c0 = rel + half_x + half_y;
-    let c1 = rel - half_x + half_y;
-    let c2 = rel - half_x - half_y;
-    let c3 = rel + half_x - half_y;
-    let frame = ltc_frame(surf.n, surf.v);
-
-    let diffuse = ltc_polygon(frame, c0, c1, c2, c3);
-    let spec = ltc_specular(frame, surf.ndotv, roughness, c0, c1, c2, c3);
-    let kd = vec3<f32>(1.0) - f_schlick(surf.ndotv, surf.f0);
-    let lit = kd * surf.albedo_diff * (PI * diffuse)
-        + surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y;
-    return lit * radiance;
-}
-"#;
+"#,
+    ltc_lean_surface_evals_f32_literal!(),
+);
 
 pub(crate) const LEAN_PERTURB_NORMAL_WGSL: &str = r#"
 fn perturb_normal(
@@ -269,7 +181,8 @@ fn perturb_normal(
 }
 "#;
 
-pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = r#"            let light = u.lights[i];
+pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = concat!(
+    r#"            let light = u.lights[i];
             let pos_kind = light.pos_kind;
             let kind = pos_kind.w;
 
@@ -416,20 +329,13 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                     let hemi_t = dot(n, light.dir_range.xyz) * 0.5 + 0.5;
                     hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
                 }
-            } else {
-                let color_int = light.color_intensity;
-                if color_int.w > 0.0 {
-                    lo += eval_lean_rect_area_light(
-                        surf,
-                        roughness,
-                        pos_kind.xyz - in.world_pos,
-                        light.dir_range.xyz,
-                        light.spot_shadow.xyz,
-                        color_int.rgb * color_int.w,
-                    );
-                }
-            }
-"#;
+"#,
+    ltc_lean_light_dispatch_literal!(
+        "eval_lean_rect_area_light",
+        "eval_lean_disc_area_light",
+        "eval_lean_tube_area_light"
+    ),
+);
 
 /// Mixed-precision (`enable f16;`) isotropic Cook-Torrance GGX core.
 ///
@@ -440,7 +346,8 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
 /// `inv_alpha <= 493.8h`), every intermediate stays strictly inside normal IEEE-754 `f16` range
 /// (`[5.7e-4h, 32400.0h]`) with zero denormal underflows and zero `65504.0h` overflows, while
 /// outgoing radiance multiplies and accumulates in full `f32`.
-pub(crate) const LEAN_BRDF_CORE_F16_WGSL: &str = r#"
+pub(crate) const LEAN_BRDF_CORE_F16_WGSL: &str = concat!(
+    r#"
 fn pow5_h(x: f16) -> f16 {
     let x2 = x * x;
     return x2 * x2 * x;
@@ -540,36 +447,9 @@ fn specular_aa_roughness_f16_safe(raw_roughness: f32, dn1: vec3<f32>, dn2: vec3<
     let alpha = raw_roughness * raw_roughness;
     return clamp(sqrt(sqrt(alpha * alpha + kernel_alpha2)), 0.045, 1.0);
 }
-
-fn eval_lean_rect_area_light_h(
-    surf: LeanBrdfSurface,
-    roughness: f32,
-    rel: vec3<f32>,
-    half_x: vec3<f32>,
-    half_y: vec3<f32>,
-    radiance: vec3<f32>,
-) -> vec3<f32> {
-    if (dot(cross(half_y, half_x), rel) >= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let c0 = rel + half_x + half_y;
-    let c1 = rel - half_x + half_y;
-    let c2 = rel - half_x - half_y;
-    let c3 = rel + half_x - half_y;
-    let n_f = vec3<f32>(surf.n);
-    let v_f = vec3<f32>(surf.v);
-    let ndotv_f = f32(surf.ndotv);
-    let f0_f = vec3<f32>(surf.f0);
-    let frame = ltc_frame(n_f, v_f);
-
-    let diffuse = ltc_polygon(frame, c0, c1, c2, c3);
-    let spec = ltc_specular(frame, ndotv_f, roughness, c0, c1, c2, c3);
-    let kd = vec3<f32>(1.0) - f_schlick(ndotv_f, f0_f);
-    let lit = kd * vec3<f32>(surf.albedo_diff) * (PI * diffuse)
-        + f0_f * spec.x + (vec3<f32>(1.0) - f0_f) * spec.y;
-    return lit * radiance;
-}
-"#;
+"#,
+    ltc_lean_surface_evals_f16_literal!(),
+);
 
 macro_rules! lean_light_body_f16_impl {
     ($hemi_accum:literal) => {
@@ -728,21 +608,12 @@ macro_rules! lean_light_body_f16_impl {
                     let hemi_t = f32(dot(surf.n, vec3<f16>(light.dir_range.xyz))) * 0.5 + 0.5;
 "#,
             $hemi_accum,
-            r#"                }
-            } else {
-                let color_int = light.color_intensity;
-                if (color_int.w > 0.0) {
-                    lo += eval_lean_rect_area_light_h(
-                        surf,
-                        roughness,
-                        pos_kind.xyz - in.world_pos,
-                        light.dir_range.xyz,
-                        light.spot_shadow.xyz,
-                        color_int.rgb * color_int.w,
-                    );
-                }
-            }
-"#,
+            "                }\n",
+            ltc_lean_light_dispatch_literal!(
+                "eval_lean_rect_area_light_h",
+                "eval_lean_disc_area_light_h",
+                "eval_lean_tube_area_light_h"
+            ),
         )
     };
 }

@@ -7,8 +7,9 @@
 //! renderer's content watch.
 
 use relic_core::{
-    AmbientLight, AtmosphereConfig, ColorHookValues, DirectionalLight, EnvironmentConfig, Fog,
-    HemisphereLight, PointLight, RectAreaLight, Scene, SpotLight,
+    AmbientLight, AtmosphereConfig, ColorHookValues, DirectionalLight, DiscAreaLight,
+    EnvironmentConfig, Fog, HemisphereLight, PointLight, RectAreaLight, Scene, SpotLight,
+    TubeAreaLight,
 };
 
 #[cfg(feature = "pbr-sss")]
@@ -141,6 +142,8 @@ pub(super) struct SceneWatch {
     points: Vec<PointLight>,
     spots: Vec<SpotLight>,
     areas: Vec<RectAreaLight>,
+    disc_areas: Vec<DiscAreaLight>,
+    tube_areas: Vec<TubeAreaLight>,
 }
 
 /// Stores `current` into `kept` and returns whether it differed.
@@ -221,6 +224,8 @@ impl SceneWatch {
         changed |= update_list(&mut self.points, scene.point_lights());
         changed |= update_list(&mut self.spots, scene.spot_lights());
         changed |= update_list(&mut self.areas, scene.rect_area_lights());
+        changed |= update_list(&mut self.disc_areas, scene.disc_area_lights());
+        changed |= update_list(&mut self.tube_areas, scene.tube_area_lights());
         let first = !std::mem::replace(&mut self.seen, true);
         SceneChange {
             changed: changed && !first,

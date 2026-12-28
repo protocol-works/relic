@@ -233,6 +233,8 @@ impl Scene {
         self.dynamic_bounce_lights.clear();
         self.spot_lights.clear();
         self.rect_area_lights.clear();
+        self.disc_area_lights.clear();
+        self.tube_area_lights.clear();
         self.offscreen.clear();
         self.outlined_nodes.clear();
         self.node_outlined_gen.clear();

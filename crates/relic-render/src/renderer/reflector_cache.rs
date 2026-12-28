@@ -300,6 +300,24 @@ pub(super) fn scene_reflection_signature(
         h.write_f32_norm(l.width);
         h.write_f32_norm(l.height);
     }
+    h.mix_u64(scene.disc_area_lights().len() as u64);
+    for l in scene.disc_area_lights() {
+        h.write_f32_slice(&l.position.to_array());
+        h.write_f32_slice(&l.direction().to_array());
+        h.write_f32_slice(&l.color);
+        h.write_f32_norm(l.intensity);
+        h.write_f32_norm(l.radius);
+        h.write_bool(l.two_sided);
+    }
+    h.mix_u64(scene.tube_area_lights().len() as u64);
+    for l in scene.tube_area_lights() {
+        h.write_f32_slice(&l.position.to_array());
+        h.write_f32_slice(&l.unit_axis().to_array());
+        h.write_f32_slice(&l.color);
+        h.write_f32_norm(l.intensity);
+        h.write_f32_norm(l.length);
+        h.write_f32_norm(l.radius);
+    }
 
     let worlds = scene.graph().world_matrices_slice();
     let vis_slice = scene.graph().world_visibility_slice();

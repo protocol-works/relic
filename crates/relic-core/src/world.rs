@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec4};
 
-use crate::area_light::RectAreaLight;
+use crate::area_light::{DiscAreaLight, RectAreaLight, TubeAreaLight};
 use crate::atmosphere::AtmosphereConfig;
 #[cfg(feature = "audio-reactive")]
 use crate::audio_spectrum::AudioSpectrum;
@@ -78,7 +78,7 @@ pub use vat::{VatMesh, VatMeshEntry, VatSource};
 /// A Three.js-style 3D scene: hierarchical [`SceneGraph`], [`Mesh`] / [`Sprite`] /
 /// [`LineSegments`] / [`Points`] attachments, [`RibbonCurve`]s, [`Texture2D`] arena, lights
 /// ([`AmbientLight`], [`HemisphereLight`], [`DirectionalLight`]s, [`PointLight`]s, [`SpotLight`]s,
-/// [`RectAreaLight`]s), and optional [`Fog`].
+/// [`RectAreaLight`]s, [`DiscAreaLight`]s, [`TubeAreaLight`]s), and optional [`Fog`].
 #[derive(Clone, Debug)]
 pub struct Scene {
     /// See [`Self::id`].
@@ -102,6 +102,8 @@ pub struct Scene {
     pub(crate) dynamic_bounce_lights: Vec<PointLight>,
     spot_lights: Vec<SpotLight>,
     rect_area_lights: Vec<RectAreaLight>,
+    disc_area_lights: Vec<DiscAreaLight>,
+    tube_area_lights: Vec<TubeAreaLight>,
     outlined_nodes: Vec<NodeId>,
     pub(crate) node_outlined_gen: Vec<Option<u32>>,
     pub(crate) offscreen: offscreen::OffscreenViews,
@@ -205,6 +207,8 @@ impl Scene {
             dynamic_bounce_lights: Vec::new(),
             spot_lights: Vec::new(),
             rect_area_lights: Vec::new(),
+            disc_area_lights: Vec::new(),
+            tube_area_lights: Vec::new(),
             outlined_nodes: Vec::new(),
             node_outlined_gen: Vec::new(),
             offscreen: offscreen::OffscreenViews::default(),
