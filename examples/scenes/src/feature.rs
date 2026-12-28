@@ -40,6 +40,7 @@ mod terrain_cdlod;
 mod text;
 mod vbgi_atmosphere;
 mod velvet_strand;
+mod virtual_shadows;
 mod wet_reflections;
 
 use std::path::Path;
@@ -82,6 +83,7 @@ pub use terrain_cdlod::TerrainCdlod;
 pub use text::Typography;
 pub use vbgi_atmosphere::VbgiAtmosphere;
 pub use velvet_strand::VelvetStrand;
+pub use virtual_shadows::VirtualShadowColonnade;
 pub use wet_reflections::WetReflections;
 
 /// Static description of a feature scene, shown in menus and the info panel.
@@ -245,6 +247,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: CharacterLab::INFO,
         build: || Box::new(CharacterLab::new()),
+    },
+    FeatureEntry {
+        info: VirtualShadowColonnade::INFO,
+        build: || Box::new(VirtualShadowColonnade::new()),
     },
 ];
 

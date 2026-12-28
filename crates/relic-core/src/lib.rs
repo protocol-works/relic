@@ -121,6 +121,8 @@ pub mod terrain;
 pub mod text;
 pub mod texture;
 pub mod view;
+#[cfg(feature = "virtual-shadows")]
+pub mod virtual_shadows;
 pub mod water;
 #[cfg(feature = "foliage-wind")]
 pub mod wind;
@@ -284,6 +286,15 @@ pub use texture::{
 pub use view::{
     BackgroundClickHandler, CameraView, Cx3d, HitEvent, HitHandler, HoverChangeHandler, Key3d,
     OrbitSpec, PointerOutcome, SceneHost,
+};
+#[cfg(feature = "virtual-shadows")]
+pub use virtual_shadows::{
+    DEFAULT_VSM_BIAS, DEFAULT_VSM_CLIPMAP_LEVELS, DEFAULT_VSM_FIRST_EXTENT,
+    DEFAULT_VSM_NORMAL_BIAS, DEFAULT_VSM_PAGES_PER_CLIPMAP, DEFAULT_VSM_PCF_RADIUS,
+    DEFAULT_VSM_PHYSICAL_POOL_PAGES, MAX_VSM_CLIPMAP_LEVELS, MAX_VSM_PAGES_PER_CLIPMAP,
+    MAX_VSM_PHYSICAL_POOL_PAGES, MIN_VSM_CLIPMAP_LEVELS, MIN_VSM_PAGES_PER_CLIPMAP,
+    MIN_VSM_PHYSICAL_POOL_PAGES, VSM_PAGE_GUARD_TEXELS, VSM_PAGE_INNER_TEXELS, VSM_PAGE_TEXELS,
+    VirtualShadowConfig,
 };
 #[cfg(feature = "water-ripples")]
 pub use water::{DEFAULT_RIPPLE_DAMPING, WaterRippleImpulse};

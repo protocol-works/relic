@@ -691,7 +691,7 @@ impl Renderer {
         }
     }
 
-    fn materialize_offscreen_mesh_caster(
+    pub(super) fn materialize_offscreen_mesh_caster(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         (scene, worlds): (&Scene, &[Mat4]),
@@ -735,7 +735,7 @@ impl Renderer {
         Some((batch_id, batch_order, instance, cutout))
     }
 
-    fn materialize_offscreen_lod_caster(
+    pub(super) fn materialize_offscreen_lod_caster(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         (scene, worlds): (&Scene, &[Mat4]),

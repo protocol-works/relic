@@ -500,6 +500,18 @@ pub mod prelude {
     pub use relic_render::{
         DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig,
     };
+    #[cfg(feature = "virtual-shadows")]
+    pub use relic_render::{
+        DEFAULT_VSM_BIAS, DEFAULT_VSM_CLIPMAP_LEVELS, DEFAULT_VSM_FIRST_EXTENT,
+        DEFAULT_VSM_NORMAL_BIAS, DEFAULT_VSM_PAGES_PER_CLIPMAP, DEFAULT_VSM_PCF_RADIUS,
+        DEFAULT_VSM_PHYSICAL_POOL_PAGES, GpuVsmClipmap, MAX_VSM_CLIPMAP_LEVELS,
+        MAX_VSM_PAGES_PER_CLIPMAP, MAX_VSM_PHYSICAL_POOL_PAGES, MAX_VSM_TOTAL_VIRTUAL_PAGES,
+        MIN_VSM_CLIPMAP_LEVELS, MIN_VSM_PAGES_PER_CLIPMAP, MIN_VSM_PHYSICAL_POOL_PAGES,
+        VSM_PAGE_GUARD_TEXELS, VSM_PAGE_INNER_TEXELS, VSM_PAGE_RENDERED_THIS_FRAME_BIT,
+        VSM_PAGE_RESIDENT_BIT, VSM_PAGE_TABLE_VEC4S, VSM_PAGE_TEXELS, VSM_SHADOW_SLOT_SENTINEL,
+        VSM_UNIFORM_BINDING, VirtualShadowConfig, VirtualShadowPass, VirtualShadowStats,
+        VsmUniforms, pack_vsm_page_entry,
+    };
     #[cfg(feature = "decals")]
     pub use relic_render::{DecalGpu, DecalPass, DecalUniforms};
     #[cfg(feature = "xr")]

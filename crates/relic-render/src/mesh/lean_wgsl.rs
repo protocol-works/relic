@@ -665,7 +665,9 @@ const LEAN_FRAGMENT_MID_WGSL: &str = r#"
 
 "#;
 
-const LEAN_FRAGMENT_TAIL_WGSL: &str = r#"
+macro_rules! lean_fragment_tail_body_wgsl {
+    () => {
+        r#"
 //@hook:        hook_here = _relic_hook_at(in.world_pos);
 //@hook:        lo = _relic_hook_grade(lo, hook_here);
         if u.fog_color.w >= 0.5 {
@@ -693,7 +695,17 @@ const LEAN_FRAGMENT_TAIL_WGSL: &str = r#"
     }
     return vec4<f32>(rgb, alpha);
 }
-"#;
+"#
+    };
+}
+
+#[cfg(not(feature = "virtual-shadows"))]
+const LEAN_FRAGMENT_TAIL_WGSL: &str = lean_fragment_tail_body_wgsl!();
+#[cfg(feature = "virtual-shadows")]
+const LEAN_FRAGMENT_TAIL_WGSL: &str = concat!(
+    "\n        lo = apply_vsm_debug_overlay(lo, in.world_pos);",
+    lean_fragment_tail_body_wgsl!(),
+);
 
 const LEAN_UNTEXTURED_FRAGMENT_HEAD_F16_WGSL: &str = r#"
 @fragment

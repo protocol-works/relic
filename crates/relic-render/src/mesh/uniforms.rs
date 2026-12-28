@@ -258,6 +258,12 @@ impl MeshUniforms {
         {
             self.ibl_params[3] = max_mip;
         }
+        #[cfg(feature = "virtual-shadows")]
+        if frame.vsm_buffer.is_some() {
+            // Sub-integer offset makes `(u.counts.y > 0.0)` true in lean/coated shaders even when
+            // `shadow_count == 0`, while `u32(u.counts.y)` stays equal to `shadow_count`.
+            self.counts[1] += 0.25;
+        }
         self
     }
 

@@ -347,6 +347,14 @@ impl Renderer {
         {
             self.shadow_atlas.release_atlas();
         }
+        #[cfg(feature = "virtual-shadows")]
+        if let Some(vsm) = &mut self.virtual_shadows
+            && vsm.has_pool()
+            && !vsm.is_active()
+            && !fresh(self.vsm_last_used_frame)
+        {
+            vsm.release_pool();
+        }
         if self.transmission_grab.is_some()
             && !self.scene_capture.any()
             && !fresh(self.transmission_last_used_frame)

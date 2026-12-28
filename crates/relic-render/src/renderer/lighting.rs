@@ -158,7 +158,11 @@ impl Renderer {
             octa_point: None,
         }; MAX_SHADOW_MAPS];
         let mut assignment_count = 0usize;
-        let expected_slots = expected_shadow_slots(scene);
+        let expected_slots = expected_shadow_slots(
+            scene,
+            #[cfg(feature = "virtual-shadows")]
+            self.uses_virtual_shadows_for_primary_sun(scene),
+        );
 
         // Shadow-capable lights first so truncation at `MAX_LIGHTS` never drops a caster;
         // zero-intensity lights are skipped so active_lights reflects live contributors.
@@ -195,6 +199,7 @@ impl Renderer {
             device,
             queue,
             encoder.as_deref_mut(),
+            scene,
             &mut lighting,
             &assignments[..assignment_count],
         );
@@ -265,9 +270,11 @@ impl Renderer {
         assignments: &mut [ShadowAssignment; MAX_SHADOW_MAPS],
         assignment_count: &mut usize,
     ) {
+        #[cfg(feature = "virtual-shadows")]
+        let vsm_primary = self.uses_virtual_shadows_for_primary_sun(scene);
         let directionals =
             std::iter::once(&scene.directional_light).chain(scene.extra_directional_lights());
-        for light in directionals {
+        for (dir_idx, light) in directionals.enumerate() {
             if light.intensity <= 0.0 {
                 continue;
             }
@@ -276,6 +283,14 @@ impl Renderer {
             }
             let mut gpu_light =
                 GpuLight::directional(light.direction, light.color, light.intensity);
+            #[cfg(feature = "virtual-shadows")]
+            if dir_idx == 0 && vsm_primary {
+                gpu_light = gpu_light.with_virtual_shadow();
+                lighting.lights.push(gpu_light);
+                continue;
+            }
+            #[cfg(not(feature = "virtual-shadows"))]
+            let _ = dir_idx;
             if let Some((center, radius)) = fit
                 && Self::casts(light)
                 && *assignment_count < MAX_SHADOW_MAPS
@@ -573,12 +588,26 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: Option<&mut wgpu::CommandEncoder>,
+        #[cfg_attr(
+            not(feature = "virtual-shadows"),
+            expect(
+                unused_variables,
+                reason = "scene is checked when virtual-shadows co-hosts spot/point shadow maps"
+            )
+        )]
+        scene: &Scene,
         lighting: &mut SceneLighting,
         assignments: &[ShadowAssignment],
     ) -> [Frustum; MAX_SHADOW_MAPS] {
         let mut shadow_frustums = [Frustum::from_view_proj(Mat4::IDENTITY); MAX_SHADOW_MAPS];
         self.shadow_is_octa = [false; MAX_SHADOW_MAPS];
         let count = assignments.len();
+        #[cfg(feature = "virtual-shadows")]
+        let vsm_cohost = count > 0 && self.uses_virtual_shadows_for_primary_sun(scene);
+        #[cfg(feature = "virtual-shadows")]
+        if vsm_cohost {
+            lighting.shadow_atlas_size = 2048.0;
+        }
         if count > 0 {
             let mut uploader =
                 crate::upload::BufferUploader::new(&mut self.staging_belt, encoder, queue);
@@ -590,9 +619,20 @@ impl Renderer {
                     self.shadow_quality.encode_pcss_radius(a.pcss_uv_radius);
                 if let Some((pos, far)) = a.octa_point {
                     self.shadow_is_octa[slot] = true;
-                    lighting.shadows[slot] = self
+                    #[cfg(feature = "virtual-shadows")]
+                    let desc = if vsm_cohost {
+                        crate::VirtualShadowPass::cohosted_octa_point_descriptor(
+                            slot, count, pos, far, a.bias,
+                        )
+                    } else {
+                        self.shadow_atlas
+                            .octahedral_point_slot_descriptor(slot, count, pos, far, a.bias)
+                    };
+                    #[cfg(not(feature = "virtual-shadows"))]
+                    let desc = self
                         .shadow_atlas
                         .octahedral_point_slot_descriptor(slot, count, pos, far, a.bias);
+                    lighting.shadows[slot] = desc;
                     self.shadow_cache
                         .set_slot_view_proj(slot, octahedral_point_slot_matrix(pos, far));
                     shadow_pass.upload_octa_slot_with(&mut uploader, slot, pos, far);
@@ -613,9 +653,23 @@ impl Renderer {
                     } else {
                         a.bias
                     };
-                    lighting.shadows[slot] =
+                    #[cfg(feature = "virtual-shadows")]
+                    let desc = if vsm_cohost {
+                        crate::VirtualShadowPass::cohosted_spot_descriptor(
+                            slot,
+                            count,
+                            a.view_proj,
+                            bias,
+                        )
+                    } else {
                         self.shadow_atlas
-                            .slot_descriptor(slot, count, a.view_proj, bias);
+                            .slot_descriptor(slot, count, a.view_proj, bias)
+                    };
+                    #[cfg(not(feature = "virtual-shadows"))]
+                    let desc = self
+                        .shadow_atlas
+                        .slot_descriptor(slot, count, a.view_proj, bias);
+                    lighting.shadows[slot] = desc;
                     self.shadow_cache.set_slot_view_proj(slot, a.view_proj);
                     shadow_pass.upload_slot_with(&mut uploader, slot, a.view_proj);
                     #[cfg(feature = "skinned")]
@@ -710,6 +764,8 @@ impl Renderer {
                 0.0
             },
             grab_max_mip: (!self.scene_capture.needs_mips()).then_some(0.0),
+            #[cfg(feature = "virtual-shadows")]
+            vsm_buffer: None,
         }
     }
 
@@ -754,21 +810,35 @@ impl Renderer {
             texture_lod_bias: self.lit_frame.base_texture_lod_bias
                 + self.lit_frame.texture_lod_bias,
             grab_max_mip: (!self.scene_capture.needs_mips()).then_some(0.0),
+            #[cfg(feature = "virtual-shadows")]
+            vsm_buffer: shared_lit.vsm_buffer.clone(),
         }
     }
 
-    fn casts(light: &DirectionalLight) -> bool {
+    pub(super) fn casts(light: &DirectionalLight) -> bool {
         light.cast_shadow && light.intensity > 0.0
     }
 }
 
 /// Number of atlas slots the lights of `scene` ask for, which fixes the tile size before the
 /// slots are handed out.
-fn expected_shadow_slots(scene: &Scene) -> usize {
+fn expected_shadow_slots(
+    scene: &Scene,
+    #[cfg(feature = "virtual-shadows")] vsm_primary: bool,
+) -> usize {
     let suns = std::iter::once(&scene.directional_light)
         .chain(scene.extra_directional_lights())
-        .filter(|light| Renderer::casts(light))
-        .map(|light| (light.csm_cascades as usize).clamp(1, 4))
+        .enumerate()
+        .filter(|(idx, light)| {
+            #[cfg(feature = "virtual-shadows")]
+            if *idx == 0 && vsm_primary {
+                return false;
+            }
+            #[cfg(not(feature = "virtual-shadows"))]
+            let _ = idx;
+            Renderer::casts(light)
+        })
+        .map(|(_, light)| (light.csm_cascades as usize).clamp(1, 4))
         .sum::<usize>();
     let spots = scene
         .spot_lights()

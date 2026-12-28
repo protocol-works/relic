@@ -29,7 +29,7 @@ use crate::texture::{
 /// `MatTexId::NONE` (`0`, also exported as [`NO_TEXTURES`]) stands for the untextured default
 /// material bind group (`MatTexKey::default()`) with zero slot table lookups.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(super) struct MatTexId(u32);
+pub(crate) struct MatTexId(u32);
 
 impl MatTexId {
     pub(super) const NONE: Self = Self(0);
@@ -60,7 +60,7 @@ struct MaterialBindSlot {
 /// Dense `O(1)` slot-indexed material `@group(1)` bind-group table replacing 152-byte
 /// `MatTexKey` copies and per-draw hash lookups across [`Renderer`].
 #[derive(Debug, Default)]
-pub(super) struct MaterialBindCache {
+pub(crate) struct MaterialBindCache {
     slots: Vec<Option<MaterialBindSlot>>,
     free_slots: Vec<u32>,
     by_key: FastHashMap<MatTexKey, MatTexId>,
@@ -81,7 +81,7 @@ impl MaterialBindCache {
     }
 
     #[inline]
-    pub(super) fn get(&self, id: MatTexId) -> Option<&wgpu::BindGroup> {
+    pub(crate) fn get(&self, id: MatTexId) -> Option<&wgpu::BindGroup> {
         let idx = id.slot_index()?;
         Some(&self.slots.get(idx)?.as_ref()?.bind_group)
     }

@@ -235,6 +235,19 @@ impl GpuLight {
         self
     }
 
+    /// Associates a directional light with demand-paged clipmap Virtual Shadow Maps
+    /// ([`crate::VirtualShadowPass`], `--features virtual-shadows`).
+    #[cfg(feature = "virtual-shadows")]
+    #[inline]
+    #[must_use]
+    pub fn with_virtual_shadow(mut self) -> Self {
+        if self.pos_kind[3] < 0.5 {
+            self.spot_shadow[0] = 1.0;
+            self.spot_shadow[2] = crate::virtual_shadows::VSM_SHADOW_SLOT_SENTINEL;
+        }
+        self
+    }
+
     /// Sets the world-space normal offset applied before projecting shadow receiver points
     /// (default `0.015`).
     #[inline]

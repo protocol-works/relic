@@ -893,7 +893,9 @@ const COATED_FRAGMENT_MID_F32_WGSL: &str = r#"
 
 "#;
 
-const COATED_FRAGMENT_TAIL_WGSL: &str = r#"
+macro_rules! coated_fragment_tail_body_wgsl {
+    () => {
+        r#"
 //@hook:        hook_here = _relic_hook_at(in.world_pos);
 //@hook:        let hdr = _relic_hook_grade(lo, hook_here);
         let hdr = lo; //@nohook
@@ -922,7 +924,17 @@ const COATED_FRAGMENT_TAIL_WGSL: &str = r#"
     }
     return vec4<f32>(rgb, alpha);
 }
-"#;
+"#
+    };
+}
+
+#[cfg(not(feature = "virtual-shadows"))]
+const COATED_FRAGMENT_TAIL_WGSL: &str = coated_fragment_tail_body_wgsl!();
+#[cfg(feature = "virtual-shadows")]
+const COATED_FRAGMENT_TAIL_WGSL: &str = concat!(
+    "\n        lo = apply_vsm_debug_overlay(lo, in.world_pos);",
+    coated_fragment_tail_body_wgsl!(),
+);
 
 /// Builds the complete WGSL module for [`super::MeshShadingProfile::CoatedSurface`].
 pub(crate) fn build_coated_surface_mesh_wgsl_with(

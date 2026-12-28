@@ -50,6 +50,8 @@ dust-motes = []
 pbr-strand = []
 # Opt-in dynamic world-space DDGI-lite irradiance probe GI (`DynamicGiConfig` on `Scene`).
 dynamic-gi = []
+# Opt-in demand-paged clipmap Virtual Shadow Maps (`VirtualShadowConfig` on `Scene`).
+virtual-shadows = []
 
 [dependencies]
 bytemuck.workspace = true

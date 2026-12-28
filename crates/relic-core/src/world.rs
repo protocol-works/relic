@@ -38,6 +38,8 @@ use crate::skin::{
 use crate::terrain::TerrainConfig;
 use crate::texture::{Texture2D, TextureId};
 use crate::view::Key3d;
+#[cfg(feature = "virtual-shadows")]
+use crate::virtual_shadows::VirtualShadowConfig;
 #[cfg(feature = "foliage-wind")]
 use crate::wind::WindConfig;
 
@@ -175,6 +177,9 @@ pub struct Scene {
     /// Optional dynamic world-space DDGI-lite irradiance probe GI (`--features dynamic-gi`).
     #[cfg(feature = "dynamic-gi")]
     pub dynamic_gi: Option<DynamicGiConfig>,
+    /// Optional demand-paged clipmap Virtual Shadow Maps (`--features virtual-shadows`).
+    #[cfg(feature = "virtual-shadows")]
+    pub virtual_shadows: Option<VirtualShadowConfig>,
 }
 
 impl Default for Scene {
@@ -248,6 +253,8 @@ impl Scene {
             dust_motes: None,
             #[cfg(feature = "dynamic-gi")]
             dynamic_gi: None,
+            #[cfg(feature = "virtual-shadows")]
+            virtual_shadows: None,
         }
     }
 

@@ -12,10 +12,48 @@ use crate::light_clusters::LIGHT_CLUSTER_BINDING;
 
 use super::super::depth_wgsl::MeshColorMode;
 use super::super::{
-    MeshPipelineKey, MeshUniforms, SPOT_GOBO_BINDING, SPOT_GOBO_SAMPLER_BINDING, SceneBindGroupKey,
-    SceneLighting,
+    MeshPipelineKey, MeshUniforms, SPOT_GOBO_BINDING, SPOT_GOBO_SAMPLER_BINDING, SceneLighting,
 };
 use super::SharedMeshResources;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SceneBindGroupKey {
+    pub(crate) shadow_view: wgpu::TextureView,
+    pub(crate) shadow_sampler: wgpu::Sampler,
+    pub(crate) ibl_sampler: wgpu::Sampler,
+    pub(crate) irr_view: wgpu::TextureView,
+    pub(crate) pref_view: wgpu::TextureView,
+    pub(crate) lut_view: wgpu::TextureView,
+    pub(crate) grab_view: wgpu::TextureView,
+    pub(crate) clusters_view: wgpu::TextureView,
+    pub(crate) volume_view: wgpu::TextureView,
+    pub(crate) gobo_view: wgpu::TextureView,
+    pub(crate) gobo_sampler: wgpu::Sampler,
+    #[cfg(feature = "virtual-shadows")]
+    pub(crate) vsm_buffer: wgpu::Buffer,
+}
+
+impl SceneBindGroupKey {
+    #[inline]
+    pub(crate) fn matches(
+        &self,
+        shadow_view: &wgpu::TextureView,
+        shadow_sampler: &wgpu::Sampler,
+        ibl_sampler: &wgpu::Sampler,
+        irr_view: &wgpu::TextureView,
+        pref_view: &wgpu::TextureView,
+        lut_view: &wgpu::TextureView,
+        grab_view: &wgpu::TextureView,
+    ) -> bool {
+        self.shadow_view == *shadow_view
+            && self.shadow_sampler == *shadow_sampler
+            && self.ibl_sampler == *ibl_sampler
+            && self.irr_view == *irr_view
+            && self.pref_view == *pref_view
+            && self.lut_view == *lut_view
+            && self.grab_view == *grab_view
+    }
+}
 
 impl SharedMeshResources {
     #[cfg(feature = "vat")]
@@ -111,10 +149,12 @@ impl SharedMeshResources {
         let volume_view = frame.irradiance_view(self);
         let gobo_view = frame.gobo_view(self);
         let gobo_sampler = frame.gobo_sampler(self);
+        #[cfg(feature = "virtual-shadows")]
+        let vsm_buffer = frame.vsm_buffer(self);
         self.flush_fallback_init(uploader.queue());
 
         let cache_hit = cached_bg.as_ref().is_some_and(|(key, _)| {
-            key.matches(
+            let base_match = key.matches(
                 shadow_view,
                 shadow_sampler,
                 ibl_sampler,
@@ -125,7 +165,10 @@ impl SharedMeshResources {
             ) && key.clusters_view == *clusters_view
                 && key.volume_view == *volume_view
                 && key.gobo_view == *gobo_view
-                && key.gobo_sampler == *gobo_sampler
+                && key.gobo_sampler == *gobo_sampler;
+            #[cfg(feature = "virtual-shadows")]
+            let base_match = base_match && key.vsm_buffer == *vsm_buffer;
+            base_match
         });
         if !cache_hit {
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -182,6 +225,11 @@ impl SharedMeshResources {
                             binding: SPOT_GOBO_SAMPLER_BINDING,
                             resource: wgpu::BindingResource::Sampler(gobo_sampler),
                         },
+                        #[cfg(feature = "virtual-shadows")]
+                        wgpu::BindGroupEntry {
+                            binding: crate::virtual_shadows::VSM_UNIFORM_BINDING,
+                            resource: vsm_buffer.as_entire_binding(),
+                        },
                     ],
                 ),
             });
@@ -197,6 +245,8 @@ impl SharedMeshResources {
                 volume_view: volume_view.clone(),
                 gobo_view: gobo_view.clone(),
                 gobo_sampler: gobo_sampler.clone(),
+                #[cfg(feature = "virtual-shadows")]
+                vsm_buffer: vsm_buffer.clone(),
             };
             *cached_bg = Some((key, bg));
         }

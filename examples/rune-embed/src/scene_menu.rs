@@ -90,7 +90,7 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
         SceneKind::Feature(id) => match id.info().id {
             "area-lights" | "light-shafts" | "baked-light" | "vbgi-atmosphere" | "sky-clouds"
             | "wet-reflections" | "aerial-gtso" | "rain-storm" | "dynamic-bounce"
-            | "dust-motes" | "dynamic-gi" => SceneCategory::Lighting,
+            | "dust-motes" | "dynamic-gi" | "virtual-shadows" => SceneCategory::Lighting,
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
             | "grass-meadow" | "dispersion-decals" | "subsurface-sss" | "velvet-strand" => {
                 SceneCategory::Materials
@@ -126,6 +126,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "dynamic-bounce" => "1-bounce flashlight & spotlight VPL GI",
             "dust-motes" => "Illuminated Mie-sparkling dust motes in sunbeams",
             "dynamic-gi" => "World-space DDGI probes & Chebyshev wall guard",
+            "virtual-shadows" => "Demand-paged clipmap virtual shadow maps",
             "fine-detail" => "Micro-normal & parallax relief detail",
             "surface-detail" => "Layered roughness & normal maps",
             "pbr-papers" => "Sheen, anisotropy & iridescence BRDFs",
@@ -173,6 +174,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "dynamic-bounce",
             "dust-motes",
             "dynamic-gi",
+            "virtual-shadows",
         ],
         SceneCategory::Materials => &[
             "fine-detail",

@@ -107,6 +107,8 @@ pub mod timing;
 mod upload;
 #[cfg(feature = "vat")]
 pub mod vat;
+#[cfg(feature = "virtual-shadows")]
+pub mod virtual_shadows;
 #[cfg(feature = "water")]
 mod water;
 mod wgsl_tokens;
@@ -214,6 +216,15 @@ pub use relic_core::{
     DynamicGiConfig, MAX_DYNAMIC_GI_AXIS, MAX_DYNAMIC_GI_PROBES, MAX_DYNAMIC_GI_RAYS_PER_PROBE,
     MIN_DYNAMIC_GI_AXIS, MIN_DYNAMIC_GI_RAYS_PER_PROBE,
 };
+#[cfg(feature = "virtual-shadows")]
+pub use relic_core::{
+    DEFAULT_VSM_BIAS, DEFAULT_VSM_CLIPMAP_LEVELS, DEFAULT_VSM_FIRST_EXTENT,
+    DEFAULT_VSM_NORMAL_BIAS, DEFAULT_VSM_PAGES_PER_CLIPMAP, DEFAULT_VSM_PCF_RADIUS,
+    DEFAULT_VSM_PHYSICAL_POOL_PAGES, MAX_VSM_CLIPMAP_LEVELS, MAX_VSM_PAGES_PER_CLIPMAP,
+    MAX_VSM_PHYSICAL_POOL_PAGES, MIN_VSM_CLIPMAP_LEVELS, MIN_VSM_PAGES_PER_CLIPMAP,
+    MIN_VSM_PHYSICAL_POOL_PAGES, VSM_PAGE_GUARD_TEXELS, VSM_PAGE_INNER_TEXELS, VSM_PAGE_TEXELS,
+    VirtualShadowConfig,
+};
 #[cfg(feature = "skinned")]
 pub use relic_core::{DualQuat, SkinningMode};
 #[cfg(feature = "grass-blades")]
@@ -267,6 +278,12 @@ pub use timing::{
 pub use upload::DEFAULT_STAGING_BELT_CHUNK_SIZE;
 #[cfg(feature = "vat")]
 pub use vat::{GpuVatCarrierVertex, VatCarrierKey, VatEvalMode, VatMeshPass, VatUniforms};
+#[cfg(feature = "virtual-shadows")]
+pub use virtual_shadows::{
+    GpuVsmClipmap, MAX_VSM_TOTAL_VIRTUAL_PAGES, VSM_PAGE_RENDERED_THIS_FRAME_BIT,
+    VSM_PAGE_RESIDENT_BIT, VSM_PAGE_TABLE_VEC4S, VSM_SHADOW_SLOT_SENTINEL, VSM_UNIFORM_BINDING,
+    VirtualShadowPass, VirtualShadowStats, VsmUniforms, pack_vsm_page_entry,
+};
 #[cfg(feature = "water")]
 pub use water::MAX_WATER_REFLECTIONS;
 /// Most water surfaces that reflect the scene itself in one frame; further ones reflect the

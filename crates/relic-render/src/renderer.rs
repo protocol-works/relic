@@ -55,7 +55,7 @@ pub(crate) use batch_arena::{BatchArena, BatchId, GeoBatch};
 use color_hook::clear_color;
 use edge_cache::EdgeCache;
 use geo_key::{GeoKey, base_mesh, base_scale};
-use material_cache::{MatTexId, MaterialBindCache};
+pub(crate) use material_cache::{MatTexId, MaterialBindCache};
 use pipeline_key::{
     is_solid_opaque, mesh_pipeline_key, mesh_shading_profile, pipeline_bucket,
     quantized_front_to_back_depth,
@@ -249,6 +249,10 @@ pub struct Renderer {
     shadow_cache: shadow_cache::ShadowAtlasCache,
     shadow_last_used_frame: u64,
     shadow_pass: Option<ShadowPass>,
+    #[cfg(feature = "virtual-shadows")]
+    virtual_shadows: Option<crate::VirtualShadowPass>,
+    #[cfg(feature = "virtual-shadows")]
+    vsm_last_used_frame: u64,
     shadow_count: usize,
     shadow_is_octa: [bool; MAX_SHADOW_MAPS],
     shaft_lights: LightShaftLights,
@@ -399,6 +403,10 @@ impl Renderer {
             shadow_cache: shadow_cache::ShadowAtlasCache::default(),
             shadow_last_used_frame: 0,
             shadow_pass: None,
+            #[cfg(feature = "virtual-shadows")]
+            virtual_shadows: None,
+            #[cfg(feature = "virtual-shadows")]
+            vsm_last_used_frame: 0,
             shadow_count: 0,
             shadow_is_octa: [false; MAX_SHADOW_MAPS],
             shaft_lights: LightShaftLights::default(),
@@ -1022,6 +1030,13 @@ impl Renderer {
         let keep_depth = store_depth(self);
         let prepass_ran =
             self.encode_cull_and_depth_prepass(device, queue, encoder, camera, target);
+        #[cfg(all(feature = "virtual-shadows", feature = "compute"))]
+        if prepass_ran
+            && self.offscreen.pass.is_none()
+            && let Some(vsm) = &mut self.virtual_shadows
+        {
+            vsm.encode_depth_demand_mark(device, queue, encoder, target, camera);
+        }
         let has_dust_motes = {
             #[cfg(feature = "dust-motes")]
             {
@@ -1196,6 +1211,8 @@ mod texture_cache;
 #[cfg(feature = "vat")]
 mod vat_encode;
 mod viewport;
+#[cfg(feature = "virtual-shadows")]
+mod virtual_shadows;
 mod warm;
 mod warm_hook;
 mod warm_pipelines;

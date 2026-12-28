@@ -234,6 +234,10 @@ impl Renderer {
     /// transmissive materials.
     pub fn release_transient_targets(&mut self) {
         self.shadow_atlas.release_atlas();
+        #[cfg(feature = "virtual-shadows")]
+        if let Some(vsm) = &mut self.virtual_shadows {
+            vsm.release_pool();
+        }
         self.transmission_grab = None;
         self.offscreen.release(&mut self.textures);
         self.release_gpu_cull_transient_targets();
@@ -310,6 +314,15 @@ impl Renderer {
         #[cfg(not(feature = "xr"))]
         let xr_pipelines = 0_usize;
 
+        #[cfg(feature = "virtual-shadows")]
+        let vsm_pipelines = if self.virtual_shadows.is_some() {
+            3_usize
+        } else {
+            0_usize
+        };
+        #[cfg(not(feature = "virtual-shadows"))]
+        let vsm_pipelines = 0_usize;
+
         let total = self.mesh_shared.compiled_pipeline_count()
             + self.compiled_skinned_pipeline_count()
             + self.compiled_vat_pipeline_count()
@@ -318,6 +331,7 @@ impl Renderer {
                 .as_ref()
                 .map_or(0, crate::shader_pass::ShaderPass::cached_pipeline_count)
             + usize::from(self.shadow_pass.is_some())
+            + vsm_pipelines
             + usize::from(self.skybox.is_some())
             + self.atmosphere.compiled_pipeline_count()
             + self.offscreen.water.compiled_pipeline_count()
@@ -429,6 +443,19 @@ impl Renderer {
         #[cfg(feature = "skinned")] skinned_items: &[SkinnedItem],
         tally: &mut DrawTally,
     ) {
+        #[cfg(feature = "virtual-shadows")]
+        if let Some(vsm) = self.virtual_shadows.as_ref().filter(|v| v.is_active()) {
+            let s = vsm.stats();
+            if s.draw_calls > 0 {
+                tally.draw_calls = tally.draw_calls.saturating_add(s.draw_calls);
+                tally.triangles = tally.triangles.saturating_add(s.triangles);
+                tally.pipeline_switches = tally.pipeline_switches.saturating_add(1);
+                tally.bind_group_switches = tally
+                    .bind_group_switches
+                    .saturating_add(s.rendered_pages.max(1));
+                tally.vertex_buffer_switches = tally.vertex_buffer_switches.saturating_add(1);
+            }
+        }
         for slot in 0..self.shadow_count {
             if !self.shadow_cache.is_dirty(slot) {
                 continue;
