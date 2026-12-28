@@ -97,6 +97,11 @@ fn probe_world_pos(probe_idx: u32, grid_min: vec3<f32>, spacing: vec3<f32>, dims
     return grid_min + vec3<f32>(c) * spacing;
 }
 
+fn probe_state_px(probe_idx: u32, probes_per_row: u32) -> vec2<i32> {
+    let ppr = max(probes_per_row, 1u);
+    return vec2<i32>(i32(probe_idx % ppr), i32(probe_idx / ppr));
+}
+
 fn irradiance_atlas_uv(
     probe_idx: u32,
     dir: vec3<f32>,
@@ -156,6 +161,7 @@ pub(super) fn build_update_wgsl() -> String {
 @group(0) @binding(4) var lin_sampler: sampler;
 @group(0) @binding(5) var out_irr_atlas: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(6) var out_mom_atlas: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var cur_state_tex: texture_2d<f32>;
 
 var<workgroup> wg_rays: array<vec4<f32>, 128>;
 var<workgroup> wg_dirs: array<vec3<f32>, 128>;
@@ -239,6 +245,17 @@ fn cs_ddgi_update_irradiance(
     }
     workgroupBarrier();
 
+    let ppr = max(u.counts.w, 1u);
+    let state = textureLoad(cur_state_tex, probe_state_px(probe_idx, ppr), 0);
+
+    var backface_rays = 0u;
+    for (var r = 0u; r < ray_count; r = r + 1u) {
+        if (wg_rays[r].w < 0.0) {
+            backface_rays = backface_rays + 1u;
+        }
+    }
+    let probe_active = select(0.0, 1.0, state.w >= 0.5 && backface_rays * 4u <= ray_count);
+
     let ix = lid & 7u;
     let iy = lid >> 3u;
     let oct = (vec2<f32>(f32(ix) + 0.5, f32(iy) + 0.5) * (1.0 / f32(IRR_INT))) * 2.0 - vec2<f32>(1.0);
@@ -246,11 +263,16 @@ fn cs_ddgi_update_irradiance(
 
     var sum_rad = vec3<f32>(0.0);
     var sum_w = 0.0;
-    for (var r = 0u; r < ray_count; r = r + 1u) {
-        let w = max(dot(texel_dir, wg_dirs[r]), 0.0);
-        if (w > 1e-5) {
-            sum_rad += wg_rays[r].rgb * w;
-            sum_w += w;
+    if (probe_active >= 0.5) {
+        for (var r = 0u; r < ray_count; r = r + 1u) {
+            if (wg_rays[r].w < 0.0) {
+                continue;
+            }
+            let w = max(dot(texel_dir, wg_dirs[r]), 0.0);
+            if (w > 1e-5) {
+                sum_rad += wg_rays[r].rgb * w;
+                sum_w += w;
+            }
         }
     }
 
@@ -259,18 +281,20 @@ fn cs_ddgi_update_irradiance(
         new_irr = sum_rad / sum_w;
     }
 
-    let ppr = max(u.counts.w, 1u);
     let prev_pidx = find_prev_probe_index(probe_idx);
     var final_irr = new_irr;
     let hyst = u.grid_min_hysteresis.w;
-    if (prev_pidx >= 0 && hyst > 1e-4) {
+    if (probe_active >= 0.5 && prev_pidx >= 0 && hyst > 1e-4) {
         let p_col = u32(prev_pidx) % ppr;
         let p_row = u32(prev_pidx) / ppr;
         let prev_px = vec2<i32>(i32(p_col * IRR_TILE + 1u + ix), i32(p_row * IRR_TILE + 1u + iy));
-        let prev_irr = max(textureLoad(prev_irr_atlas, prev_px, 0).rgb, vec3<f32>(0.0));
-        final_irr = mix(new_irr, prev_irr, hyst);
+        let prev_sample = textureLoad(prev_irr_atlas, prev_px, 0);
+        if (prev_sample.a >= 0.5) {
+            let prev_irr = max(prev_sample.rgb, vec3<f32>(0.0));
+            final_irr = mix(new_irr, prev_irr, hyst);
+        }
     }
-    final_irr = clamp(final_irr, vec3<f32>(0.0), vec3<f32>(64.0));
+    final_irr = clamp(final_irr, vec3<f32>(0.0), vec3<f32>(64.0)) * probe_active;
     wg_irr[lid] = final_irr;
 
     let col = probe_idx % ppr;
@@ -279,7 +303,7 @@ fn cs_ddgi_update_irradiance(
     textureStore(
         out_irr_atlas,
         tile_base + vec2<i32>(i32(1u + ix), i32(1u + iy)),
-        vec4<f32>(final_irr, 1.0),
+        vec4<f32>(final_irr, probe_active),
     );
     workgroupBarrier();
 
@@ -289,7 +313,7 @@ fn cs_ddgi_update_irradiance(
         textureStore(
             out_irr_atlas,
             tile_base + vec2<i32>(i32(bm.x), i32(bm.y)),
-            vec4<f32>(border_val, 1.0),
+            vec4<f32>(border_val, probe_active),
         );
     }
 }
@@ -323,13 +347,17 @@ fn cs_ddgi_update_moments(
     let texel_dir = ddgi_oct_to_dir(oct);
     let max_probe_dist = length(u.probe_spacing_max_dist.xyz) * 1.08;
 
+    let ppr = max(u.counts.w, 1u);
+    let state = textureLoad(cur_state_tex, probe_state_px(probe_idx, ppr), 0);
+    let state_active = select(0.0, 1.0, state.w >= 0.5);
+
     var sum_mom = vec2<f32>(0.0);
     var sum_w = 0.0;
     var best_c = -2.0;
     var best_d = max_probe_dist;
     for (var r = 0u; r < ray_count; r = r + 1u) {
         let raw_c = dot(texel_dir, wg_dirs[r]);
-        let d = min(wg_rays[r].w, max_probe_dist);
+        let d = min(max(wg_rays[r].w, 0.02), max_probe_dist);
         if (raw_c > best_c) {
             best_c = raw_c;
             best_d = d;
@@ -353,16 +381,18 @@ fn cs_ddgi_update_moments(
         new_mom = sum_mom / sum_w;
     }
 
-    let ppr = max(u.counts.w, 1u);
     let prev_pidx = find_prev_probe_index(probe_idx);
     var final_mom = new_mom;
     let hyst = u.grid_min_hysteresis.w;
-    if (prev_pidx >= 0 && hyst > 1e-4) {
+    if (state_active >= 0.5 && prev_pidx >= 0 && hyst > 1e-4) {
         let p_col = u32(prev_pidx) % ppr;
         let p_row = u32(prev_pidx) / ppr;
         let prev_px = vec2<i32>(i32(p_col * MOM_TILE + 1u + ix), i32(p_row * MOM_TILE + 1u + iy));
-        let prev_mom = max(textureLoad(prev_mom_atlas, prev_px, 0).xy, vec2<f32>(0.0));
-        final_mom = mix(new_mom, prev_mom, hyst);
+        let prev_sample = textureLoad(prev_mom_atlas, prev_px, 0);
+        if (prev_sample.w >= 0.5) {
+            let prev_mom = max(prev_sample.xy, vec2<f32>(0.0));
+            final_mom = mix(new_mom, prev_mom, hyst);
+        }
     }
     final_mom = clamp(final_mom, vec2<f32>(0.0), vec2<f32>(250.0, 62500.0));
     wg_mom[lid] = final_mom;
@@ -373,7 +403,7 @@ fn cs_ddgi_update_moments(
     textureStore(
         out_mom_atlas,
         tile_base + vec2<i32>(i32(1u + ix), i32(1u + iy)),
-        vec4<f32>(final_mom, 0.0, 1.0),
+        vec4<f32>(final_mom, 0.0, state_active),
     );
     workgroupBarrier();
 
@@ -383,7 +413,7 @@ fn cs_ddgi_update_moments(
         textureStore(
             out_mom_atlas,
             tile_base + vec2<i32>(i32(bm.x), i32(bm.y)),
-            vec4<f32>(border_val, 0.0, 1.0),
+            vec4<f32>(border_val, 0.0, state_active),
         );
     }
 }

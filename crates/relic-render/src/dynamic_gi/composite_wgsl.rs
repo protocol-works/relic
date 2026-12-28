@@ -70,6 +70,11 @@ fn probe_index_from_coord(c: vec3<u32>, dims: vec3<u32>) -> u32 {
     return (c.z * dims.y + c.y) * dims.x + c.x;
 }
 
+fn probe_state_px(probe_idx: u32, probes_per_row: u32) -> vec2<i32> {
+    let ppr = max(probes_per_row, 1u);
+    return vec2<i32>(i32(probe_idx % ppr), i32(probe_idx / ppr));
+}
+
 fn irradiance_atlas_uv(
     probe_idx: u32,
     dir: vec3<f32>,
@@ -112,6 +117,7 @@ pub(super) fn build_composite_wgsl() -> String {
 @group(0) @binding(3) var irr_atlas: texture_2d<f32>;
 @group(0) @binding(4) var mom_atlas: texture_2d<f32>;
 @group(0) @binding(5) var lin_sampler: sampler;
+@group(0) @binding(6) var state_tex: texture_2d<f32>;
 
 struct FsOut {
     @builtin(position) position: vec4<f32>,
@@ -144,15 +150,32 @@ fn reconstruct_world_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     return wp.xyz * inv_w;
 }
 
-// Estimates diffuse receiver reflectance via peak-channel chromaticity: preserves true saturated
-// wall/floor hues (even in deep shadow with minimal ambient) while falling back cleanly to neutral
-// `0.78` matte white on `0.0`-lit surfaces (`ambient = 0`).
-fn estimate_receiver_albedo(opaque_rgb: vec3<f32>) -> vec3<f32> {
+// Dual-illuminant diffuse receiver reflectance deconvolution:
+// - Divides out the forward shader's directional hemisphere ambient `e_amb(normal)` in shadow so
+//   cool-blue ambient never corrupts warm plaster hues and dark slate / tile grout keep true value.
+// - Smoothly deconvolves excess direct-light chromaticity `c_dir` across shadow terminators so
+//   direct spotlight/sunlight edges produce zero hue or value transition seams.
+// - Falls back smoothly to neutral `0.78` matte white when scene ambient is `0.0`.
+fn estimate_receiver_albedo(opaque_rgb: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     let safe = max(opaque_rgb, vec3<f32>(0.0));
-    let peak = max(safe.r, max(safe.g, safe.b));
+    let hemi_t = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
+    let e_amb = mix(u.sky_ground_exposure.rgb, u.sky_up_radius.rgb, hemi_t) * 0.955;
+    let c_dir = max(vec3<f32>(u.rot_row0.w, u.rot_row1.w, u.rot_row2.w), vec3<f32>(0.25));
+
+    let max_refl = 0.86;
+    let k_vec = (safe * (1.0 / max_refl) - e_amb) / c_dir;
+    let k_dir = max(0.0, max(k_vec.r, max(k_vec.g, k_vec.b)));
+    let denom = max(e_amb + k_dir * c_dir, vec3<f32>(1e-5));
+    let deconv = clamp(safe / denom, vec3<f32>(0.03), vec3<f32>(0.88));
+
+    let detinted = safe / c_dir;
+    let peak_dt = max(detinted.r, max(detinted.g, detinted.b));
     let neutral = vec3<f32>(0.78);
-    let chroma = clamp(safe * (0.78 / max(peak, 1e-5)), vec3<f32>(0.03), vec3<f32>(0.90));
-    return mix(neutral, chroma, smoothstep(0.00015, 0.0020, peak));
+    let zero_amb_chroma = clamp(detinted * (0.80 / max(peak_dt, 1e-5)), vec3<f32>(0.03), vec3<f32>(0.88));
+    let zero_amb = mix(neutral, zero_amb_chroma, smoothstep(0.004, 0.06, peak_dt));
+
+    let min_amb = min(e_amb.r, min(e_amb.g, e_amb.b));
+    return mix(zero_amb, deconv, smoothstep(0.00002, 0.00015, min_amb));
 }
 
 fn sample_ddgi_irradiance(world_pos: vec3<f32>, normal: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
@@ -172,10 +195,12 @@ fn sample_ddgi_irradiance(world_pos: vec3<f32>, normal: vec3<f32>, view_dir: vec
     }
     let volume_fade = 1.0 - smoothstep(0.15, 1.25, outside);
 
-    // Biased surface point prevents receiver self-shadowing and grazing corner acne.
+    // View-angle-modulated surface bias prevents receiver self-shadowing without over-biasing
+    // head-on architectural pilasters and moldings.
+    let ndotv = max(dot(normal, view_dir), 0.0);
     let biased_pos = world_pos
         + normal * u.biases_bounce_sky.x
-        + view_dir * u.biases_bounce_sky.y;
+        + view_dir * (u.biases_bounce_sky.y * (1.0 - 0.45 * ndotv));
 
     let grid_coord = clamp((biased_pos - grid_min) * inv_spacing, vec3<f32>(0.0), max_coord);
     let base_f = floor(grid_coord);
@@ -194,27 +219,41 @@ fn sample_ddgi_irradiance(world_pos: vec3<f32>, normal: vec3<f32>, view_dir: vec
     for (var k = 0u; k < 8u; k = k + 1u) {
         let off = vec3<u32>(k & 1u, (k >> 1u) & 1u, (k >> 2u) & 1u);
         let c = min(base + off, max_idx);
-        let wx = select(1.0 - alpha.x, alpha.x, off.x == 1u);
-        let wy = select(1.0 - alpha.y, alpha.y, off.y == 1u);
-        let wz = select(1.0 - alpha.z, alpha.z, off.z == 1u);
-        let trilin = wx * wy * wz;
-        if (trilin <= 1e-6) {
+        let pidx = probe_index_from_coord(c, dims);
+        let state = textureLoad(state_tex, probe_state_px(pidx, ppr), 0);
+        if (state.w < 0.5) {
             continue;
         }
 
-        let probe_pos = grid_min + vec3<f32>(c) * spacing;
+        // Majercik trilinear floor prevents C0 drops across probe lattice planes when neighboring
+        // corner probes are inactive or occluded.
+        let wx = max(select(1.0 - alpha.x, alpha.x, off.x == 1u), 0.005);
+        let wy = max(select(1.0 - alpha.y, alpha.y, off.y == 1u), 0.005);
+        let wz = max(select(1.0 - alpha.z, alpha.z, off.z == 1u), 0.005);
+        let trilin = wx * wy * wz;
 
-        // Backface weight from true unbiased surface point rejects probes behind thin walls.
+        let probe_pos = grid_min + vec3<f32>(c) * spacing + state.xyz;
+
+        // Smooth backface ramp rejects probes behind walls (`raw_nd <= -0.02`) while keeping
+        // uniform `1.0` angular weight across all same-side probes (`raw_nd >= 0.24`) so near-wall
+        // probes interpolate seamlessly without circular spotlight falloff.
         let true_to_probe = probe_pos - world_pos;
         let true_len = length(true_to_probe);
         let true_dir = select(normal, true_to_probe / max(true_len, 1e-5), true_len > 1e-5);
-        let wrap_nd = (dot(true_dir, normal) + 0.08) * (1.0 / 1.08);
-        if (wrap_nd <= 0.0) {
+        let raw_nd = dot(true_dir, normal);
+        if (raw_nd <= -0.02) {
             continue;
         }
-        let backface_w = wrap_nd * wrap_nd;
+        let backface_w = smoothstep(-0.02, 0.24, raw_nd);
 
-        // Chebyshev radial depth visibility test from probe to biased surface point.
+        let irr_uv = irradiance_atlas_uv(pidx, normal, ppr, inv_irr);
+        let irr_sample = textureSampleLevel(irr_atlas, lin_sampler, irr_uv, 0.0);
+        if (irr_sample.a < 0.5) {
+            continue;
+        }
+        let probe_irr = max(irr_sample.rgb, vec3<f32>(0.0));
+
+        // Chebyshev radial depth visibility test from relocated probe to biased surface point.
         let probe_to_biased = biased_pos - probe_pos;
         let dist_to_biased = length(probe_to_biased);
         let dir_from_probe = select(
@@ -223,32 +262,31 @@ fn sample_ddgi_irradiance(world_pos: vec3<f32>, normal: vec3<f32>, view_dir: vec
             dist_to_biased > 1e-5,
         );
 
-        let pidx = probe_index_from_coord(c, dims);
         let mom_uv = moments_atlas_uv(pidx, dir_from_probe, ppr, inv_mom);
         let mom = textureSampleLevel(mom_atlas, lin_sampler, mom_uv, 0.0).xy;
         let mean = mom.x;
-        let dist_check = max(dist_to_biased, true_len - 0.06);
+        let dist_check = max(dist_to_biased - 0.02, 0.0);
+        var raw_cheb = 1.0;
         var cheb_w = 1.0;
         if (dist_check > mean) {
-            let variance = abs(mom.y - mean * mean) + 0.0002;
+            let variance = abs(mom.y - mean * mean) + 0.0020;
             let diff = dist_check - mean;
-            let raw_cheb = variance / (variance + diff * diff);
+            raw_cheb = variance / (variance + diff * diff);
             // Cubic sharpening + floor crush completely eliminates light bleed across thin walls.
             let cubed = raw_cheb * raw_cheb * raw_cheb;
             cheb_w = smoothstep(0.08, 1.0, cubed);
         }
 
-        // Majercik DDGI small-weight crush prevents near-zero residual probe weights from
-        // inflating when normalized by `sum_w`.
-        var vis_w = backface_w * cheb_w;
-        if (vis_w < 0.20) {
-            vis_w = (vis_w * vis_w * vis_w) * 25.0;
+        // Majercik DDGI small-weight crush on Chebyshev visibility prevents near-zero occluded
+        // probe weights from inflating when normalized by `sum_w`.
+        if (cheb_w < 0.20) {
+            cheb_w = (cheb_w * cheb_w * cheb_w) * 25.0;
         }
+        let vis_w = backface_w * cheb_w;
 
-        let irr_uv = irradiance_atlas_uv(pidx, normal, ppr, inv_irr);
-        let probe_irr = max(textureSampleLevel(irr_atlas, lin_sampler, irr_uv, 0.0).rgb, vec3<f32>(0.0));
-
-        let bf_trilin = trilin * backface_w;
+        // Weight concave-pocket fallback by un-crushed soft Chebyshev so across-wall probes are
+        // still suppressed ~400:1 relative to grazing same-room probes.
+        let bf_trilin = trilin * backface_w * max(raw_cheb, 1e-4);
         fallback_irr += probe_irr * bf_trilin;
         fallback_w += bf_trilin;
 
@@ -259,17 +297,12 @@ fn sample_ddgi_irradiance(world_pos: vec3<f32>, normal: vec3<f32>, view_dir: vec
         }
     }
 
-    if (fallback_w <= 1e-5) {
+    if (fallback_w <= 1e-7) {
         return vec3<f32>(0.0);
     }
-    // When at least one same-side probe is visible (`sum_w >= 0.004`, including dark rooms behind
-    // dividing walls where dark-side probes have `cheb_w = 1`), `valid_t == 1.0` so Chebyshev
-    // wall isolation is 100% strict; only when ALL 8 probes self-occlude inside a tight concave
-    // architectural coffer/pilaster pocket (`sum_w -> 0`) does backface-weighted fallback prevent
-    // black corner cutouts.
     let valid_t = clamp(sum_w * 250.0, 0.0, 1.0);
     let primary = sum_irr / max(sum_w, 1e-5);
-    let fb = fallback_irr / max(fallback_w, 1e-5);
+    let fb = fallback_irr / max(fallback_w, 1e-7);
     return mix(fb, primary, valid_t) * volume_fade;
 }
 
@@ -291,32 +324,85 @@ fn fs_ddgi_composite(in: FsOut) -> @location(0) vec4<f32> {
     let to_cam = u.camera_pos_hdr.xyz - world_pos;
     let view_dir = normalize(select(vec3<f32>(0.0, 0.0, 1.0), to_cam, dot(to_cam, to_cam) > 1e-10));
 
-    // Edge-preserving closest-depth normal reconstruction (never wraps textureLoad in select()).
+    // Sagitta-gated multi-scale world-space normal reconstruction (never wraps textureLoad in
+    // select()): blends ±3 px tangents on smooth curved spheres/cylinders to eliminate polygon
+    // facet banding while snapping cleanly to ±1 px one-sided tangents across silhouette edges.
     let px_l = clamp_px(px + vec2<i32>(-1, 0));
     let px_r = clamp_px(px + vec2<i32>(1, 0));
     let px_u = clamp_px(px + vec2<i32>(0, -1));
     let px_d = clamp_px(px + vec2<i32>(0, 1));
+    let px_l3 = clamp_px(px + vec2<i32>(-3, 0));
+    let px_r3 = clamp_px(px + vec2<i32>(3, 0));
+    let px_u3 = clamp_px(px + vec2<i32>(0, -3));
+    let px_d3 = clamp_px(px + vec2<i32>(0, 3));
 
     let d_l = textureLoad(scene_depth, px_l, 0);
     let d_r = textureLoad(scene_depth, px_r, 0);
     let d_u = textureLoad(scene_depth, px_u, 0);
     let d_d = textureLoad(scene_depth, px_d, 0);
+    let d_l3 = textureLoad(scene_depth, px_l3, 0);
+    let d_r3 = textureLoad(scene_depth, px_r3, 0);
+    let d_u3 = textureLoad(scene_depth, px_u3, 0);
+    let d_d3 = textureLoad(scene_depth, px_d3, 0);
 
-    let use_r = abs(d_r - d_c) < abs(d_c - d_l);
-    let use_u = abs(d_u - d_c) < abs(d_c - d_d);
-    let px_h = select(px_l, px_r, use_r);
-    let px_v = select(px_d, px_u, use_u);
-    let d_h = select(d_l, d_r, use_r);
-    let d_v = select(d_d, d_u, use_u);
+    var dp_dx = vec3<f32>(0.0);
+    var sum_wx = 0.0;
+    if (d_l < 0.99999 && px_l.x != px.x) {
+        var t_l = world_pos - reconstruct_world_pos(px_to_uv(px_l), d_l);
+        let l2 = dot(t_l, t_l);
+        if (d_l3 < 0.99999 && px.x - px_l3.x == 3) {
+            let raw_l3 = world_pos - reconstruct_world_pos(px_to_uv(px_l3), d_l3);
+            let sag = length(raw_l3 - t_l * 3.0);
+            t_l = mix(t_l, raw_l3 * (1.0 / 3.0), 1.0 - smoothstep(0.006, 0.024, sag));
+        }
+        let wl = 1.0 / (1e-6 + l2 * l2 * 25000.0);
+        dp_dx += t_l * wl;
+        sum_wx += wl;
+    }
+    if (d_r < 0.99999 && px_r.x != px.x) {
+        var t_r = reconstruct_world_pos(px_to_uv(px_r), d_r) - world_pos;
+        let l2 = dot(t_r, t_r);
+        if (d_r3 < 0.99999 && px_r3.x - px.x == 3) {
+            let raw_r3 = reconstruct_world_pos(px_to_uv(px_r3), d_r3) - world_pos;
+            let sag = length(raw_r3 - t_r * 3.0);
+            t_r = mix(t_r, raw_r3 * (1.0 / 3.0), 1.0 - smoothstep(0.006, 0.024, sag));
+        }
+        let wr = 1.0 / (1e-6 + l2 * l2 * 25000.0);
+        dp_dx += t_r * wr;
+        sum_wx += wr;
+    }
+
+    var dp_dy = vec3<f32>(0.0);
+    var sum_wy = 0.0;
+    if (d_u < 0.99999 && px_u.y != px.y) {
+        var t_u = world_pos - reconstruct_world_pos(px_to_uv(px_u), d_u);
+        let l2 = dot(t_u, t_u);
+        if (d_u3 < 0.99999 && px.y - px_u3.y == 3) {
+            let raw_u3 = world_pos - reconstruct_world_pos(px_to_uv(px_u3), d_u3);
+            let sag = length(raw_u3 - t_u * 3.0);
+            t_u = mix(t_u, raw_u3 * (1.0 / 3.0), 1.0 - smoothstep(0.006, 0.024, sag));
+        }
+        let wu = 1.0 / (1e-6 + l2 * l2 * 25000.0);
+        dp_dy += t_u * wu;
+        sum_wy += wu;
+    }
+    if (d_d < 0.99999 && px_d.y != px.y) {
+        var t_d = reconstruct_world_pos(px_to_uv(px_d), d_d) - world_pos;
+        let l2 = dot(t_d, t_d);
+        if (d_d3 < 0.99999 && px_d3.y - px.y == 3) {
+            let raw_d3 = reconstruct_world_pos(px_to_uv(px_d3), d_d3) - world_pos;
+            let sag = length(raw_d3 - t_d * 3.0);
+            t_d = mix(t_d, raw_d3 * (1.0 / 3.0), 1.0 - smoothstep(0.006, 0.024, sag));
+        }
+        let wd = 1.0 / (1e-6 + l2 * l2 * 25000.0);
+        dp_dy += t_d * wd;
+        sum_wy += wd;
+    }
 
     var normal = view_dir;
-    if (d_h < 0.99999 && d_v < 0.99999) {
-        let p_h = reconstruct_world_pos(px_to_uv(px_h), d_h);
-        let p_v = reconstruct_world_pos(px_to_uv(px_v), d_v);
-        let dp_dx = select(world_pos - p_h, p_h - world_pos, use_r);
-        let dp_dy = select(world_pos - p_v, p_v - world_pos, use_u);
+    if (sum_wx > 0.0 && sum_wy > 0.0) {
         // Screen +Y goes down while world/NDC +Y goes up: cross(dp_dy, dp_dx) points toward viewer.
-        let raw_n = cross(dp_dy, dp_dx);
+        let raw_n = cross(dp_dy / sum_wy, dp_dx / sum_wx);
         let n_len2 = dot(raw_n, raw_n);
         if (n_len2 > 1e-14) {
             normal = raw_n * inverseSqrt(n_len2);
@@ -332,7 +418,7 @@ fn fs_ddgi_composite(in: FsOut) -> @location(0) vec4<f32> {
     }
 
     let opaque_rgb = textureLoad(opaque_color_tex, px, 0).rgb;
-    let albedo = estimate_receiver_albedo(opaque_rgb);
+    let albedo = estimate_receiver_albedo(opaque_rgb, normal);
     let gi_bounce = albedo * irr * intensity;
 
     //@hook:    var out_rgb = _relic_hook(gi_bounce, world_pos);
@@ -355,6 +441,7 @@ pub(super) fn build_debug_probe_wgsl() -> String {
 @group(0) @binding(0) var<uniform> u: DynamicGiUniforms;
 @group(0) @binding(3) var irr_atlas: texture_2d<f32>;
 @group(0) @binding(5) var lin_sampler: sampler;
+@group(0) @binding(6) var state_tex: texture_2d<f32>;
 
 struct ProbeVertIn {
     @location(0) pos: vec3<f32>,
@@ -373,9 +460,20 @@ fn vs_ddgi_debug_probe(
     v: ProbeVertIn,
     @builtin(instance_index) iid: u32,
 ) -> ProbeVertOut {
+    let ppr = max(u.counts.w, 1u);
+    let state = textureLoad(state_tex, probe_state_px(iid, ppr), 0);
+    let col = iid % ppr;
+    let row = iid / ppr;
+    let irr_sample = textureLoad(
+        irr_atlas,
+        vec2<i32>(i32(col * IRR_TILE + 1u), i32(row * IRR_TILE + 1u)),
+        0,
+    );
+    let is_active = state.w >= 0.5 && irr_sample.a >= 0.5;
     let center = u.grid_min_hysteresis.xyz
-        + vec3<f32>(probe_coord_from_index(iid, u.grid_dims.xyz)) * u.probe_spacing_max_dist.xyz;
-    let radius = u.sky_up_radius.w;
+        + vec3<f32>(probe_coord_from_index(iid, u.grid_dims.xyz)) * u.probe_spacing_max_dist.xyz
+        + state.xyz;
+    let radius = select(0.0, u.sky_up_radius.w, is_active);
     let world_pos = center + v.pos * radius;
 
     var out: ProbeVertOut;

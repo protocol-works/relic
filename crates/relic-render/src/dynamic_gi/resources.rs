@@ -69,8 +69,11 @@ pub(super) struct ProbeAtlases {
     pub grid_dims: [u32; 3],
     pub probe_count: u32,
     pub probes_per_row: u32,
+    pub state_size: [u32; 2],
     pub irr_size: [u32; 2],
     pub mom_size: [u32; 2],
+    pub state_tex: [wgpu::Texture; 2],
+    pub state_view: [wgpu::TextureView; 2],
     pub irr_tex: [wgpu::Texture; 2],
     pub irr_view: [wgpu::TextureView; 2],
     pub mom_tex: [wgpu::Texture; 2],
@@ -93,10 +96,13 @@ impl ProbeAtlases {
         let probe_count = dims[0] * dims[1] * dims[2];
         let ppr = ((probe_count as f32).sqrt().ceil() as u32).max(1);
         let rows = probe_count.div_ceil(ppr).max(1);
+        let state_size = [ppr, rows];
         let irr_size = [ppr * IRR_TILE_SIZE, rows * IRR_TILE_SIZE];
         let mom_size = [ppr * MOM_TILE_SIZE, rows * MOM_TILE_SIZE];
 
-        let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let mut usage = wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC;
         if storage {
             usage |= wgpu::TextureUsages::STORAGE_BINDING;
         }
@@ -134,6 +140,7 @@ impl ProbeAtlases {
                 let v1 = t1.create_view(&wgpu::TextureViewDescriptor::default());
                 ([t0, t1], [v0, v1])
             };
+        let (state_tex, state_view) = make_pair("relic-ddgi-probe-state", state_size);
         let (irr_tex, irr_view) = make_pair("relic-ddgi-irradiance-atlas", irr_size);
         let (mom_tex, mom_view) = make_pair("relic-ddgi-moments-atlas", mom_size);
 
@@ -141,8 +148,11 @@ impl ProbeAtlases {
             grid_dims: dims,
             probe_count,
             probes_per_row: ppr,
+            state_size,
             irr_size,
             mom_size,
+            state_tex,
+            state_view,
             irr_tex,
             irr_view,
             mom_tex,
@@ -212,8 +222,17 @@ pub(super) fn compute_gi_content_hash(
 }
 
 #[cfg(feature = "compute")]
+pub(super) type ComputeBindGroupTriplet = (
+    [wgpu::BindGroup; 2],
+    [wgpu::BindGroup; 2],
+    [wgpu::BindGroup; 2],
+);
+
+#[cfg(feature = "compute")]
 #[derive(Debug)]
 pub(super) struct ComputeResources {
+    pub relocate_bgl: wgpu::BindGroupLayout,
+    pub relocate_pipeline: wgpu::ComputePipeline,
     pub trace_bgl: wgpu::BindGroupLayout,
     pub trace_pipeline: wgpu::ComputePipeline,
     pub update_bgl: wgpu::BindGroupLayout,
@@ -222,16 +241,16 @@ pub(super) struct ComputeResources {
     pub proxy_buf: wgpu::Buffer,
     pub proxy_capacity: usize,
     pub ray_buf: Option<(u32, wgpu::Buffer)>,
-    pub bind_groups: Option<([wgpu::BindGroup; 2], [wgpu::BindGroup; 2])>,
+    pub bind_groups: Option<ComputeBindGroupTriplet>,
 }
 
 pub(super) fn create_render_bgl(
     device: &wgpu::Device,
     hook: Option<&ColorHookBinding>,
 ) -> wgpu::BindGroupLayout {
-    let tex_float = |binding: u32| wgpu::BindGroupLayoutEntry {
+    let tex_float = |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
+        visibility,
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable: true },
             view_dimension: wgpu::TextureViewDimension::D2,
@@ -266,15 +285,16 @@ pub(super) fn create_render_bgl(
                     },
                     count: None,
                 },
-                tex_float(2),
-                tex_float(3),
-                tex_float(4),
+                tex_float(2, wgpu::ShaderStages::FRAGMENT),
+                tex_float(3, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                tex_float(4, wgpu::ShaderStages::FRAGMENT),
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                tex_float(6, wgpu::ShaderStages::VERTEX_FRAGMENT),
             ],
         ),
     })
@@ -454,6 +474,32 @@ pub(super) fn build_compute_resources(device: &wgpu::Device) -> Option<ComputeRe
         count: None,
     };
 
+    let relocate_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("relic-ddgi-relocate-bgl"),
+        entries: &[
+            uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+            storage_buf(1, true),
+            storage_tex(2),
+        ],
+    });
+    let relocate_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("relic-ddgi-relocate-pl"),
+        bind_group_layouts: &[Some(&relocate_bgl)],
+        immediate_size: 0,
+    });
+    let relocate_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("relic-ddgi-relocate-shader"),
+        source: wgpu::ShaderSource::Wgsl(trace_wgsl::build_relocate_wgsl().into()),
+    });
+    let relocate_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("relic-ddgi-relocate-pipeline"),
+        layout: Some(&relocate_pl),
+        module: &relocate_shader,
+        entry_point: Some("cs_ddgi_classify_relocate"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+
     let trace_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("relic-ddgi-trace-bgl"),
         entries: &[
@@ -468,6 +514,8 @@ pub(super) fn build_compute_resources(device: &wgpu::Device) -> Option<ComputeRe
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            sampled_tex(6),
+            sampled_tex(7),
         ],
     });
     let trace_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -503,6 +551,7 @@ pub(super) fn build_compute_resources(device: &wgpu::Device) -> Option<ComputeRe
             },
             storage_tex(5),
             storage_tex(6),
+            sampled_tex(7),
         ],
     });
     let update_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -540,6 +589,8 @@ pub(super) fn build_compute_resources(device: &wgpu::Device) -> Option<ComputeRe
     });
 
     Some(ComputeResources {
+        relocate_bgl,
+        relocate_pipeline,
         trace_bgl,
         trace_pipeline,
         update_bgl,

@@ -681,3 +681,49 @@ fn metal_gpu_timings_report_dynamic_gi_pass_latency() {
         );
     }
 }
+
+#[test]
+fn buried_and_wall_embedded_probes_relocate_or_deactivate_without_corner_scallops() {
+    let Some(gpu) = gpu_compute() else { return };
+    let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    let target = OffscreenTarget::new(&gpu.device, 160, 120, renderer.formats());
+
+    // Place probe lattice planes deliberately INSIDE the back wall (`z = -4.0`), right wall
+    // (`x = +3.6`), left crimson wall (`x = -3.8`), and a thick solid pillar (`2.2 x 2.2 x 2.2 m`
+    // off-screen block where deep interior probes cannot escape within `0.44 * spacing` and must
+    // auto-classify as inactive rather than bleeding black scallops).
+    let gi_embedded = DynamicGiConfig::new()
+        .with_grid_dims([7, 4, 5])
+        .with_probe_spacing([1.24, 1.30, 1.35])
+        .with_origin([-0.10, 1.95, -1.30])
+        .with_follow_camera(false)
+        .with_hysteresis(0.0)
+        .with_irradiance_intensity(2.3)
+        .with_sky_intensity(0.0)
+        .with_bounce_intensity(0.85)
+        .with_rays_per_probe(64);
+    let (mut scene, cam) = build_offscreen_crimson_bounce_scene(Some(gi_embedded));
+    let white = StandardMaterial::default()
+        .with_color_hex(0xf2eee6)
+        .with_roughness(0.90);
+    // Add an off-camera thick solid masonry block on the far right (`[+1.4, +3.6]`) completely
+    // burying interior probes so un-escapable probes auto-classify as inactive (`0` weight).
+    scene.add_mesh(Mesh::new(BoxGeometry::new(2.2, 2.2, 2.2), white).with_xyz(2.5, 1.1, 1.8));
+    // Add cool-blue ambient to exercise dual-illuminant receiver albedo deconvolution.
+    scene.ambient_light = AmbientLight::new(0x22304a, 0.05);
+
+    renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
+    let rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+
+    // Back-wall / floor junction right along the `z = -4.0` wall where `iz = 0` (`z = -4.00`)
+    // probes were originally embedded inside the wall: must stay smoothly crimson-lit across the
+    // probe plane with zero dark scallop collapse!
+    let mid_wall = patch_mean_rgb(&rgba, 160, 56, 52, 104, 72);
+    let wall_floor_corner = patch_mean_rgb(&rgba, 160, 56, 80, 104, 94);
+    assert!(
+        wall_floor_corner[0] > 16.0
+            && wall_floor_corner[0] >= mid_wall[0] * 0.85
+            && wall_floor_corner[0] > wall_floor_corner[2] * 4.5,
+        "wall-embedded probes must relocate/deactivate without dark corner scallops or cool-blue ambient washout: corner={wall_floor_corner:?}, mid={mid_wall:?}"
+    );
+}

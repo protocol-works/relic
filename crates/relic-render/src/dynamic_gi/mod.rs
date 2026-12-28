@@ -71,11 +71,11 @@ pub struct DynamicGiUniforms {
     pub sky_up_radius: [f32; 4],
     /// `rgb` = lower hemisphere linear ground radiance; `w` = `direct_exposure`.
     pub sky_ground_exposure: [f32; 4],
-    /// Row 0 (`xyz`) of the frame's orthonormal spherical-Fibonacci ray rotation matrix.
+    /// Row 0 (`xyz`) of the frame's ray rotation matrix; `w` = `direct_chroma.r`.
     pub rot_row0: [f32; 4],
-    /// Row 1 (`xyz`) of the frame's orthonormal spherical-Fibonacci ray rotation matrix.
+    /// Row 1 (`xyz`) of the frame's ray rotation matrix; `w` = `direct_chroma.g`.
     pub rot_row1: [f32; 4],
-    /// Row 2 (`xyz`) of the frame's orthonormal spherical-Fibonacci ray rotation matrix.
+    /// Row 2 (`xyz`) of the frame's ray rotation matrix; `w` = `direct_chroma.b`.
     pub rot_row2: [f32; 4],
     /// `[1 / irr_w, 1 / irr_h, 1 / mom_w, 1 / mom_h]`.
     pub atlas_inv_sizes: [f32; 4],
@@ -412,6 +412,12 @@ impl DynamicGiPass {
                                 binding: 5,
                                 resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
                             },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &atlases.state_view[slot],
+                                ),
+                            },
                         ],
                     ),
                 })
@@ -503,9 +509,9 @@ impl DynamicGiPass {
                 lighting.sky_ground[2],
                 direct_exposure,
             ],
-            rot_row0: [rot[0].x, rot[0].y, rot[0].z, 0.0],
-            rot_row1: [rot[1].x, rot[1].y, rot[1].z, 0.0],
-            rot_row2: [rot[2].x, rot[2].y, rot[2].z, 0.0],
+            rot_row0: [rot[0].x, rot[0].y, rot[0].z, lighting.direct_chroma[0]],
+            rot_row1: [rot[1].x, rot[1].y, rot[1].z, lighting.direct_chroma[1]],
+            rot_row2: [rot[2].x, rot[2].y, rot[2].z, lighting.direct_chroma[2]],
             atlas_inv_sizes: [
                 1.0 / (atlases.irr_size[0] as f32),
                 1.0 / (atlases.irr_size[1] as f32),
@@ -553,8 +559,10 @@ impl DynamicGiPass {
                     self.extractor.proxies(),
                     &lighting,
                     atlases.probes_per_row,
+                    atlases.state_size,
                     atlases.irr_size,
                     atlases.mom_size,
+                    &atlases.state_tex[dst],
                     &atlases.irr_tex[dst],
                     &atlases.mom_tex[dst],
                     effective_hyst,

@@ -62,6 +62,26 @@ impl DynamicGiPass {
         if comp.bind_groups.is_none()
             && let Some((_, ray_buf)) = &comp.ray_buf
         {
+            let relocate_bgs = std::array::from_fn(|dst| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("relic-ddgi-relocate-bg"),
+                    layout: &comp.relocate_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: comp.proxy_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&atlases.state_view[dst]),
+                        },
+                    ],
+                })
+            });
             let trace_bgs = std::array::from_fn(|dst| {
                 let prev = 1 - dst;
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -91,6 +111,14 @@ impl DynamicGiPass {
                         wgpu::BindGroupEntry {
                             binding: 5,
                             resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::TextureView(&atlases.state_view[dst]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(&atlases.state_view[prev]),
                         },
                     ],
                 })
@@ -129,10 +157,14 @@ impl DynamicGiPass {
                             binding: 6,
                             resource: wgpu::BindingResource::TextureView(&atlases.mom_view[dst]),
                         },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(&atlases.state_view[dst]),
+                        },
                     ],
                 })
             });
-            comp.bind_groups = Some((trace_bgs, update_bgs));
+            comp.bind_groups = Some((relocate_bgs, trace_bgs, update_bgs));
         }
         true
     }
@@ -160,21 +192,33 @@ impl DynamicGiPass {
             let (Some(comp), Some(atlases)) = (&self.compute, &mut self.atlases) else {
                 return;
             };
-            let Some((trace_bgs, update_bgs)) = &comp.bind_groups else {
+            let Some((relocate_bgs, trace_bgs, update_bgs)) = &comp.bind_groups else {
                 return;
             };
 
             let total_rays = atlases.probe_count * cfg.rays_per_probe;
+            let relocate_groups = atlases.probe_count.div_ceil(64);
             let trace_groups = total_rays.div_ceil(64);
             let probe_groups = atlases.probe_count;
 
             if self.pending_cold_start {
-                // Deterministic 3-bounce cold-start bootstrap (`dst0 -> dst1 -> dst0`, `hyst = 0`)
-                // so Frame 0 immediately reaches multi-bounce steady state with bit-exact replay.
+                // Deterministic 3-bounce stratified cold-start bootstrap (`dst0 -> dst1 -> dst0`,
+                // 3 distinct R3 rotations = 192 effective rays/probe) so Frame 0 immediately
+                // reaches smooth multi-bounce steady state with bit-exact replay.
                 let dst0 = 1 - atlases.active_slot;
+                let dst1 = 1 - dst0;
+                let base_frame = self.frame_counter;
+                let set_rot = |u: &mut super::DynamicGiUniforms, f: u32| {
+                    let r = frame_ray_rotation(f);
+                    u.rot_row0 = [r[0].x, r[0].y, r[0].z, u.rot_row0[3]];
+                    u.rot_row1 = [r[1].x, r[1].y, r[1].z, u.rot_row1[3]];
+                    u.rot_row2 = [r[2].x, r[2].y, r[2].z, u.rot_row2[3]];
+                };
+
                 let mut u_boot = self.pending_uniforms;
                 u_boot.grid_min_hysteresis[3] = 0.0;
                 u_boot.prev_grid_min_valid[3] = 0.0;
+                set_rot(&mut u_boot, base_frame);
                 crate::upload::write_buffer_maybe_belt(
                     queue,
                     encoder,
@@ -182,6 +226,16 @@ impl DynamicGiPass {
                     &self.uniform_buf,
                     0,
                     bytemuck::bytes_of(&u_boot),
+                );
+                Self::dispatch_relocate(encoder, comp, &relocate_bgs[dst0], relocate_groups, timer);
+                encoder.copy_texture_to_texture(
+                    atlases.state_tex[dst0].as_image_copy(),
+                    atlases.state_tex[dst1].as_image_copy(),
+                    wgpu::Extent3d {
+                        width: atlases.state_size[0],
+                        height: atlases.state_size[1],
+                        depth_or_array_layers: 1,
+                    },
                 );
                 Self::dispatch_one_iteration(
                     encoder,
@@ -199,6 +253,8 @@ impl DynamicGiPass {
                     u_boot.grid_min_hysteresis[2],
                     1.0,
                 ];
+                u_boot.grid_min_hysteresis[3] = 0.50;
+                set_rot(&mut u_boot, base_frame.wrapping_add(17));
                 crate::upload::write_buffer_maybe_belt(
                     queue,
                     encoder,
@@ -207,7 +263,6 @@ impl DynamicGiPass {
                     0,
                     bytemuck::bytes_of(&u_boot),
                 );
-                let dst1 = 1 - dst0;
                 Self::dispatch_one_iteration(
                     encoder,
                     comp,
@@ -216,6 +271,17 @@ impl DynamicGiPass {
                     trace_groups,
                     probe_groups,
                     timer,
+                );
+
+                u_boot.grid_min_hysteresis[3] = 0.58;
+                set_rot(&mut u_boot, base_frame.wrapping_add(37));
+                crate::upload::write_buffer_maybe_belt(
+                    queue,
+                    encoder,
+                    Some(belt),
+                    &self.uniform_buf,
+                    0,
+                    bytemuck::bytes_of(&u_boot),
                 );
                 Self::dispatch_one_iteration(
                     encoder,
@@ -254,6 +320,7 @@ impl DynamicGiPass {
                     0,
                     bytemuck::bytes_of(&self.pending_uniforms),
                 );
+                Self::dispatch_relocate(encoder, comp, &relocate_bgs[dst], relocate_groups, timer);
                 Self::dispatch_one_iteration(
                     encoder,
                     comp,
@@ -282,6 +349,23 @@ impl DynamicGiPass {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "compute")]
+    fn dispatch_relocate(
+        encoder: &mut wgpu::CommandEncoder,
+        comp: &ComputeResources,
+        relocate_bg: &wgpu::BindGroup,
+        relocate_groups: u32,
+        timer: Option<&PassTimer>,
+    ) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("relic-ddgi-relocate-pass"),
+            timestamp_writes: sub_compute_pass_writes(timer, "dynamic gi", "ddgi:relocate"),
+        });
+        pass.set_pipeline(&comp.relocate_pipeline);
+        pass.set_bind_group(0, relocate_bg, &[]);
+        pass.dispatch_workgroups(relocate_groups, 1, 1);
     }
 
     #[cfg(feature = "compute")]

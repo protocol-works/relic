@@ -69,13 +69,14 @@ pub struct GpuGiLight {
 const _: () = assert!(std::mem::size_of::<GpuGiLight>() == 64);
 const _: () = assert!(std::mem::size_of::<GpuGiLight>().is_multiple_of(16));
 
-/// Extracted sky/ground ambient radiance and direct light array for one frame.
+/// Extracted sky/ground ambient radiance, direct-light chromaticity, and light array for one frame.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ExtractedGiLighting {
     pub lights: [GpuGiLight; MAX_DYNAMIC_GI_LIGHTS],
     pub light_count: u32,
     pub sky_up: [f32; 3],
     pub sky_ground: [f32; 3],
+    pub direct_chroma: [f32; 3],
 }
 
 /// Zero-churn reusable extractor converting a [`Scene`] into [`GpuGiProxy`] and [`GpuGiLight`]
@@ -429,13 +430,47 @@ fn extract_lighting(scene: &Scene) -> ExtractedGiLighting {
         n += 1;
     }
 
+    let mut chroma_sum = [0.0_f32; 3];
+    for light in &lights[..n] {
+        let w = light.color_intensity[3].max(0.0);
+        chroma_sum[0] += light.color_intensity[0].max(0.0) * w;
+        chroma_sum[1] += light.color_intensity[1].max(0.0) * w;
+        chroma_sum[2] += light.color_intensity[2].max(0.0) * w;
+    }
+    let mean_chroma = (chroma_sum[0] + chroma_sum[1] + chroma_sum[2]) * (1.0 / 3.0);
+    let direct_chroma = if mean_chroma > 1e-5 {
+        let inv_m = 1.0 / mean_chroma;
+        [
+            (chroma_sum[0] * inv_m).clamp(0.35, 2.2),
+            (chroma_sum[1] * inv_m).clamp(0.35, 2.2),
+            (chroma_sum[2] * inv_m).clamp(0.35, 2.2),
+        ]
+    } else {
+        [1.0, 1.0, 1.0]
+    };
+
     let amb_i = scene.ambient_light.intensity.max(0.0);
-    let mut sky_up = [
+    let amb_rgb = [
         scene.ambient_light.color[0].max(0.0) * amb_i,
         scene.ambient_light.color[1].max(0.0) * amb_i,
         scene.ambient_light.color[2].max(0.0) * amb_i,
     ];
-    let mut sky_ground = sky_up;
+    let has_ibl = scene.environment.is_some() || scene.atmosphere.is_some();
+    let (up_hemi, ground_hemi) = if has_ibl {
+        ([1.0, 1.0, 1.0], [1.0, 1.0, 1.0])
+    } else {
+        ([0.88, 0.92, 1.0], [0.32, 0.30, 0.28])
+    };
+    let mut sky_up = [
+        amb_rgb[0] * up_hemi[0],
+        amb_rgb[1] * up_hemi[1],
+        amb_rgb[2] * up_hemi[2],
+    ];
+    let mut sky_ground = [
+        amb_rgb[0] * ground_hemi[0],
+        amb_rgb[1] * ground_hemi[1],
+        amb_rgb[2] * ground_hemi[2],
+    ];
     if let Some(hemi) = scene.hemisphere_light
         && hemi.intensity > 0.0
     {
@@ -444,7 +479,13 @@ fn extract_lighting(scene: &Scene) -> ExtractedGiLighting {
             sky_ground[c] += hemi.ground_color[c].max(0.0) * hemi.intensity;
         }
     }
-    if scene.atmosphere.is_some() {
+    if let Some(env_cfg) = &scene.environment {
+        let env_i = (env_cfg.intensity * scene.environment_intensity).max(0.0) * 0.22;
+        for c in 0..3 {
+            sky_up[c] += env_i;
+            sky_ground[c] += env_i * 0.45;
+        }
+    } else if scene.atmosphere.is_some() {
         let env_i = scene.environment_intensity.max(0.0) * 0.22;
         sky_up[0] += 0.36 * env_i;
         sky_up[1] += 0.52 * env_i;
@@ -459,5 +500,6 @@ fn extract_lighting(scene: &Scene) -> ExtractedGiLighting {
         light_count: n as u32,
         sky_up,
         sky_ground,
+        direct_chroma,
     }
 }

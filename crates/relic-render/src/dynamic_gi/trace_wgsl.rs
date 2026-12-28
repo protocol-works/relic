@@ -7,6 +7,230 @@
 
 use super::compute_wgsl::DDGI_COMPUTE_COMMON_WGSL;
 
+/// Builds the WGSL source for Compute Pass 0 (`cs_ddgi_classify_relocate`), which analytically
+/// relocates probes out of / away from solid geometry proxies within `±0.44 * probe_spacing` and
+/// classifies un-escapable buried probes as inactive (`state.w = 0.0`).
+pub(super) fn build_relocate_wgsl() -> String {
+    format!(
+        "{DDGI_COMPUTE_COMMON_WGSL}\n{}",
+        r#"
+@group(0) @binding(0) var<uniform> u: DynamicGiUniforms;
+@group(0) @binding(1) var<storage, read> proxies: array<GpuGiProxy>;
+@group(0) @binding(2) var out_state: texture_storage_2d<rgba16float, write>;
+
+fn escape_bounds_penalty(cand: vec3<f32>, in_lo: vec3<f32>, in_hi: vec3<f32>) -> f32 {
+    return select(0.0, 50.0, any(cand < in_lo) || any(cand > in_hi));
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_ddgi_classify_relocate(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let probe_idx = gid.x;
+    if (probe_idx >= u.grid_dims.w) {
+        return;
+    }
+
+    let dims = u.grid_dims.xyz;
+    let grid_min = u.grid_min_hysteresis.xyz;
+    let spacing = u.probe_spacing_max_dist.xyz;
+    let grid_max = grid_min + vec3<f32>(dims - vec3<u32>(1u)) * spacing;
+    let p0 = probe_world_pos(probe_idx, grid_min, spacing, dims);
+    let max_off = spacing * 0.44;
+    let max_off_len = length(max_off);
+    let min_sp = min(spacing.x, min(spacing.y, spacing.z));
+    let min_clear = min(min_sp * 0.20, 0.24);
+    let in_lo = grid_min - spacing * 0.08;
+    let in_hi = grid_max + spacing * 0.08;
+
+    var pos = p0;
+    let proxy_count = u.counts.y;
+
+    for (var iter = 0u; iter < 3u; iter = iter + 1u) {
+        for (var i = 0u; i < proxy_count; i = i + 1u) {
+            let p = proxies[i];
+            let flags = u32(p.albedo_flags.w + 0.25);
+            if ((flags & 1u) == 0u) {
+                continue;
+            }
+            let d_center = distance(pos, p.world_sphere.xyz);
+            if (d_center > p.world_sphere.w + min_clear) {
+                continue;
+            }
+
+            let W = p.inv_world;
+            let row0 = vec3<f32>(W[0].x, W[1].x, W[2].x);
+            let row1 = vec3<f32>(W[0].y, W[1].y, W[2].y);
+            let row2 = vec3<f32>(W[0].z, W[1].z, W[2].z);
+            let inv_s = max(vec3<f32>(length(row0), length(row1), length(row2)), vec3<f32>(1e-6));
+            let scale = 1.0 / inv_s;
+            let ax0 = row0 * scale.x;
+            let ax1 = row1 * scale.y;
+            let ax2 = row2 * scale.z;
+            let P = (W * vec4<f32>(pos, 1.0)).xyz * scale;
+            let kind = p.shape_params.w;
+
+            if (kind < 0.5) {
+                let H = p.shape_params.xyz * scale;
+                let q = abs(P) - H;
+                let max_q = max(q.x, max(q.y, q.z));
+                if (max_q >= 0.0) {
+                    let out_v = max(q, vec3<f32>(0.0));
+                    let dist = length(out_v);
+                    if (dist < min_clear) {
+                        let sgn = vec3<f32>(
+                            select(-1.0, 1.0, P.x >= 0.0),
+                            select(-1.0, 1.0, P.y >= 0.0),
+                            select(-1.0, 1.0, P.z >= 0.0),
+                        );
+                        var ldir = vec3<f32>(0.0, 1.0, 0.0);
+                        if (dist > 1e-5) {
+                            ldir = (out_v * sgn) / dist;
+                        } else if (q.x >= q.y && q.x >= q.z) {
+                            ldir = vec3<f32>(sgn.x, 0.0, 0.0);
+                        } else if (q.y >= q.z) {
+                            ldir = vec3<f32>(0.0, sgn.y, 0.0);
+                        } else {
+                            ldir = vec3<f32>(0.0, 0.0, sgn.z);
+                        }
+                        pos += (ax0 * ldir.x + ax1 * ldir.y + ax2 * ldir.z) * (min_clear - dist);
+                    }
+                } else {
+                    let d_px = H.x - P.x + min_clear;
+                    let d_nx = H.x + P.x + min_clear;
+                    let d_py = H.y - P.y + min_clear;
+                    let d_ny = H.y + P.y + min_clear;
+                    let d_pz = H.z - P.z + min_clear;
+                    let d_nz = H.z + P.z + min_clear;
+
+                    var best_cost = d_px + escape_bounds_penalty(pos + ax0 * d_px, in_lo, in_hi);
+                    var best_push = ax0 * d_px;
+
+                    let c_nx = d_nx + escape_bounds_penalty(pos - ax0 * d_nx, in_lo, in_hi);
+                    if (c_nx < best_cost) { best_cost = c_nx; best_push = -ax0 * d_nx; }
+
+                    let c_py = d_py + escape_bounds_penalty(pos + ax1 * d_py, in_lo, in_hi);
+                    if (c_py < best_cost) { best_cost = c_py; best_push = ax1 * d_py; }
+
+                    let c_ny = d_ny + escape_bounds_penalty(pos - ax1 * d_ny, in_lo, in_hi);
+                    if (c_ny < best_cost) { best_cost = c_ny; best_push = -ax1 * d_ny; }
+
+                    let c_pz = d_pz + escape_bounds_penalty(pos + ax2 * d_pz, in_lo, in_hi);
+                    if (c_pz < best_cost) { best_cost = c_pz; best_push = ax2 * d_pz; }
+
+                    let c_nz = d_nz + escape_bounds_penalty(pos - ax2 * d_nz, in_lo, in_hi);
+                    if (c_nz < best_cost) { best_push = -ax2 * d_nz; }
+
+                    pos += best_push;
+                }
+            } else if (kind < 1.5) {
+                let R = p.shape_params.x * max(scale.x, max(scale.y, scale.z));
+                let r_len = length(P);
+                let dist = r_len - R;
+                if (dist < min_clear) {
+                    let ldir = select(vec3<f32>(0.0, 1.0, 0.0), P / max(r_len, 1e-5), r_len > 1e-5);
+                    pos += (ax0 * ldir.x + ax1 * ldir.y + ax2 * ldir.z) * (min_clear - dist);
+                }
+            } else if (kind < 2.5) {
+                let hw = p.shape_params.x * scale.x;
+                let hh = p.shape_params.z * scale.z;
+                let double_sided = (flags & 2u) != 0u;
+                if (abs(P.x) <= hw + min_clear && abs(P.z) <= hh + min_clear) {
+                    if (!double_sided) {
+                        if (P.y > -max_off_len && P.y < min_clear) {
+                            pos += ax1 * (min_clear - P.y);
+                        }
+                    } else if (abs(P.y) < min_clear) {
+                        let sy = select(-1.0, 1.0, P.y >= 0.0);
+                        pos += ax1 * (sy * (min_clear - abs(P.y)));
+                    }
+                }
+            } else {
+                let R = p.shape_params.x * max(scale.x, scale.z);
+                let HH = p.shape_params.y * scale.y;
+                let r_xz = length(P.xz);
+                let d_rad = r_xz - R;
+                let d_ax = abs(P.y) - HH;
+                if (d_rad < min_clear && d_ax < min_clear) {
+                    let r_dir = select(vec2<f32>(1.0, 0.0), P.xz / max(r_xz, 1e-5), r_xz > 1e-5);
+                    let sy = select(-1.0, 1.0, P.y >= 0.0);
+                    if (d_rad < 0.0 && d_ax < 0.0) {
+                        let esc_r = R - r_xz + min_clear;
+                        let esc_y = HH - abs(P.y) + min_clear;
+                        if (esc_r <= esc_y) {
+                            pos += (ax0 * r_dir.x + ax2 * r_dir.y) * esc_r;
+                        } else {
+                            pos += ax1 * (sy * esc_y);
+                        }
+                    } else {
+                        let out2 = max(vec2<f32>(d_rad, d_ax), vec2<f32>(0.0));
+                        let dist = length(out2);
+                        if (dist < min_clear) {
+                            var push_l = vec3<f32>(r_dir.x, 0.0, r_dir.y);
+                            if (dist > 1e-5) {
+                                let w2 = out2 / dist;
+                                push_l = vec3<f32>(r_dir.x * w2.x, sy * w2.y, r_dir.y * w2.x);
+                            } else if (d_ax > d_rad) {
+                                push_l = vec3<f32>(0.0, sy, 0.0);
+                            }
+                            pos += (ax0 * push_l.x + ax1 * push_l.y + ax2 * push_l.z) * (min_clear - dist);
+                        }
+                    }
+                }
+            }
+        }
+        pos = p0 + clamp(pos - p0, -max_off, max_off);
+    }
+
+    let offset = clamp(pos - p0, -max_off, max_off);
+    let final_pos = p0 + offset;
+    var is_active = 1.0;
+
+    for (var i = 0u; i < proxy_count; i = i + 1u) {
+        let p = proxies[i];
+        let flags = u32(p.albedo_flags.w + 0.25);
+        if ((flags & 1u) == 0u) {
+            continue;
+        }
+        if (distance(final_pos, p.world_sphere.xyz) > p.world_sphere.w + 0.02) {
+            continue;
+        }
+        let W = p.inv_world;
+        let row0 = vec3<f32>(W[0].x, W[1].x, W[2].x);
+        let row1 = vec3<f32>(W[0].y, W[1].y, W[2].y);
+        let row2 = vec3<f32>(W[0].z, W[1].z, W[2].z);
+        let scale = 1.0 / max(vec3<f32>(length(row0), length(row1), length(row2)), vec3<f32>(1e-6));
+        let P = (W * vec4<f32>(final_pos, 1.0)).xyz * scale;
+        let kind = p.shape_params.w;
+
+        if (kind < 0.5) {
+            let H = p.shape_params.xyz * scale;
+            let q = abs(P) - H;
+            if (max(q.x, max(q.y, q.z)) < -0.008) {
+                is_active = 0.0;
+                break;
+            }
+        } else if (kind < 1.5) {
+            let R = p.shape_params.x * max(scale.x, max(scale.y, scale.z));
+            if (length(P) - R < -0.008) {
+                is_active = 0.0;
+                break;
+            }
+        } else if (kind >= 2.5) {
+            let R = p.shape_params.x * max(scale.x, scale.z);
+            let HH = p.shape_params.y * scale.y;
+            if (length(P.xz) - R < -0.008 && abs(P.y) - HH < -0.008) {
+                is_active = 0.0;
+                break;
+            }
+        }
+    }
+
+    let ppr = max(u.counts.w, 1u);
+    textureStore(out_state, probe_state_px(probe_idx, ppr), vec4<f32>(offset, is_active));
+}
+"#
+    )
+}
+
 /// Builds the WGSL source for Compute Pass 1 (`cs_ddgi_trace`).
 pub(super) fn build_trace_wgsl() -> String {
     format!(
@@ -18,12 +242,14 @@ pub(super) fn build_trace_wgsl() -> String {
 @group(0) @binding(3) var prev_irr_atlas: texture_2d<f32>;
 @group(0) @binding(4) var prev_mom_atlas: texture_2d<f32>;
 @group(0) @binding(5) var lin_sampler: sampler;
+@group(0) @binding(6) var cur_state_tex: texture_2d<f32>;
+@group(0) @binding(7) var prev_state_tex: texture_2d<f32>;
 
 fn world_normal_from_inv(W: mat4x4<f32>, local_n: vec3<f32>) -> vec3<f32> {
     let wn = vec3<f32>(
-        dot(vec3<f32>(W[0].x, W[1].x, W[2].x), local_n),
-        dot(vec3<f32>(W[0].y, W[1].y, W[2].y), local_n),
-        dot(vec3<f32>(W[0].z, W[1].z, W[2].z), local_n),
+        dot(W[0].xyz, local_n),
+        dot(W[1].xyz, local_n),
+        dot(W[2].xyz, local_n),
     );
     let len2 = dot(wn, wn);
     return select(vec3<f32>(0.0, 1.0, 0.0), wn * inverseSqrt(len2), len2 > 1e-12);
@@ -52,7 +278,9 @@ fn intersect_proxy(
     let lro = (W * vec4<f32>(ro, 1.0)).xyz;
     let lrd = (W * vec4<f32>(rd, 0.0)).xyz;
     let kind = p.shape_params.w;
-    let double_sided = (u32(p.albedo_flags.w + 0.25) & 2u) != 0u;
+    let flags = u32(p.albedo_flags.w + 0.25);
+    let casts_shadow = (flags & 1u) != 0u;
+    let double_sided = (flags & 2u) != 0u;
 
     if (kind < 0.5) {
         let half_ext = p.shape_params.xyz;
@@ -72,7 +300,7 @@ fn intersect_proxy(
             return vec4<f32>(0.0, 0.0, 0.0, -1.0);
         }
         if (t_near < 1e-4) {
-            if (shadow_ray) {
+            if (shadow_ray || !casts_shadow) {
                 return vec4<f32>(0.0, 0.0, 0.0, -1.0);
             }
             if (!double_sided) {
@@ -119,15 +347,12 @@ fn intersect_proxy(
             let hp = lro + lrd * t_near;
             return vec4<f32>(normalize(hp), t_near);
         }
-        if (!shadow_ray && t_near < 1e-4 && t_far > 1e-4) {
+        if (!shadow_ray && casts_shadow && t_near < 1e-4 && t_far > 1e-4) {
             return vec4<f32>(0.0, 1.0, 0.0, 0.005);
         }
         return vec4<f32>(0.0, 0.0, 0.0, -1.0);
     } else if (kind < 2.5) {
         if (abs(lrd.y) <= 1e-7) {
-            return vec4<f32>(0.0, 0.0, 0.0, -1.0);
-        }
-        if (!double_sided && lrd.y >= 0.0) {
             return vec4<f32>(0.0, 0.0, 0.0, -1.0);
         }
         let t = -lro.y / lrd.y;
@@ -136,6 +361,12 @@ fn intersect_proxy(
         }
         let hp = lro + lrd * t;
         if (abs(hp.x) > p.shape_params.x || abs(hp.z) > p.shape_params.z) {
+            return vec4<f32>(0.0, 0.0, 0.0, -1.0);
+        }
+        if (!double_sided && lrd.y >= 0.0) {
+            if (!shadow_ray && casts_shadow) {
+                return vec4<f32>(0.0, 1.0, 0.0, 0.005);
+            }
             return vec4<f32>(0.0, 0.0, 0.0, -1.0);
         }
         let ny = select(1.0, -1.0, lrd.y > 0.0);
@@ -162,7 +393,7 @@ fn intersect_proxy(
                         best_n = normalize(vec3<f32>(lro.x + lrd.x * t_side, 0.0, lro.z + lrd.z * t_side));
                         found = true;
                     }
-                } else if (!shadow_ray && t_side < 1e-4 && ((-half_b + s) / a) > 1e-4 && abs(lro.y) < hh) {
+                } else if (!shadow_ray && casts_shadow && t_side < 1e-4 && ((-half_b + s) / a) > 1e-4 && abs(lro.y) < hh) {
                     return vec4<f32>(0.0, 1.0, 0.0, 0.005);
                 }
             }
@@ -230,22 +461,24 @@ fn sample_prev_grid_irradiance(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<
     for (var k = 0u; k < 8u; k = k + 1u) {
         let off = vec3<u32>(k & 1u, (k >> 1u) & 1u, (k >> 2u) & 1u);
         let c = min(base + off, max_idx);
-        let wx = select(1.0 - alpha.x, alpha.x, off.x == 1u);
-        let wy = select(1.0 - alpha.y, alpha.y, off.y == 1u);
-        let wz = select(1.0 - alpha.z, alpha.z, off.z == 1u);
-        let trilin = wx * wy * wz;
-        if (trilin <= 1e-6) {
+        let pidx = probe_index_from_coord(c, dims);
+        let pstate = textureLoad(prev_state_tex, probe_state_px(pidx, ppr), 0);
+        if (pstate.w < 0.5) {
             continue;
         }
-        let probe_pos = prev_min + vec3<f32>(c) * spacing;
+        let wx = max(select(1.0 - alpha.x, alpha.x, off.x == 1u), 0.005);
+        let wy = max(select(1.0 - alpha.y, alpha.y, off.y == 1u), 0.005);
+        let wz = max(select(1.0 - alpha.z, alpha.z, off.z == 1u), 0.005);
+        let trilin = wx * wy * wz;
+        let probe_pos = prev_min + vec3<f32>(c) * spacing + pstate.xyz;
         let true_to_probe = probe_pos - world_pos;
         let true_len = length(true_to_probe);
         let true_dir = select(normal, true_to_probe / max(true_len, 1e-5), true_len > 1e-5);
-        let wrap_nd = (dot(true_dir, normal) + 0.08) * (1.0 / 1.08);
-        if (wrap_nd <= 0.0) {
+        let raw_nd = dot(true_dir, normal);
+        if (raw_nd <= -0.02) {
             continue;
         }
-        let backface_w = wrap_nd * wrap_nd;
+        let backface_w = smoothstep(-0.02, 0.24, raw_nd);
 
         let probe_to_biased = biased_pos - probe_pos;
         let dist_to_biased = length(probe_to_biased);
@@ -254,32 +487,33 @@ fn sample_prev_grid_irradiance(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<
             probe_to_biased / max(dist_to_biased, 1e-5),
             dist_to_biased > 1e-5,
         );
-        let pidx = probe_index_from_coord(c, dims);
         let mom = textureSampleLevel(
             prev_mom_atlas,
             lin_sampler,
             moments_atlas_uv(pidx, dir_from_probe, ppr, inv_mom),
             0.0,
         ).xy;
-        let dist_check = max(dist_to_biased, true_len - 0.05);
+        let dist_check = max(dist_to_biased - 0.02, 0.0);
         var cheb_w = 1.0;
         if (dist_check > mom.x) {
-            let variance = abs(mom.y - mom.x * mom.x) + 0.0002;
+            let variance = abs(mom.y - mom.x * mom.x) + 0.0020;
             let diff = dist_check - mom.x;
             let raw_cheb = variance / (variance + diff * diff);
             let cubed = raw_cheb * raw_cheb * raw_cheb;
             cheb_w = smoothstep(0.08, 1.0, cubed);
         }
-        var vis_w = backface_w * cheb_w;
-        if (vis_w < 0.20) {
-            vis_w = (vis_w * vis_w * vis_w) * 25.0;
+        if (cheb_w < 0.20) {
+            cheb_w = (cheb_w * cheb_w * cheb_w) * 25.0;
         }
+        let vis_w = backface_w * cheb_w;
         let w = trilin * vis_w;
         if (w > 1e-6) {
             let uv = irradiance_atlas_uv(pidx, normal, ppr, inv_irr);
-            let irr = max(textureSampleLevel(prev_irr_atlas, lin_sampler, uv, 0.0).rgb, vec3<f32>(0.0));
-            sum_irr += irr * w;
-            sum_w += w;
+            let irr_s = textureSampleLevel(prev_irr_atlas, lin_sampler, uv, 0.0);
+            if (irr_s.a >= 0.5) {
+                sum_irr += max(irr_s.rgb, vec3<f32>(0.0)) * w;
+                sum_w += w;
+            }
         }
     }
     if (sum_w <= 1e-5) {
@@ -304,12 +538,17 @@ fn cs_ddgi_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let probe_idx = flat_id / rays_per_probe;
     let ray_idx = flat_id - probe_idx * rays_per_probe;
+    let cstate = textureLoad(cur_state_tex, probe_state_px(probe_idx, u.counts.w), 0);
+    if (cstate.w < 0.5) {
+        ray_results[flat_id] = vec4<f32>(0.0, 0.0, 0.0, -1.0);
+        return;
+    }
     let ro = probe_world_pos(
         probe_idx,
         u.grid_min_hysteresis.xyz,
         u.probe_spacing_max_dist.xyz,
         u.grid_dims.xyz,
-    );
+    ) + cstate.xyz;
     let rd = spherical_fibonacci_rotated(ray_idx, rays_per_probe, u.rot_row0.xyz, u.rot_row1.xyz, u.rot_row2.xyz);
     let max_dist = u.probe_spacing_max_dist.w;
 
@@ -339,7 +578,7 @@ fn cs_ddgi_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     if (buried) {
-        ray_results[flat_id] = vec4<f32>(0.0, 0.0, 0.0, 0.01);
+        ray_results[flat_id] = vec4<f32>(0.0, 0.0, 0.0, -0.01);
         return;
     }
 
