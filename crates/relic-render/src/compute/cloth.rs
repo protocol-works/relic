@@ -2639,4 +2639,23 @@ mod bicubic_laplacian_tests {
         assert!(pollster::block_on(error_scope.pop()).is_none());
         Ok(())
     }
+
+    #[test]
+    fn cloth_render_wgsl_f32_and_f16_validate() {
+        use wgpu::naga::front::wgsl;
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        use crate::compute::cloth_wgsl::cloth_render_wgsl;
+
+        for (label, f16_on, caps) in [
+            ("f32", false, Capabilities::empty()),
+            ("f16", true, Capabilities::SHADER_FLOAT16),
+        ] {
+            let src = cloth_render_wgsl(f16_on);
+            let module = wgsl::parse_str(&src).unwrap_or_else(|e| panic!("parse {label}: {e}"));
+            Validator::new(ValidationFlags::all(), caps)
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("validate {label}: {e}"));
+        }
+    }
 }

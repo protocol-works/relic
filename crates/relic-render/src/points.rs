@@ -15,7 +15,7 @@ use relic_core::{Camera, Fog};
 use wgpu::util::DeviceExt;
 
 use crate::color_hook::ColorHookBinding;
-use crate::context::{TargetFormats, color_target, uniform_entry};
+use crate::context::{TargetFormats, color_target, supports_shader_f16, uniform_entry};
 use crate::irradiance_volume::{
     IrradianceVolumeBinding, ProbeLightGroup, ProbeShader, probe_variant_wgsl,
 };
@@ -185,9 +185,9 @@ impl PointsGpuUniforms {
     ) -> Self {
         let base = PointsUniforms::new(camera, viewport, fog);
         let (view_proj_right, camera_pos_right) = match right_camera {
-            Some(right) => (
-                right.view_proj().to_cols_array_2d(),
-                [right.eye.x, right.eye.y, right.eye.z, 1.0],
+            Some(right_cam) => (
+                right_cam.view_proj().to_cols_array_2d(),
+                [right_cam.eye.x, right_cam.eye.y, right_cam.eye.z, 1.0],
             ),
             None => (base.view_proj, base.camera_pos),
         };
@@ -315,6 +315,174 @@ fn fs_textured(in: VertOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Lean procedural-disc shader for the common untextured, non-probe, non-hook, mono path:
+/// folds flat distance fog into `@vertex` so `fs_disc` has zero uniform reads, zero fog varying,
+/// and minimal ALU while keeping the low-ALU `camera_right`/`camera_up` world-space billboard path.
+const POINTS_DISC_LEAN_WGSL: &str = r#"
+struct PointsUniforms {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    camera_right: vec4<f32>,
+    camera_up: vec4<f32>,
+    fog_color: vec4<f32>,
+    viewport_fog: vec4<f32>,
+    view_proj_right: mat4x4<f32>,
+    camera_pos_right: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: PointsUniforms;
+
+struct VertIn {
+    @location(0) quad: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) inst_pos_size: vec4<f32>,
+    @location(3) inst_color: vec4<f32>,
+};
+
+struct VertOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) @interpolate(flat) color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(v: VertIn) -> VertOut {
+    var out: VertOut;
+    let world_center = v.inst_pos_size.xyz;
+    let size = v.inst_pos_size.w;
+
+    out.uv = v.uv;
+    if v.inst_color.a < 0.004 || size == 0.0 {
+        out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+        out.color = v.inst_color;
+        return out;
+    }
+
+    if size > 0.0 {
+        let world_pos = world_center
+            + u.camera_right.xyz * (v.quad.x * size)
+            + u.camera_up.xyz * (v.quad.y * size);
+        out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
+    } else {
+        let clip = u.view_proj * vec4<f32>(world_center, 1.0);
+        if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w {
+            out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+            out.color = v.inst_color;
+            return out;
+        }
+        let vp = max(u.viewport_fog.xy, vec2<f32>(1.0, 1.0));
+        let offset = v.quad * ((abs(size) * 2.0) / vp) * clip.w;
+        out.clip_pos = vec4<f32>(clip.xy + offset, clip.z, clip.w);
+    }
+
+    var rgb = v.inst_color.rgb;
+    if u.viewport_fog.w > 0.0001 {
+        let dist = length(world_center - u.camera_pos.xyz);
+        let fog_factor = clamp((dist - u.viewport_fog.z) / u.viewport_fog.w, 0.0, 1.0);
+        rgb = mix(rgb, u.fog_color.rgb, fog_factor);
+    }
+    out.color = vec4<f32>(rgb, v.inst_color.a);
+    return out;
+}
+
+@fragment
+fn fs_disc(in: VertOut) -> @location(0) vec4<f32> {
+    let r2 = dot(in.uv, in.uv);
+    if r2 >= 1.0 {
+        discard;
+    }
+    let alpha = in.color.a * (1.0 - smoothstep(0.3025, 1.0, r2));
+    if alpha < 0.004 {
+        discard;
+    }
+    return vec4<f32>(in.color.rgb, alpha);
+}
+"#;
+
+/// Half-precision (`enable f16;`) variant of [`POINTS_DISC_LEAN_WGSL`]: halves interpolated UV
+/// varying width (`vec2<f16>`) and executes disc falloff in native `f16`.
+const POINTS_DISC_LEAN_F16_WGSL: &str = r#"enable f16;
+
+struct PointsUniforms {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    camera_right: vec4<f32>,
+    camera_up: vec4<f32>,
+    fog_color: vec4<f32>,
+    viewport_fog: vec4<f32>,
+    view_proj_right: mat4x4<f32>,
+    camera_pos_right: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: PointsUniforms;
+
+struct VertIn {
+    @location(0) quad: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) inst_pos_size: vec4<f32>,
+    @location(3) inst_color: vec4<f32>,
+};
+
+struct VertOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f16>,
+    @location(1) @interpolate(flat) color: vec4<f16>,
+};
+
+@vertex
+fn vs_main(v: VertIn) -> VertOut {
+    var out: VertOut;
+    let world_center = v.inst_pos_size.xyz;
+    let size = v.inst_pos_size.w;
+
+    out.uv = vec2<f16>(v.uv);
+    if v.inst_color.a < 0.004 || size == 0.0 {
+        out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+        out.color = vec4<f16>(v.inst_color);
+        return out;
+    }
+
+    if size > 0.0 {
+        let world_pos = world_center
+            + u.camera_right.xyz * (v.quad.x * size)
+            + u.camera_up.xyz * (v.quad.y * size);
+        out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
+    } else {
+        let clip = u.view_proj * vec4<f32>(world_center, 1.0);
+        if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w {
+            out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+            out.color = vec4<f16>(v.inst_color);
+            return out;
+        }
+        let vp = max(u.viewport_fog.xy, vec2<f32>(1.0, 1.0));
+        let offset = v.quad * ((abs(size) * 2.0) / vp) * clip.w;
+        out.clip_pos = vec4<f32>(clip.xy + offset, clip.z, clip.w);
+    }
+
+    var rgb = v.inst_color.rgb;
+    if u.viewport_fog.w > 0.0001 {
+        let dist = length(world_center - u.camera_pos.xyz);
+        let fog_factor = clamp((dist - u.viewport_fog.z) / u.viewport_fog.w, 0.0, 1.0);
+        rgb = mix(rgb, u.fog_color.rgb, fog_factor);
+    }
+    out.color = vec4<f16>(vec3<f16>(rgb), f16(v.inst_color.a));
+    return out;
+}
+
+@fragment
+fn fs_disc(in: VertOut) -> @location(0) vec4<f32> {
+    let r2 = dot(in.uv, in.uv);
+    if r2 >= 1.0h {
+        discard;
+    }
+    let alpha = in.color.a * (1.0h - smoothstep(0.3025h, 1.0h, r2));
+    if alpha < 0.004h {
+        discard;
+    }
+    return vec4<f32>(vec3<f32>(in.color.rgb), f32(alpha));
+}
+"#;
+
 /// Pipeline permutation key for [`PointsPass`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PointsPipelineKey {
@@ -336,6 +504,7 @@ pub struct PointsPass {
     formats: TargetFormats,
     multiview_mask: Option<NonZeroU32>,
     shaders: [OnceLock<wgpu::ShaderModule>; 2],
+    disc_lean_shader: OnceLock<wgpu::ShaderModule>,
     pipeline_layouts: [wgpu::PipelineLayout; 2],
     /// Indexed by `[probe as usize][textured as usize][additive as usize][depth_write as usize]`,
     /// where `probe` is the shader variant that reads the scene's probe volume; compiled lazily on
@@ -518,6 +687,7 @@ impl PointsPass {
             formats,
             multiview_mask,
             shaders: std::array::from_fn(|_| OnceLock::new()),
+            disc_lean_shader: OnceLock::new(),
             pipeline_layouts,
             pipelines,
             vertex_buf,
@@ -535,6 +705,26 @@ impl PointsPass {
             capacity,
             count: 0,
         }
+    }
+
+    #[inline]
+    fn use_lean_disc(&self, probe: bool, textured: bool) -> bool {
+        !probe && !textured && self.hook.is_none() && self.multiview_mask.is_none()
+    }
+
+    fn disc_lean_shader(&self) -> &wgpu::ShaderModule {
+        self.disc_lean_shader.get_or_init(|| {
+            let source = if supports_shader_f16(&self.device) {
+                POINTS_DISC_LEAN_F16_WGSL
+            } else {
+                POINTS_DISC_LEAN_WGSL
+            };
+            self.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("relic-points-disc-lean-shader"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                })
+        })
     }
 
     fn shader(&self, probe: bool) -> &wgpu::ShaderModule {
@@ -571,7 +761,11 @@ impl PointsPass {
         self.pipelines[usize::from(probe)][usize::from(textured)][usize::from(additive)]
             [usize::from(depth_write)]
         .get_or_init(|| {
-            let shader = self.shader(probe);
+            let shader = if self.use_lean_disc(probe, textured) {
+                self.disc_lean_shader()
+            } else {
+                self.shader(probe)
+            };
             let buffers = [
                 Some(wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<QuadVertex>() as u64,
@@ -1144,6 +1338,26 @@ mod tests {
                 NonZeroU32::new(0b11),
                 None,
             );
+        }
+    }
+
+    #[test]
+    fn points_lean_disc_wgsl_f32_and_f16_validate() {
+        use wgpu::naga::front::wgsl;
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        for (label, src, caps) in [
+            ("f32", POINTS_DISC_LEAN_WGSL, Capabilities::empty()),
+            (
+                "f16",
+                POINTS_DISC_LEAN_F16_WGSL,
+                Capabilities::SHADER_FLOAT16,
+            ),
+        ] {
+            let module = wgsl::parse_str(src).unwrap_or_else(|e| panic!("parse {label}: {e}"));
+            Validator::new(ValidationFlags::all(), caps)
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("validate {label}: {e}"));
         }
     }
 }

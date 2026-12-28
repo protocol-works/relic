@@ -2,10 +2,10 @@
 
 use std::sync::OnceLock;
 
-use super::cloth_wgsl::CLOTH_RENDER_WGSL;
+use super::cloth_wgsl::cloth_render_wgsl;
 use super::taa_mask::reactive_mask_pipeline;
 use crate::color_hook::ColorHookBinding;
-use crate::context::{TargetFormats, color_target};
+use crate::context::{TargetFormats, color_target, supports_shader_f16};
 
 /// Bind group of the colour hook's block.
 const HOOK_GROUP: u32 = 1;
@@ -30,10 +30,11 @@ impl ClothPipelines {
         draw_bgl: wgpu::BindGroupLayout,
         hook: Option<&ColorHookBinding>,
     ) -> Self {
+        let source = cloth_render_wgsl(supports_shader_f16(device));
         let render_shader = crate::shader_module::create(
             device,
             "relic-compute-cloth-render-shader",
-            CLOTH_RENDER_WGSL,
+            &source,
             hook.map(|hook| hook.shader(HOOK_GROUP)),
             None,
         );
