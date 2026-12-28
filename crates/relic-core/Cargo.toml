@@ -48,6 +48,10 @@ dynamic-bounce = []
 dust-motes = []
 # Opt-in dual-lobe anisotropic velvet / hair / brushed microfiber strand shading (`StrandParams`).
 pbr-strand = []
+# Opt-in Nanite-lite spatial meshlet clustering, QEM continuous simplification DAG LOD, and cluster culling (`MeshletDag`, `MeshletMesh`).
+meshlets = []
+# Opt-in 3D froxel volumetric fog and local world-space fog volumes (`VolumetricFogConfig`, `FogVolume` on `Scene`).
+volumetric-fog = []
 # Opt-in dynamic world-space DDGI-lite irradiance probe GI (`DynamicGiConfig` on `Scene`).
 dynamic-gi = []
 # Opt-in demand-paged clipmap Virtual Shadow Maps (`VirtualShadowConfig` on `Scene`).

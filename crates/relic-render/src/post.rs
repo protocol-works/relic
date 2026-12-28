@@ -45,7 +45,10 @@ mod contact;
 mod contact_wgsl;
 mod film;
 mod froxel;
+#[cfg(feature = "volumetric-fog")]
+mod froxel_fog;
 mod froxel_sources;
+mod fused_wgsl;
 mod introspect;
 #[cfg(feature = "lens-flare")]
 mod lens_flare;
@@ -106,11 +109,18 @@ pub use froxel::{
     FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z, FroxelFogLights, FroxelFogSources,
     MAX_FROXEL_LIGHTS,
 };
+#[cfg(feature = "volumetric-fog")]
+pub use froxel_fog::{
+    FroxelFogPass, VOLUMETRIC_FROXEL_X, VOLUMETRIC_FROXEL_Y, VOLUMETRIC_FROXEL_Z,
+    VolumetricFogSources, supports_froxel_fog_compute,
+};
 pub use outline_mask::OutlineMaskPipeline;
 #[cfg(feature = "weather-rain")]
 pub use relic_core::RainConfig;
 #[cfg(feature = "pbr-sss")]
 pub use relic_core::{DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig};
+#[cfg(feature = "volumetric-fog")]
+pub use relic_core::{FogVolume, FogVolumeShape, MAX_FOG_VOLUMES, VolumetricFogConfig};
 #[cfg(feature = "lens-flare")]
 pub use relic_core::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
 #[cfg(feature = "volumetric-clouds")]
@@ -131,19 +141,22 @@ pub use ssao_bent::{bent_specular_occlusion, specular_occlusion};
 pub use ssr::{MAX_SSR_STEPS, SsrConfig};
 pub(crate) use ssr_surface::ActiveSurfaceDrawState;
 pub use ssr_surface::SsrSurfacePipeline;
-#[cfg(feature = "compute")]
+#[cfg(any(feature = "compute", feature = "volumetric-fog"))]
 pub(crate) use taa::is_camera_cut;
 pub use taa::{MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES, TAA_REACTIVE_MASK_FORMAT, TaaConfig};
-pub(crate) use taa_velocity::TaaPrevInstance;
+pub(crate) use taa_velocity::{TaaPrevInstance, TaaVelocityPipeline};
 pub use upscale::{DEFAULT_UPSCALE_SHARPNESS, SpatialUpscalePass, UpscaleConfig, UpscaleFilter};
 pub(crate) use upscale::{sanitize_render_scale, scaled_extent};
 
 use bloom::{BloomAttachments, BloomPassUniforms};
 use composite::{CompositePipelines, CompositeUniforms};
+use fused_wgsl::{
+    FusedCompositeBgCache, FusedCompositePipelines, FusedCompositeUniforms, fxaa_shader_source,
+};
 use outline::{
     OutlineAttachments, OutlineOverlayPipelines, OutlineOverlayUniforms, OutlineScissorState,
 };
-use shaders::{BLOOM_F16_WGSL, BLOOM_WGSL, CompositeKey, FXAA_WGSL};
+use shaders::{BLOOM_F16_WGSL, BLOOM_WGSL, CompositeKey};
 use ssao::{SsaoAttachments, SsaoPipelines, SsaoUniforms};
 use ssao_bent::SsaoBentPipelines;
 use vbgi::{VbgiAttachments, VbgiPipelines};
@@ -192,6 +205,7 @@ struct PostAttachments {
     composite_color_view: wgpu::TextureView,
     composite_bg: wgpu::BindGroup,
     composite_bg_alt: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    fused_composite_bg: Option<FusedCompositeBgCache>,
     composite_bg_dirty: bool,
 }
 
@@ -292,6 +306,9 @@ pub struct EffectComposer {
     composite_1x: Option<CompositePipelines>,
     composite_msaa: Option<CompositePipelines>,
     composite_uniform_buf: wgpu::Buffer,
+    fused_composite_1x: Option<FusedCompositePipelines>,
+    fused_composite_msaa: Option<FusedCompositePipelines>,
+    fused_composite_uniform_buf: wgpu::Buffer,
     fxaa_shader: wgpu::ShaderModule,
     fxaa_bgl: wgpu::BindGroupLayout,
     fxaa_pl: wgpu::PipelineLayout,
@@ -445,6 +462,12 @@ impl EffectComposer {
             contents: bytemuck::bytes_of(&CompositeUniforms::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let fused_composite_uniform_buf =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("relic-fused-composite-ub"),
+                contents: bytemuck::bytes_of(&FusedCompositeUniforms::zeroed()),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
         let multisampled = hdr_target.samples() > 1;
         let initial_comp_key = CompositeKey::predicted(&config, false, false, false);
         let warm_ldr = config.fxaa_active() || config.smaa_active() || config.upscale.active();
@@ -472,7 +495,7 @@ impl EffectComposer {
 
         let fxaa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-fxaa-shader"),
-            source: wgpu::ShaderSource::Wgsl(FXAA_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(fxaa_shader_source(true).into()),
         });
         let fxaa_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-fxaa-bgl"),
@@ -548,6 +571,7 @@ impl EffectComposer {
             composite_color_view,
             composite_bg,
             composite_bg_alt: None,
+            fused_composite_bg: None,
             composite_bg_dirty: false,
         };
 
@@ -576,6 +600,9 @@ impl EffectComposer {
             composite_1x,
             composite_msaa,
             composite_uniform_buf,
+            fused_composite_1x: None,
+            fused_composite_msaa: None,
+            fused_composite_uniform_buf,
             fxaa_shader,
             fxaa_bgl,
             fxaa_pl,
@@ -706,6 +733,7 @@ impl EffectComposer {
             }
         } else {
             self.attachments.composite_bg_alt = None;
+            self.attachments.fused_composite_bg = None;
         }
         let multisampled = self.hdr_target.samples() > 1;
         if multisampled && self.composite_msaa.is_none() {
@@ -1209,6 +1237,7 @@ impl EffectComposer {
             .map_or((upsample_weight, 1.0), |b| {
                 bloom::skipped_level_weights(upsample_weight, b.skipped)
             });
+        let fuse_bloom = self.can_fuse_bloom_composite(run_bloom, run_lens_flare);
         if run_bloom {
             let threshold = self.config.bloom.threshold;
             let knee = self.config.bloom.knee;
@@ -1246,7 +1275,11 @@ impl EffectComposer {
                     true,
                 );
             }
-            self.encode_bloom_upsample(encoder);
+            if fuse_bloom {
+                self.encode_bloom_upsample_fused(encoder);
+            } else {
+                self.encode_bloom_upsample(encoder);
+            }
         } else {
             #[cfg(feature = "lens-flare")]
             if run_lens_flare {
@@ -1306,56 +1339,24 @@ impl EffectComposer {
             hdr_w,
             hdr_h,
         );
-        crate::upload::write_buffer_maybe_belt(
+        let comp_key = CompositeKey::new(&self.config, apply_ao, composite_bloom, write_aa_luma);
+        let stage3_view = if run_ldr && let Some(fxaa_att) = &self.attachments.fxaa {
+            fxaa_att.fxaa_ldr_view.clone()
+        } else {
+            dst_view.clone()
+        };
+        self.encode_stage3_composite(
+            device,
             queue,
             encoder,
             belt.as_deref_mut(),
-            &self.composite_uniform_buf,
-            0,
-            bytemuck::bytes_of(&comp_u),
-        );
-
-        let comp_key = CompositeKey::new(&self.config, apply_ao, composite_bloom, write_aa_luma);
-        let _ = self.active_composite_pipelines_mut(device).pipeline_for(
-            device,
-            composite_dst_format,
+            comp_u,
             comp_key,
+            fuse_bloom,
+            _last_upsample_weight,
+            &stage3_view,
+            composite_dst_format,
         );
-        let comp_pipeline = if self.hdr_target.samples() > 1 {
-            self.composite_msaa
-                .as_ref()
-                .and_then(|c| c.get(composite_dst_format, comp_key))
-        } else {
-            self.composite_1x
-                .as_ref()
-                .and_then(|c| c.get(composite_dst_format, comp_key))
-        };
-        if let Some(comp_pipeline) = comp_pipeline {
-            let stage3_view = if run_ldr && let Some(fxaa_att) = &self.attachments.fxaa {
-                &fxaa_att.fxaa_ldr_view
-            } else {
-                dst_view
-            };
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("relic-composite-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: stage3_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: self.timestamps("tone map"),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(comp_pipeline);
-            pass.set_bind_group(0, &self.attachments.composite_bg, &[]);
-            pass.draw(0..3, 0..1);
-        }
 
         // Stage 4: FXAA 3.11 perceptual-luma anti-aliasing pass into `dst_view` (or the cinematic
         // / spatial-upscale intermediate when a downstream LDR pass follows).

@@ -55,6 +55,11 @@ impl Scene {
                 self.vat_meshes.get(i)?.local_bounds(),
                 world,
             )),
+            #[cfg(feature = "meshlets")]
+            NodeAttachment::MeshletMesh(i) => Some(transform_aabb(
+                self.meshlet_meshes.get(i)?.local_bounds()?,
+                world,
+            )),
             NodeAttachment::Lod(i) => {
                 let lod = self.lods.get(i)?;
                 let mut acc: Option<Aabb> = None;

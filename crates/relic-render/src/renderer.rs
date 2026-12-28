@@ -54,7 +54,8 @@ use atmosphere::{ActiveBackdrop, AtmosphereState};
 pub(crate) use batch_arena::{BatchArena, BatchId, GeoBatch};
 use color_hook::clear_color;
 use edge_cache::EdgeCache;
-use geo_key::{GeoKey, base_mesh, base_scale};
+pub(crate) use geo_key::GeoKey;
+use geo_key::{base_mesh, base_scale};
 pub(crate) use material_cache::{MatTexId, MaterialBindCache};
 use pipeline_key::{
     is_solid_opaque, mesh_pipeline_key, mesh_shading_profile, pipeline_bucket,
@@ -89,7 +90,8 @@ const FALLBACK_VIEWPORT: [f32; 2] = [1280.0, 720.0];
 
 /// Fast deterministic `HashMap` avoiding per-lookup `SipHash-1-3` overhead on internal GPU cache
 /// keys (`GeoKey`, `MatTexKey`, `(u64, NodeId)`).
-type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<shadow_cache::DeterministicHasher>>;
+pub(crate) type FastHashMap<K, V> =
+    HashMap<K, V, BuildHasherDefault<shadow_cache::DeterministicHasher>>;
 type FastHashSet<K> = HashSet<K, BuildHasherDefault<shadow_cache::DeterministicHasher>>;
 
 /// Resolved GPU texture `content_id`s for custom `ShaderMaterial` slots (`tex0..tex3`).
@@ -306,6 +308,8 @@ pub struct Renderer {
     grass: Option<crate::grass::GrassPass>,
     #[cfg(feature = "dust-motes")]
     dust_motes: Option<crate::dust_motes::DustMotesPass>,
+    #[cfg(feature = "meshlets")]
+    meshlet_pass: Option<crate::meshlet::MeshletPass>,
     #[cfg(feature = "dynamic-gi")]
     dynamic_gi: Option<crate::dynamic_gi::DynamicGiPass>,
     points_draws: Vec<PrimDraw>,
@@ -460,6 +464,8 @@ impl Renderer {
             grass: None,
             #[cfg(feature = "dust-motes")]
             dust_motes: None,
+            #[cfg(feature = "meshlets")]
+            meshlet_pass: None,
             #[cfg(feature = "dynamic-gi")]
             dynamic_gi: None,
             points_draws: Vec::new(),
@@ -795,6 +801,19 @@ impl Renderer {
             &mut scratch.sorted,
             &mut caster_bounds,
         );
+        #[cfg(feature = "meshlets")]
+        self.collect_meshlets(
+            device,
+            queue,
+            scene,
+            worlds,
+            camera,
+            &camera_frustum,
+            collect_shadow_casters,
+            frame,
+            &mut caster_bounds,
+            &mut scratch.collected_meshlets,
+        );
 
         let visible_nodes = scene.graph().world_visibility_slice();
         self.collect_sprites(
@@ -868,6 +887,7 @@ impl Renderer {
             &lighting,
             &lit,
             frame,
+            target_size,
             &scratch,
         );
         let formats = self.formats;
@@ -1028,6 +1048,10 @@ impl Renderer {
         }
         let clear = clear_color(scene);
         let keep_depth = store_depth(self);
+        #[cfg(feature = "meshlets")]
+        let prepass_ran = self
+            .encode_cull_and_depth_prepass_with_meshlets(device, queue, encoder, camera, target);
+        #[cfg(not(feature = "meshlets"))]
         let prepass_ran =
             self.encode_cull_and_depth_prepass(device, queue, encoder, camera, target);
         #[cfg(all(feature = "virtual-shadows", feature = "compute"))]
@@ -1185,6 +1209,8 @@ mod instanced_lod;
 mod lighting;
 mod lod;
 mod material_cache;
+#[cfg(feature = "meshlets")]
+mod meshlets;
 mod motion;
 mod offscreen;
 mod opaque;

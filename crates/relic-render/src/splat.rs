@@ -52,6 +52,10 @@ mod cpu_sort;
 mod cull;
 mod footprint;
 #[cfg(feature = "compute")]
+mod gpu_project;
+#[cfg(feature = "compute")]
+mod gpu_project_wgsl;
+#[cfg(feature = "compute")]
 mod gpu_sort;
 mod oit;
 mod pack;
@@ -64,6 +68,8 @@ pub use footprint::SplatFootprint;
 pub use oit::SplatOitTargets;
 pub use pipeline::SplatUniforms;
 pub use relic_core::SplatTransparencyMode;
+
+use std::sync::OnceLock;
 
 use bytemuck::Zeroable;
 use glam::Mat4;
@@ -143,6 +149,8 @@ pub struct SplatMesh {
     bind_group: wgpu::BindGroup,
     #[cfg(feature = "compute")]
     gpu_sort: Option<gpu_sort::MeshSort>,
+    #[cfg(feature = "compute")]
+    gpu_cull: Option<gpu_project::MeshCull>,
 }
 
 impl SplatMesh {
@@ -294,16 +302,23 @@ impl SplatMesh {
 /// [`Self::encode_oit_to_target`] / [`Self::encode_oit_accum`] for order-independent compositing.
 #[derive(Debug)]
 pub struct SplatPass {
+    device: wgpu::Device,
     hook: Option<ColorHookBinding>,
     formats: TargetFormats,
     cutoff: SplatCutoff,
     pipeline: wgpu::RenderPipeline,
+    mask_source: (wgpu::ShaderModule, wgpu::PipelineLayout),
+    mask_pipeline: OnceLock<wgpu::RenderPipeline>,
     oit: oit::OitPipelines,
     quad_buf: wgpu::Buffer,
     bind_group_layout: wgpu::BindGroupLayout,
     max_texture_dimension: u32,
     #[cfg(feature = "compute")]
     gpu_sort: Option<gpu_sort::SortPipelines>,
+    #[cfg(feature = "compute")]
+    gpu_cull: Option<gpu_project::CullPipeline>,
+    #[cfg(feature = "compute")]
+    projected_pipeline: wgpu::RenderPipeline,
 }
 
 impl SplatPass {
@@ -350,18 +365,27 @@ impl SplatPass {
         });
 
         let oit = oit::OitPipelines::new(device, &shader, &layout, formats);
+        #[cfg(feature = "compute")]
+        let projected_pipeline = pipeline::create_projected_pipeline(device, &shader, formats);
 
         Self {
+            device: device.clone(),
             hook: None,
             formats,
             cutoff,
             pipeline,
+            mask_source: (shader, layout),
+            mask_pipeline: OnceLock::new(),
             oit,
             quad_buf,
             bind_group_layout,
             max_texture_dimension: device.limits().max_texture_dimension_2d,
             #[cfg(feature = "compute")]
             gpu_sort: gpu_sort::SortPipelines::new(device),
+            #[cfg(feature = "compute")]
+            gpu_cull: gpu_project::CullPipeline::new(device),
+            #[cfg(feature = "compute")]
+            projected_pipeline,
         }
     }
 
@@ -506,6 +530,24 @@ impl SplatPass {
         });
 
         let cpu_data = CpuSplatData::from_cloud(cloud);
+        #[cfg(feature = "compute")]
+        let gpu_sort = self
+            .gpu_sort
+            .as_ref()
+            .and_then(|sort| sort.attach(device, &uniform_buf, &data_view, &order_buf, count));
+        #[cfg(feature = "compute")]
+        let gpu_cull = self
+            .gpu_cull
+            .as_ref()
+            .zip(gpu_sort.as_ref())
+            .and_then(|(cull, sort)| {
+                cull.attach(
+                    device,
+                    sort.indirect_buffer(),
+                    sort.projected_buffer(),
+                    count,
+                )
+            });
 
         Ok(SplatMesh {
             cpu_data,
@@ -524,10 +566,9 @@ impl SplatPass {
             #[cfg(feature = "compute")]
             use_indirect_draw: false,
             #[cfg(feature = "compute")]
-            gpu_sort: self
-                .gpu_sort
-                .as_ref()
-                .and_then(|sort| sort.attach(device, &data_view, &order_buf, count)),
+            gpu_sort,
+            #[cfg(feature = "compute")]
+            gpu_cull,
             uniform_buf,
             order_buf,
             bind_group,
@@ -587,21 +628,29 @@ impl SplatPass {
             && let (Some(pipelines), Some(sort), Some(bounds)) =
                 (&self.gpu_sort, &mesh.gpu_sort, mesh.bounds)
         {
-            let key = if mesh.frustum_cull {
-                let mut words = [0u32; 20];
-                for (i, f) in clip_from_model.to_cols_array().into_iter().enumerate() {
+            let key = {
+                let mut words = [0u32; 36];
+                for (i, f) in view_model.to_cols_array().into_iter().enumerate() {
                     words[i] = f.to_bits();
                 }
-                words[16] = viewport[0].min(viewport[1]).to_bits();
-                words[17] = min_op_bits;
-                words[18] = _w;
-                words[19] = 1;
+                for (i, f) in proj.to_cols_array().into_iter().enumerate() {
+                    words[16 + i] = f.to_bits();
+                }
+                words[32] = viewport[0].to_bits();
+                words[33] = viewport[1].to_bits();
+                words[34] = min_op_bits;
+                words[35] = u32::from(mesh.frustum_cull);
                 let h = hash_u32_slice(&words);
-                [x, y, z, _w, h as u32, (h >> 32) as u32, min_op_bits, 1]
-            } else {
-                let depth_terms = [proj.z_axis.z, proj.w_axis.z, proj.z_axis.w, proj.w_axis.w];
-                let [a, b, c, d] = depth_terms.map(f32::to_bits);
-                [x, y, z, _w, a, b, c, d ^ min_op_bits]
+                [
+                    x,
+                    y,
+                    z,
+                    _w,
+                    h as u32,
+                    (h >> 32) as u32,
+                    min_op_bits,
+                    u32::from(mesh.frustum_cull),
+                ]
             };
             if mesh.sorted_for == Some(key) {
                 return SplatSort::Unchanged;
@@ -622,6 +671,9 @@ impl SplatPass {
                 mesh.frustum_cull,
                 mesh.min_opacity,
             );
+            if let (Some(cull_pipe), Some(cull_mesh)) = (&self.gpu_cull, &mesh.gpu_cull) {
+                cull_pipe.encode(encoder, &self.quad_buf, cull_mesh, mesh.count);
+            }
             return SplatSort::Gpu;
         }
         #[cfg(not(feature = "compute"))]
@@ -696,6 +748,18 @@ impl SplatPass {
         if mesh.use_indirect_draw
             && let Some(sort) = &mesh.gpu_sort
         {
+            if self.hook.is_none() {
+                pass.set_pipeline(&self.projected_pipeline);
+                pass.set_vertex_buffer(0, self.quad_buf.slice(..));
+                if let Some(cull) = &mesh.gpu_cull {
+                    pass.set_vertex_buffer(1, cull.compacted_buffer().slice(..));
+                    pass.draw_indirect(sort.indirect_buffer(), gpu_sort::INDIRECT_COMPACT_OFFSET);
+                } else {
+                    pass.set_vertex_buffer(1, sort.projected_buffer().slice(..));
+                    pass.draw_indirect(sort.indirect_buffer(), gpu_sort::INDIRECT_ARGS_OFFSET);
+                }
+                return;
+            }
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &mesh.bind_group, &[]);
             self.bind_hook(pass);
@@ -713,5 +777,92 @@ impl SplatPass {
         pass.set_vertex_buffer(0, self.quad_buf.slice(..));
         pass.set_vertex_buffer(1, mesh.order_buf.slice(..));
         pass.draw(0..6, 0..mesh.visible_count);
+    }
+
+    /// Marks the pixels `mesh` covers in TAA's `1× R8Unorm` reactive mask pass
+    /// ([`crate::Renderer::encode_with_composer_and_reactive_draws`]), returning `true` when at
+    /// least one splat was stamped. Compiled lazily on first call.
+    pub fn draw_taa_mask(&self, pass: &mut wgpu::RenderPass<'_>, mesh: &SplatMesh) -> bool {
+        if mesh.count == 0 || !mesh.prepared {
+            return false;
+        }
+        let mask_pipe = self.mask_pipeline.get_or_init(|| {
+            let (shader, layout) = &self.mask_source;
+            let max_blend = wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Max,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Max,
+                },
+            };
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("relic-splat-taa-mask-pipeline"),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module: shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[
+                            Some(wgpu::VertexBufferLayout {
+                                array_stride: 8,
+                                step_mode: wgpu::VertexStepMode::Vertex,
+                                attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+                            }),
+                            Some(wgpu::VertexBufferLayout {
+                                array_stride: 4,
+                                step_mode: wgpu::VertexStepMode::Instance,
+                                attributes: &wgpu::vertex_attr_array![1 => Uint32],
+                            }),
+                        ],
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: shader,
+                        entry_point: Some("fs_taa_mask"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: crate::post::TAA_REACTIVE_MASK_FORMAT,
+                            blend: Some(max_blend),
+                            write_mask: wgpu::ColorWrites::RED,
+                        })],
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleStrip,
+                        cull_mode: None,
+                        ..Default::default()
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        });
+        #[cfg(feature = "compute")]
+        if mesh.use_indirect_draw
+            && let Some(sort) = &mesh.gpu_sort
+        {
+            pass.set_pipeline(mask_pipe);
+            pass.set_bind_group(0, &mesh.bind_group, &[]);
+            self.bind_hook(pass);
+            pass.set_vertex_buffer(0, self.quad_buf.slice(..));
+            pass.set_vertex_buffer(1, mesh.order_buf.slice(..));
+            pass.draw_indirect(sort.indirect_buffer(), gpu_sort::INDIRECT_ARGS_OFFSET);
+            return true;
+        }
+        if mesh.visible_count == 0 {
+            return false;
+        }
+        pass.set_pipeline(mask_pipe);
+        pass.set_bind_group(0, &mesh.bind_group, &[]);
+        self.bind_hook(pass);
+        pass.set_vertex_buffer(0, self.quad_buf.slice(..));
+        pass.set_vertex_buffer(1, mesh.order_buf.slice(..));
+        pass.draw(0..6, 0..mesh.visible_count);
+        true
     }
 }

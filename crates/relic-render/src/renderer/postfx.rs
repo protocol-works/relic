@@ -9,6 +9,8 @@ use super::Renderer;
 use super::opaque::GpuIndirectKind;
 #[cfg(feature = "volumetric-clouds")]
 use crate::post::VolumetricCloudSources;
+#[cfg(feature = "volumetric-fog")]
+use crate::post::VolumetricFogSources;
 use crate::post::{EffectComposer, FroxelFogSources, LightShaftSources, OcclusionIblSources};
 use crate::target::OffscreenTarget;
 
@@ -70,7 +72,10 @@ impl Renderer {
         output_target: &OffscreenTarget,
         custom_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
     ) {
-        self.encode_with_composer_and_reactive_draws(
+        self.encode_with_composer_and_optional_reactive_draws::<
+            _,
+            fn(&mut Self, &mut wgpu::RenderPass<'_>) -> bool,
+        >(
             composer,
             device,
             queue,
@@ -79,7 +84,7 @@ impl Renderer {
             camera,
             output_target,
             custom_draws,
-            |_, _| false,
+            None,
         );
     }
 
@@ -107,13 +112,45 @@ impl Renderer {
         custom_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
         reactive_draws: impl FnOnce(&mut Self, &mut wgpu::RenderPass<'_>) -> bool,
     ) {
+        self.encode_with_composer_and_optional_reactive_draws(
+            composer,
+            device,
+            queue,
+            encoder,
+            scene,
+            camera,
+            output_target,
+            custom_draws,
+            Some(reactive_draws),
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal composer encode entry point with optional custom reactive draw callback"
+    )]
+    fn encode_with_composer_and_optional_reactive_draws<C, R>(
+        &mut self,
+        composer: &mut EffectComposer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        camera: &Camera,
+        output_target: &OffscreenTarget,
+        custom_draws: C,
+        reactive_draws: Option<R>,
+    ) where
+        C: FnOnce(&mut Self, &mut wgpu::RenderPass<'_>),
+        R: FnOnce(&mut Self, &mut wgpu::RenderPass<'_>) -> bool,
+    {
         self.begin_timed_frame(encoder, Some(composer));
         self.feed_color_hook(composer, scene);
         composer.ensure_output_size(device, output_target.width(), output_target.height());
         // With TAA on, the scene and every stage that reads it see this frame's jittered camera;
         // the selection outline, an overlay on the finished image, keeps the original one.
         let jittered = composer.taa_jittered_camera(camera);
-        self.begin_motion_frame(composer);
+        self.begin_motion_frame(composer, scene.id());
         composer.note_taa_scene(scene);
         let cfg = *composer.config();
         let ssao_active = cfg.ssao.active();
@@ -121,6 +158,8 @@ impl Renderer {
         composer.set_contact_shadow_light(contact_shadow_light(scene));
         #[cfg(feature = "volumetric-clouds")]
         composer.set_volumetric_clouds(VolumetricCloudSources::from_scene(scene));
+        #[cfg(feature = "volumetric-fog")]
+        composer.note_scene_volumetric_fog(scene.volumetric_fog_active());
         #[cfg(feature = "aerial-perspective")]
         self.feed_aerial_perspective(composer, device, queue, encoder, scene);
         let depth_reader = composer.needs_scene_depth();
@@ -145,16 +184,39 @@ impl Renderer {
         self.lit_frame.texture_lod_bias = 0.0;
         self.lit_frame.upscaled_output = None;
         let t_post_encode = super::stats::FrameClock::start();
-        if composer.prepare_taa_reactive_mask(device) {
-            let marked = composer
-                .begin_taa_reactive_mask(encoder)
-                .is_some_and(|mut pass| reactive_draws(self, &mut pass));
-            composer.note_taa_reactive(marked);
-        }
         self.feed_light_shafts(composer);
         self.feed_froxel_fog(composer);
+        #[cfg(feature = "volumetric-fog")]
+        self.feed_volumetric_fog(composer, scene);
         self.feed_occlusion_ibl(composer, scene);
         self.encode_taa_velocity(composer, device, queue, encoder, scene, &jittered);
+        if composer.prepare_taa_reactive_mask(device) {
+            let hdr_msaa = composer.hdr_target().formats().samples > 1;
+            let water_count = if composer.taa_wants_builtin_reactive(&jittered)
+                && self.has_builtin_reactive_draws()
+            {
+                self.prepare_builtin_reactive_mask(
+                    composer, device, queue, encoder, scene, &jittered,
+                )
+            } else {
+                None
+            };
+            let (custom_marked, builtin_marked) =
+                if reactive_draws.is_some() || water_count.is_some() {
+                    if let Some(mut pass) = composer.begin_taa_reactive_mask(encoder) {
+                        let custom = reactive_draws.is_some_and(|f| f(self, &mut pass));
+                        let builtin = water_count.is_some_and(|wc| {
+                            self.draw_builtin_reactive_mask(device, hdr_msaa, wc, &mut pass)
+                        });
+                        (custom, builtin)
+                    } else {
+                        (false, false)
+                    }
+                } else {
+                    (false, false)
+                };
+            composer.note_taa_reactive_masks(custom_marked, builtin_marked);
+        }
         self.encode_ssr_surface_if_needed(composer, device, queue, encoder, &jittered);
 
         let stamped =
@@ -268,6 +330,20 @@ impl Renderer {
             )
             .with_spot_gobo(self.lit_frame.gobo_binding.clone())
         }));
+    }
+
+    /// Hands `composer` this frame's `160 × 90 × 64` 3D froxel volumetric fog configuration,
+    /// local [`relic_core::FogVolume`]s, shadow atlas, spotlight gobo atlas, and scene lights
+    /// (`--features volumetric-fog`).
+    #[cfg(feature = "volumetric-fog")]
+    pub(super) fn feed_volumetric_fog(&self, composer: &mut EffectComposer, scene: &Scene) {
+        let atlas = (self.shadow_count > 0 && self.shadow_atlas.has_atlas())
+            .then(|| self.shadow_atlas.view().clone());
+        let sampler = atlas.is_some().then(|| self.shadow_atlas.sampler().clone());
+        let sources =
+            VolumetricFogSources::from_scene(scene, atlas, sampler, self.lit_frame.froxel_lights)
+                .map(|s| s.with_spot_gobo(self.lit_frame.gobo_binding.clone()));
+        composer.set_volumetric_fog(sources);
     }
 
     /// Hands `composer` this frame's active IBL cubemaps and ambient terms when bent-normal GTSO

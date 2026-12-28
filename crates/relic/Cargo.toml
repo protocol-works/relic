@@ -84,6 +84,10 @@ dynamic-bounce = ["relic-core/dynamic-bounce", "relic-render/dynamic-bounce"]
 dust-motes = ["relic-core/dust-motes", "relic-render/dust-motes"]
 # Opt-in dual-lobe anisotropic velvet / hair / brushed microfiber strand shading (`StrandParams`).
 pbr-strand = ["relic-core/pbr-strand", "relic-render/pbr-strand"]
+# Opt-in Nanite-lite meshlet clustering, continuous QEM DAG LOD, and GPU cluster culling (`MeshletDag`, `MeshletMesh`, `MeshletPass`).
+meshlets = ["relic-core/meshlets", "relic-render/meshlets"]
+# Opt-in 160×90×64 3D froxel volumetric fog & local world-space fog volumes (`VolumetricFogConfig`, `FogVolume`).
+volumetric-fog = ["relic-core/volumetric-fog", "relic-render/volumetric-fog"]
 # Opt-in dynamic world-space DDGI-lite irradiance probe GI (`DynamicGiConfig`, `DynamicGiPass`).
 dynamic-gi = ["relic-core/dynamic-gi", "relic-render/dynamic-gi"]
 # Opt-in demand-paged toroidal clipmap Virtual Shadow Maps (`VirtualShadowConfig`, `VirtualShadowPass`, `VirtualShadowStats`).

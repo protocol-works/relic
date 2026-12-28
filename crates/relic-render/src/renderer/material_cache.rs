@@ -39,6 +39,12 @@ impl MatTexId {
         self.0
     }
 
+    #[cfg(feature = "meshlets")]
+    #[inline]
+    pub(super) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
     #[inline]
     const fn slot_index(self) -> Option<usize> {
         if self.0 == 0 {

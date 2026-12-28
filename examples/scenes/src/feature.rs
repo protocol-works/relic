@@ -19,12 +19,14 @@ mod dust_motes;
 mod dynamic_bounce;
 mod dynamic_gi;
 mod fine_detail;
+mod froxel_fog;
 mod geometry;
 mod gltf_export;
 mod grass_meadow;
 mod instancing;
 mod light_shafts;
 mod living_water;
+mod meshlet_lod;
 mod neon_crt;
 mod pbr_papers;
 mod primitives;
@@ -63,12 +65,14 @@ pub use dust_motes::DustMotesAtrium;
 pub use dynamic_bounce::DynamicBounce;
 pub use dynamic_gi::DynamicWorldGi;
 pub use fine_detail::FineDetail;
+pub use froxel_fog::FroxelFogHall;
 pub use geometry::ProceduralGeometry;
 pub use gltf_export::GltfRoundTrip;
 pub use grass_meadow::GrassMeadow;
 pub use instancing::Instancing;
 pub use light_shafts::LightShaftHall;
 pub use living_water::LivingWater;
+pub use meshlet_lod::MeshletLod;
 pub use neon_crt::NeonCrt;
 pub use pbr_papers::PbrPapers;
 pub use primitives::Primitives;
@@ -233,6 +237,10 @@ pub const FEATURES: &[FeatureEntry] = &[
         build: || Box::new(DustMotesAtrium::new()),
     },
     FeatureEntry {
+        info: FroxelFogHall::INFO,
+        build: || Box::new(FroxelFogHall::new()),
+    },
+    FeatureEntry {
         info: DynamicWorldGi::INFO,
         build: || Box::new(DynamicWorldGi::new()),
     },
@@ -247,6 +255,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: CharacterLab::INFO,
         build: || Box::new(CharacterLab::new()),
+    },
+    FeatureEntry {
+        info: MeshletLod::INFO,
+        build: || Box::new(MeshletLod::new()),
     },
     FeatureEntry {
         info: VirtualShadowColonnade::INFO,

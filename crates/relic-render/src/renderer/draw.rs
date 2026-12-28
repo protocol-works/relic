@@ -560,6 +560,10 @@ impl Renderer {
                     );
                 }
             }
+            #[cfg(feature = "meshlets")]
+            if let Some(meshlet_pass) = &self.meshlet_pass {
+                meshlet_pass.draw_shadow_slot(&mut pass, slot);
+            }
         }
         drop(pass);
         self.shadow_cache.commit_rendered();
@@ -647,6 +651,13 @@ impl Renderer {
         #[cfg(feature = "vat")]
         for draw in &self.vat_state.opaque_draws {
             self.draw_vat(pass, draw);
+        }
+        #[cfg(feature = "meshlets")]
+        if let Some(meshlet_pass) = &self.meshlet_pass {
+            meshlet_pass.draw_lit(pass, |raw_id| {
+                self.material_bgs
+                    .get(super::material_cache::MatTexId::from_raw(raw_id as u32))
+            });
         }
         #[cfg(feature = "skinned")]
         if self.opaque_skinned_count > 0

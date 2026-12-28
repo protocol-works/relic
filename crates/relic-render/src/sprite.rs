@@ -584,6 +584,17 @@ impl SpritePass {
         self.count
     }
 
+    /// Returns `(quad_vb, quad_ib, instance_vb, count)` for TAA reactive mask stamping.
+    #[inline]
+    pub(crate) fn reactive_buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer, u32) {
+        (
+            &self.vertex_buf,
+            &self.index_buf,
+            &self.instance_buf,
+            self.count,
+        )
+    }
+
     /// Points the pass at the scene's probe volume for this frame (`None` leaves every draw as
     /// it is) and says whether the fog takes its light.
     pub(crate) fn set_probe_light(

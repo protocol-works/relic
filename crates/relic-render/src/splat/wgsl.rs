@@ -82,6 +82,9 @@ const LOW_PASS: f32 = 0.3;
 // sqrt(0.5 * log2(e)) = sqrt(0.721347520444) so exp(-0.5 * d2) == exp2(-dot(local, local)).
 const SQRT_HALF_LOG2E: f32 = 0.849321800288;
 // 9.0 * 0.5 * log2(e): cutoff corresponding to d2 > 9.0 (3 sigma).
+const MAX_E2_F32: f32 = 6.4921277;
+// sqrt(2.0 * ln(2)) = 1.0 / sqrt(0.5 * log2(e)).
+const INV_SQRT_HALF_LOG2E: f32 = 1.177410022515;
 const MAX_E2: __F__ = __F__(6.4921277);
 const MIN_ALPHA: __F__ = __F__(0.00392);
 
@@ -192,10 +195,9 @@ fn project_corner(corner: vec2<f32>, index: u32) -> ProjectedCorner {
     let c = dot(ty, c_ty) + LOW_PASS;
 
     // Exact sigma at which opacity * exp(-0.5 * s^2) hits the fragment discard threshold.
-    let extent_sigma = min(
-        EXTENT_SIGMA,
-        sqrt(max(2.0 * log(opacity * (1.0 / 0.00392)), 0.0)),
-    );
+    let max_e2 = min(MAX_E2_F32, max(log2(opacity * (1.0 / 0.00392)), 0.0));
+    let local_r = sqrt(max_e2);
+    let extent_sigma = local_r * INV_SQRT_HALF_LOG2E;
 
     // Exact oriented-ellipse AABB frustum cull: half-extents of x^T Sigma^-1 x <= extent_sigma^2
     // are extent_sigma * sqrt(a) in X and extent_sigma * sqrt(c) in Y (up to sqrt(2) tighter than
@@ -234,7 +236,7 @@ fn project_corner(corner: vec2<f32>, index: u32) -> ProjectedCorner {
     // are constant across the billboard) to avoid redundant clip.w multiplies.
     out.clip_pos = vec4<f32>(ndc_raw + offset_ndc, clip.z * inv_w, 1.0);
     // Scaled by sqrt(0.5 * log2(e)) so fs evaluates exp2(-dot(local, local)) directly.
-    out.local = corner * (extent_sigma * SQRT_HALF_LOG2E) * kept;
+    out.local = corner * (local_r * kept);
     //@hook:    // The renderer's inverse matrix takes the centre back to the world.
     //@hook:    let world = color_hook_data.inv_view_proj[0] * clip;
     //@hook:    out.color = vec4<f32>(_relic_hook(rgb, world.xyz / world.w), opacity);
@@ -252,6 +254,25 @@ fn vs_main(@location(0) corner: vec2<f32>, @location(1) index: u32) -> VertOut {
     // Finite: a colour hook may exceed a half float, and infinity times zero is not a number.
     let color = min(p.color, vec4<f32>(65504.0));
     out.color_packed = vec2<u32>(pack2x16float(color.xy), pack2x16float(color.zw));
+    return out;
+}
+
+@vertex
+fn vs_projected(
+    @location(0) corner: vec2<f32>,
+    @location(1) center_depth_lx: vec4<f32>,
+    @location(2) axes: vec4<f32>,
+    @location(3) color_ly: vec4<u32>,
+) -> VertOut {
+    var out: VertOut;
+    out.clip_pos = vec4<f32>(
+        center_depth_lx.xy + corner.x * axes.xy + corner.y * axes.zw,
+        center_depth_lx.z,
+        1.0,
+    );
+    let local_scale = vec2<f32>(center_depth_lx.w, bitcast<f32>(color_ly.z));
+    out.local = __V2__(corner * local_scale);
+    out.color_packed = color_ly.xy;
     return out;
 }
 
@@ -278,6 +299,15 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     __CUTOFF__
     // Premultiplied, for back-to-front "over" blending.
     return vec4<f32>(vec3<f32>(c0.x, c0.y, c1.x) * alpha, alpha);
+}
+
+@fragment
+fn fs_taa_mask(in: VertOut) -> @location(0) vec4<f32> {
+    let e2 = dot(in.local, in.local);
+    let c1 = unpack2x16float(in.color_packed.y);
+    let raw = __F__(c1.y) * exp2(-e2);
+    let w = select(clamp(f32(raw) * 1.15, 0.0, 0.95), 0.0, e2 > MAX_E2 || raw < MIN_ALPHA);
+    return vec4<f32>(w, 0.0, 0.0, 1.0);
 }
 
 struct OitOut {
@@ -385,8 +415,7 @@ const INDIRECT_BASE: u32 = 256u;
 @group(0) @binding(1) var splat_data: texture_2d<u32>;
 @group(0) @binding(2) var<storage, read_write> keys: array<u32>;
 @group(0) @binding(3) var<storage, read_write> buckets: array<atomic<u32>>;
-@group(0) @binding(4) var<storage, read_write> order: array<u32>;
-@group(0) @binding(5) var<storage, read_write> block_sums: array<u32>;
+@group(0) @binding(4) var<storage, read_write> block_sums: array<u32>;
 
 @compute @workgroup_size(256)
 fn count_keys(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -469,6 +498,80 @@ fn prefix_sum(@builtin(global_invocation_id) id: vec3<u32>) {
         block_sums[INDIRECT_BASE + 3u] = 0u;
     }
 }
+"#;
+
+/// Fused sequential scatter + screen-space ellipse projection (`--features compute`).
+///
+/// Reads splat texels sequentially by `id.x` (100% coalesced) and writes both the sorted index
+/// (`order[slot]`) and the 32-byte `ProjectedSplat` record (`projected[slot]`).
+#[cfg(feature = "compute")]
+pub(super) const SPLAT_SCATTER_WGSL: &str = r#"
+struct SortUniforms {
+    depth_row: vec4<f32>,
+    range: vec4<f32>,
+    dims: vec4<u32>,
+    cull_params: vec4<f32>,
+    clip_from_model: mat4x4<f32>,
+    side_planes: array<vec4<f32>, 4>,
+};
+
+struct SplatUniforms {
+    view_model: mat4x4<f32>,
+    proj: mat4x4<f32>,
+    viewport: vec4<f32>,
+    dims: vec4<u32>,
+};
+
+struct ProjectedSplat {
+    // xy = ndc_raw, z = clip.z / clip.w, w = local_scale.x
+    center_depth_lx: vec4<f32>,
+    // xy = major_ndc, zw = minor_ndc
+    axes: vec4<f32>,
+    // xy = color_packed (f16x4 rgba), z = bitcast<u32>(local_scale.y), w = unused
+    color_ly: vec4<u32>,
+};
+
+const CULLED_KEY: u32 = 0xffffffffu;
+const LOW_PASS: f32 = 0.3;
+const MAX_E2_F32: f32 = 6.4921277;
+const INV_SQRT_HALF_LOG2E: f32 = 1.177410022515;
+
+@group(0) @binding(0) var<uniform> s: SortUniforms;
+@group(0) @binding(1) var splat_data: texture_2d<u32>;
+@group(0) @binding(2) var<storage, read> keys: array<u32>;
+@group(0) @binding(3) var<storage, read_write> buckets: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read_write> order: array<u32>;
+@group(0) @binding(5) var<uniform> u: SplatUniforms;
+@group(0) @binding(6) var<storage, read_write> projected: array<ProjectedSplat>;
+
+fn fetch(index: u32, slot: u32) -> vec4<u32> {
+    let texel = index * 2u + slot;
+    let shift = u.dims.w;
+    if shift != 0u {
+        let mask = u.dims.x - 1u;
+        return textureLoad(splat_data, vec2<u32>(texel & mask, texel >> shift), 0);
+    }
+    let width = u.dims.x;
+    return textureLoad(splat_data, vec2<u32>(texel % width, texel / width), 0);
+}
+
+fn unpack_rgb9e5(bits: u32) -> vec3<f32> {
+    let e = f32((bits >> 27u) & 31u);
+    let scale = exp2(e - 24.0);
+    return vec3<f32>(
+        f32(bits & 511u),
+        f32((bits >> 9u) & 511u),
+        f32((bits >> 18u) & 511u),
+    ) * scale;
+}
+
+fn culled_splat() -> ProjectedSplat {
+    var out: ProjectedSplat;
+    out.center_depth_lx = vec4<f32>(0.0, 0.0, 2.0, 0.0);
+    out.axes = vec4<f32>(0.0);
+    out.color_ly = vec4<u32>(0u);
+    return out;
+}
 
 @compute @workgroup_size(256)
 fn scatter(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -482,5 +585,100 @@ fn scatter(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let slot = atomicAdd(&buckets[key], 1u);
     order[slot] = index;
+
+    let t0 = fetch(index, 0u);
+    let scale_op = unpack2x16float(t0.w);
+    let opacity = scale_op.y;
+    let min_opacity = max(u.viewport.z, 0.00392);
+    if opacity < min_opacity {
+        projected[slot] = culled_splat();
+        return;
+    }
+
+    let center = bitcast<vec3<f32>>(t0.xyz);
+    let view_pos = u.view_model * vec4<f32>(center, 1.0);
+    let clip = u.proj * view_pos;
+    if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w {
+        projected[slot] = culled_splat();
+        return;
+    }
+
+    let t1 = fetch(index, 1u);
+    let c0 = unpack2x16float(t1.x);
+    let c1 = unpack2x16float(t1.y);
+    let c2 = unpack2x16float(t1.z);
+
+    let inv_w = 1.0 / clip.w;
+    let ndc_raw = clip.xy * inv_w;
+    let ndc = clamp(ndc_raw, vec2<f32>(-1.3), vec2<f32>(1.3));
+    let half_viewport = u.viewport.xy * 0.5;
+    let row_x = vec3<f32>(u.proj[0][0], u.proj[1][0], u.proj[2][0]);
+    let row_y = vec3<f32>(u.proj[0][1], u.proj[1][1], u.proj[2][1]);
+    let row_w = vec3<f32>(u.proj[0][3], u.proj[1][3], u.proj[2][3]);
+    let inv_w_s = scale_op.x * inv_w;
+    let jx = (row_x - ndc.x * row_w) * (half_viewport.x * inv_w_s);
+    let jy = (row_y - ndc.y * row_w) * (half_viewport.y * inv_w_s);
+
+    let b0 = u.view_model[0].xyz;
+    let b1 = u.view_model[1].xyz;
+    let b2 = u.view_model[2].xyz;
+    let tx = vec3<f32>(dot(b0, jx), dot(b1, jx), dot(b2, jx));
+    let ty = vec3<f32>(dot(b0, jy), dot(b1, jy), dot(b2, jy));
+    let c_tx = vec3<f32>(
+        c0.x * tx.x + c0.y * tx.y + c1.x * tx.z,
+        c0.y * tx.x + c1.y * tx.y + c2.x * tx.z,
+        c1.x * tx.x + c2.x * tx.y + c2.y * tx.z,
+    );
+    let c_ty = vec3<f32>(
+        c0.x * ty.x + c0.y * ty.y + c1.x * ty.z,
+        c0.y * ty.x + c1.y * ty.y + c2.x * ty.z,
+        c1.x * ty.x + c2.x * ty.y + c2.y * ty.z,
+    );
+    let a = dot(tx, c_tx) + LOW_PASS;
+    let b = dot(ty, c_tx);
+    let c = dot(ty, c_ty) + LOW_PASS;
+
+    let max_e2 = min(MAX_E2_F32, max(log2(opacity * (1.0 / 0.00392)), 0.0));
+    let local_r = sqrt(max_e2);
+    let extent_sigma = local_r * INV_SQRT_HALF_LOG2E;
+
+    let inv_half_vp = 1.0 / half_viewport;
+    let ellipse_extent_ndc = (extent_sigma * sqrt(vec2<f32>(a, c))) * inv_half_vp;
+    if abs(ndc_raw.x) - ellipse_extent_ndc.x > 1.0 || abs(ndc_raw.y) - ellipse_extent_ndc.y > 1.0 {
+        projected[slot] = culled_splat();
+        return;
+    }
+
+    let mid = 0.5 * (a + c);
+    let radius = length(vec2<f32>(0.5 * (a - c), b));
+    let lambda_major = mid + radius;
+    let lambda_minor = max(mid - radius, 0.5 * LOW_PASS);
+    var axis = vec2<f32>(b, lambda_major - a);
+    let axis_len2 = dot(axis, axis);
+    if axis_len2 < 1e-12 {
+        axis = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), a >= c);
+    } else {
+        axis = axis * inverseSqrt(axis_len2);
+    }
+    let full_axes = extent_sigma * sqrt(vec2<f32>(lambda_major, lambda_minor));
+    let reach = length((abs(ndc_raw) + vec2<f32>(1.0)) * half_viewport);
+    let kept = min(vec2<f32>(1.0), vec2<f32>(reach) / max(full_axes, vec2<f32>(1e-5)));
+    let half_axes = full_axes * kept;
+    let major_ndc = (axis * half_axes.x) * inv_half_vp;
+    let minor_ndc = (vec2<f32>(-axis.y, axis.x) * half_axes.y) * inv_half_vp;
+
+    let rgb = min(unpack_rgb9e5(t1.w), vec3<f32>(65504.0));
+    let local_scale = kept * local_r;
+
+    var out: ProjectedSplat;
+    out.center_depth_lx = vec4<f32>(ndc_raw.x, ndc_raw.y, clip.z * inv_w, local_scale.x);
+    out.axes = vec4<f32>(major_ndc.x, major_ndc.y, minor_ndc.x, minor_ndc.y);
+    out.color_ly = vec4<u32>(
+        pack2x16float(rgb.xy),
+        pack2x16float(vec2<f32>(rgb.z, opacity)),
+        bitcast<u32>(local_scale.y),
+        0u,
+    );
+    projected[slot] = out;
 }
 "#;

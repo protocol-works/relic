@@ -496,6 +496,14 @@ pub mod prelude {
         MAX_DYNAMIC_GI_AXIS, MAX_DYNAMIC_GI_LIGHTS, MAX_DYNAMIC_GI_PROBES, MAX_DYNAMIC_GI_PROXIES,
         MAX_DYNAMIC_GI_RAYS_PER_PROBE, MIN_DYNAMIC_GI_AXIS, MIN_DYNAMIC_GI_RAYS_PER_PROBE,
     };
+    #[cfg(feature = "meshlets")]
+    pub use relic_render::{
+        DEFAULT_LOD_ERROR_THRESHOLD_PX, DagCutResult, GpuMeshletCluster, GpuMeshletVertex,
+        MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES, MeshletCluster, MeshletCullParams, MeshletDag,
+        MeshletDrawUniforms, MeshletGroup, MeshletMesh, MeshletMeshEntry, MeshletPass,
+        MeshletStats, build_meshlet_dag, build_meshlet_dag_indexed, is_cluster_backfacing,
+        projected_sphere_error_px, select_dag_cut,
+    };
     #[cfg(feature = "pbr-sss")]
     pub use relic_render::{
         DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig,
@@ -519,6 +527,12 @@ pub mod prelude {
         EyeTarget, MultiviewTarget, SpaceWarpMotionTarget, StereoComposer, StereoCompositePass,
         StereoDisplayMode, StereoMultiviewAttachments, StereoOffscreenTargets,
         StereoSwapchainAttachments, StereoTarget,
+    };
+    #[cfg(feature = "volumetric-fog")]
+    pub use relic_render::{
+        FogVolume, FogVolumeShape, FroxelFogPass, MAX_FOG_VOLUMES, VOLUMETRIC_FROXEL_X,
+        VOLUMETRIC_FROXEL_Y, VOLUMETRIC_FROXEL_Z, VolumetricFogConfig, VolumetricFogSources,
+        supports_froxel_fog_compute,
     };
     #[cfg(feature = "audio-reactive")]
     pub use relic_render::{GpuAudioSpectrum, RelicAudioUniform, SHADER_AUDIO_WGSL};

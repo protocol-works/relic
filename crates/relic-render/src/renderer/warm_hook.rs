@@ -94,6 +94,8 @@ impl Renderer {
         }
         #[cfg(feature = "vat")]
         self.warm_hooked_vat(device, scene, &mut units);
+        #[cfg(feature = "meshlets")]
+        self.warm_hooked_meshlets(device, scene, &mut units);
         (units.compiled, units.remaining)
     }
 
@@ -124,6 +126,30 @@ impl Renderer {
                     })
                     .warm_pipeline(key, mode, profile);
             }
+        }
+    }
+
+    /// One unit for each lit pipeline that the meshlet DAG meshes of `scene` are drawn with.
+    #[cfg(feature = "meshlets")]
+    fn warm_hooked_meshlets(&mut self, device: &wgpu::Device, scene: &Scene, units: &mut Units) {
+        let mut seen = std::collections::HashSet::new();
+        for entry in scene.meshlet_meshes() {
+            let mut key = super::pipeline_key::mesh_pipeline_key(&entry.material);
+            key.double_sided = entry.is_double_sided();
+            let solid = super::pipeline_key::is_solid_opaque(&entry.material, key, 0.0);
+            if !seen.insert((key, solid)) {
+                continue;
+            }
+            let pass = self.meshlet_pass.as_ref();
+            if !units.take(pass.is_none_or(|pass| !pass.has_pipeline(key, solid))) {
+                continue;
+            }
+            let (formats, shared) = (self.formats, self.mesh_shared.resources());
+            self.meshlet_pass
+                .get_or_insert_with(|| {
+                    crate::MeshletPass::with_shared_resources(device, formats, shared.clone())
+                })
+                .warm_pipeline(key, solid);
         }
     }
 }
@@ -185,6 +211,17 @@ mod tests {
         {
             scene.dust_motes = Some(relic_core::DustMotesConfig::new());
         }
+        #[cfg(feature = "meshlets")]
+        {
+            let dag = std::sync::Arc::new(relic_core::build_meshlet_dag(&relic_core::box_mesh(
+                Vec3::ONE,
+            )));
+            scene.add_meshlet_mesh(
+                relic_core::MeshletMesh::new(dag, grey)
+                    .with_cast_shadow(false)
+                    .with_frustum_culled(false),
+            );
+        }
         #[cfg(feature = "dynamic-gi")]
         {
             scene.dynamic_gi = Some(relic_core::DynamicGiConfig::new());
@@ -194,6 +231,10 @@ mod tests {
         #[cfg(feature = "volumetric-clouds")]
         {
             scene.volumetric_clouds = Some(relic_core::VolumetricCloudConfig::new());
+        }
+        #[cfg(feature = "volumetric-fog")]
+        {
+            scene.set_volumetric_fog(Some(relic_core::VolumetricFogConfig::new()));
         }
         scene
     }

@@ -28,6 +28,7 @@ struct TaaUniforms {
 @group(0) @binding(9) var reactive_prev_tex: texture_2d<f32>;
 // Depth may not be read through a filtering sampler: browsers refuse the pipeline.
 @group(0) @binding(10) var depth_sampler: sampler;
+@group(0) @binding(11) var prev_motion_depth_tex: texture_depth_2d;
 
 fn read_color_h(q: vec2<i32>) -> vec4<f16> {
     let raw = vec4<f16>(textureLoad(color_tex, q, 0));
@@ -128,43 +129,68 @@ fn sample_history_len2_h(
     return catmull_rom_h(history_tex, history_uv, out_size);
 }
 
-fn check_closest_depth(q: vec2<i32>, best_d: ptr<function, f32>, best_px: ptr<function, vec2<i32>>) {
-    let d = load_depth(q);
+struct ResolvedMotion {
+    motion: vec2<f32>,
+    closest_depth: f32,
+    is_dynamic: bool,
+};
+
+fn motion_depth_tol(d: f32) -> f32 {
+    return 0.02 * max(1.0 - d, 1e-4) + 1e-5;
+}
+
+fn check_closest_depth_val(
+    q: vec2<i32>,
+    d: f32,
+    best_d: ptr<function, f32>,
+    best_px: ptr<function, vec2<i32>>,
+) {
     if d < *best_d {
         *best_d = d;
         *best_px = q;
     }
 }
 
-fn check_stamped_depth(
+fn check_unoccluded_motion(
     q: vec2<i32>,
     md: f32,
-    best_d: ptr<function, f32>,
-    best_px: ptr<function, vec2<i32>>,
     best_md: ptr<function, f32>,
+    best_mpx: ptr<function, vec2<i32>>,
 ) {
-    let d = load_depth(q);
-    if d < *best_d {
-        *best_d = d;
-        *best_px = q;
+    if md < *best_md {
+        let d = load_depth(q);
+        if md <= d + motion_depth_tol(d) {
+            *best_md = md;
+            *best_mpx = q;
+        }
+    }
+}
+
+fn check_unoccluded_motion_known_d(
+    q: vec2<i32>,
+    d: f32,
+    md: f32,
+    best_md: ptr<function, f32>,
+    best_mpx: ptr<function, vec2<i32>>,
+) {
+    if md < *best_md && md <= d + motion_depth_tol(d) {
         *best_md = md;
+        *best_mpx = q;
     }
 }
 
 fn resolve_motion(
-    bx: i32,
-    by: i32,
     x0: i32,
     x1: i32,
     x2: i32,
     y0: i32,
     y1: i32,
     y2: i32,
-) -> vec2<f32> {
+) -> ResolvedMotion {
     let cam_reprojects = u.flags.w > 0.5;
-    let has_stamped = u.params.z > 0.5;
+    let has_stamped = (u32(u.params.z + 0.5) & 1u) != 0u;
     if !cam_reprojects && !has_stamped {
-        return vec2<f32>(0.0);
+        return ResolvedMotion(vec2<f32>(0.0), -1.0, false);
     }
 
     let p00 = vec2<i32>(x0, y0);
@@ -178,70 +204,153 @@ fn resolve_motion(
     let p22 = vec2<i32>(x2, y2);
 
     if !cam_reprojects {
-        let uv_tl = vec2<f32>(f32(bx), f32(by)) * u.viewport.zw;
-        let uv_br = vec2<f32>(f32(bx + 1), f32(by + 1)) * u.viewport.zw;
+        let uv_tl = vec2<f32>(f32(x1), f32(y1)) * u.viewport.zw;
+        let uv_br = vec2<f32>(f32(x1 + 1), f32(y1 + 1)) * u.viewport.zw;
         let g_tl = textureGather(motion_depth_tex, depth_sampler, uv_tl);
         let g_tr = textureGather(motion_depth_tex, depth_sampler, vec2<f32>(uv_br.x, uv_tl.y));
         let g_bl = textureGather(motion_depth_tex, depth_sampler, vec2<f32>(uv_tl.x, uv_br.y));
         let g_br = textureGather(motion_depth_tex, depth_sampler, uv_br);
         let min4 = min(min(g_tl, g_tr), min(g_bl, g_br));
         if min(min(min4.x, min4.y), min(min4.z, min4.w)) >= 1.0 {
-            return vec2<f32>(0.0);
+            return ResolvedMotion(vec2<f32>(0.0), -1.0, false);
         }
-        let m00 = g_tl.w;
-        let m10 = g_tl.z;
-        let m20 = g_tr.z;
-        let m01 = g_tl.x;
-        let m11 = g_tl.y;
-        let m21 = g_tr.y;
-        let m02 = g_bl.x;
-        let m12 = g_bl.y;
-        let m22 = g_br.y;
-        var closest_depth = load_depth(p11);
-        var closest_px = p11;
-        var closest_md = m11;
-        check_stamped_depth(p00, m00, &closest_depth, &closest_px, &closest_md);
-        check_stamped_depth(p10, m10, &closest_depth, &closest_px, &closest_md);
-        check_stamped_depth(p20, m20, &closest_depth, &closest_px, &closest_md);
-        check_stamped_depth(p01, m01, &closest_depth, &closest_px, &closest_md);
-        check_stamped_depth(p21, m21, &closest_depth, &closest_px, &closest_md);
-        check_stamped_depth(p02, m02, &closest_depth, &closest_px, &closest_md);
-        check_stamped_depth(p12, m12, &closest_depth, &closest_px, &closest_md);
-        check_stamped_depth(p22, m22, &closest_depth, &closest_px, &closest_md);
-        if closest_md < 1.0
-            && abs(closest_md - closest_depth) <= 0.02 * max(1.0 - closest_depth, 1e-4) + 1e-6
-        {
-            return textureLoad(velocity_tex, closest_px, 0).xy;
+        let d11 = load_depth(p11);
+        var best_md = 1.0;
+        var best_mpx = p11;
+        check_unoccluded_motion_known_d(p11, d11, g_tl.y, &best_md, &best_mpx);
+        check_unoccluded_motion(p00, g_tl.w, &best_md, &best_mpx);
+        check_unoccluded_motion(p10, g_tl.z, &best_md, &best_mpx);
+        check_unoccluded_motion(p20, g_tr.z, &best_md, &best_mpx);
+        check_unoccluded_motion(p01, g_tl.x, &best_md, &best_mpx);
+        check_unoccluded_motion(p21, g_tr.y, &best_md, &best_mpx);
+        check_unoccluded_motion(p02, g_bl.x, &best_md, &best_mpx);
+        check_unoccluded_motion(p12, g_bl.y, &best_md, &best_mpx);
+        check_unoccluded_motion(p22, g_br.y, &best_md, &best_mpx);
+        if best_md < 1.0 && best_md <= d11 + motion_depth_tol(d11) {
+            return ResolvedMotion(textureLoad(velocity_tex, best_mpx, 0).xy, -1.0, true);
         }
-        return vec2<f32>(0.0);
+        return ResolvedMotion(vec2<f32>(0.0), -1.0, false);
     }
 
-    var closest_depth = load_depth(p00);
+    let d00 = load_depth(p00);
+    let d10 = load_depth(p10);
+    let d20 = load_depth(p20);
+    let d01 = load_depth(p01);
+    let d11 = load_depth(p11);
+    let d21 = load_depth(p21);
+    let d02 = load_depth(p02);
+    let d12 = load_depth(p12);
+    let d22 = load_depth(p22);
+
+    if has_stamped {
+        let uv_tl = vec2<f32>(f32(x1), f32(y1)) * u.viewport.zw;
+        let uv_br = vec2<f32>(f32(x1 + 1), f32(y1 + 1)) * u.viewport.zw;
+        let g_tl = textureGather(motion_depth_tex, depth_sampler, uv_tl);
+        let g_tr = textureGather(motion_depth_tex, depth_sampler, vec2<f32>(uv_br.x, uv_tl.y));
+        let g_bl = textureGather(motion_depth_tex, depth_sampler, vec2<f32>(uv_tl.x, uv_br.y));
+        let g_br = textureGather(motion_depth_tex, depth_sampler, uv_br);
+        let min4 = min(min(g_tl, g_tr), min(g_bl, g_br));
+        if min(min(min4.x, min4.y), min(min4.z, min4.w)) < 1.0 {
+            var best_md = 1.0;
+            var best_mpx = p11;
+            check_unoccluded_motion_known_d(p11, d11, g_tl.y, &best_md, &best_mpx);
+            check_unoccluded_motion_known_d(p00, d00, g_tl.w, &best_md, &best_mpx);
+            check_unoccluded_motion_known_d(p10, d10, g_tl.z, &best_md, &best_mpx);
+            check_unoccluded_motion_known_d(p20, d20, g_tr.z, &best_md, &best_mpx);
+            check_unoccluded_motion_known_d(p01, d01, g_tl.x, &best_md, &best_mpx);
+            check_unoccluded_motion_known_d(p21, d21, g_tr.y, &best_md, &best_mpx);
+            check_unoccluded_motion_known_d(p02, d02, g_bl.x, &best_md, &best_mpx);
+            check_unoccluded_motion_known_d(p12, d12, g_bl.y, &best_md, &best_mpx);
+            check_unoccluded_motion_known_d(p22, d22, g_br.y, &best_md, &best_mpx);
+            if best_md < 1.0 && best_md <= d11 + motion_depth_tol(d11) {
+                return ResolvedMotion(textureLoad(velocity_tex, best_mpx, 0).xy, d11, true);
+            }
+        }
+    }
+
+    var closest_depth = d00;
     var closest_px = p00;
-    check_closest_depth(p10, &closest_depth, &closest_px);
-    check_closest_depth(p20, &closest_depth, &closest_px);
-    check_closest_depth(p01, &closest_depth, &closest_px);
-    check_closest_depth(p11, &closest_depth, &closest_px);
-    check_closest_depth(p21, &closest_depth, &closest_px);
-    check_closest_depth(p02, &closest_depth, &closest_px);
-    check_closest_depth(p12, &closest_depth, &closest_px);
-    check_closest_depth(p22, &closest_depth, &closest_px);
+    check_closest_depth_val(p10, d10, &closest_depth, &closest_px);
+    check_closest_depth_val(p20, d20, &closest_depth, &closest_px);
+    check_closest_depth_val(p01, d01, &closest_depth, &closest_px);
+    check_closest_depth_val(p11, d11, &closest_depth, &closest_px);
+    check_closest_depth_val(p21, d21, &closest_depth, &closest_px);
+    check_closest_depth_val(p02, d02, &closest_depth, &closest_px);
+    check_closest_depth_val(p12, d12, &closest_depth, &closest_px);
+    check_closest_depth_val(p22, d22, &closest_depth, &closest_px);
 
     let closest_uv = (vec2<f32>(closest_px) + vec2<f32>(0.5)) * u.viewport.zw;
     let ndc = vec2<f32>(closest_uv.x * 2.0 - 1.0, 1.0 - closest_uv.y * 2.0);
     let h = u.reproject * vec4<f32>(ndc, closest_depth, 1.0);
     let history_ndc = h.xy / max(h.w, 1e-6);
     let history_closest = vec2<f32>(history_ndc.x * 0.5 + 0.5, 0.5 - history_ndc.y * 0.5);
-    var motion = select(vec2<f32>(4.0), closest_uv - history_closest, h.w > 1e-6);
-    if has_stamped {
-        let stamped_depth = textureLoad(motion_depth_tex, closest_px, 0);
-        if stamped_depth < 1.0
-            && abs(stamped_depth - closest_depth) <= 0.02 * max(1.0 - closest_depth, 1e-4) + 1e-6
-        {
-            motion = textureLoad(velocity_tex, closest_px, 0).xy;
-        }
+    let cam_motion = select(vec2<f32>(4.0), closest_uv - history_closest, h.w > 1e-6);
+    return ResolvedMotion(cam_motion, closest_depth, false);
+}
+
+fn is_disoccluded_by_prev_object(
+    x0: i32,
+    x1: i32,
+    x2: i32,
+    y0: i32,
+    y1: i32,
+    y2: i32,
+    history_uv: vec2<f32>,
+    known_closest_d: f32,
+    is_dynamic: bool,
+) -> bool {
+    if is_dynamic || (u32(u.params.z + 0.5) & 3u) != 3u {
+        return false;
     }
-    return motion;
+    let half_texel = 0.5 * u.viewport.zw;
+    let gather_uv = clamp(history_uv, half_texel, vec2<f32>(1.0) - half_texel);
+    var prev_md: f32;
+    if u.upscale.z > 0.0 {
+        let uv_tl = clamp(history_uv - half_texel, half_texel, vec2<f32>(1.0) - half_texel);
+        let uv_br = clamp(history_uv + half_texel, half_texel, vec2<f32>(1.0) - half_texel);
+        let g0 = textureGather(prev_motion_depth_tex, depth_sampler, uv_tl);
+        let g1 = textureGather(prev_motion_depth_tex, depth_sampler, vec2<f32>(uv_br.x, uv_tl.y));
+        let g2 = textureGather(prev_motion_depth_tex, depth_sampler, vec2<f32>(uv_tl.x, uv_br.y));
+        let g3 = textureGather(prev_motion_depth_tex, depth_sampler, uv_br);
+        let m4 = min(min(g0, g1), min(g2, g3));
+        prev_md = min(min(m4.x, m4.y), min(m4.z, m4.w));
+    } else {
+        let g_prev = textureGather(prev_motion_depth_tex, depth_sampler, gather_uv);
+        prev_md = min(min(g_prev.x, g_prev.y), min(g_prev.z, g_prev.w));
+    }
+    if prev_md >= 1.0 {
+        return false;
+    }
+    var d_curr = known_closest_d;
+    if d_curr < 0.0 {
+        let d_row0 = min(min(load_depth(vec2<i32>(x0, y0)), load_depth(vec2<i32>(x1, y0))), load_depth(vec2<i32>(x2, y0)));
+        let d_row1 = min(min(load_depth(vec2<i32>(x0, y1)), load_depth(vec2<i32>(x1, y1))), load_depth(vec2<i32>(x2, y1)));
+        let d_row2 = min(min(load_depth(vec2<i32>(x0, y2)), load_depth(vec2<i32>(x1, y2))), load_depth(vec2<i32>(x2, y2)));
+        d_curr = min(min(d_row0, d_row1), d_row2);
+    }
+    var ref_d = d_curr;
+    if u.flags.w > 0.5 {
+        let c_uv = (vec2<f32>(f32(x1), f32(y1)) + vec2<f32>(0.5)) * u.viewport.zw;
+        let c_ndc = vec2<f32>(c_uv.x * 2.0 - 1.0, 1.0 - c_uv.y * 2.0);
+        let hc = u.reproject * vec4<f32>(c_ndc, d_curr, 1.0);
+        if hc.w <= 1e-6 {
+            return true;
+        }
+        ref_d = hc.z / hc.w;
+    }
+    let tol = 0.02 * max(1.0 - ref_d, 1e-4) + 2e-3;
+    return prev_md + tol < ref_d;
+}
+
+fn read_reactive_weight_h(px: vec2<i32>) -> f16 {
+    if u.flags.x <= 0.5 {
+        return 0.0h;
+    }
+    var r = f16(textureLoad(reactive_tex, px, 0).r);
+    if u.flags.y > 0.5 {
+        r = max(r, f16(textureLoad(reactive_prev_tex, px, 0).r));
+    }
+    return clamp(r, 0.0h, 1.0h);
 }
 
 fn accum_taa_tap_h(
@@ -286,30 +395,28 @@ fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
     let y0 = max(px.y - 1, 0);
     let y1 = clamp(px.y, 0, max_px.y);
     let y2 = min(px.y + 1, max_px.y);
+    let center_px = vec2<i32>(x1, y1);
 
-    let motion = resolve_motion(px.x, px.y, x0, x1, x2, y0, y1, y2);
+    let rm = resolve_motion(x0, x1, x2, y0, y1, y2);
+    let motion = rm.motion;
     let uv = (vec2<f32>(px) + vec2<f32>(0.5)) * u.viewport.zw;
     let history_uv = uv - motion;
     let off_screen = any(history_uv < vec2<f32>(0.0)) || any(history_uv > vec2<f32>(1.0));
-    if off_screen {
+    if off_screen || is_disoccluded_by_prev_object(x0, x1, x2, y0, y1, y2, history_uv, rm.closest_depth, rm.is_dynamic) {
         return vec4<f32>(read_color_h(px));
     }
 
     let motion_texels = motion * u.viewport.xy;
     let motion_len2 = dot(motion_texels, motion_texels);
     let motion_px = select(0.0h, f16(min(sqrt(motion_len2), 1.0)), motion_len2 > 0.0);
-    var weight = max(f16(u.params.x), f16(u.params.y) * motion_px);
-    if u.flags.x > 0.5 {
-        weight = max(weight, f16(textureLoad(reactive_tex, px, 0).r));
-        if u.flags.y > 0.5 {
-            weight = max(weight, f16(textureLoad(reactive_prev_tex, px, 0).r));
-        }
-    }
+    let base_weight = max(f16(u.params.x), f16(u.params.y) * motion_px);
+    let reactive = read_reactive_weight_h(center_px);
+    let weight = 1.0h - (1.0h - base_weight) * (1.0h - reactive);
     if weight >= 1.0h {
         return vec4<f32>(read_color_h(px));
     }
 
-    let current = read_color_h(vec2<i32>(x1, y1));
+    let current = read_color_h(center_px);
     let cur_rgb = current.rgb;
     let cur_y = rgb_to_ycocg_h(cur_rgb);
     let cur_yf = vec3<f32>(cur_y);
@@ -433,10 +540,12 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     let dy2 = oy2 * oy2;
 
     let bounded = u.clip.y > 0.5;
-    let motion = resolve_motion(base.x, base.y, x0, x1, x2, y0, y1, y2);
+    let rm = resolve_motion(x0, x1, x2, y0, y1, y2);
+    let motion = rm.motion;
     let history_uv = uv - motion;
     let off_screen = any(history_uv < vec2<f32>(0.0)) || any(history_uv > vec2<f32>(1.0));
-    let fresh = off_screen || u.params.w > 0.5;
+    let disocc = !off_screen && is_disoccluded_by_prev_object(x0, x1, x2, y0, y1, y2, history_uv, rm.closest_depth, rm.is_dynamic);
+    let fresh = off_screen || u.params.w > 0.5 || disocc;
     let motion_texels = motion * u.output.xy;
     let motion_len2 = dot(motion_texels, motion_texels);
     let history = sample_history_len2_h(out_px, history_uv, u.output, motion_len2, fresh);
@@ -492,14 +601,11 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     let cap_max = f16(u.upscale.w);
     let cap = mix(cap_max, min(motion_cap, cap_max), motion_px);
     var prior = select(min(history.a, cap), 0.1h * per_frame, fresh);
-    var marked: f16 = 0.0h;
-    if u.flags.x > 0.5 {
-        marked = f16(textureLoad(reactive_tex, base_px, 0).r);
-        if u.flags.y > 0.5 {
-            marked = max(marked, f16(textureLoad(reactive_prev_tex, base_px, 0).r));
-        }
-        marked = clamp(marked, 0.0h, 1.0h);
-        prior *= 1.0h - marked;
+    let marked = read_reactive_weight_h(base_px);
+    if marked > 1e-4h {
+        let keep = (1.0h - marked) * f16(1.0 - u.params.y);
+        let reactive_cap = per_frame * keep / max(1.0h - keep, 1e-3h);
+        prior = min(prior, reactive_cap);
     }
 
     let rejected = select(max(clamp(2.0h * clip_shift, 0.0h, 1.0h), marked), 1.0h, fresh);

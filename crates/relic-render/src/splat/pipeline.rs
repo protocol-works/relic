@@ -170,3 +170,56 @@ pub(super) fn create_pipeline(
     });
     (pipeline, shader, layout)
 }
+
+/// Render pipeline for compute pre-projected splats (`vs_projected` + `fs_main`, zero bind groups).
+#[cfg(feature = "compute")]
+pub(super) fn create_projected_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    formats: TargetFormats,
+) -> wgpu::RenderPipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("relic-splat-projected-pl"),
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("relic-splat-projected-pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_projected"),
+            compilation_options: Default::default(),
+            buffers: &[
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: 8,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: super::gpu_project::PROJECTED_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4, 3 => Uint32x4],
+                }),
+            ],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &color_target(
+                formats.color,
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: formats.depth_state(false, wgpu::CompareFunction::LessEqual),
+        multisample: formats.multisample(),
+        multiview_mask: None,
+        cache: None,
+    })
+}

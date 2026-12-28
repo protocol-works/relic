@@ -19,6 +19,11 @@ pub use super::shafts_config::{
 #[cfg(feature = "postfx-extended")]
 use super::shafts_config::{VolumetricGoboFallback, pack_volumetric_bounds};
 #[cfg(feature = "postfx-extended")]
+mod f16_wgsl;
+
+#[cfg(feature = "postfx-extended")]
+use self::f16_wgsl::{SHAFT_BLUR_F16_WGSL, SHAFT_BLUR_TEMPORAL_F16_WGSL, SHAFT_COMPOSITE_F16_WGSL};
+#[cfg(feature = "postfx-extended")]
 use super::shafts_wgsl::{
     SHAFT_BLUR_TEMPORAL_WGSL, SHAFT_BLUR_WGSL, SHAFT_COMMON_WGSL, SHAFT_COMPOSITE_WGSL,
     SHAFT_MARCH_WGSL,
@@ -26,7 +31,8 @@ use super::shafts_wgsl::{
 #[cfg(feature = "postfx-extended")]
 use super::stage::{
     Attachment, StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline,
-    fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer, view_entry,
+    fullscreen_shader, fullscreen_shader_maybe_f16, sampler_bind, sampler_entry, uniform_buffer,
+    view_entry,
 };
 #[cfg(feature = "postfx-extended")]
 use super::taa::is_camera_cut;
@@ -472,13 +478,20 @@ impl ShaftStage {
         msaa: bool,
         hdr_format: wgpu::TextureFormat,
     ) -> ShaftPipelines {
+        let use_f16 = crate::context::supports_shader_f16(device);
         let depth_shader = |label, body: &str| {
             let source = format!("{SHAFT_COMMON_WGSL}\n{body}");
             fullscreen_shader(device, label, Some(msaa), &source)
         };
-        let nodepth_shader = |label, body: &str| {
+        let depth_shader_opt_f16 = |label, f32_body: &str, f16_body: &str| {
+            let body = if use_f16 { f16_body } else { f32_body };
             let source = format!("{SHAFT_COMMON_WGSL}\n{body}");
-            fullscreen_shader(device, label, None, &source)
+            fullscreen_shader_maybe_f16(device, label, Some(msaa), use_f16, &source)
+        };
+        let nodepth_shader_opt_f16 = |label, f32_body: &str, f16_body: &str| {
+            let body = if use_f16 { f16_body } else { f32_body };
+            let source = format!("{SHAFT_COMMON_WGSL}\n{body}");
+            fullscreen_shader_maybe_f16(device, label, None, use_f16, &source)
         };
         let depth_layout = |label, extra: &[wgpu::BindGroupLayoutEntry]| {
             let mut entries = vec![
@@ -526,12 +539,21 @@ impl ShaftStage {
         );
         let composite_bgl = depth_layout("relic-shafts-composite-bgl", &[sampled_texture_entry(2)]);
         let march_shader = depth_shader("relic-shafts-march-shader", SHAFT_MARCH_WGSL);
-        let blur_shader = nodepth_shader("relic-shafts-blur-shader", SHAFT_BLUR_WGSL);
-        let blur_temporal_shader = depth_shader(
+        let blur_shader = nodepth_shader_opt_f16(
+            "relic-shafts-blur-shader",
+            SHAFT_BLUR_WGSL,
+            SHAFT_BLUR_F16_WGSL,
+        );
+        let blur_temporal_shader = depth_shader_opt_f16(
             "relic-shafts-blur-temporal-shader",
             SHAFT_BLUR_TEMPORAL_WGSL,
+            SHAFT_BLUR_TEMPORAL_F16_WGSL,
         );
-        let composite_shader = depth_shader("relic-shafts-composite-shader", SHAFT_COMPOSITE_WGSL);
+        let composite_shader = depth_shader_opt_f16(
+            "relic-shafts-composite-shader",
+            SHAFT_COMPOSITE_WGSL,
+            SHAFT_COMPOSITE_F16_WGSL,
+        );
         let composite_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-shafts-composite-pl"),
             bind_group_layouts: &[Some(&composite_bgl)],

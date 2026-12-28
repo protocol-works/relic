@@ -167,7 +167,7 @@ own work: an interaction test that needs no GPU, and PNG snapshots at two timest
 
 [Architecture](ARCHITECTURE.md) · [`relic` guide](crates/relic/README.md) ·
 [`relic-rune` guide](crates/relic-rune/README.md) · [Examples](examples/README.md) ·
-[Showcase](SHOWCASE.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) ·
+[Showcase](SHOWCASE.md) · [Changesets](changelog.d/README.md) · [Security](SECURITY.md) ·
 [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 ## Contributing

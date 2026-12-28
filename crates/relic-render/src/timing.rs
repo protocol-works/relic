@@ -295,7 +295,7 @@ impl PassTimer {
 
     /// Timestamp writes for a compute sub-pass, recording `coarse` in [`GpuTimingDetail::Coarse`]
     /// mode and `detailed` in [`GpuTimingDetail::Detailed`] mode.
-    #[cfg(feature = "compute")]
+    #[cfg(any(feature = "compute", feature = "volumetric-fog"))]
     #[inline]
     pub(crate) fn compute_pass_sub(
         &self,
@@ -335,7 +335,7 @@ pub(crate) fn sub_pass_writes<'a>(
 }
 
 /// [`PassTimer::compute_pass_sub`] through an optional timer: `None` while timings are off.
-#[cfg(feature = "compute")]
+#[cfg(any(feature = "compute", feature = "volumetric-fog"))]
 #[inline]
 pub(crate) fn sub_compute_pass_writes<'a>(
     timer: Option<&'a PassTimer>,

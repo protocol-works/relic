@@ -96,6 +96,13 @@ impl Renderer {
                 self.prepare_virtual_shadows(
                     device, queue, encoder, scene, shadow_cam, frame, &mut lit, scratch,
                 );
+                #[cfg(feature = "meshlets")]
+                {
+                    scratch.shadow_frustums.clear();
+                    scratch.shadow_frustums.extend_from_slice(
+                        &shadow_frustums[..self.shadow_count.min(crate::shadow::MAX_SHADOW_MAPS)],
+                    );
+                }
                 #[cfg(feature = "xr")]
                 if let PrepareEyeMode::StereoPrimary { out_shared, .. } = other {
                     *out_shared = Some((lighting.clone(), lit.clone()));
@@ -123,8 +130,19 @@ impl Renderer {
         lit: &LitFrameBindings,
         frame: u64,
         #[cfg_attr(
-            not(feature = "skinned"),
-            expect(unused_variables, reason = "scratch is read when `skinned` is enabled")
+            not(feature = "meshlets"),
+            expect(
+                unused_variables,
+                reason = "target_size is read when `meshlets` is enabled"
+            )
+        )]
+        target_size: Option<[u32; 2]>,
+        #[cfg_attr(
+            not(any(feature = "skinned", feature = "meshlets")),
+            expect(
+                unused_variables,
+                reason = "scratch is read when `skinned` or `meshlets` is enabled"
+            )
         )]
         scratch: &PrepareScratch,
     ) {
@@ -143,6 +161,13 @@ impl Renderer {
         }
         let formats = self.formats;
         let hdr_output = self.hdr_output;
+        #[cfg(feature = "meshlets")]
+        let meshlet_use_gpu_cull =
+            self.use_gpu_cull_for_view(target_size) && right_camera.is_none();
+        #[cfg(feature = "meshlets")]
+        let meshlet_vh = target_size
+            .map_or(self.viewport[1], |[_, h]| h as f32)
+            .max(1.0);
         if let Some(enc) = encoder.as_deref_mut()
             && let Some(cache) = self.ibl_cache.get_mut()
         {
@@ -283,6 +308,29 @@ impl Renderer {
             &self.material_bgs,
             &mut self.skinned_pass,
             scratch,
+        );
+
+        #[cfg(feature = "meshlets")]
+        Self::upload_meshlet_pass(
+            queue,
+            &mut uploader,
+            scene,
+            camera,
+            right_camera,
+            lighting,
+            lit,
+            shadow_view,
+            shadow_sampler,
+            ibl_env,
+            grab_view,
+            formats,
+            meshlet_vh,
+            meshlet_use_gpu_cull,
+            &self.shadow_is_octa,
+            &scratch.collected_meshlets,
+            &scratch.shadow_frustums,
+            &mut self.meshlet_pass,
+            &mut self.stats,
         );
     }
 

@@ -388,7 +388,7 @@ impl OffscreenTarget {
     /// Begins a continuation fragment-free depth pre-pass loading the already-populated depth
     /// attachment (`LoadOp::Load`) and storing updated depth (`StoreOp::Store`), used to stamp
     /// late-phase disoccluded indirect draws after Hi-Z pyramid construction.
-    #[cfg(feature = "compute")]
+    #[cfg(any(feature = "compute", feature = "meshlets"))]
     pub(crate) fn begin_depth_prepass_load<'e>(
         &self,
         encoder: &'e mut wgpu::CommandEncoder,

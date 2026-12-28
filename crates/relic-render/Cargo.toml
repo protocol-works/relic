@@ -115,6 +115,13 @@ dust-motes = ["relic-core/dust-motes"]
 # (`StrandParams`) in the `FullPhysical` PBR shader. Default OFF so slim default/WASM builds pay
 # zero code size when unused.
 pbr-strand = ["relic-core/pbr-strand"]
+# Opt-in Nanite-lite meshlet DAG LOD & GPU two-phase Hi-Z / backface-cone cluster culling (`MeshletPass`).
+# Default OFF so slim default/WASM builds pay zero code size when unused.
+meshlets = ["relic-core/meshlets"]
+# Opt-in 160×90×64 3D froxel volumetric fog & local-light/volume scattering (`FroxelFogPass`,
+# `VolumetricFogConfig`, `FogVolume`). Default OFF so slim default/WASM builds pay zero code size
+# when unused.
+volumetric-fog = ["relic-core/volumetric-fog"]
 # Opt-in dynamic world-space DDGI-lite irradiance + Chebyshev visibility probe grid (`DynamicGiPass`,
 # `DynamicGiConfig`). Default OFF so slim default/WASM builds pay zero code size when unused.
 dynamic-gi = ["relic-core/dynamic-gi"]
