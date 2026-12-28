@@ -534,6 +534,14 @@ mod tests {
                 }),
             ),
             (
+                "how much history water drops",
+                Box::new(move |s| {
+                    if let Some(w) = s.water_mut(pool) {
+                        w.surface.taa_reactivity = 0.0;
+                    }
+                }),
+            ),
+            (
                 "water's course",
                 Box::new(move |s| {
                     if let Some(w) = s.water_mut(pool) {

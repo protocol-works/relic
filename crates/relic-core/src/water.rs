@@ -75,6 +75,10 @@ impl WaveLayer {
 /// Shortest accepted ripple wavelength in world units.
 const MIN_WAVELENGTH: f32 = 1e-3;
 
+/// Share of its history that temporal anti-aliasing drops on water unless told otherwise (see
+/// [`WaterSurface::taa_reactivity`]).
+pub const DEFAULT_TAA_REACTIVITY: f32 = 0.88;
+
 /// Default per-step energy retention factor for the 2D shallow-water ripple simulation.
 #[cfg(feature = "water-ripples")]
 pub const DEFAULT_RIPPLE_DAMPING: f32 = 0.985;
@@ -131,13 +135,20 @@ pub struct WaterSurface {
     /// Drift of both layers in world units per second on the local `XZ` plane: the current of
     /// a river or a stream (default zero, still water).
     pub flow: Vec2,
-    /// Seconds at which the water stands, instead of [`crate::Scene::time`] (`None`, the default). Water that is given
-    /// the same time in every frame stands still, and runs backwards when that time does.
+    /// Seconds at which the water stands, instead of [`crate::Scene::time`] (`None`, the default).
+    /// Water that is given the same time in every frame stands still, and runs backwards when that
+    /// time does.
     pub clock: Option<f32>,
-    /// Whether refractive meshes show this water behind them (default `false`). They refract the opaque scene alone
-    /// otherwise, and a drop over a pool shows its dry bed. It costs a second copy of the picture in frames that have
-    /// both in view; mirrored and stereo views do without it.
+    /// Whether refractive meshes show this water behind them (default `false`). They refract the
+    /// opaque scene alone otherwise, and a drop over a pool shows its dry bed. It costs a second
+    /// copy of the picture in frames that have both in view; mirrored and stereo views do without.
     pub behind_glass: bool,
+    /// How much of its history temporal anti-aliasing drops on this water while something moves
+    /// (`0.0..=1.0`, default [`DEFAULT_TAA_REACTIVITY`]). `1.0` shows every frame alone: ripples
+    /// never smear, and thin edges and glitter flicker. `0.0` averages the water like solid ground,
+    /// which keeps a calm sea, its horizon and what is mirrored in it steady, and blurs lively
+    /// ripples.
+    pub taa_reactivity: f32,
     /// How far the ripples bend what the water reflects and what is seen through it: the
     /// distance in world units at which reflected things are taken to stand, and the deepest
     /// water whose bed the ripples still shift (`0.0` = a flat mirror with a rippled highlight).
@@ -219,6 +230,7 @@ impl WaterSurface {
             flow: Vec2::ZERO,
             clock: None,
             behind_glass: false,
+            taa_reactivity: DEFAULT_TAA_REACTIVITY,
             distortion: 1.0,
             normal_map: None,
             shallow_color: srgb_to_linear(hex_rgb(0x7fd6c8)),
@@ -272,6 +284,14 @@ impl WaterSurface {
     #[must_use]
     pub fn with_behind_glass(mut self, behind_glass: bool) -> Self {
         self.behind_glass = behind_glass;
+        self
+    }
+
+    /// Sets how much of its history temporal anti-aliasing drops on this water (`0.0..=1.0`, see
+    /// [`Self::taa_reactivity`]).
+    #[must_use]
+    pub fn with_taa_reactivity(mut self, reactivity: f32) -> Self {
+        self.taa_reactivity = reactivity.clamp(0.0, 1.0);
         self
     }
 
@@ -663,6 +683,15 @@ pub fn ripple_normal_map(size: u32) -> Texture2D {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taa_reactivity_is_a_share_and_stays_as_it_was_by_default() {
+        for surface in [WaterSurface::lake(), WaterSurface::stream(Vec2::X)] {
+            assert_eq!(surface.taa_reactivity, 0.88);
+            assert_eq!(surface.with_taa_reactivity(-1.0).taa_reactivity, 0.0);
+            assert_eq!(surface.with_taa_reactivity(3.0).taa_reactivity, 1.0);
+        }
+    }
 
     #[test]
     fn wave_offsets_are_a_wrapped_function_of_time() {

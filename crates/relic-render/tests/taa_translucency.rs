@@ -1,5 +1,5 @@
 //! GPU tests of temporal anti-aliasing over what blends or flows: water along a course, with a clock
-//! of its own and behind glass, and translucent instances drawn in order.
+//! of its own and behind glass, water that keeps its history, and translucent instances drawn in order.
 //!
 //! None of these has motion vectors, so each frame is compared with one that has no history.
 //! Skips (passes) when no GPU adapter is available, e.g. on CI runners or in sandboxes.
@@ -8,10 +8,13 @@
 
 mod taa_support;
 
-use relic_core::glam::{Mat4, Vec2, Vec3};
+use std::ops::Range;
+
+use relic_core::glam::{Mat4, Quat, Vec2, Vec3};
 use relic_core::{
-    AmbientLight, BlendMode, BoxGeometry, DirectionalLight, InstancedMesh, Mesh, NodeId, Scene,
-    StandardMaterial, Texture2D, Water, WaterCourse, WaterSection, WaterSurface,
+    AmbientLight, BlendMode, BoxGeometry, Camera, DirectionalLight, InstancedMesh, Mesh, NodeId,
+    PerspectiveCamera, Scene, StandardMaterial, Texture2D, Transform, Water, WaterCourse,
+    WaterSection, WaterSurface, WaveLayer,
 };
 use relic_render::GpuContext;
 use taa_support::*;
@@ -168,4 +171,106 @@ fn moving_translucent_instances_leave_no_trail() {
         eprintln!("translucent instances, depth write {depth_write}: {trail:.4?}");
         assert!(trail.0 < 0.015, "depth write {depth_write}: {}", trail.0);
     }
+}
+
+/// How much the pixels in `columns` and `rows` change from one frame to the next while `edit` moves
+/// `scene`, and how far they are from the same frames drawn without any history, as means.
+fn unrest(
+    gpu: &GpuContext,
+    mut scene: Scene,
+    cam: &Camera,
+    (columns, rows): (Range<u32>, Range<u32>),
+    edit: impl Fn(&mut Scene, u32),
+) -> (f32, f32) {
+    let mut rig = Box::new(Rig::new(gpu, W, H, 1));
+    let mut plain = Box::new(Rig::new(gpu, W, H, 1));
+    rig.converge(&scene, cam, taa());
+    let apart = |a: &Frame, b: &Frame| {
+        let all = columns
+            .clone()
+            .flat_map(|x| rows.clone().map(move |y| (x, y)));
+        let sum: f32 = all.map(|(x, y)| (a.luma(x, y) - b.luma(x, y)).abs()).sum();
+        sum / (columns.len() * rows.len()) as f32
+    };
+    let (mut jumps, mut off) = (0.0, 0.0);
+    let mut last: Option<Frame> = None;
+    for step in 1..=24 {
+        edit(&mut scene, step);
+        let jittered = rig.composer.taa_jittered_camera(cam);
+        let shown = rig.render(&scene, cam, taa());
+        // What the edit itself starts anew has settled by then.
+        if step > 8 {
+            off += apart(&shown, &plain.render(&scene, &jittered, bare())) / 16.0;
+            jumps += last.map_or(0.0, |last| apart(&shown, &last)) / 16.0;
+        }
+        last = Some(shown);
+    }
+    (jumps, off)
+}
+
+/// Rippling water under a bright and a dark sky: all of it glitters.
+#[test]
+fn water_keeps_as_much_of_its_history_as_it_is_told() {
+    let Some(gpu) = gpu() else { return };
+    let cam = PerspectiveCamera::new(0.7, W as f32 / H as f32, 0.1, 200.0)
+        .look_at(Vec3::new(0.0, 1.2, 6.0), Vec3::new(0.0, 0.0, -6.0))
+        .into_camera();
+    let of = |reactivity: Option<f32>| {
+        let mut scene = Scene::new()
+            .with_background(0x101826)
+            .with_directional_light(DirectionalLight::new(Vec3::new(0.0, 0.25, -1.0), 3.0));
+        let mut surface = WaterSurface::lake()
+            .with_layer(0, WaveLayer::new(Vec2::X, 0.5, 0.4))
+            .with_layer(1, WaveLayer::new(Vec2::new(-0.4, 1.0), 0.3, 0.3));
+        if let Some(reactivity) = reactivity {
+            surface = surface.with_taa_reactivity(reactivity);
+        }
+        scene.add_water(Water::new(60.0, 60.0).with_surface(surface));
+        let view = (0..W, H / 2..H);
+        unrest(&gpu, scene, &cam, view, |s, step| {
+            s.time = step as f32 / 60.0;
+        })
+    };
+    let [steady, usual, lively] = [Some(0.0), None, Some(1.0)].map(of);
+    eprintln!("water at 0: {steady:.4?}, as ever: {usual:.4?}, at 1: {lively:.4?}");
+    assert!(lively.1 < 0.001, "every frame alone: {}", lively.1);
+    assert!(
+        steady.0 < 0.5 * lively.0,
+        "steadier: {steady:?}, {lively:?}"
+    );
+    assert!(steady.0 < 0.7 * usual.0 && usual.0 < lively.0, "{usual:?}");
+}
+
+/// A fence before a wall, both far away, and water behind them that is further still.
+#[test]
+fn water_far_behind_something_leaves_its_history_alone() {
+    let Some(gpu) = gpu() else { return };
+    let cam = PerspectiveCamera::new(0.7, W as f32 / H as f32, 0.1, 400.0)
+        .look_at(Vec3::ZERO, Vec3::NEG_Z)
+        .into_camera();
+    let of = |wet: bool| {
+        let mut scene = Scene::new().with_background(0x808080);
+        let paint = |hex| StandardMaterial::emissive_hex(hex, 0.6);
+        let wall = BoxGeometry::new(60.0, 40.0, 0.5);
+        scene.add_mesh(Mesh::new(wall, paint(0x101010)).with_xyz(0.0, 0.0, -60.0));
+        for k in -20..=20 {
+            let post = BoxGeometry::new(0.12, 30.0, 0.1);
+            let x = k as f32 * 0.71;
+            scene.add_mesh(Mesh::new(post, paint(0xffffff)).with_xyz(x, 0.0, -58.0));
+        }
+        if wet {
+            let upright = Transform::from_xyz(0.0, 0.0, -90.0)
+                .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2));
+            scene.add_water(Water::new(200.0, 200.0).with_transform(upright));
+        }
+        let middle = (W / 4..W / 4 * 3, H / 4..H / 4 * 3);
+        unrest(&gpu, scene, &cam, middle, |s, step| {
+            s.time = step as f32 / 60.0
+        })
+        .0
+    };
+    let [with, without] = [true, false].map(of);
+    eprintln!("a far fence before water: {with:.4}, alone: {without:.4}");
+    assert!(without > 0.001, "there is something to steady: {without}");
+    assert!(with < 1.05 * without, "{with} against {without}");
 }

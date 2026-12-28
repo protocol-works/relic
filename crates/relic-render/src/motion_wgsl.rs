@@ -417,11 +417,15 @@ struct ReactiveCamera {
 
 @group(0) @binding(0) var<uniform> u: ReactiveCamera;
 
-fn unoccluded_weight(frag_pos: vec4<f32>, weight: f32) -> f32 {
+/// `weight`, unless something stands before the surface at `frag_pos`, whose depth changes by `slope`
+/// from pixel to pixel.
+fn unoccluded_weight(frag_pos: vec4<f32>, slope: f32, weight: f32) -> f32 {
     let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
     let px = clamp(vec2<i32>(frag_pos.xy), vec2<i32>(0), max_px);
     let d = textureLoad(scene_depth, px, 0);
-    if frag_pos.z > d + 1.5e-3 {
+    // Far away little depth is left between things: a fixed tolerance would mark what stands well
+    // before the surface. `slope` is for depth samples beside the middle of the pixel.
+    if frag_pos.z > d + min(0.02 * max(1.0 - d, 1e-4) + 1e-5 + slope, 1.5e-3) {
         return 0.0;
     }
     return weight;
@@ -472,7 +476,8 @@ fn vs_reactive_mesh(v: MeshVertIn) -> ReactiveOut {
 
 @fragment
 fn fs_reactive_mesh(in: ReactiveOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(unoccluded_weight(in.position, in.weight), 0.0, 0.0, 1.0);
+    let slope = fwidth(in.position.z);
+    return vec4<f32>(unoccluded_weight(in.position, slope, in.weight), 0.0, 0.0, 1.0);
 }
 
 struct WaterInstIn {
@@ -581,6 +586,7 @@ fn vs_reactive_point(v: PointVertIn) -> PointReactiveOut {
 
 @fragment
 fn fs_reactive_point(in: PointReactiveOut) -> @location(0) vec4<f32> {
+    let slope = fwidth(in.position.z);
     let r2 = dot(in.uv, in.uv);
     if r2 >= 1.0 {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
@@ -590,6 +596,6 @@ fn fs_reactive_point(in: PointReactiveOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
     let w = clamp(0.45 + 0.50 * disc, 0.45, 0.95);
-    return vec4<f32>(unoccluded_weight(in.position, w), 0.0, 0.0, 1.0);
+    return vec4<f32>(unoccluded_weight(in.position, slope, w), 0.0, 0.0, 1.0);
 }
 "#;

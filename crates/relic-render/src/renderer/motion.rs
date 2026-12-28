@@ -628,9 +628,10 @@ impl Renderer {
             // One for each, also if it were gone: they are drawn by their place in this list.
             let entry = scene.waters().iter().find(|w| w.node == node);
             let size = entry.map_or(glam::Vec2::ZERO, crate::water::vertex_scale);
+            let reactivity = entry.map_or(0.0, |w| w.surface.taa_reactivity.clamp(0.0, 1.0));
             waters.push(WaterReactiveInstance {
                 world: scene.world_matrix(node).to_cols_array_2d(),
-                size_weight: [size.x, size.y, 0.88, 0.0],
+                size_weight: [size.x, size.y, reactivity, 0.0],
             });
         }
         #[cfg(not(feature = "water"))]

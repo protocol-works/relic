@@ -293,7 +293,8 @@ pub use volumetric_fog::{FogVolume, FogVolumeShape, MAX_FOG_VOLUMES, VolumetricF
 #[cfg(feature = "water-ripples")]
 pub use water::{DEFAULT_RIPPLE_DAMPING, WaterRippleImpulse};
 pub use water::{
-    Water, WaterCourse, WaterEntry, WaterSection, WaterSurface, WaveLayer, ripple_normal_map,
+    DEFAULT_TAA_REACTIVITY, Water, WaterCourse, WaterEntry, WaterSection, WaterSurface, WaveLayer,
+    ripple_normal_map,
 };
 #[cfg(feature = "foliage-wind")]
 pub use wind::WindConfig;
