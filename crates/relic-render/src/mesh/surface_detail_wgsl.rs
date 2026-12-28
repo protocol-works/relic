@@ -74,11 +74,14 @@ pub(crate) const DETAIL_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: der
     let dn1 = dpdx(unit_world_n);
     let dn2 = dpdy(unit_world_n);
     let surface_n = unit_world_n * select(-1.0, 1.0, front_facing);
-    let surface_uv = parallax_uv(in.uv, in.world_pos, surface_n, dp1, dp2, duv1, duv2);
     // The mip bias (`u.irr_fog.y`) scales the gradients of every map read.
-    let lod_scale = exp2(u.irr_fog.y);
+    var lod_scale = 1.0;
+    if (u.irr_fog.y != 0.0) {
+        lod_scale = exp2(u.irr_fog.y);
+    }
     let gx = duv1 * lod_scale;
     let gy = duv2 * lod_scale;
+    let surface_uv = parallax_uv(in.uv, in.world_pos, surface_n, dp1, dp2, duv1, duv2, gx, gy);
     let mat_skip = u32(lightmap_params.z + 0.5);
     var albedo_sample = vec4<f32>(1.0);
     var normal_sample = vec4<f32>(128.0 / 255.0, 128.0 / 255.0, 1.0, 1.0);
@@ -232,30 +235,33 @@ fn parallax_steps(cos_view: f32) -> u32 {
     return clamp(u32(steps), 1u, MAX_PARALLAX_STEPS);
 }
 
-// Depth below the surface of the height in the normal map's alpha at `uv`, read at the same
-// mip bias (`u.irr_fog.y`) as the other maps.
-fn parallax_depth(uv: vec2<f32>, duv1: vec2<f32>, duv2: vec2<f32>) -> f32 {
-    let lod_scale = exp2(u.irr_fog.y);
-    return 1.0 - textureSampleGrad(normal_tex, mat_sampler, uv, duv1 * lod_scale, duv2 * lod_scale).a;
+// Depth below the surface of the height in the normal map's alpha at `uv`, read at the
+// precomputed isotropic mip level `pom_lod` (single bilinear/trilinear tap per march step).
+fn parallax_depth(uv: vec2<f32>, pom_lod: f32) -> f32 {
+    return 1.0 - textureSampleLevel(normal_tex, mat_sampler, uv, pom_lod).a;
 }
 
 // `relic_core::Parallax::trace`: the ray shifts the UV by `shift` from the surface to the
 // deepest point. It drops `steps` layers at most; the hit is placed where the straight line
 // between the last two layers crosses the height field.
 //
-// It reads with explicit gradients only: the loop's exit differs per pixel.
+// It reads with explicit LOD only: the loop's exit differs per pixel.
 fn parallax_march(
     uv: vec2<f32>,
     shift: vec2<f32>,
     steps: u32,
-    duv1: vec2<f32>,
-    duv2: vec2<f32>,
+    gx: vec2<f32>,
+    gy: vec2<f32>,
 ) -> vec2<f32> {
+    let normal_dim = vec2<f32>(textureDimensions(normal_tex, 0));
+    let gx_t = gx * normal_dim;
+    let gy_t = gy * normal_dim;
+    let pom_lod = max(0.5 * log2(max(max(dot(gx_t, gx_t), dot(gy_t, gy_t)), 1e-8)), 0.0);
     let layer = 1.0 / f32(steps);
     let delta = shift * layer;
     var at = uv;
     var depth = 0.0;
-    var below = parallax_depth(at, duv1, duv2);
+    var below = parallax_depth(at, pom_lod);
     var prev_at = at;
     var prev_depth = depth;
     var prev_below = below;
@@ -268,7 +274,7 @@ fn parallax_march(
         prev_below = below;
         at = at + delta;
         depth = depth + layer;
-        below = parallax_depth(at, duv1, duv2);
+        below = parallax_depth(at, pom_lod);
     }
     let after = below - depth;
     let before = prev_below - prev_depth;
@@ -291,6 +297,8 @@ fn parallax_uv(
     dp2: vec3<f32>,
     duv1: vec2<f32>,
     duv2: vec2<f32>,
+    gx: vec2<f32>,
+    gy: vec2<f32>,
 ) -> vec2<f32> {
     var result = uv;
     let scale = surface_detail.parallax.x;
@@ -300,20 +308,22 @@ fn parallax_uv(
         let v = to_eye / max(distance, 1e-6);
         let cos_view = dot(v, n);
         let fade = parallax_fade(distance);
-        let sigma_x = cross(dp2, n);
-        let sigma_y = cross(n, dp1);
-        let det = dot(dp1, sigma_x);
-        if fade > 0.0 && cos_view > 0.0 && abs(det) > 1e-30 {
-            let grad_u = (sigma_x * duv1.x + sigma_y * duv2.x) / det;
-            let grad_v = (sigma_x * duv1.y + sigma_y * duv2.y) / det;
-            let len_u = length(grad_u);
-            let len_v = length(grad_v);
-            if min(len_u, len_v) > 1e-4 * max(len_u, len_v) {
-                let repeat = inverseSqrt(len_u * len_v);
-                let along = v - n * cos_view;
-                let toward_eye = vec2<f32>(dot(along, grad_u), dot(along, grad_v)) * repeat;
-                let shift = -toward_eye / max(cos_view, PARALLAX_MIN_COS) * (scale * fade);
-                result = parallax_march(uv, shift, parallax_steps(cos_view), duv1, duv2);
+        if fade > 0.0 && cos_view > 0.0 {
+            let sigma_x = cross(dp2, n);
+            let sigma_y = cross(n, dp1);
+            let det = dot(dp1, sigma_x);
+            if abs(det) > 1e-30 {
+                let grad_u = (sigma_x * duv1.x + sigma_y * duv2.x) / det;
+                let grad_v = (sigma_x * duv1.y + sigma_y * duv2.y) / det;
+                let len_u = length(grad_u);
+                let len_v = length(grad_v);
+                if min(len_u, len_v) > 1e-4 * max(len_u, len_v) {
+                    let repeat = inverseSqrt(len_u * len_v);
+                    let along = v - n * cos_view;
+                    let toward_eye = vec2<f32>(dot(along, grad_u), dot(along, grad_v)) * repeat;
+                    let shift = -toward_eye / max(cos_view, PARALLAX_MIN_COS) * (scale * fade);
+                    result = parallax_march(uv, shift, parallax_steps(cos_view), gx, gy);
+                }
             }
         }
     }

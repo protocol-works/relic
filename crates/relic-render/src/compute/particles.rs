@@ -26,16 +26,14 @@ use super::{
 #[path = "particles_wgsl.rs"]
 mod particles_wgsl;
 
-pub(super) use particles_wgsl::PARTICLE_RENDER_WGSL;
 use particles_wgsl::{
     PARTICLE_COMPUTE_BINDINGS_WGSL, PARTICLE_COMPUTE_BODY_WGSL, PARTICLE_DEPTH_1X_DECL,
     PARTICLE_DEPTH_MSAA_DECL,
 };
+pub(super) use particles_wgsl::{PARTICLE_RENDER_F16_WGSL, PARTICLE_RENDER_WGSL};
 
 const PARTICLE_WORKGROUP_SIZE: u32 = 256;
 const FLOOR_RESTITUTION: f32 = 0.55;
-
-const MASK_QUAD_INDICES: [u16; 6] = [0, 1, 2, 2, 1, 3];
 
 pub(super) const PARTICLE_INSTANCE_ATTRS: [wgpu::VertexAttribute; 3] = [
     wgpu::VertexAttribute {
@@ -329,7 +327,6 @@ pub(super) struct ParticleDrawUniforms {
 pub struct GpuParticleSystem {
     device: wgpu::Device,
     particle_buf: wgpu::Buffer,
-    quad_ib: wgpu::Buffer,
     sim_uniform_buf: wgpu::Buffer,
     sim_uniform_stride: u64,
     sim_slot_cursor: AtomicU32,
@@ -401,12 +398,6 @@ impl GpuParticleSystem {
                 | wgpu::BufferUsages::VERTEX
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
-        });
-
-        let quad_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("relic-compute-particle-quad-ib"),
-            contents: bytemuck::cast_slice(&MASK_QUAD_INDICES),
-            usage: wgpu::BufferUsages::INDEX,
         });
 
         let sim_struct_size = std::mem::size_of::<ParticleSimUniforms>();
@@ -569,7 +560,6 @@ impl GpuParticleSystem {
         Some(Self {
             device: device.clone(),
             particle_buf,
-            quad_ib,
             sim_uniform_buf,
             sim_uniform_stride,
             sim_slot_cursor: AtomicU32::new(0),
@@ -904,7 +894,7 @@ impl GpuParticleSystem {
     }
 
     /// Zero-copy instanced billboard draw of `0..self.active_count` directly from the GPU storage
-    /// buffer in a single indexed draw call (`draw_indexed(0..6, 0, 0..self.active_count)`).
+    /// buffer in a single non-indexed equilateral-triangle draw call (`draw(0..3, 0..self.active_count)`).
     pub fn draw(&self, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, camera: &Camera) {
         if self.active_count == 0 {
             return;
@@ -917,7 +907,7 @@ impl GpuParticleSystem {
         if probe {
             self.probe_light.bind_for_draw(pass);
         }
-        self.draw_quads(pass);
+        self.draw_billboards(pass);
     }
 
     /// Marks the pixels the particles cover, as [`Self::draw`] with the same `camera` places
@@ -938,15 +928,14 @@ impl GpuParticleSystem {
         let dyn_offset = self.write_draw_uniforms(queue, camera);
         self.pipelines.set_for_mask(&self.device, pass);
         pass.set_bind_group(0, &self.draw_bg, &[dyn_offset]);
-        self.draw_quads(pass);
+        self.draw_billboards(pass);
         true
     }
 
-    /// Binds the particle instance buffer and draws two indexed triangles (`TriangleList`) per active particle.
-    fn draw_quads(&self, pass: &mut wgpu::RenderPass<'_>) {
+    /// Binds the particle instance buffer and draws one circumscribing equilateral triangle per active particle.
+    fn draw_billboards(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_vertex_buffer(0, self.particle_buf.slice(..));
-        pass.set_index_buffer(self.quad_ib.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(0..6, 0, 0..self.active_count);
+        pass.draw(0..3, 0..self.active_count);
     }
 
     /// Writes the billboard uniforms for `camera` into the next ring slot, returning its offset.
@@ -1356,5 +1345,36 @@ mod tests {
             "expected zero WebGPU validation errors in particle TriMesh rim bounce test, got {validation_err:?}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn particle_render_wgsl_f32_and_f16_validate_with_and_without_probe() {
+        use wgpu::naga::front::wgsl;
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        use crate::compute::particle_probe_light::PROBE_SHADER;
+        use crate::irradiance_volume::probe_variant_wgsl;
+
+        for (label, tmpl, caps) in [
+            (
+                "f32",
+                PARTICLE_RENDER_WGSL,
+                Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            ),
+            (
+                "f16",
+                PARTICLE_RENDER_F16_WGSL,
+                Capabilities::SHADER_FLOAT16,
+            ),
+        ] {
+            for probe in [false, true] {
+                let src = probe_variant_wgsl(tmpl, probe, PROBE_SHADER);
+                let module = wgsl::parse_str(&src)
+                    .unwrap_or_else(|e| panic!("parse {label} probe={probe}: {e}"));
+                Validator::new(ValidationFlags::all(), caps)
+                    .validate(&module)
+                    .unwrap_or_else(|e| panic!("validate {label} probe={probe}: {e:?}"));
+            }
+        }
     }
 }

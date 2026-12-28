@@ -434,14 +434,14 @@ fn eval_direct_brdf(
     let h = normalize(surf.v + l);
     let ndoth = max(dot(surf.n, h), 0.0);
     let vdoth = max(dot(surf.v, h), 0.0);
+    let ndoth2 = ndoth * ndoth;
 
     let d = ggx_d(surf, h, ndoth);
-    let gl = ndotl / max(ndotl * (1.0 - surf.k_direct) + surf.k_direct, 1e-5);
-    let g = surf.gv * gl;
+    let omk = 1.0 - surf.k_direct;
+    let vis_v = 0.25 / max(surf.ndotv * omk + surf.k_direct, 1e-5);
+    let spec_scalar = (d * vis_v) / max(ndotl * omk + surf.k_direct, 1e-5);
     let f = f_schlick(vdoth, surf.f0);
-
-    let inv_denom = 1.0 / max(4.0 * surf.ndotv * ndotl, 1e-4);
-    let spec = (d * g * inv_denom) * f * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
+    let spec = spec_scalar * f * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
     var base = (vec3<f32>(1.0) - f) * surf.albedo_diff + spec;
 
     if surf.sheen_inv_alpha > 0.0 {
@@ -449,10 +449,12 @@ fn eval_direct_brdf(
     }
 
     if surf.clearcoat > 0.0 {
-        let d_cc = d_ggx_a2(ndoth, surf.cc_alpha2);
-        let gl_cc = ndotl / max(ndotl * (1.0 - surf.cc_k_direct) + surf.cc_k_direct, 1e-5);
+        let cc_omk = 1.0 - surf.cc_k_direct;
+        let cc_denom = ndoth2 * (surf.cc_alpha2 - 1.0) + 1.0;
+        let cc_vis_v = (surf.cc_alpha2 * (0.25 / PI)) / max(surf.ndotv * cc_omk + surf.cc_k_direct, 1e-5);
+        let cc_spec_scalar = cc_vis_v / max((cc_denom * cc_denom) * (ndotl * cc_omk + surf.cc_k_direct), 1e-12);
         let f_cc = f_schlick(vdoth, vec3<f32>(0.04));
-        let spec_cc = (surf.clearcoat * d_cc * (surf.gv_cc * gl_cc) * inv_denom) * f_cc;
+        let spec_cc = (surf.clearcoat * cc_spec_scalar) * f_cc;
         base = base * (vec3<f32>(1.0) - surf.clearcoat * f_cc) + spec_cc;
     }
 
@@ -881,18 +883,17 @@ pub(crate) const MESH_PLAIN_POINT_BODY_WGSL: &str = r#"                         
                             let r2 = dist2 * dr.y;
                             let win = 1.0 - r2 * r2;
                             let atten = min(inv_dist * inv_dist, 25.0) * (win * win);
-                            let l = to_light * inv_dist;
                             let ndotl = min(n_dot_tl * inv_dist, 1.0);
-                            let h = normalize(p_v + l);
-                            let ndoth = max(dot(p_n, h), 0.0);
-                            let vdoth = max(dot(p_v, h), 0.0);
-                            let d = d_ggx_a2(ndoth, p_a2);
-                            let gl = ndotl / max(ndotl * p_omk + p_k, 1e-5);
-                            let x5 = pow5(clamp(1.0 - vdoth, 0.0, 1.0));
-                            let spec_f = p_spec0 + (p_ms - p_spec0) * x5;
-                            let spec = (d * (p_gv * gl) / max(p_4nv * ndotl, 1e-4)) * spec_f;
+                            let vdotl = dot(p_v, to_light) * inv_dist;
+                            let inv_s = inverseSqrt(max(2.0 + 2.0 * vdotl, 1e-8));
+                            let ndoth = min((p_ndotv + ndotl) * inv_s, 1.0);
+                            let vdoth = clamp((1.0 + vdotl) * inv_s, 0.0, 1.0);
+                            let denom = ndoth * ndoth * p_a2_m1 + 1.0;
+                            let spec_scalar = p_vis_v / max((denom * denom) * (ndotl * p_omk + p_k), 1e-12);
+                            let x5 = pow5(1.0 - vdoth);
+                            let spec_f = p_spec0 + p_spec_d * x5;
                             let rad = u.lights[i].color_intensity.rgb * (dr.z * atten * ndotl);
-                            lo += (p_diff_k * (1.0 - x5) + spec) * rad;
+                            lo += (p_diff_k * (1.0 - x5) + spec_scalar * spec_f) * rad;
 "#;
 
 /// Specialized shading body for the trailing unshadowed point-light slice `pt_start..light_count`

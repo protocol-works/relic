@@ -49,10 +49,12 @@ fn pbd_accum_neighbor(
     }
     let nb = src_verts[u32(nr * cols + nc)];
     let delta = nb.pos_inv_mass.xyz - pos;
-    let d = length(delta);
-    if d <= 1e-6 {
+    let d2 = dot(delta, delta);
+    if d2 <= 1e-12 {
         return;
     }
+    let inv_d = inverseSqrt(d2);
+    let d = d2 * inv_d;
     let share = select(0.5, 1.0, nb.pos_inv_mass.w <= 0.0);
     let err = d - rest_len;
     var eff_w = k_w;
@@ -60,7 +62,7 @@ fn pbd_accum_neighbor(
         let strain_excess = (d / max(rest_len, 1e-5)) - 1.02;
         eff_w = k_w * (1.0 + clamp(strain_excess * 24.0, 0.0, 8.0));
     }
-    *corr_sum = *corr_sum + (delta / d) * (err * share * eff_w);
+    *corr_sum = *corr_sum + delta * (inv_d * err * share * eff_w);
     *weight_sum = *weight_sum + eff_w;
 }
 
@@ -81,14 +83,16 @@ fn provot_accum_overstretched(
     }
     let nb = src_verts[u32(nr * cols + nc)];
     let delta = nb.pos_inv_mass.xyz - pos;
-    let d = length(delta);
-    if d <= max_len || d <= 1e-6 {
+    let d2 = dot(delta, delta);
+    if d2 <= max_len * max_len || d2 <= 1e-12 {
         return;
     }
+    let inv_d = inverseSqrt(d2);
+    let d = d2 * inv_d;
     let share = select(0.5, 1.0, pin_full_share && nb.pos_inv_mass.w <= 0.0);
     let strain_excess = max((d / max(max_len, 1e-5)) - 1.02, 0.0);
     let eff_w = weight * (1.0 + clamp(strain_excess * 28.0 + strain_excess * strain_excess * 480.0, 0.0, 32.0));
-    *corr_sum = *corr_sum + (delta / d) * ((d - max_len) * share * eff_w);
+    *corr_sum = *corr_sum + delta * (inv_d * (d - max_len) * share * eff_w);
     *over_weight = *over_weight + eff_w;
 }
 
@@ -497,14 +501,16 @@ fn provot_tile_accum(
         return;
     }
     let delta = nb.xyz - pos;
-    let d = length(delta);
-    if d <= max_len || d <= 1e-6 {
+    let d2 = dot(delta, delta);
+    if d2 <= max_len * max_len || d2 <= 1e-12 {
         return;
     }
+    let inv_d = inverseSqrt(d2);
+    let d = d2 * inv_d;
     let share = select(0.5, 1.0, nb.w == 0.0);
     let strain_excess = max((d / max(max_len, 1e-5)) - 1.02, 0.0);
     let eff_w = weight * (1.0 + clamp(strain_excess * 28.0 + strain_excess * strain_excess * 480.0, 0.0, 32.0));
-    *corr_sum = *corr_sum + (delta / d) * ((d - max_len) * share * eff_w);
+    *corr_sum = *corr_sum + delta * (inv_d * (d - max_len) * share * eff_w);
     *over_weight = *over_weight + eff_w;
 }
 
@@ -734,7 +740,7 @@ fn cs_pack_geom(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-pub(super) const CLOTH_RENDER_WGSL: &str = r#"
+pub(super) const CLOTH_RENDER_VS_WGSL: &str = r#"
 const PI: f32 = 3.14159265359;
 
 struct ClothDrawUniforms {
@@ -756,8 +762,7 @@ struct VertOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-    @location(3) color: vec3<f32>,
+    @location(2) uv_tint: vec3<f32>,
 };
 
 fn catmull_weights(t: f32) -> vec4<f32> {
@@ -817,76 +822,126 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VertOut {
     let rc = vid % render_cols;
     let rr = min(vid / render_cols, render_rows - 1u);
 
-    let cell_x = min(rc / subdiv, cols_u - 2u);
-    let cell_y = min(rr / subdiv, rows_u - 2u);
-    let fx = f32(rc - cell_x * subdiv) / f32(subdiv);
-    let fy = f32(rr - cell_y * subdiv) / f32(subdiv);
-
     let cols = i32(cols_u);
     let rows = i32(rows_u);
-    let ix = i32(cell_x);
-    let iy = i32(cell_y);
+    let rem_x = rc % subdiv;
+    let rem_y = rr % subdiv;
 
-    let t00 = textureLoad(geom_tex, vec2<i32>(ix, iy), 0);
-    let t10 = textureLoad(geom_tex, vec2<i32>(ix + 1, iy), 0);
-    let t01 = textureLoad(geom_tex, vec2<i32>(ix, iy + 1), 0);
-    let t11 = textureLoad(geom_tex, vec2<i32>(ix + 1, iy + 1), 0);
+    var world_pos: vec3<f32>;
+    var world_normal: vec3<f32>;
 
-    let q00 = load_control_extrap(ix - 1, iy - 1, cols, rows);
-    let q10 = load_control_extrap(ix, iy - 1, cols, rows);
-    let q20 = load_control_extrap(ix + 1, iy - 1, cols, rows);
-    let q30 = load_control_extrap(ix + 2, iy - 1, cols, rows);
+    if rem_x == 0u && rem_y == 0u {
+        // Exact Catmull-Rom knot evaluation: 5 texture loads instead of 16, zero bicubic math.
+        let gx = i32(rc / subdiv);
+        let gy = i32(rr / subdiv);
+        world_pos = textureLoad(geom_tex, vec2<i32>(gx, gy), 0).xyz;
+        let pl = load_row_extrap_x(gx - 1, gy, cols);
+        let pr = load_row_extrap_x(gx + 1, gy, cols);
+        let pu = load_control_extrap(gx, gy - 1, cols, rows);
+        let pd = load_control_extrap(gx, gy + 1, cols, rows);
+        let n_raw = cross(pd - pu, pr - pl);
+        let n_len2 = dot(n_raw, n_raw);
+        world_normal = select(
+            vec3<f32>(0.0, 0.0, 1.0),
+            n_raw * inverseSqrt(max(n_len2, 1e-20)),
+            n_len2 > 1e-16,
+        );
+    } else {
+        let cell_x = min(rc / subdiv, cols_u - 2u);
+        let cell_y = min(rr / subdiv, rows_u - 2u);
+        let inv_sub = 1.0 / f32(subdiv);
+        let fx = f32(rc - cell_x * subdiv) * inv_sub;
+        let fy = f32(rr - cell_y * subdiv) * inv_sub;
 
-    let q01 = load_row_extrap_x(ix - 1, iy, cols);
-    let q11 = t00.xyz;
-    let q21 = t10.xyz;
-    let q31 = load_row_extrap_x(ix + 2, iy, cols);
+        let ix = i32(cell_x);
+        let iy = i32(cell_y);
 
-    let q02 = load_row_extrap_x(ix - 1, iy + 1, cols);
-    let q12 = t01.xyz;
-    let q22 = t11.xyz;
-    let q32 = load_row_extrap_x(ix + 2, iy + 1, cols);
+        let t00 = textureLoad(geom_tex, vec2<i32>(ix, iy), 0);
+        let t10 = textureLoad(geom_tex, vec2<i32>(ix + 1, iy), 0);
+        let t01 = textureLoad(geom_tex, vec2<i32>(ix, iy + 1), 0);
+        let t11 = textureLoad(geom_tex, vec2<i32>(ix + 1, iy + 1), 0);
 
-    let q03 = load_control_extrap(ix - 1, iy + 2, cols, rows);
-    let q13 = load_control_extrap(ix, iy + 2, cols, rows);
-    let q23 = load_control_extrap(ix + 1, iy + 2, cols, rows);
-    let q33 = load_control_extrap(ix + 2, iy + 2, cols, rows);
+        var q00: vec3<f32>;
+        var q10: vec3<f32>;
+        var q20: vec3<f32>;
+        var q30: vec3<f32>;
+        var q01: vec3<f32>;
+        var q31: vec3<f32>;
+        var q02: vec3<f32>;
+        var q32: vec3<f32>;
+        var q03: vec3<f32>;
+        var q13: vec3<f32>;
+        var q23: vec3<f32>;
+        var q33: vec3<f32>;
+        let q11 = t00.xyz;
+        let q21 = t10.xyz;
+        let q12 = t01.xyz;
+        let q22 = t11.xyz;
 
-    let wx = catmull_weights(fx);
-    let dwx = catmull_deriv_weights(fx);
-    let wy = catmull_weights(fy);
-    let dwy = catmull_deriv_weights(fy);
+        if ix >= 1 && (ix + 2) < cols && iy >= 1 && (iy + 2) < rows {
+            q00 = textureLoad(geom_tex, vec2<i32>(ix - 1, iy - 1), 0).xyz;
+            q10 = textureLoad(geom_tex, vec2<i32>(ix, iy - 1), 0).xyz;
+            q20 = textureLoad(geom_tex, vec2<i32>(ix + 1, iy - 1), 0).xyz;
+            q30 = textureLoad(geom_tex, vec2<i32>(ix + 2, iy - 1), 0).xyz;
+            q01 = textureLoad(geom_tex, vec2<i32>(ix - 1, iy), 0).xyz;
+            q31 = textureLoad(geom_tex, vec2<i32>(ix + 2, iy), 0).xyz;
+            q02 = textureLoad(geom_tex, vec2<i32>(ix - 1, iy + 1), 0).xyz;
+            q32 = textureLoad(geom_tex, vec2<i32>(ix + 2, iy + 1), 0).xyz;
+            q03 = textureLoad(geom_tex, vec2<i32>(ix - 1, iy + 2), 0).xyz;
+            q13 = textureLoad(geom_tex, vec2<i32>(ix, iy + 2), 0).xyz;
+            q23 = textureLoad(geom_tex, vec2<i32>(ix + 1, iy + 2), 0).xyz;
+            q33 = textureLoad(geom_tex, vec2<i32>(ix + 2, iy + 2), 0).xyz;
+        } else {
+            q00 = load_control_extrap(ix - 1, iy - 1, cols, rows);
+            q10 = load_control_extrap(ix, iy - 1, cols, rows);
+            q20 = load_control_extrap(ix + 1, iy - 1, cols, rows);
+            q30 = load_control_extrap(ix + 2, iy - 1, cols, rows);
+            q01 = load_row_extrap_x(ix - 1, iy, cols);
+            q31 = load_row_extrap_x(ix + 2, iy, cols);
+            q02 = load_row_extrap_x(ix - 1, iy + 1, cols);
+            q32 = load_row_extrap_x(ix + 2, iy + 1, cols);
+            q03 = load_control_extrap(ix - 1, iy + 2, cols, rows);
+            q13 = load_control_extrap(ix, iy + 2, cols, rows);
+            q23 = load_control_extrap(ix + 1, iy + 2, cols, rows);
+            q33 = load_control_extrap(ix + 2, iy + 2, cols, rows);
+        }
 
-    let row0 = wx.x * q00 + wx.y * q10 + wx.z * q20 + wx.w * q30;
-    let row1 = wx.x * q01 + wx.y * q11 + wx.z * q21 + wx.w * q31;
-    let row2 = wx.x * q02 + wx.y * q12 + wx.z * q22 + wx.w * q32;
-    let row3 = wx.x * q03 + wx.y * q13 + wx.z * q23 + wx.w * q33;
+        let wx = catmull_weights(fx);
+        let dwx = catmull_deriv_weights(fx);
+        let wy = catmull_weights(fy);
+        let dwy = catmull_deriv_weights(fy);
 
-    let drow0 = dwx.x * q00 + dwx.y * q10 + dwx.z * q20 + dwx.w * q30;
-    let drow1 = dwx.x * q01 + dwx.y * q11 + dwx.z * q21 + dwx.w * q31;
-    let drow2 = dwx.x * q02 + dwx.y * q12 + dwx.z * q22 + dwx.w * q32;
-    let drow3 = dwx.x * q03 + dwx.y * q13 + dwx.z * q23 + dwx.w * q33;
+        let row0 = wx.x * q00 + wx.y * q10 + wx.z * q20 + wx.w * q30;
+        let row1 = wx.x * q01 + wx.y * q11 + wx.z * q21 + wx.w * q31;
+        let row2 = wx.x * q02 + wx.y * q12 + wx.z * q22 + wx.w * q32;
+        let row3 = wx.x * q03 + wx.y * q13 + wx.z * q23 + wx.w * q33;
 
-    let p_cubic = wy.x * row0 + wy.y * row1 + wy.z * row2 + wy.w * row3;
-    let dp_du = wy.x * drow0 + wy.y * drow1 + wy.z * drow2 + wy.w * drow3;
-    let dp_dv = dwy.x * row0 + dwy.y * row1 + dwy.z * row2 + dwy.w * row3;
+        let drow0 = dwx.x * q00 + dwx.y * q10 + dwx.z * q20 + dwx.w * q30;
+        let drow1 = dwx.x * q01 + dwx.y * q11 + dwx.z * q21 + dwx.w * q31;
+        let drow2 = dwx.x * q02 + dwx.y * q12 + dwx.z * q22 + dwx.w * q32;
+        let drow3 = dwx.x * q03 + dwx.y * q13 + dwx.z * q23 + dwx.w * q33;
 
-    let n_raw = cross(dp_dv, dp_du);
-    let n_len2 = dot(n_raw, n_raw);
-    let world_normal = select(
-        vec3<f32>(0.0, 0.0, 1.0),
-        n_raw * inverseSqrt(max(n_len2, 1e-20)),
-        n_len2 > 1e-16,
-    );
+        let p_cubic = wy.x * row0 + wy.y * row1 + wy.z * row2 + wy.w * row3;
+        let dp_du = wy.x * drow0 + wy.y * drow1 + wy.z * drow2 + wy.w * drow3;
+        let dp_dv = dwy.x * row0 + dwy.y * row1 + dwy.z * row2 + dwy.w * row3;
 
-    let p_bilinear = mix(mix(q11, q21, fx), mix(q12, q22, fx), fy);
-    let c00 = select(0.0, 1.0, t00.w > 0.5);
-    let c10 = select(0.0, 1.0, t10.w > 0.5);
-    let c01 = select(0.0, 1.0, t01.w > 0.5);
-    let c11 = select(0.0, 1.0, t11.w > 0.5);
-    let contact_bilin = mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
-    let contact_t = clamp(contact_bilin * 16.0, 0.0, 1.0);
-    let world_pos = mix(p_cubic, p_bilinear, contact_t);
+        let n_raw = cross(dp_dv, dp_du);
+        let n_len2 = dot(n_raw, n_raw);
+        world_normal = select(
+            vec3<f32>(0.0, 0.0, 1.0),
+            n_raw * inverseSqrt(max(n_len2, 1e-20)),
+            n_len2 > 1e-16,
+        );
+
+        let p_bilinear = mix(mix(q11, q21, fx), mix(q12, q22, fx), fy);
+        let c00 = select(0.0, 1.0, t00.w > 0.5);
+        let c10 = select(0.0, 1.0, t10.w > 0.5);
+        let c01 = select(0.0, 1.0, t01.w > 0.5);
+        let c11 = select(0.0, 1.0, t11.w > 0.5);
+        let contact_bilin = mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+        let contact_t = clamp(contact_bilin * 16.0, 0.0, 1.0);
+        world_pos = mix(p_cubic, p_bilinear, contact_t);
+    }
 
     let u_uv = f32(rc) / f32(max(render_cols - 1u, 1u));
     let v_uv = f32(rr) / f32(max(render_rows - 1u, 1u));
@@ -897,11 +952,12 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VertOut {
     out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
     out.world_pos = world_pos;
     out.world_normal = world_normal;
-    out.uv = vec2<f32>(u_uv, v_uv);
-    out.color = vec3<f32>(tint);
+    out.uv_tint = vec3<f32>(u_uv, v_uv, tint);
     return out;
 }
+"#;
 
+pub(super) const CLOTH_RENDER_FS_F32_WGSL: &str = r#"
 fn d_ggx(ndoth: f32, alpha: f32) -> f32 {
     let a2 = alpha * alpha;
     let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
@@ -919,15 +975,25 @@ fn g_smith(ndotv: f32, ndotl: f32, roughness: f32) -> f32 {
 }
 
 fn f_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
-    return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+    let x = clamp(1.0 - cos_theta, 0.0, 1.0);
+    let x2 = x * x;
+    return f0 + (vec3<f32>(1.0) - f0) * (x2 * x2 * x);
 }
 
 @fragment
 fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    let raw_n = normalize(select(vec3<f32>(0.0, 0.0, 1.0), in.world_normal, dot(in.world_normal, in.world_normal) > 1e-8));
+    let n_len2 = dot(in.world_normal, in.world_normal);
+    let raw_n = select(
+        vec3<f32>(0.0, 0.0, 1.0),
+        in.world_normal * inverseSqrt(max(n_len2, 1e-16)),
+        n_len2 > 1e-8,
+    );
     let n = select(-raw_n, raw_n, front_facing);
-    let v = normalize(u.camera_pos.xyz - in.world_pos);
-    let l = normalize(u.sun_dir_diffuse.xyz);
+    let to_cam = u.camera_pos.xyz - in.world_pos;
+    let cam_d2 = dot(to_cam, to_cam);
+    let inv_cam_d = inverseSqrt(max(cam_d2, 1e-12));
+    let v = to_cam * inv_cam_d;
+    let l = u.sun_dir_diffuse.xyz;
     let h = normalize(v + l);
 
     let ndotv = max(dot(n, v), 1e-4);
@@ -935,8 +1001,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     let ndoth = max(dot(n, h), 0.0);
     let vdoth = max(dot(v, h), 0.0);
 
-    let weave = 0.96 + 0.04 * sin(in.uv.x * 96.0) * sin(in.uv.y * 96.0);
-    let albedo = u.albedo_metallic.rgb * in.color * weave;
+    let weave = 0.96 + 0.04 * sin(in.uv_tint.x * 96.0) * sin(in.uv_tint.y * 96.0);
+    let albedo = u.albedo_metallic.rgb * (in.uv_tint.z * weave);
     let metallic = clamp(u.albedo_metallic.w, 0.0, 1.0);
     let roughness = clamp(u.mat_fog.x, 0.04, 1.0);
     let f0 = mix(vec3<f32>(0.045), albedo, metallic);
@@ -949,17 +1015,18 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
 
     let key_radiance = u.sun_color_spec.rgb * (u.sun_dir_diffuse.w * 2.2);
-    let direct = (kd * albedo / PI + spec) * key_radiance * ndotl;
+    let direct = (kd * albedo * (1.0 / PI) + spec) * key_radiance * ndotl;
 
     let hemi_t = n.y * 0.5 + 0.5;
     let ambient = albedo * u.ambient_rim.rgb * mix(0.55, 1.15, hemi_t);
-    let sheen = pow(1.0 - ndotv, 3.0) * u.ambient_rim.w * mix(albedo, vec3<f32>(0.78, 0.88, 1.0), 0.45);
+    let omv = 1.0 - ndotv;
+    let sheen = (omv * omv * omv) * u.ambient_rim.w * mix(albedo, vec3<f32>(0.78, 0.88, 1.0), 0.45);
 
     var color = ambient + direct + sheen;
     color = color / (vec3<f32>(1.0) + color * 0.35);
 
     if u.mat_fog.z > 1e-4 {
-        let dist = length(in.world_pos - u.camera_pos.xyz);
+        let dist = cam_d2 * inv_cam_d;
         let fog_t = clamp((dist - u.mat_fog.y) / u.mat_fog.z, 0.0, 1.0);
         color = mix(color, u.fog_color.rgb, fog_t);
     }
@@ -974,3 +1041,92 @@ fn fs_mask(in: VertOut) -> @location(0) vec4<f32> {
     return vec4<f32>(1.0);
 }
 "#;
+
+pub(super) const CLOTH_RENDER_FS_F16_WGSL: &str = r#"
+fn d_ggx_h(ndoth: f16, alpha: f16) -> f16 {
+    let a2 = alpha * alpha;
+    let denom = ndoth * ndoth * (a2 - 1.0h) + 1.0h;
+    return a2 / max(3.14159h * denom * denom, 1e-4h);
+}
+
+fn g_schlick_ggx_h(ndotv: f16, roughness: f16) -> f16 {
+    let r = roughness + 1.0h;
+    let k = (r * r) * 0.125h;
+    return ndotv / max(ndotv * (1.0h - k) + k, 1e-4h);
+}
+
+fn f_schlick_h(cos_theta: f16, f0: vec3<f16>) -> vec3<f16> {
+    let x = clamp(1.0h - cos_theta, 0.0h, 1.0h);
+    let x2 = x * x;
+    return f0 + (vec3<f16>(1.0h) - f0) * (x2 * x2 * x);
+}
+
+@fragment
+fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    let n_len2 = dot(in.world_normal, in.world_normal);
+    let raw_n = select(
+        vec3<f32>(0.0, 0.0, 1.0),
+        in.world_normal * inverseSqrt(max(n_len2, 1e-16)),
+        n_len2 > 1e-8,
+    );
+    let n = vec3<f16>(select(-raw_n, raw_n, front_facing));
+    let to_cam = u.camera_pos.xyz - in.world_pos;
+    let cam_d2 = dot(to_cam, to_cam);
+    let inv_cam_d = inverseSqrt(max(cam_d2, 1e-12));
+    let v = vec3<f16>(to_cam * inv_cam_d);
+    let l = vec3<f16>(u.sun_dir_diffuse.xyz);
+    let h = normalize(v + l);
+
+    let ndotv = max(dot(n, v), 1e-3h);
+    let ndotl = max(dot(n, l), 0.0h);
+    let ndoth = max(dot(n, h), 0.0h);
+    let vdoth = max(dot(v, h), 0.0h);
+
+    let weave = f16(0.96 + 0.04 * sin(in.uv_tint.x * 96.0) * sin(in.uv_tint.y * 96.0));
+    let albedo = vec3<f16>(u.albedo_metallic.rgb) * (f16(in.uv_tint.z) * weave);
+    let metallic = clamp(f16(u.albedo_metallic.w), 0.0h, 1.0h);
+    let roughness = clamp(f16(u.mat_fog.x), 0.04h, 1.0h);
+    let f0 = mix(vec3<f16>(0.045h), albedo, metallic);
+
+    let alpha = max(roughness * roughness, 0.002h);
+    let d = d_ggx_h(ndoth, alpha);
+    let g = g_schlick_ggx_h(ndotv, roughness) * g_schlick_ggx_h(ndotl, roughness);
+    let f = f_schlick_h(vdoth, f0);
+    let spec = (d * g * f) / max(4.0h * ndotv * ndotl, 1e-3h) * f16(u.sun_color_spec.w);
+    let kd = (vec3<f16>(1.0h) - f) * (1.0h - metallic);
+
+    let key_radiance = vec3<f16>(u.sun_color_spec.rgb) * f16(u.sun_dir_diffuse.w * 2.2);
+    let direct = (kd * albedo * 0.31831h + spec) * key_radiance * ndotl;
+
+    let hemi_t = n.y * 0.5h + 0.5h;
+    let ambient = albedo * vec3<f16>(u.ambient_rim.rgb) * mix(0.55h, 1.15h, hemi_t);
+    let omv = 1.0h - ndotv;
+    let sheen = (omv * omv * omv) * f16(u.ambient_rim.w) * mix(albedo, vec3<f16>(0.78h, 0.88h, 1.0h), 0.45h);
+
+    var color = vec3<f32>(ambient + direct + sheen);
+    color = color / (vec3<f32>(1.0) + color * 0.35);
+
+    if u.mat_fog.z > 1e-4 {
+        let dist = cam_d2 * inv_cam_d;
+        let fog_t = clamp((dist - u.mat_fog.y) / u.mat_fog.z, 0.0, 1.0);
+        color = mix(color, u.fog_color.rgb, fog_t);
+    }
+
+    //@hook:    return vec4<f32>(_relic_hook(color, in.world_pos), 1.0);
+    return vec4<f32>(color, 1.0); //@nohook
+}
+
+/// TAA reactive mask: every pixel the cloth covers.
+@fragment
+fn fs_mask(in: VertOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0);
+}
+"#;
+
+pub(super) fn cloth_render_wgsl(shader_f16: bool) -> String {
+    if shader_f16 {
+        format!("enable f16;\n{CLOTH_RENDER_VS_WGSL}\n{CLOTH_RENDER_FS_F16_WGSL}")
+    } else {
+        format!("{CLOTH_RENDER_VS_WGSL}\n{CLOTH_RENDER_FS_F32_WGSL}")
+    }
+}

@@ -801,29 +801,31 @@ fn resolve_trimesh_bvh(
                 let cp = closest_point_on_triangle(next_pos, a, b, c);
                 let rel = next_pos - cp;
                 let sh = dot(rel, tri_n);
-                let lat_d = length(rel - tri_n * sh);
 
                 var hit = false;
                 var push_n = tri_n;
                 var push_dist = 0.0;
 
                 if sh >= 0.0 {
-                    let d = length(rel);
-                    if d < skin {
+                    let d2 = dot(rel, rel);
+                    if d2 < skin * skin {
+                        let d = sqrt(d2);
                         push_n = select(tri_n, rel / max(d, 1e-5), d > 1e-5);
                         push_dist = skin - d;
                         hit = true;
-                    } else if is_cloth && d < skin * 1.35 {
-                        support_n = select(tri_n, rel / max(d, 1e-5), d > 1e-5);
+                    } else if is_cloth && d2 < (skin * 1.35) * (skin * 1.35) {
+                        let inv_d = inverseSqrt(max(d2, 1e-10));
+                        support_n = select(tri_n, rel * inv_d, d2 > 1e-10);
                         has_support = 1u;
                     }
-                } else if sh > -0.25
-                    && lat_d <= (skin + 0.03 + abs(sh) * 0.5)
-                    && dot(prev_pos - cp, tri_n) >= -0.15
-                {
-                    push_n = tri_n;
-                    push_dist = skin - sh;
-                    hit = true;
+                } else if sh > -0.25 && dot(prev_pos - cp, tri_n) >= -0.15 {
+                    let lat = rel - tri_n * sh;
+                    let max_lat = skin + 0.03 + abs(sh) * 0.5;
+                    if dot(lat, lat) <= max_lat * max_lat {
+                        push_n = tri_n;
+                        push_dist = skin - sh;
+                        hit = true;
+                    }
                 }
 
                 if hit {

@@ -274,14 +274,13 @@ fn sample_shadow_pcf(
 
 // Normal offset in cascade `c`, whose light-space box is `slot`: at least a shadow texel at the
 // default setting, so that far cascades, whose texels are larger, do not shadow themselves.
-fn csm_normal_offset(slot: ShadowSlot, normal_offset: f32, c: u32) -> f32 {
+fn csm_normal_offset(slot: ShadowSlot, normal_offset: f32, c: u32, inv_atlas: f32) -> f32 {
     let across = vec3<f32>(
         slot.light_view_proj[0].x,
         slot.light_view_proj[1].x,
         slot.light_view_proj[2].x,
     );
-    let tile_texels = slot.atlas_rect_bias.z * max(u.counts.z, 1.0);
-    let texel = 2.0 * inverseSqrt(max(dot(across, across), 1e-12)) / tile_texels;
+    let texel = (2.0 * inv_atlas) * inverseSqrt(max(dot(across, across), 1e-12)) / slot.atlas_rect_bias.z;
     return normal_offset * max(1.0 + 0.5 * f32(c), texel * CSM_OFFSET_PER_TEXEL);
 }
 
@@ -299,6 +298,8 @@ fn sample_csm_shadow_pcf(
         return 0.0;
     }
     let shadow_count = u32(u.counts.y);
+    let atlas_dim = max(u.counts.z, 1.0);
+    let inv_atlas = 1.0 / atlas_dim;
     let ndotl = min(raw_ndotl, 1.0);
     let base_bias = geom_n * (1.0 - 0.5 * ndotl);
     let ndc_xy_max = 1.0 - 2.0 * CSM_EDGE_MIN;
@@ -316,7 +317,7 @@ fn sample_csm_shadow_pcf(
         if slot.atlas_rect_bias.z <= 0.0 {
             continue;
         }
-        let offset_pos = world_pos + base_bias * csm_normal_offset(slot, normal_offset, c);
+        let offset_pos = world_pos + base_bias * csm_normal_offset(slot, normal_offset, c, inv_atlas);
         let clip = slot.light_view_proj * vec4<f32>(offset_pos, 1.0);
         if clip.w > 1e-6 {
             let ndc = clip.xyz * (1.0 / clip.w);
@@ -324,8 +325,6 @@ fn sample_csm_shadow_pcf(
                 let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
                 if ndc.z >= CSM_EDGE_MIN && ndc.z <= 1.0 - CSM_EDGE_MIN {
                     let rb = slot.atlas_rect_bias;
-                    let atlas_dim = max(u.counts.z, 1.0);
-                    let inv_atlas = 1.0 / atlas_dim;
                     let pcss0 = get_shadow_pcss_radius(slot_idx);
                     var cs = vec2<f32>(1.0, 0.0);
                     var have_cs = false;
@@ -353,7 +352,7 @@ fn sample_csm_shadow_pcf(
                     if edge_margin < CSM_BLEND_END && c + 1u < cascade_count && next_idx < shadow_count {
                         let next_slot = get_shadow_slot(next_idx);
                         if next_slot.atlas_rect_bias.z > 0.0 {
-                            let next_pos = world_pos + base_bias * csm_normal_offset(next_slot, normal_offset, c + 1u);
+                            let next_pos = world_pos + base_bias * csm_normal_offset(next_slot, normal_offset, c + 1u, inv_atlas);
                             let next_clip = next_slot.light_view_proj * vec4<f32>(next_pos, 1.0);
                             if next_clip.w > 1e-6 {
                                 let next_ndc = next_clip.xyz * (1.0 / next_clip.w);

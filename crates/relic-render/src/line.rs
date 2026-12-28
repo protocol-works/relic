@@ -10,7 +10,7 @@ use relic_core::{Camera, Fog};
 use wgpu::util::DeviceExt;
 
 use crate::color_hook::ColorHookBinding;
-use crate::context::{TargetFormats, color_target, uniform_entry};
+use crate::context::{TargetFormats, color_target, supports_shader_f16, uniform_entry};
 use crate::irradiance_volume::{
     IrradianceVolumeBinding, ProbeLightGroup, ProbeShader, probe_variant_wgsl,
 };
@@ -262,6 +262,43 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+const LINE_NO_FOG_F16_WGSL: &str = r#"enable f16;
+
+struct LineUniforms {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    fog_color: vec4<f32>,
+    fog_params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: LineUniforms;
+
+struct VertIn {
+    @location(0) pos_fog: vec4<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+struct VertOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) color: vec4<f16>,
+};
+
+@vertex
+fn vs_main(v: VertIn) -> VertOut {
+    var clip = u.view_proj * vec4<f32>(v.pos_fog.xyz, 1.0);
+    clip.z = clip.z * 0.99998;
+    var out: VertOut;
+    out.clip_pos = clip;
+    out.color = vec4<f16>(v.color);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.color);
+}
+"#;
+
 /// Hardware [`wgpu::PrimitiveTopology::LineList`] pass for 3D line segments, grids, axes, and
 /// wireframe overlays.
 #[derive(Debug)]
@@ -382,7 +419,13 @@ impl LinePass {
     fn shader(&self, shader_idx: usize) -> &wgpu::ShaderModule {
         self.shaders[shader_idx].get_or_init(|| {
             let source = match shader_idx {
-                0 if self.hook.is_none() => LINE_NO_FOG_WGSL.to_owned(),
+                0 if self.hook.is_none() => {
+                    if supports_shader_f16(&self.device) {
+                        LINE_NO_FOG_F16_WGSL.to_owned()
+                    } else {
+                        LINE_NO_FOG_WGSL.to_owned()
+                    }
+                }
                 0 | 1 => probe_variant_wgsl(LINE_WGSL, false, PROBE_SHADER),
                 _ => probe_variant_wgsl(LINE_WGSL, true, PROBE_SHADER),
             };
@@ -731,5 +774,21 @@ mod tests {
             red_bleed, 0,
             "segment behind solid box must remain occluded by depth buffer"
         );
+    }
+
+    #[test]
+    fn line_no_fog_wgsl_f32_and_f16_validate() {
+        use wgpu::naga::front::wgsl;
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        for (label, src, caps) in [
+            ("f32", LINE_NO_FOG_WGSL, Capabilities::empty()),
+            ("f16", LINE_NO_FOG_F16_WGSL, Capabilities::SHADER_FLOAT16),
+        ] {
+            let module = wgsl::parse_str(src).unwrap_or_else(|e| panic!("parse {label}: {e}"));
+            Validator::new(ValidationFlags::all(), caps)
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("validate {label}: {e}"));
+        }
     }
 }

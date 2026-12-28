@@ -642,15 +642,15 @@ const LEAN_TRANSLUCENT_POINT_F32_WGSL: &str = r#"                            let
                             let ndotl = dot(p_n, l);
                             let rad = u.lights[i].color_intensity.rgb * (dr.z * atten);
                             if (ndotl > 0.0) {
-                                let h = normalize(p_v + l);
-                                let ndoth = max(dot(p_n, h), 0.0);
-                                let vdoth = max(dot(p_v, h), 0.0);
-                                let d = d_ggx_a2(ndoth, p_a2);
-                                let gl = ndotl / max(ndotl * p_omk + p_k, 1e-5);
-                                let x5 = pow5(clamp(1.0 - vdoth, 0.0, 1.0));
-                                let spec_f = p_spec0 + (p_ms - p_spec0) * x5;
-                                let spec = (d * (p_gv * gl) / max(p_4nv * ndotl, 1e-4)) * spec_f;
-                                lo += (p_diff_k * (1.0 - x5) + spec) * (rad * ndotl);
+                                let vdotl = dot(p_v, l);
+                                let inv_s = inverseSqrt(max(2.0 + 2.0 * vdotl, 1e-8));
+                                let ndoth = min((p_ndotv + ndotl) * inv_s, 1.0);
+                                let vdoth = clamp((1.0 + vdotl) * inv_s, 0.0, 1.0);
+                                let denom = ndoth * ndoth * p_a2_m1 + 1.0;
+                                let spec_scalar = p_vis_v / max((denom * denom) * (ndotl * p_omk + p_k), 1e-12);
+                                let x5 = pow5(1.0 - vdoth);
+                                let spec_f = p_spec0 + p_spec_d * x5;
+                                lo += (p_diff_k * (1.0 - x5) + spec_scalar * spec_f) * (rad * ndotl);
                             }
                             lo += transl_diff * rad * translucent_lobe(ndotl);
 "#;
@@ -671,17 +671,20 @@ const LEAN_TRANSLUCENT_POINT_F16_WGSL: &str = r#"                            let
                             let rad = u.lights[i].color_intensity.rgb * (dr.z * atten);
                             if (ndotl > 0.0) {
                                 let ndotl_h = f16(ndotl);
-                                let h_h = normalize(p_v + l_h);
+                                let s_h = p_v + l_h;
+                                let s2_h = max(dot(s_h, s_h), 1e-6h);
+                                let inv_s_h = inverseSqrt(s2_h);
+                                let h_h = s_h * inv_s_h;
                                 let ndoth_h = max(dot(p_n, h_h), 0.0h);
-                                let vdoth_h = max(dot(p_v, h_h), 0.0h);
+                                let vdoth_h = clamp(0.5h * s2_h * inv_s_h, 0.0h, 1.0h);
                                 let nxh_h = cross(p_n, h_h);
                                 let d_root = dot(nxh_h, nxh_h) * p_inv_alpha + (ndoth_h * ndoth_h) * p_alpha;
                                 let g_l = ndotl_h * p_omk + p_k;
                                 let kl_raw = 0.2820948h / (d_root * g_l);
                                 let kv_h = min(kl_raw * (g_l * p_vis_v), 180.0h);
                                 let kl_h = min(kl_raw, 180.0h);
-                                let x5 = pow5_h(clamp(1.0h - vdoth_h, 0.0h, 1.0h));
-                                let spec_f = p_spec0 + (p_ms - p_spec0) * x5;
+                                let x5 = pow5_h(1.0h - vdoth_h);
+                                let spec_f = p_spec0 + p_spec_d * x5;
                                 lo += vec3<f32>(p_diff_k * (1.0h - x5) + spec_f * (kv_h * kl_h)) * (rad * ndotl);
                             }
                             lo += transl_diff * rad * translucent_lobe(ndotl);

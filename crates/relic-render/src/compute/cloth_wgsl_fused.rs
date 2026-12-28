@@ -153,10 +153,12 @@ fn pbd_accum_pos4(
     weight_sum: ptr<function, f32>,
 ) {
     let delta = nb_p.xyz - pos;
-    let d = length(delta);
-    if d <= 1e-6 {
+    let d2 = dot(delta, delta);
+    if d2 <= 1e-12 {
         return;
     }
+    let inv_d = inverseSqrt(d2);
+    let d = d2 * inv_d;
     let share = select(0.5, 1.0, nb_p.w <= 0.0);
     let err = d - rest_len;
     var eff_w = k_w;
@@ -164,7 +166,7 @@ fn pbd_accum_pos4(
         let strain_excess = (d / max(rest_len, 1e-5)) - 1.02;
         eff_w = k_w * (1.0 + clamp(strain_excess * 24.0, 0.0, 8.0));
     }
-    *corr_sum = *corr_sum + (delta / d) * (err * share * eff_w);
+    *corr_sum = *corr_sum + delta * (inv_d * err * share * eff_w);
     *weight_sum = *weight_sum + eff_w;
 }
 
@@ -203,14 +205,16 @@ fn provot_accum_grid_pos(
     }
     let nb_p = src_verts[u32(nr * cols + nc)].pos_inv_mass;
     let delta = nb_p.xyz - pos;
-    let d = length(delta);
-    if d <= max_len || d <= 1e-6 {
+    let d2 = dot(delta, delta);
+    if d2 <= max_len * max_len || d2 <= 1e-12 {
         return;
     }
+    let inv_d = inverseSqrt(d2);
+    let d = d2 * inv_d;
     let share = select(0.5, 1.0, pin_full_share && nb_p.w <= 0.0);
     let strain_excess = max((d / max(max_len, 1e-5)) - 1.02, 0.0);
     let eff_w = weight * (1.0 + clamp(strain_excess * 28.0 + strain_excess * strain_excess * 480.0, 0.0, 32.0));
-    *corr_sum = *corr_sum + (delta / d) * ((d - max_len) * share * eff_w);
+    *corr_sum = *corr_sum + delta * (inv_d * (d - max_len) * share * eff_w);
     *over_weight = *over_weight + eff_w;
 }
 

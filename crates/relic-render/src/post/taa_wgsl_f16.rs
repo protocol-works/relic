@@ -385,6 +385,22 @@ fn accum_upscale_neighbor_h(
     *weight_sum = *weight_sum + w;
 }
 
+fn accum_upscale_unbounded_h(
+    q: vec2<i32>,
+    r2: f16,
+    sum_scaled: ptr<function, vec3<f16>>,
+    weight_sum: ptr<function, f16>,
+) {
+    if r2 >= 1.0h {
+        return;
+    }
+    let t = 1.0h - r2;
+    let w = t * t;
+    let c = read_color_rgb_h(q);
+    *sum_scaled = *sum_scaled + c * (w * 0.125h);
+    *weight_sum = *weight_sum + w;
+}
+
 @fragment
 fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     let out_px = vec2<i32>(in.position.xy);
@@ -416,6 +432,7 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     let dy1 = oy1 * oy1;
     let dy2 = oy2 * oy2;
 
+    let bounded = u.clip.y > 0.5;
     let motion = resolve_motion(base.x, base.y, x0, x1, x2, y0, y1, y2);
     let history_uv = uv - motion;
     let off_screen = any(history_uv < vec2<f32>(0.0)) || any(history_uv > vec2<f32>(1.0));
@@ -423,35 +440,51 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     let motion_texels = motion * u.output.xy;
     let motion_len2 = dot(motion_texels, motion_texels);
     let history = sample_history_len2_h(out_px, history_uv, u.output, motion_len2, fresh);
-
-    let c_center = read_color_rgb_h(base_px);
-    let y_c = rgb_to_ycocg_h(c_center);
-    let y_cf = vec3<f32>(y_c);
-    let w_center = upscale_kernel_r2_h(dx1 + dy1);
-    var m1 = y_cf;
-    var m2 = y_cf * y_cf;
-    var lo = y_c;
-    var hi = y_c;
-    var sum_scaled = c_center * (w_center * 0.125h);
-    var weight_sum = w_center;
-    accum_upscale_neighbor_h(vec2<i32>(x0, y0), dx0 + dy0, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
-    accum_upscale_neighbor_h(vec2<i32>(x1, y0), dx1 + dy0, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
-    accum_upscale_neighbor_h(vec2<i32>(x2, y0), dx2 + dy0, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
-    accum_upscale_neighbor_h(vec2<i32>(x0, y1), dx0 + dy1, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
-    accum_upscale_neighbor_h(vec2<i32>(x2, y1), dx2 + dy1, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
-    accum_upscale_neighbor_h(vec2<i32>(x0, y2), dx0 + dy2, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
-    accum_upscale_neighbor_h(vec2<i32>(x1, y2), dx1 + dy2, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
-    accum_upscale_neighbor_h(vec2<i32>(x2, y2), dx2 + dy2, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
-
-    let mean_f = m1 * (1.0 / 9.0);
-    let mean = vec3<f16>(mean_f);
-    let sigma = vec3<f16>(sqrt(max(m2 * (1.0 / 9.0) - mean_f * mean_f, vec3<f32>(0.0))));
-    let bounded = u.clip.y > 0.5;
-    let ext = f16(clamp(u.clip.x, 0.0, 16.0)) * sigma;
-    let box_lo = max(mean - ext, lo);
-    let box_hi = min(mean + ext, hi);
     let history_ycocg = rgb_to_ycocg_h(history.rgb);
-    let clipped = select(history_ycocg, clip_to_box_h(box_lo, box_hi, history_ycocg), bounded);
+
+    var sum_scaled = vec3<f16>(0.0h);
+    var weight_sum: f16 = 0.0h;
+    var clipped = history_ycocg;
+    var clip_shift: f16 = 0.0h;
+    if bounded {
+        let c_center = read_color_rgb_h(base_px);
+        let y_c = rgb_to_ycocg_h(c_center);
+        let y_cf = vec3<f32>(y_c);
+        let w_center = upscale_kernel_r2_h(dx1 + dy1);
+        var m1 = y_cf;
+        var m2 = y_cf * y_cf;
+        var lo = y_c;
+        var hi = y_c;
+        sum_scaled = c_center * (w_center * 0.125h);
+        weight_sum = w_center;
+        accum_upscale_neighbor_h(vec2<i32>(x0, y0), dx0 + dy0, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
+        accum_upscale_neighbor_h(vec2<i32>(x1, y0), dx1 + dy0, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
+        accum_upscale_neighbor_h(vec2<i32>(x2, y0), dx2 + dy0, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
+        accum_upscale_neighbor_h(vec2<i32>(x0, y1), dx0 + dy1, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
+        accum_upscale_neighbor_h(vec2<i32>(x2, y1), dx2 + dy1, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
+        accum_upscale_neighbor_h(vec2<i32>(x0, y2), dx0 + dy2, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
+        accum_upscale_neighbor_h(vec2<i32>(x1, y2), dx1 + dy2, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
+        accum_upscale_neighbor_h(vec2<i32>(x2, y2), dx2 + dy2, &m1, &m2, &lo, &hi, &sum_scaled, &weight_sum);
+
+        let mean_f = m1 * (1.0 / 9.0);
+        let mean = vec3<f16>(mean_f);
+        let sigma = vec3<f16>(sqrt(max(m2 * (1.0 / 9.0) - mean_f * mean_f, vec3<f32>(0.0))));
+        let ext = f16(clamp(u.clip.x, 0.0, 16.0)) * sigma;
+        let box_lo = max(mean - ext, lo);
+        let box_hi = min(mean + ext, hi);
+        clipped = clip_to_box_h(box_lo, box_hi, history_ycocg);
+        clip_shift = abs(clipped.x - history_ycocg.x) / max(box_hi.x - box_lo.x, 1e-4h);
+    } else {
+        accum_upscale_unbounded_h(vec2<i32>(x0, y0), dx0 + dy0, &sum_scaled, &weight_sum);
+        accum_upscale_unbounded_h(vec2<i32>(x1, y0), dx1 + dy0, &sum_scaled, &weight_sum);
+        accum_upscale_unbounded_h(vec2<i32>(x2, y0), dx2 + dy0, &sum_scaled, &weight_sum);
+        accum_upscale_unbounded_h(vec2<i32>(x0, y1), dx0 + dy1, &sum_scaled, &weight_sum);
+        accum_upscale_unbounded_h(vec2<i32>(x1, y1), dx1 + dy1, &sum_scaled, &weight_sum);
+        accum_upscale_unbounded_h(vec2<i32>(x2, y1), dx2 + dy1, &sum_scaled, &weight_sum);
+        accum_upscale_unbounded_h(vec2<i32>(x0, y2), dx0 + dy2, &sum_scaled, &weight_sum);
+        accum_upscale_unbounded_h(vec2<i32>(x1, y2), dx1 + dy2, &sum_scaled, &weight_sum);
+        accum_upscale_unbounded_h(vec2<i32>(x2, y2), dx2 + dy2, &sum_scaled, &weight_sum);
+    }
 
     let per_frame = f16(u.upscale.z);
     let motion_cap = per_frame * f16(1.0 / max(u.params.y, 1e-3) - 1.0);
@@ -469,7 +502,6 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
         prior *= 1.0h - marked;
     }
 
-    let clip_shift = abs(clipped.x - history_ycocg.x) / max(box_hi.x - box_lo.x, 1e-4h);
     let rejected = select(max(clamp(2.0h * clip_shift, 0.0h, 1.0h), marked), 1.0h, fresh);
     let unsettled = select(0.0h, max(motion_px, rejected), u.flags.z > 0.5);
     let fill = unsettled * max(per_frame - weight_sum, 0.0h);

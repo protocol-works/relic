@@ -371,11 +371,15 @@ fn vs_main(v: VertIn) -> VertOut {
         let r2_max = min(0.947, 0.23809524 * log(max(base_a * 483.33334, 1.0)));
         extent = sqrt(max(r2_max, 0.01));
     }
-    let quad = vec2<f32>(
-        select(-1.0, 1.0, (v.vid & 1u) != 0u),
-        select(-1.0, 1.0, (v.vid & 2u) != 0u),
+    // Tight equilateral triangle circumscribing the unit disc (`dot(p, p) <= 1.0`):
+    // 1 triangle (3 VS invocations) instead of a 2-triangle quad (4 VS invocations),
+    // halving TBDR primitive count and eliminating shared-diagonal 2x2 helper-pixel waste.
+    let tri = select(
+        select(vec2<f32>(1.7320508, -1.0), vec2<f32>(-1.7320508, -1.0), v.vid == 1u),
+        vec2<f32>(0.0, 2.0),
+        v.vid == 0u,
     );
-    let q = quad * extent;
+    let q = tri * extent;
 
     out.clip_pos = center_clip + (u.clip_right * q.x + u.clip_up * q.y) * radius;
     out.local_xy = q;
@@ -411,6 +415,105 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_mask(in: VertOut) -> @location(0) vec4<f32> {
     if dot(in.local_xy, in.local_xy) > 1.0 {
+        discard;
+    }
+    return vec4<f32>(1.0);
+}
+"#;
+
+pub(in crate::compute) const PARTICLE_RENDER_F16_WGSL: &str = r#"enable f16;
+
+struct DrawUniforms {
+    view_proj: mat4x4<f32>,
+    clip_right: vec4<f32>,
+    clip_up: vec4<f32>,
+    clip_extent_scale: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: DrawUniforms;
+
+struct VertIn {
+    @builtin(vertex_index) vid: u32,
+    @location(1) pos_life: vec4<f32>,
+    @location(2) radius: f32,
+    @location(3) color: vec4<f32>,
+};
+
+struct VertOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) local_xy: vec2<f16>,
+    @location(1) @interpolate(flat) color: vec4<f16>,
+    //PROBE_VARYINGS
+    //@hook:    @location(4) @interpolate(flat) center: vec3<f32>,
+};
+
+@vertex
+fn vs_main(v: VertIn) -> VertOut {
+    var out: VertOut;
+    let life_fade = clamp(v.pos_life.w * 2.5, 0.0, 1.0);
+    let base_a = v.color.a * life_fade;
+    let radius = max(v.radius * u.clip_extent_scale.w, 1e-4);
+    let center_clip = u.view_proj * vec4<f32>(v.pos_life.xyz, 1.0);
+    let pad_xyz = u.clip_extent_scale.xyz * radius;
+    let pad_w = (abs(u.clip_right.w) + abs(u.clip_up.w)) * radius;
+    let w_max = center_clip.w + pad_w;
+
+    if v.pos_life.w <= 0.0
+        || base_a < 0.0021
+        || w_max <= 1e-5
+        || abs(center_clip.x) > w_max + pad_xyz.x
+        || abs(center_clip.y) > w_max + pad_xyz.y
+        || center_clip.z + pad_xyz.z < 0.0
+        || center_clip.z - pad_xyz.z > w_max
+    {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.local_xy = vec2<f16>(0.0h);
+        out.color = vec4<f16>(0.0h);
+        //@hook:    out.center = vec3<f32>(0.0);
+        return out;
+    }
+
+    var extent = 0.973;
+    if base_a < 0.85 {
+        let r2_max = min(0.947, 0.23809524 * log(max(base_a * 483.33334, 1.0)));
+        extent = sqrt(max(r2_max, 0.01));
+    }
+    let tri = select(
+        select(vec2<f32>(1.7320508, -1.0), vec2<f32>(-1.7320508, -1.0), v.vid == 1u),
+        vec2<f32>(0.0, 2.0),
+        v.vid == 0u,
+    );
+    let q = tri * extent;
+
+    out.clip_pos = center_clip + (u.clip_right * q.x + u.clip_up * q.y) * radius;
+    out.local_xy = vec2<f16>(q);
+    out.color = vec4<f16>(vec3<f16>(v.color.rgb), f16(base_a));
+    //@hook:    out.center = v.pos_life.xyz;
+    //PROBE_VERTEX
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
+    let r2 = dot(in.local_xy, in.local_xy);
+    if r2 >= 0.947h {
+        discard;
+    }
+    let falloff = exp2(r2 * -4.328085h) * (1.0h - r2);
+    let core = exp2(r2 * -13.705603h) * 0.45h;
+    let alpha = min(in.color.a * (falloff + core), 1.0h);
+    if alpha < 0.003h {
+        discard;
+    }
+    let rgb = vec3<f32>(in.color.rgb)/*PROBE_SURFACE*/ * f32(1.0h + core);
+    //@hook:    return vec4<f32>(_relic_hook(rgb, in.center), f32(alpha));
+    return vec4<f32>(rgb, f32(alpha)); //@nohook
+}
+
+/// TAA reactive mask: the whole disc a particle may cover.
+@fragment
+fn fs_mask(in: VertOut) -> @location(0) vec4<f32> {
+    if dot(in.local_xy, in.local_xy) > 1.0h {
         discard;
     }
     return vec4<f32>(1.0);

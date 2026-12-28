@@ -421,6 +421,24 @@ fn accum_upscale_tap(
     *weight_sum = *weight_sum + w;
 }
 
+/// Unbounded accumulation path (still camera / `u.clip.y <= 0.5`): skips `textureLoad` for every
+/// tap outside the radius-1 bump kernel (`r2 >= 1.0`), avoiding 7–8 redundant HDR fetches at 50%.
+fn accum_upscale_tap_unbounded(
+    q: vec2<i32>,
+    r2: f32,
+    sum: ptr<function, vec3<f32>>,
+    weight_sum: ptr<function, f32>,
+) {
+    if r2 >= 1.0 {
+        return;
+    }
+    let t = 1.0 - r2;
+    let w = t * t;
+    let c = max(textureLoad(color_tex, q, 0).rgb, vec3<f32>(0.0));
+    *sum = *sum + c * w;
+    *weight_sum = *weight_sum + w;
+}
+
 @fragment
 fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     let out_px = vec2<i32>(in.position.xy);
@@ -452,38 +470,52 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
     let dy1 = oy1 * oy1;
     let dy2 = oy2 * oy2;
 
-    // 3x3 input colour neighbourhood: unrolled in SSA registers (zero dynamic array spills).
-    var m1 = vec3<f32>(0.0);
-    var m2 = vec3<f32>(0.0);
-    var lo = vec3<f32>(1e20);
-    var hi = vec3<f32>(-1e20);
-    var sum = vec3<f32>(0.0);
-    var weight_sum = 0.0;
-    accum_upscale_tap(vec2<i32>(x0, y0), dx0 + dy0, &m1, &m2, &lo, &hi, &sum, &weight_sum);
-    accum_upscale_tap(vec2<i32>(x1, y0), dx1 + dy0, &m1, &m2, &lo, &hi, &sum, &weight_sum);
-    accum_upscale_tap(vec2<i32>(x2, y0), dx2 + dy0, &m1, &m2, &lo, &hi, &sum, &weight_sum);
-    accum_upscale_tap(vec2<i32>(x0, y1), dx0 + dy1, &m1, &m2, &lo, &hi, &sum, &weight_sum);
-    accum_upscale_tap(vec2<i32>(x1, y1), dx1 + dy1, &m1, &m2, &lo, &hi, &sum, &weight_sum);
-    accum_upscale_tap(vec2<i32>(x2, y1), dx2 + dy1, &m1, &m2, &lo, &hi, &sum, &weight_sum);
-    accum_upscale_tap(vec2<i32>(x0, y2), dx0 + dy2, &m1, &m2, &lo, &hi, &sum, &weight_sum);
-    accum_upscale_tap(vec2<i32>(x1, y2), dx1 + dy2, &m1, &m2, &lo, &hi, &sum, &weight_sum);
-    accum_upscale_tap(vec2<i32>(x2, y2), dx2 + dy2, &m1, &m2, &lo, &hi, &sum, &weight_sum);
-
+    let bounded = u.clip.y > 0.5;
     let motion = resolve_motion(base.x, base.y, x0, x1, x2, y0, y1, y2);
     let history_uv = uv - motion;
     let off_screen = any(history_uv < vec2<f32>(0.0)) || any(history_uv > vec2<f32>(1.0));
     let fresh = off_screen || u.params.w > 0.5;
     let history = sample_history(out_px, history_uv, u.output, motion, fresh);
-
-    // Variance clipping against the input neighbourhood while anything moves or changes.
-    let mean = m1 * (1.0 / 9.0);
-    let sigma = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, vec3<f32>(0.0)));
-    let bounded = u.clip.y > 0.5;
-    let ext = u.clip.x * sigma;
-    let box_lo = max(mean - ext, lo);
-    let box_hi = min(mean + ext, hi);
     let history_ycocg = rgb_to_ycocg(history.rgb);
-    let clipped = select(history_ycocg, clip_to_box(box_lo, box_hi, history_ycocg), bounded);
+
+    var sum = vec3<f32>(0.0);
+    var weight_sum = 0.0;
+    var clipped = history_ycocg;
+    var clip_shift = 0.0;
+    if bounded {
+        // 3x3 input colour neighbourhood: unrolled in SSA registers (zero dynamic array spills).
+        var m1 = vec3<f32>(0.0);
+        var m2 = vec3<f32>(0.0);
+        var lo = vec3<f32>(1e20);
+        var hi = vec3<f32>(-1e20);
+        accum_upscale_tap(vec2<i32>(x0, y0), dx0 + dy0, &m1, &m2, &lo, &hi, &sum, &weight_sum);
+        accum_upscale_tap(vec2<i32>(x1, y0), dx1 + dy0, &m1, &m2, &lo, &hi, &sum, &weight_sum);
+        accum_upscale_tap(vec2<i32>(x2, y0), dx2 + dy0, &m1, &m2, &lo, &hi, &sum, &weight_sum);
+        accum_upscale_tap(vec2<i32>(x0, y1), dx0 + dy1, &m1, &m2, &lo, &hi, &sum, &weight_sum);
+        accum_upscale_tap(vec2<i32>(x1, y1), dx1 + dy1, &m1, &m2, &lo, &hi, &sum, &weight_sum);
+        accum_upscale_tap(vec2<i32>(x2, y1), dx2 + dy1, &m1, &m2, &lo, &hi, &sum, &weight_sum);
+        accum_upscale_tap(vec2<i32>(x0, y2), dx0 + dy2, &m1, &m2, &lo, &hi, &sum, &weight_sum);
+        accum_upscale_tap(vec2<i32>(x1, y2), dx1 + dy2, &m1, &m2, &lo, &hi, &sum, &weight_sum);
+        accum_upscale_tap(vec2<i32>(x2, y2), dx2 + dy2, &m1, &m2, &lo, &hi, &sum, &weight_sum);
+
+        let mean = m1 * (1.0 / 9.0);
+        let sigma = sqrt(max(m2 * (1.0 / 9.0) - mean * mean, vec3<f32>(0.0)));
+        let ext = u.clip.x * sigma;
+        let box_lo = max(mean - ext, lo);
+        let box_hi = min(mean + ext, hi);
+        clipped = clip_to_box(box_lo, box_hi, history_ycocg);
+        clip_shift = abs(clipped.x - history_ycocg.x) / max(box_hi.x - box_lo.x, 1e-4);
+    } else {
+        accum_upscale_tap_unbounded(vec2<i32>(x0, y0), dx0 + dy0, &sum, &weight_sum);
+        accum_upscale_tap_unbounded(vec2<i32>(x1, y0), dx1 + dy0, &sum, &weight_sum);
+        accum_upscale_tap_unbounded(vec2<i32>(x2, y0), dx2 + dy0, &sum, &weight_sum);
+        accum_upscale_tap_unbounded(vec2<i32>(x0, y1), dx0 + dy1, &sum, &weight_sum);
+        accum_upscale_tap_unbounded(vec2<i32>(x1, y1), dx1 + dy1, &sum, &weight_sum);
+        accum_upscale_tap_unbounded(vec2<i32>(x2, y1), dx2 + dy1, &sum, &weight_sum);
+        accum_upscale_tap_unbounded(vec2<i32>(x0, y2), dx0 + dy2, &sum, &weight_sum);
+        accum_upscale_tap_unbounded(vec2<i32>(x1, y2), dx1 + dy2, &sum, &weight_sum);
+        accum_upscale_tap_unbounded(vec2<i32>(x2, y2), dx2 + dy2, &sum, &weight_sum);
+    }
 
     let per_frame = u.upscale.z;
     let motion_cap = per_frame * (1.0 / max(u.params.y, 1e-3) - 1.0);
@@ -500,7 +532,6 @@ fn fs_taa_upscale(in: FsOut) -> @location(0) vec4<f32> {
         prior *= 1.0 - marked;
     }
 
-    let clip_shift = abs(clipped.x - history_ycocg.x) / max(box_hi.x - box_lo.x, 1e-4);
     let rejected = select(max(clamp(2.0 * clip_shift, 0.0, 1.0), marked), 1.0, fresh);
     let unsettled = select(0.0, max(clamp(motion_px, 0.0, 1.0), rejected), u.flags.z > 0.5);
     let fill = unsettled * max(per_frame - weight_sum, 0.0);

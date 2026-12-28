@@ -166,11 +166,10 @@ struct Unproject {
     px_bias: vec2<f32>,
     p2_xy: vec2<f32>,
     p3_xy: vec2<f32>,
-    p23: f32,
-    p33: f32,
 };
 
-// Everything the depth-pyramid taps of one pixel share.
+// Everything the depth-pyramid taps of one pixel share (uniform-backed dimensions are read
+// directly from `u` to keep VGPR pressure minimal across the 9-tap loop).
 struct TapFrame {
     p_c: vec3<f32>,
     n: vec3<f32>,
@@ -182,15 +181,10 @@ struct TapFrame {
     b_h: vec3<f32>,
     n_h: vec3<f32>,
     px: vec2<i32>,
-    max_vp_i: vec2<i32>,
-    max_ao_i: vec2<i32>,
     pyr0_dims: vec2<i32>,
-    max_pyr_mip: i32,
     // The occlusion target has one texel per scene pixel.
     same_res: bool,
     ao_center: vec2<f32>,
-    ao_dims_f: vec2<f32>,
-    inv_ao_dims: vec2<f32>,
     radius: f32,
     eff_bias: f32,
 };
@@ -213,7 +207,7 @@ fn reconstruct_view_z(px: vec2<i32>, depth: f32, oblique: bool) -> f32 {
 
 // The view position seen at scene pixel `px` when its view depth is `z`.
 fn unproject_px(px: vec2<i32>, z: f32, up: Unproject) -> vec3<f32> {
-    let cw = z * up.p23 + up.p33;
+    let cw = z * u.proj[2].w + u.proj[3].w;
     return vec3<f32>((vec2<f32>(px) * up.px_scale + up.px_bias) * cw - z * up.p2_xy - up.p3_xy, z);
 }
 
@@ -240,8 +234,9 @@ fn pyramid_tap(k: vec3<f32>, f: TapFrame, up: Unproject) -> f32 {
     if s_h.z <= 1e-5 {
         return 0.0;
     }
+    let ao_dims_f = max(u.ao_dims.xy, vec2<f32>(1.0));
     let s_ao = s_h.xy * (1.0 / s_h.z);
-    if s_ao.x < 0.0 || s_ao.x > f.ao_dims_f.x || s_ao.y < 0.0 || s_ao.y > f.ao_dims_f.y {
+    if s_ao.x < 0.0 || s_ao.x > ao_dims_f.x || s_ao.y < 0.0 || s_ao.y > ao_dims_f.y {
         return 0.0;
     }
     let d_ao = abs(s_ao - f.ao_center);
@@ -251,7 +246,7 @@ fn pyramid_tap(k: vec3<f32>, f: TapFrame, up: Unproject) -> f32 {
         select(2, 3, dist_ao_px >= 78.0),
         dist_ao_px >= 38.0,
     );
-    let mip = min(raw_mip, f.max_pyr_mip);
+    let mip = min(raw_mip, max(i32(u.temporal.w), 0));
     let shift = vec2<u32>(u32(mip));
     let mip_max = max((f.pyr0_dims >> shift) - vec2<i32>(1), vec2<i32>(0));
     // 1 / (2 << mip) for mips 0 to 3.
@@ -260,10 +255,12 @@ fn pyramid_tap(k: vec3<f32>, f: TapFrame, up: Unproject) -> f32 {
         vec2<i32>((s_ao - vec2<f32>(0.5)) * inv_step_ao + vec2<f32>(0.5)),
         mip_max,
     );
-    var s_px = min((s_mip_px << shift) * 2, f.max_ao_i);
+    let max_ao_i = vec2<i32>(ao_dims_f) - vec2<i32>(1);
+    var s_px = min((s_mip_px << shift) * 2, max_ao_i);
     if !f.same_res {
-        let ao_uv = (vec2<f32>(s_px) + vec2<f32>(0.5)) * f.inv_ao_dims;
-        s_px = min(vec2<i32>(ao_uv * u.viewport.xy), f.max_vp_i);
+        let max_vp_i = max(vec2<i32>(u.viewport.xy), vec2<i32>(1)) - vec2<i32>(1);
+        let ao_uv = (vec2<f32>(s_px) + vec2<f32>(0.5)) * u.ao_dims.zw;
+        s_px = min(vec2<i32>(ao_uv * u.viewport.xy), max_vp_i);
     }
     if all(s_px == f.px) {
         return 0.0;
@@ -309,8 +306,6 @@ fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
         vec2<f32>(u.viewport.z - 1.0, 1.0 - u.viewport.w) * inv_p,
         u.proj[2].xy * inv_p,
         u.proj[3].xy * inv_p,
-        p23,
-        p33,
     );
     let p_c = reconstruct_view_pos(px, d_c, up);
 
@@ -408,14 +403,9 @@ fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
         vec3<f32>(b_r.xy * ao_s + b_r.z * ao_2, b_r.z * p23),
         vec3<f32>(n_r.xy * ao_s + n_r.z * ao_2, n_r.z * p23),
         px,
-        max_vp_i,
-        ao_dims_i - vec2<i32>(1),
         max(vec2<i32>(textureDimensions(depth_pyr_tex, 0)), vec2<i32>(1)),
-        max(i32(u.temporal.w), 0),
         same_res,
         ao_center,
-        ao_dims_f,
-        inv_ao_dims,
         radius,
         eff_bias,
     );
@@ -456,6 +446,7 @@ struct SsaoUniforms {
 
 const SPATIAL_4: vec4<f32> = vec4<f32>(0.20190, 0.67032, 0.67032, 0.20190);
 const SPATIAL_1D: array<f32, 3> = array<f32, 3>(1.0, 0.67032, 0.20190);
+const LOG2_E_SSAO_BLUR: f32 = 1.44269504;
 
 fn clamp_px(px: vec2<i32>) -> vec2<i32> {
     let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
@@ -502,7 +493,7 @@ fn fs_ssao_blur_h(in: FsOut) -> @location(0) vec4<f32> {
         let p2w = u.inv_proj[2].w;
         let p3w = u.inv_proj[3].w;
         let z_c = (d_c * p2z + p3z) / max(d_c * p2w + p3w, 1e-6);
-        let inv_depth_sigma = 1.0 / max(base_depth_sigma, 0.025 * abs(z_c));
+        let neg_inv_sigma_log2 = -LOG2_E_SSAO_BLUR / max(base_depth_sigma, 0.025 * abs(z_c));
 
         let tap_d = vec4<f32>(
             unpack_depth(t_m2),
@@ -512,7 +503,7 @@ fn fs_ssao_blur_h(in: FsOut) -> @location(0) vec4<f32> {
         );
         let valid = tap_d < vec4<f32>(0.99999);
         let tap_z = (tap_d * p2z + vec4<f32>(p3z)) / max(tap_d * p2w + vec4<f32>(p3w), vec4<f32>(1e-6));
-        let w = select(vec4<f32>(0.0), SPATIAL_4 * exp(-abs(tap_z - vec4<f32>(z_c)) * inv_depth_sigma), valid);
+        let w = select(vec4<f32>(0.0), SPATIAL_4 * exp2(max(abs(tap_z - vec4<f32>(z_c)) * neg_inv_sigma_log2, vec4<f32>(-24.0))), valid);
         let tap_ao = vec4<f32>(t_m2.r, t_m1.r, t_p1.r, t_p2.r);
         let sum_ao = c_packed.r + dot(tap_ao, w);
         let sum_w = 1.0 + dot(w, vec4<f32>(1.0));
@@ -575,7 +566,7 @@ fn fs_ssao_blur_v(in: FsOut) -> @location(0) vec4<f32> {
         let p2w = u.inv_proj[2].w;
         let p3w = u.inv_proj[3].w;
         let z_c = (d_c * p2z + p3z) / max(d_c * p2w + p3w, 1e-6);
-        let inv_depth_sigma = 1.0 / max(base_depth_sigma, 0.025 * abs(z_c));
+        let neg_inv_sigma_log2 = -LOG2_E_SSAO_BLUR / max(base_depth_sigma, 0.025 * abs(z_c));
 
         let tap_d = vec4<f32>(
             unpack_depth(t_m2),
@@ -585,7 +576,7 @@ fn fs_ssao_blur_v(in: FsOut) -> @location(0) vec4<f32> {
         );
         let valid = tap_d < vec4<f32>(0.99999);
         let tap_z = (tap_d * p2z + vec4<f32>(p3z)) / max(tap_d * p2w + vec4<f32>(p3w), vec4<f32>(1e-6));
-        let w = select(vec4<f32>(0.0), SPATIAL_4 * exp(-abs(tap_z - vec4<f32>(z_c)) * inv_depth_sigma), valid);
+        let w = select(vec4<f32>(0.0), SPATIAL_4 * exp2(max(abs(tap_z - vec4<f32>(z_c)) * neg_inv_sigma_log2, vec4<f32>(-24.0))), valid);
         let tap_ao = vec4<f32>(ao_m2, ao_m1, ao_p1, ao_p2);
         let sum_ao = c_ao + dot(tap_ao, w);
         let sum_w = 1.0 + dot(w, vec4<f32>(1.0));

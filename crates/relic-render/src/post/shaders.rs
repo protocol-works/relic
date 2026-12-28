@@ -338,13 +338,14 @@ fn fs_bloom_upsample(in: FsOut) -> @location(0) vec4<f32> {
     let s2 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( 0.0, -d.y), 0.0).rgb;
     let s3 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( 0.0,  d.y), 0.0).rgb;
 
-    let s4 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-hd.x, -hd.y), 0.0).rgb * 2.0;
-    let s5 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( hd.x, -hd.y), 0.0).rgb * 2.0;
-    let s6 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-hd.x,  hd.y), 0.0).rgb * 2.0;
-    let s7 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( hd.x,  hd.y), 0.0).rgb * 2.0;
+    let s4 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-hd.x, -hd.y), 0.0).rgb;
+    let s5 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( hd.x, -hd.y), 0.0).rgb;
+    let s6 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-hd.x,  hd.y), 0.0).rgb;
+    let s7 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( hd.x,  hd.y), 0.0).rgb;
 
-    let tent = (s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7) * (1.0 / 12.0);
-    return vec4<f32>(max(tent, vec3<f32>(0.0)) * max(u.params.y, 0.0), 1.0);
+    let tent = (s0 + s1 + s2 + s3) + (s4 + s5 + s6 + s7) * 2.0;
+    let gain = max(u.params.y, 0.0) * (1.0 / 12.0);
+    return vec4<f32>(max(tent, vec3<f32>(0.0)) * gain, 1.0);
 }
 "#;
 
@@ -381,18 +382,19 @@ const STEP_SIZES: array<f32, 8> = array<f32, 8>(1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.
 fn fs_fxaa(in: FsOut) -> @location(0) vec4<f32> {
     let dt = u.texel_size.xy;
     let uv = in.uv;
+    let max_px = max(vec2<i32>(u.texel_size.zw) - vec2<i32>(1), vec2<i32>(0));
+    let px = clamp(vec2<i32>(in.position.xy), vec2<i32>(0), max_px);
 
-    // Sample the 3x3 neighborhood unconditionally at the top of `fs_fxaa`.
-    let center = textureSample(ldr_tex, lin_sampler, uv);
-    let luma_m  = center.a;
-    let luma_n  = textureSample(ldr_tex, lin_sampler, uv + vec2<f32>( 0.0, -dt.y)).a;
-    let luma_s  = textureSample(ldr_tex, lin_sampler, uv + vec2<f32>( 0.0,  dt.y)).a;
-    let luma_w  = textureSample(ldr_tex, lin_sampler, uv + vec2<f32>(-dt.x,  0.0)).a;
-    let luma_e  = textureSample(ldr_tex, lin_sampler, uv + vec2<f32>( dt.x,  0.0)).a;
-    let luma_nw = textureSample(ldr_tex, lin_sampler, uv + vec2<f32>(-dt.x, -dt.y)).a;
-    let luma_ne = textureSample(ldr_tex, lin_sampler, uv + vec2<f32>( dt.x, -dt.y)).a;
-    let luma_sw = textureSample(ldr_tex, lin_sampler, uv + vec2<f32>(-dt.x,  dt.y)).a;
-    let luma_se = textureSample(ldr_tex, lin_sampler, uv + vec2<f32>( dt.x,  dt.y)).a;
+    // Fetch exact center RGB+luma via `textureLoad` and 7 of the 9 neighborhood lumas via two
+    // `textureGather(3, ...)` ops (3 texture ops total before early-out instead of 9 `textureSample`).
+    let center = textureLoad(ldr_tex, px, 0);
+    let g_tl = textureGather(3, ldr_tex, lin_sampler, uv - 0.5 * dt);
+    let g_br = textureGather(3, ldr_tex, lin_sampler, uv + 0.5 * dt);
+    let luma_m = center.a;
+    let luma_n = g_tl.z;
+    let luma_w = g_tl.x;
+    let luma_e = g_br.z;
+    let luma_s = g_br.x;
 
     let luma_min = min(luma_m, min(min(luma_n, luma_s), min(luma_w, luma_e)));
     let luma_max = max(luma_m, max(max(luma_n, luma_s), max(luma_w, luma_e)));
@@ -401,6 +403,13 @@ fn fs_fxaa(in: FsOut) -> @location(0) vec4<f32> {
     if luma_range < max(EDGE_THRESHOLD_MIN, luma_max * EDGE_THRESHOLD) {
         return vec4<f32>(center.rgb, 1.0);
     }
+
+    // Only edge pixels need the two remaining diagonal corners (`NE` and `SW`); `NW` and `SE`
+    // are already resident from the two gathers above.
+    let luma_nw = g_tl.w;
+    let luma_se = g_br.y;
+    let luma_ne = textureLoad(ldr_tex, vec2<i32>(min(px.x + 1, max_px.x), max(px.y - 1, 0)), 0).a;
+    let luma_sw = textureLoad(ldr_tex, vec2<i32>(max(px.x - 1, 0), min(px.y + 1, max_px.y)), 0).a;
 
     // Sub-pixel aliasing blend factor.
     let luma_avg = (2.0 * (luma_n + luma_s + luma_w + luma_e) + (luma_nw + luma_ne + luma_sw + luma_se)) * (1.0 / 12.0);

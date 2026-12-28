@@ -412,6 +412,9 @@ fn specular_aa_roughness(raw_roughness: f32, dn1: vec3<f32>, dn2: vec3<f32>) -> 
     // Tokuyoshi & Kaplanyan: the shading normal's screen-space variance widens the GGX lobe
     // in alpha^2 space (alpha = roughness^2), capped at kappa = 0.18 per pixel.
     let kernel_alpha2 = min(0.5 * (dot(dn1, dn1) + dot(dn2, dn2)), 0.18);
+    if (kernel_alpha2 <= 1e-8) {
+        return raw_roughness;
+    }
     let alpha = raw_roughness * raw_roughness;
     return clamp(sqrt(sqrt(alpha * alpha + kernel_alpha2)), 0.04, 1.0);
 }
@@ -496,22 +499,26 @@ fn eval_coated_direct_brdf(
     let h = normalize(surf.v + l);
     let ndoth = max(dot(surf.n, h), 0.0);
     let vdoth = max(dot(surf.v, h), 0.0);
+    let ndoth2 = ndoth * ndoth;
 
-    let d = d_ggx_a2(ndoth, surf.a2);
-    let gl = ndotl / max(ndotl * (1.0 - surf.k_direct) + surf.k_direct, 1e-5);
+    let omk = 1.0 - surf.k_direct;
+    let denom = ndoth2 * (surf.a2 - 1.0) + 1.0;
+    let vis_v = (surf.a2 * (0.25 / PI)) / max(surf.ndotv * omk + surf.k_direct, 1e-5);
+    let spec_scalar = vis_v / max((denom * denom) * (ndotl * omk + surf.k_direct), 1e-12);
     let f = f_schlick(vdoth, surf.f0);
-    let inv_denom = 1.0 / max(4.0 * surf.ndotv * ndotl, 1e-4);
-    let spec = (d * (surf.gv * gl) * inv_denom) * f * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
+    let spec = spec_scalar * f * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
     var base = (vec3<f32>(1.0) - f) * surf.albedo_diff + spec;
 
     if (surf.sheen_inv_alpha > 0.0) {
         base += surf.sheen_scaled * (d_charlie_inv(ndoth, surf.sheen_inv_alpha) * v_neubelt(surf.ndotv, ndotl));
     }
     if (surf.clearcoat > 0.0) {
-        let d_cc = d_ggx_a2(ndoth, surf.cc_alpha2);
-        let gl_cc = ndotl / max(ndotl * (1.0 - surf.cc_k_direct) + surf.cc_k_direct, 1e-5);
+        let cc_omk = 1.0 - surf.cc_k_direct;
+        let cc_denom = ndoth2 * (surf.cc_alpha2 - 1.0) + 1.0;
+        let cc_vis_v = (surf.cc_alpha2 * (0.25 / PI)) / max(surf.ndotv * cc_omk + surf.cc_k_direct, 1e-5);
+        let cc_spec_scalar = cc_vis_v / max((cc_denom * cc_denom) * (ndotl * cc_omk + surf.cc_k_direct), 1e-12);
         let f_cc = f_schlick(vdoth, vec3<f32>(0.04));
-        let spec_cc = (surf.clearcoat * d_cc * (surf.gv_cc * gl_cc) * inv_denom) * f_cc;
+        let spec_cc = (surf.clearcoat * cc_spec_scalar) * f_cc;
         base = base * (vec3<f32>(1.0) - surf.clearcoat * f_cc) + spec_cc;
     }
     return base * (radiance * ndotl);
@@ -666,7 +673,9 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         ) + in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
         let rim_factor = rim_strength * rim_global * studio_fill;
         if (rim_factor > 0.0) {
-            lo += pow(1.0 - ndotv, 3.5) * rim_factor
+            let rim_om = max(1.0 - ndotv, 0.0);
+            let rim_om2 = rim_om * rim_om;
+            lo += ((rim_om2 * rim_om) * sqrt(rim_om)) * rim_factor
                 * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75) * ao;
         }
 

@@ -104,15 +104,15 @@ fn sphere_hits_frustum_rect_norm(
         let dy = max(max(ky0 - sy, sy - ky1), 0.0);
         return ((dx * dx + dy * dy) <= rem2_z);
     }
-    let vx_min = min(kx0 * za, kx0 * zb);
-    let vx_max = max(kx1 * za, kx1 * zb);
+    let vx_min = kx0 * select(zb, za, kx0 >= 0.0);
+    let vx_max = kx1 * select(za, zb, kx1 >= 0.0);
     let dx = max(max(vx_min - sx, sx - vx_max), 0.0);
     let rem2_x = rem2_z - dx * dx;
     if (rem2_x < 0.0) {
         return false;
     }
-    let vy_min = min(ky0 * za, ky0 * zb);
-    let vy_max = max(ky1 * za, ky1 * zb);
+    let vy_min = ky0 * select(zb, za, ky0 >= 0.0);
+    let vy_max = ky1 * select(za, zb, ky1 >= 0.0);
     let dy = max(max(vy_min - sy, sy - vy_max), 0.0);
     if ((dy * dy) > rem2_x) {
         return false;

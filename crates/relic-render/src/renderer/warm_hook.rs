@@ -100,12 +100,13 @@ impl Renderer {
             }
             let mut key = super::pipeline_key::mesh_pipeline_key(&entry.material);
             key.double_sided = entry.is_double_sided();
+            let profile = super::vat_encode::vat_fragment_profile_for_entry(entry, key);
             for mode in [crate::VatEvalMode::Bicubic, crate::VatEvalMode::Bilinear] {
-                if !seen.insert((key, mode)) {
+                if !seen.insert((key, mode, profile)) {
                     continue;
                 }
                 let pass = self.vat_pass.as_ref();
-                if !units.take(pass.is_none_or(|pass| !pass.has_pipeline(key, mode))) {
+                if !units.take(pass.is_none_or(|pass| !pass.has_pipeline(key, mode, profile))) {
                     continue;
                 }
                 let (formats, shared) = (self.formats, self.mesh_shared.resources());
@@ -113,7 +114,7 @@ impl Renderer {
                     .get_or_insert_with(|| {
                         crate::VatMeshPass::with_shared_resources(device, formats, shared.clone())
                     })
-                    .warm_pipeline(key, mode);
+                    .warm_pipeline(key, mode, profile);
             }
         }
     }

@@ -3,10 +3,12 @@
 use std::sync::OnceLock;
 
 use super::particle_probe_light::PROBE_SHADER;
-use super::particles::{GpuSimParticle, PARTICLE_INSTANCE_ATTRS, PARTICLE_RENDER_WGSL};
+use super::particles::{
+    GpuSimParticle, PARTICLE_INSTANCE_ATTRS, PARTICLE_RENDER_F16_WGSL, PARTICLE_RENDER_WGSL,
+};
 use super::taa_mask::reactive_mask_pipeline;
 use crate::color_hook::ColorHookBinding;
-use crate::context::{TargetFormats, color_target};
+use crate::context::{TargetFormats, color_target, supports_shader_f16};
 use crate::irradiance_volume::probe_variant_wgsl;
 
 const ADDITIVE_BLENDING: wgpu::BlendState = wgpu::BlendState {
@@ -52,8 +54,13 @@ impl ParticlePipelines {
         probe_bgl: wgpu::BindGroupLayout,
         hook: Option<&ColorHookBinding>,
     ) -> Self {
+        let wgsl_template = if supports_shader_f16(device) {
+            PARTICLE_RENDER_F16_WGSL
+        } else {
+            PARTICLE_RENDER_WGSL
+        };
         let render_shaders = [false, true].map(|probe| {
-            let source = probe_variant_wgsl(PARTICLE_RENDER_WGSL, probe, PROBE_SHADER);
+            let source = probe_variant_wgsl(wgsl_template, probe, PROBE_SHADER);
             crate::shader_module::create(
                 device,
                 "relic-compute-particle-render-shader",
