@@ -8,9 +8,10 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use relic_core::{WaterEntry, WaterRippleImpulse};
-use wgpu::util::{DeviceExt, StagingBelt};
+use wgpu::util::DeviceExt;
 
 use crate::context::uniform_entry;
+use crate::upload::StagingBelt;
 
 /// Texels per side of each per-surface shallow-water heightfield.
 pub(crate) const RIPPLE_SIM_SIZE: u32 = 256;
@@ -452,9 +453,10 @@ impl WaterRippleSim {
         uniforms: &RippleSimUniforms,
     ) {
         let bytes = bytemuck::bytes_of(uniforms);
-        if let Some(size) = wgpu::BufferSize::new(bytes.len() as u64) {
-            belt.write_buffer(encoder, &self.uniforms, 0, size)
-                .copy_from_slice(bytes);
+        if let Some(size) = wgpu::BufferSize::new(bytes.len() as u64)
+            && let Some(mut view) = belt.try_write_buffer(encoder, &self.uniforms, 0, size)
+        {
+            view.copy_from_slice(bytes);
         }
         let src = self.current;
         let dst = 1 - src;

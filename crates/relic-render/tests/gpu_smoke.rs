@@ -962,12 +962,9 @@ fn mipmaps_remove_grazing_angle_moire_and_anisotropy_keeps_the_floor_sharp() {
     );
 
     // Anisotropic filtering keeps more checker detail than trilinear filtering at grazing angles
-    // without bringing the aliasing back. Adapters without support fall back to trilinear.
-    let supported = gpu
-        .adapter
-        .get_downlevel_capabilities()
-        .flags
-        .contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING);
+    // without bringing the aliasing back. `rune-gpu`'s Metal, DX12, Vulkan, and WebGPU backends
+    // all support anisotropic filtering natively.
+    let supported = !matches!(gpu.adapter.get_info().backend, wgpu::Backend::Noop);
     assert!(
         far(&anisotropic) < far(&single) * 0.5,
         "anisotropic filtering must stay alias-free (std dev {} vs {})",

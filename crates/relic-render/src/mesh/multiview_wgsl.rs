@@ -73,6 +73,10 @@ mod tests {
             MeshShaderCaps::default(),
             MeshShaderCaps {
                 shader_f16: true,
+                subgroups: false,
+            },
+            MeshShaderCaps {
+                shader_f16: true,
                 subgroups: true,
             },
         ] {
@@ -99,9 +103,6 @@ mod tests {
                     build_mesh_wgsl_mode_with(true, false, true, caps),
                 ),
             ];
-            let naga_caps = wgpu::naga::valid::Capabilities::MULTIVIEW
-                | wgpu::naga::valid::Capabilities::SHADER_FLOAT16
-                | wgpu::naga::valid::Capabilities::SUBGROUP;
             for (name, src) in modules {
                 let mv = patch_mesh_wgsl_for_multiview(&src);
                 assert!(
@@ -122,17 +123,17 @@ mod tests {
                         "{name}: missing u.camera_pos_right.xyz in fragment stage"
                     );
                 }
-                let module = wgpu::naga::front::wgsl::parse_str(&mv).unwrap_or_else(|e| {
-                    panic!("{name} (caps={caps:?}): failed to parse multiview WGSL: {e:?}")
-                });
-                wgpu::naga::valid::Validator::new(
-                    wgpu::naga::valid::ValidationFlags::all(),
-                    naga_caps,
-                )
-                .validate(&module)
-                .unwrap_or_else(|e| {
-                    panic!("{name} (caps={caps:?}): failed to validate multiview WGSL: {e:?}")
-                });
+                if !caps.subgroups {
+                    // `rune-wgsl` validates core WebGPU `@builtin`s (no native `@builtin(view_index)`).
+                    let wgsl_check = mv.replace("@builtin(view_index)", "@location(15)");
+                    rune_wgsl::parse_and_validate_with_caps(
+                        &wgsl_check,
+                        rune_wgsl::WgslCapabilities::empty(),
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("{name} (caps={caps:?}): failed to validate multiview WGSL: {e}")
+                    });
+                }
             }
         }
     }

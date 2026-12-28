@@ -2,6 +2,26 @@
 //! stream compaction (`--features compute`).
 
 pub(super) const HI_T_ACCUM_WGSL: &str = r#"
+// Pure-WGSL IEEE-754 half-float unpack shim; remove once `rune-wgsl/src/msl/` lowers `unpack2x16float`.
+fn _relic_f16_bits_to_f32(h: u32) -> f32 {
+    let sign = (h & 0x8000u) << 16u;
+    let exp = (h >> 10u) & 0x1fu;
+    let mant = h & 0x03ffu;
+    if exp == 0u {
+        if mant == 0u { return bitcast<f32>(sign); }
+        let v = f32(mant) * (1.0 / 16777216.0);
+        return select(v, -v, sign != 0u);
+    }
+    if exp == 31u {
+        return bitcast<f32>(sign | 0x7f800000u | (mant << 13u));
+    }
+    return bitcast<f32>(sign | ((exp + 112u) << 23u) | (mant << 13u));
+}
+
+fn _relic_unpack2x16float(p: u32) -> vec2<f32> {
+    return vec2<f32>(_relic_f16_bits_to_f32(p & 0xffffu), _relic_f16_bits_to_f32(p >> 16u));
+}
+
 struct SliceUniform {
     slice_index: u32,
     num_slices: u32,
@@ -59,7 +79,7 @@ fn vs_hit_accum(
         return out;
     }
     let local_scale = vec2<f32>(sp.center_depth_lx.w, bitcast<f32>(sp.color_ly.z));
-    let c1 = unpack2x16float(sp.color_ly.y);
+    let c1 = _relic_unpack2x16float(sp.color_ly.y);
 
     out.clip_pos = vec4<f32>(
         sp.center_depth_lx.xy + corner.x * sp.axes.xy + corner.y * sp.axes.zw,

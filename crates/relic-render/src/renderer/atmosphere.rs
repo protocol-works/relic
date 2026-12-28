@@ -667,7 +667,7 @@ pub(super) fn prepare_backdrop_and_ibl<'a>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     mut encoder: Option<&mut wgpu::CommandEncoder>,
-    belt: &mut wgpu::util::StagingBelt,
+    belt: &mut crate::upload::StagingBelt,
     view: BackdropView<'_>,
     scene: &Scene,
     camera: &Camera,

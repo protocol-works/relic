@@ -352,7 +352,7 @@ mod compute_impl {
             &mut self,
             cx: &StageCx<'_>,
             encoder: &mut wgpu::CommandEncoder,
-            mut belt: Option<&mut wgpu::util::StagingBelt>,
+            mut belt: Option<&mut crate::upload::StagingBelt>,
             cfg: &RadianceCascadesConfig,
         ) {
             let (Some(pipes), Some(probes), Some(out), Some(groups)) =

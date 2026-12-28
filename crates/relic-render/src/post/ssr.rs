@@ -688,7 +688,7 @@ impl SsrStage {
         &mut self,
         cx: &StageCx<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        belt: Option<&mut wgpu::util::StagingBelt>,
+        belt: Option<&mut crate::upload::StagingBelt>,
         cfg: &SsrConfig,
         velocity_stamped: bool,
     ) {

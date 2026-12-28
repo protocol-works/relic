@@ -361,7 +361,7 @@ impl FroxelFogPass {
         &mut self,
         cx: &StageCx<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        belt: Option<&mut wgpu::util::StagingBelt>,
+        belt: Option<&mut crate::upload::StagingBelt>,
         sources: &VolumetricFogSources,
     ) {
         let Some(target_view) = &self.target_color else {

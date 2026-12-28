@@ -212,7 +212,7 @@ impl GpuLightClusterBinner {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        frame_encoder: Option<(&mut wgpu::util::StagingBelt, &mut wgpu::CommandEncoder)>,
+        frame_encoder: Option<(&mut crate::upload::StagingBelt, &mut wgpu::CommandEncoder)>,
         camera: &Camera,
         right_camera: Option<&Camera>,
         lights: &[GpuLight],

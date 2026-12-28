@@ -1349,31 +1349,21 @@ mod tests {
 
     #[test]
     fn particle_render_wgsl_f32_and_f16_validate_with_and_without_probe() {
-        use wgpu::naga::front::wgsl;
-        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
-
         use crate::compute::particle_probe_light::PROBE_SHADER;
         use crate::irradiance_volume::probe_variant_wgsl;
 
-        for (label, tmpl, caps) in [
-            (
-                "f32",
-                PARTICLE_RENDER_WGSL,
-                Capabilities::SHADER_FLOAT16_IN_FLOAT32,
-            ),
-            (
-                "f16",
-                PARTICLE_RENDER_F16_WGSL,
-                Capabilities::SHADER_FLOAT16,
-            ),
+        for (label, tmpl, expect_f16) in [
+            ("f32", PARTICLE_RENDER_WGSL, false),
+            ("f16", PARTICLE_RENDER_F16_WGSL, true),
         ] {
             for probe in [false, true] {
                 let src = probe_variant_wgsl(tmpl, probe, PROBE_SHADER);
-                let module = wgsl::parse_str(&src)
-                    .unwrap_or_else(|e| panic!("parse {label} probe={probe}: {e}"));
-                Validator::new(ValidationFlags::all(), caps)
-                    .validate(&module)
-                    .unwrap_or_else(|e| panic!("validate {label} probe={probe}: {e:?}"));
+                let validated = rune_wgsl::parse_and_validate_with_caps(
+                    &src,
+                    rune_wgsl::WgslCapabilities::empty(),
+                )
+                .unwrap_or_else(|e| panic!("validate {label} probe={probe}: {e}"));
+                assert_eq!(validated.enables_f16(), expect_f16);
             }
         }
     }

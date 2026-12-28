@@ -146,26 +146,19 @@ are in [ARCHITECTURE.md](../../ARCHITECTURE.md#conventions); for 2D Rune colors 
 
 ## Depending on Rune
 
-Cargo ignores `[patch.crates-io]` sections inside dependencies, and treats any differing
-`(git URL, rev)` pair as a separate crate. Pin `rune` and every Rune patch to the one rev
-`relic-rune` uses, in your workspace root `Cargo.toml`:
+Cargo treats any differing `(git URL, rev)` pair as a separate crate. Pin `rune` to the same rev
+`relic-render` and `relic-rune` use in your workspace `Cargo.toml` (no `[patch.crates-io]`
+overrides are needed):
 
 ```toml
 [dependencies]
 relic = { git = "https://github.com/protocol-works/relic" }
 relic-rune = { git = "https://github.com/protocol-works/relic" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "6f892d4753ebf2056ffe0ce273d0731e90bce1bf" }
-
-[patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "6f892d4753ebf2056ffe0ce273d0731e90bce1bf" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "6f892d4753ebf2056ffe0ce273d0731e90bce1bf" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "6f892d4753ebf2056ffe0ce273d0731e90bce1bf" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "6f892d4753ebf2056ffe0ce273d0731e90bce1bf" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "6f892d4753ebf2056ffe0ce273d0731e90bce1bf" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "d52c617800d8a46055f634ce9efdf6862a4feda7" }
 ```
 
-`scripts/check-rune-pins.sh` checks this for the repository's own manifests. Standalone `relic`
-needs no patches.
+`scripts/check-rune-pins.sh` verifies pin parity across `crates/relic-render/Cargo.toml`,
+`crates/relic-rune/Cargo.toml`, `examples/rune-embed/Cargo.toml`, and both `Cargo.lock` files.
 
 ## Optional GPU features: compressed textures
 
@@ -179,12 +172,10 @@ them as RGBA8:
 App::new(spec).with_relic_config(RelicConfig::new().features(TEXTURE_COMPRESSION_FEATURES))
 ```
 
-**Cost on macOS:** Rune's native Metal backend (the default there) offers neither BC nor ASTC. When
-a compositor wants a feature that backend lacks, Rune draws the whole app, 2D UI included, with
-wgpu instead and reports a one-time `GpuBackendFeatureFallback` diagnostic. That is why the opt-in
-is not on by default: enable it when texture memory matters more to your app than Rune's native
-renderer. Where Rune already draws with wgpu the request is free. `scene_stats(key)` reports
-`compressed_textures` and `texture_bytes`, so the saving can be measured.
+`rune-gpu`'s native backends enable the subset of BC, ASTC, and ETC2 formats supported directly by
+the active GPU (including BC and ASTC on Apple Silicon Metal with zero renderer fallback).
+`scene_stats(key)` reports `compressed_textures` and `texture_bytes`, so the saving can be
+measured.
 
 ## Testing without a GPU
 

@@ -834,30 +834,21 @@ pub(super) fn build_occlusion_wgsl(key: OcclusionKey, msaa: bool, use_f16: bool)
 
 #[cfg(test)]
 mod tests {
-    use wgpu::naga::front::wgsl;
-    use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
-
     use super::*;
 
     #[test]
     fn all_specialized_occlusion_wgsl_variants_validate() {
         for use_f16 in [false, true] {
-            let caps = if use_f16 {
-                Capabilities::SHADER_FLOAT16
-            } else {
-                Capabilities::empty()
-            };
             for msaa in [false, true] {
                 for key in OcclusionKey::every() {
                     let src = build_occlusion_wgsl(key, msaa, use_f16);
-                    let module = wgsl::parse_str(&src).unwrap_or_else(|e| {
-                        panic!("{key:?} msaa={msaa} f16={use_f16} parse error: {e}")
+                    rune_wgsl::parse_and_validate_with_caps(
+                        &src,
+                        rune_wgsl::WgslCapabilities::empty(),
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("{key:?} msaa={msaa} f16={use_f16} validation error: {e}")
                     });
-                    Validator::new(ValidationFlags::all(), caps)
-                        .validate(&module)
-                        .unwrap_or_else(|e| {
-                            panic!("{key:?} msaa={msaa} f16={use_f16} validation error: {e:?}")
-                        });
                 }
             }
         }

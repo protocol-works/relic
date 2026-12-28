@@ -751,8 +751,6 @@ fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
 mod tests {
     use glam::Vec3;
     use relic_core::math::hash;
-    use wgpu::naga::front::wgsl;
-    use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
 
     use super::*;
     use crate::post::shaders::{FULLSCREEN_VS_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL};
@@ -773,13 +771,9 @@ mod tests {
                 } else {
                     format!("{FULLSCREEN_VS_WGSL}\n{SHAFT_COMMON_WGSL}\n{body}")
                 };
-                let module = wgsl::parse_str(&src).unwrap_or_else(|e| {
-                    panic!("shafts {pass_label} ({depth_label}) parse error: {e}")
-                });
-                Validator::new(ValidationFlags::all(), Capabilities::empty())
-                    .validate(&module)
+                rune_wgsl::parse_and_validate_with_caps(&src, rune_wgsl::WgslCapabilities::empty())
                     .unwrap_or_else(|e| {
-                        panic!("shafts {pass_label} ({depth_label}) validation error: {e:?}")
+                        panic!("shafts {pass_label} ({depth_label}) validation error: {e}")
                     });
             }
         }

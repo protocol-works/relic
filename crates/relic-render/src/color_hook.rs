@@ -261,17 +261,11 @@ impl ColorHook {
     /// that the lines in a message are its own.
     #[cfg(not(target_arch = "wasm32"))]
     fn validate(&self) -> Result<(), ColorHookError> {
-        use wgpu::naga::front::wgsl;
-        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
-
         let mut source = format!("{}\n", self.source);
         self.push_engine_wgsl(0, &mut source);
         source.push_str(CHECK_WGSL);
-        let module = wgsl::parse_str(&source)
-            .map_err(|e| ColorHookError::Invalid(e.emit_to_string(&source)))?;
-        Validator::new(ValidationFlags::all(), Capabilities::empty())
-            .validate(&module)
-            .map_err(|e| ColorHookError::Invalid(e.emit_to_string(&source)))?;
+        rune_wgsl::parse_and_validate_with_caps(&source, rune_wgsl::WgslCapabilities::empty())
+            .map_err(|e| ColorHookError::Invalid(e.to_string()))?;
         Ok(())
     }
 

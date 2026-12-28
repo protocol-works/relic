@@ -136,7 +136,9 @@ glam.workspace = true
 pollster.workspace = true
 relic-core.workspace = true
 relic-physics = { workspace = true, optional = true }
-wgpu = { workspace = true, features = ["std", "parking_lot", "wgsl"] }
+rune-wgsl = { git = "https://github.com/anomalyco/rune", rev = "d52c617800d8a46055f634ce9efdf6862a4feda7", default-features = false }
+rune-wgsl-gpu = { git = "https://github.com/anomalyco/rune", rev = "d52c617800d8a46055f634ce9efdf6862a4feda7" }
+wgpu = { package = "rune-gpu", git = "https://github.com/anomalyco/rune", rev = "d52c617800d8a46055f634ce9efdf6862a4feda7", default-features = false, features = ["dx12-backend", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler"] }
 
 [dev-dependencies]
 png.workspace = true
@@ -144,15 +146,6 @@ relic-anim.workspace = true
 relic-character.workspace = true
 relic-image = { workspace = true, features = ["ktx2"] }
 relic-physics.workspace = true
-
-[target.'cfg(target_vendor = "apple")'.dependencies]
-wgpu = { workspace = true, features = ["metal"] }
-
-[target.'cfg(windows)'.dependencies]
-wgpu = { workspace = true, features = ["dx12"] }
-
-[target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
-wgpu = { workspace = true, features = ["vulkan"] }
 
 [lints]
 workspace = true

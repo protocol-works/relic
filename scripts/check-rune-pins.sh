@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
-# Verifies every Rune git dependency and [patch.crates-io] entry across
-# crates/relic-rune/Cargo.toml and examples/rune-embed/Cargo.toml shares one identical
-# (git URL, rev), matches examples/rune-embed/Cargo.lock, and produces zero
+# Verifies every Rune git dependency across crates/relic-render/Cargo.toml,
+# crates/relic-rune/Cargo.toml, and examples/rune-embed/Cargo.toml shares one identical
+# (git URL, rev), matches both Cargo.lock and examples/rune-embed/Cargo.lock, and produces zero
 # `Patch ... was not used` warnings under `cargo check --offline`.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+M0="crates/relic-render/Cargo.toml"
 M1="crates/relic-rune/Cargo.toml"
 M2="examples/rune-embed/Cargo.toml"
-LOCK="examples/rune-embed/Cargo.lock"
+LOCK_ROOT="Cargo.lock"
+LOCK_EMBED="examples/rune-embed/Cargo.lock"
 
-for f in "$M1" "$M2" "$LOCK"; do
+for f in "$M0" "$M1" "$M2" "$LOCK_ROOT" "$LOCK_EMBED"; do
   if [ ! -f "$f" ]; then
     echo "check-rune-pins: missing required file $f" >&2
     exit 1
@@ -66,24 +68,21 @@ extract_manifest_pins() {
   ' "$manifest"
 }
 
-extract_manifest_pins "$M1" > "$pins_tmp"
+extract_manifest_pins "$M0" > "$pins_tmp"
+extract_manifest_pins "$M1" >> "$pins_tmp"
 extract_manifest_pins "$M2" >> "$pins_tmp"
 
 errors=0
+m0_count=0
 m1_count=0
 m2_count=0
-m2_patch_count=0
 
 while IFS=$'\t' read -r loc sec key url rev; do
   [ -n "$loc" ] || continue
   case "$loc" in
+    "$M0":*) m0_count=$((m0_count + 1)) ;;
     "$M1":*) m1_count=$((m1_count + 1)) ;;
-    "$M2":*)
-      m2_count=$((m2_count + 1))
-      if [ "$sec" = "patch.crates-io" ]; then
-        m2_patch_count=$((m2_patch_count + 1))
-      fi
-      ;;
+    "$M2":*) m2_count=$((m2_count + 1)) ;;
   esac
   if [ -z "$url" ]; then
     echo "check-rune-pins: $loc ($sec.$key) is missing git = \"...\"" >&2
@@ -95,14 +94,14 @@ while IFS=$'\t' read -r loc sec key url rev; do
   fi
 done < "$pins_tmp"
 
-if [ "$m1_count" -eq 0 ]; then
-  echo "check-rune-pins: no Rune git dependency found in $M1" >&2
-  errors=$((errors + 1))
-fi
-if [ "$m2_count" -eq 0 ] || [ "$m2_patch_count" -eq 0 ]; then
-  echo "check-rune-pins: $M2 must declare both rune and [patch.crates-io] git pins" >&2
-  errors=$((errors + 1))
-fi
+for pair in "$M0:$m0_count" "$M1:$m1_count" "$M2:$m2_count"; do
+  manifest="${pair%%:*}"
+  count="${pair##*:}"
+  if [ "$count" -eq 0 ]; then
+    echo "check-rune-pins: no Rune git dependency found in $manifest" >&2
+    errors=$((errors + 1))
+  fi
+done
 
 distinct_pins=$(awk -F'\t' '$4 != "" && $5 != "" { print $4 " @ " $5 }' "$pins_tmp" | sort -u)
 pin_count=$(grep -c . <<< "$distinct_pins" || true)
@@ -115,8 +114,9 @@ fi
 expected_url=$(awk -F'\t' 'NR == 1 { print $4 }' "$pins_tmp")
 expected_rev=$(awk -F'\t' 'NR == 1 { print $5 }' "$pins_tmp")
 
-# Verify Cargo.lock resolves every package from the Rune git URL to the exact pinned rev.
-if [ -n "$expected_url" ] && [ -n "$expected_rev" ]; then
+check_lockfile() {
+  local lock="$1"
+  local lock_mismatches
   lock_mismatches=$(awk -v want_url="$expected_url" -v want_rev="$expected_rev" '
     function norm_url(u) {
       sub(/\?.*/, "", u)
@@ -138,7 +138,7 @@ if [ -n "$expected_url" ] && [ -n "$expected_rev" ]; then
       raw_url = src
       sub(/#.*/, "", raw_url)
       u = norm_url(raw_url)
-      if (u == want_url || pkg == "rune" || pkg ~ /^rune[-_]/) {
+      if (u == want_url || pkg == "rune" || pkg ~ /^rune[-_]/ || pkg == "procwatch") {
         seen++
         if (u != want_url || index(hash, want_rev) != 1) {
           printf "  %s: %s#%s (expected %s#%s)\n", pkg, u, hash, want_url, want_rev
@@ -150,12 +150,17 @@ if [ -n "$expected_url" ] && [ -n "$expected_rev" ]; then
         print "  no locked Rune git packages found"
       }
     }
-  ' "$LOCK")
+  ' "$lock")
   if [ -n "$lock_mismatches" ]; then
-    echo "check-rune-pins: $LOCK disagrees with manifest Rune pin:" >&2
+    echo "check-rune-pins: $lock disagrees with manifest Rune pin:" >&2
     printf '%s\n' "$lock_mismatches" >&2
     errors=$((errors + 1))
   fi
+}
+
+if [ -n "$expected_url" ] && [ -n "$expected_rev" ]; then
+  check_lockfile "$LOCK_ROOT"
+  check_lockfile "$LOCK_EMBED"
 fi
 
 if [ "$errors" -ne 0 ]; then

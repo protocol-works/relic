@@ -1720,21 +1720,15 @@ mod tests {
 
     #[test]
     fn skinned_multiview_wgsl_has_unique_locations_and_compiles() {
-        use wgpu::naga::front::wgsl;
-        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
-
         for shader_f16 in [false, true] {
-            let caps = if shader_f16 {
-                Capabilities::SHADER_FLOAT16
-            } else {
-                Capabilities::empty()
-            };
             let mono = shaders::build_skinned_wgsl(shader_f16);
             assert_eq!(mono.starts_with("enable f16;"), shader_f16);
-            let mono_mod = wgsl::parse_str(&mono).expect("parse mono skinned WGSL");
-            Validator::new(ValidationFlags::all(), caps)
-                .validate(&mono_mod)
-                .expect("validate mono skinned WGSL");
+            let mono_mod = rune_wgsl::parse_and_validate_with_caps(
+                &mono,
+                rune_wgsl::WgslCapabilities::empty(),
+            )
+            .expect("validate mono skinned WGSL");
+            assert_eq!(mono_mod.enables_f16(), shader_f16);
 
             let mv = shaders::patch_skinned_wgsl_for_multiview(&mono);
             assert_eq!(mv.starts_with("enable f16;"), shader_f16);
@@ -1751,10 +1745,13 @@ mod tests {
             assert!(mv.contains("u.camera_pos_right.xyz"));
             assert!(mv.contains("tonemap_agx"));
 
-            let mv_mod = wgsl::parse_str(&mv).expect("parse multiview skinned WGSL");
-            Validator::new(ValidationFlags::all(), caps | Capabilities::MULTIVIEW)
-                .validate(&mv_mod)
-                .expect("validate multiview skinned WGSL");
+            let wgsl_check = mv.replace("@builtin(view_index)", "@location(15)");
+            let mv_mod = rune_wgsl::parse_and_validate_with_caps(
+                &wgsl_check,
+                rune_wgsl::WgslCapabilities::empty(),
+            )
+            .expect("validate multiview skinned WGSL");
+            assert_eq!(mv_mod.enables_f16(), shader_f16);
         }
         let mv = shaders::patch_skinned_wgsl_for_multiview(&shaders::build_skinned_wgsl(false));
 

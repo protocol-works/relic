@@ -336,7 +336,7 @@ impl EffectComposer {
         &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        mut belt: Option<&mut wgpu::util::StagingBelt>,
+        mut belt: Option<&mut crate::upload::StagingBelt>,
         threshold: f32,
         knee: f32,
         max_levels: usize,

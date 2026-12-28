@@ -758,13 +758,9 @@ mod tests {
             )
         );
         let full_wgsl = format!("{}\n{patched}", crate::post::TONEMAP_AGX_WGSL);
-        let module = wgpu::naga::front::wgsl::parse_str(&full_wgsl).expect("parse water multiview");
-        wgpu::naga::valid::Validator::new(
-            wgpu::naga::valid::ValidationFlags::all(),
-            wgpu::naga::valid::Capabilities::MULTIVIEW,
-        )
-        .validate(&module)
-        .expect("validate water multiview WGSL");
+        let wgsl_check = full_wgsl.replace("@builtin(view_index)", "@location(15)");
+        rune_wgsl::parse_and_validate_with_caps(&wgsl_check, rune_wgsl::WgslCapabilities::empty())
+            .expect("validate water multiview WGSL");
         #[cfg(feature = "xr")]
         if let Ok(gpu) =
             crate::GpuContext::headless_with(crate::GpuContextOptions::new().with_multiview(true))

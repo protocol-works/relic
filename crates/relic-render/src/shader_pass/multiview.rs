@@ -689,14 +689,8 @@ fn fs_main(@builtin(position) at: vec4<f32>) -> Painted {
         for mode in [DirectShaderMode::Agx, DirectShaderMode::Additive] {
             let out = transform_custom_wgsl(source, false, mode);
             assert!(out.contains("_relic_raw.paint = _relic_finish_color(_relic_raw.paint);"));
-            let module = wgpu::naga::front::wgsl::parse_str(&out)
-                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&out)));
-            wgpu::naga::valid::Validator::new(
-                wgpu::naga::valid::ValidationFlags::all(),
-                wgpu::naga::valid::Capabilities::empty(),
-            )
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{e:?}"));
+            rune_wgsl::parse_and_validate_with_caps(&out, rune_wgsl::WgslCapabilities::empty())
+                .unwrap_or_else(|e| panic!("{e}"));
         }
     }
 

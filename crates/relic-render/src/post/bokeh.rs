@@ -297,7 +297,7 @@ impl BokehStage {
         &self,
         cx: &StageCx<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        belt: Option<&mut wgpu::util::StagingBelt>,
+        belt: Option<&mut crate::upload::StagingBelt>,
         cfg: &BokehConfig,
     ) {
         let (Some(pipes), Some(targets), Some(bgs)) =

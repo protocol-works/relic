@@ -164,7 +164,7 @@ impl RenderPassId {
 pub struct RenderPassFrame<'a> {
     cx: &'a StageCx<'a>,
     encoder: &'a mut wgpu::CommandEncoder,
-    belt: Option<&'a mut wgpu::util::StagingBelt>,
+    belt: Option<&'a mut crate::upload::StagingBelt>,
     label: &'static str,
     input: &'a wgpu::BindGroup,
     output: &'a Attachment,
@@ -517,7 +517,7 @@ impl RenderPasses {
         stage: RenderPassStage,
         cx: &StageCx<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        mut belt: Option<&mut wgpu::util::StagingBelt>,
+        mut belt: Option<&mut crate::upload::StagingBelt>,
     ) {
         let targets = &self.targets[stage as usize];
         let running = self.entries.iter_mut().filter(|entry| entry.runs);

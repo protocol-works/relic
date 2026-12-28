@@ -412,9 +412,6 @@ fn sgsr_eval_array_layer(frag_xy: vec2<f32>, layer: i32) -> vec4<f32> {
 
 #[cfg(test)]
 mod tests {
-    use wgpu::naga::front::wgsl;
-    use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
-
     use super::*;
     use crate::post::sgsr_wgsl::SGSR_RCAS_ARRAY_SLICE_ENTRY_WGSL;
     use crate::post::shaders::FULLSCREEN_VS_WGSL;
@@ -424,18 +421,18 @@ mod tests {
         let src_2d = format!(
             "enable f16;\n{FULLSCREEN_VS_WGSL}\n{SGSR_RCAS_COMMON_F16_WGSL}\n{SGSR_RCAS_2D_BODY_F16_WGSL}"
         );
-        let m2d = wgsl::parse_str(&src_2d).expect("2d f16 parse");
-        Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16)
-            .validate(&m2d)
-            .expect("2d f16 validate");
+        let m2d =
+            rune_wgsl::parse_and_validate_with_caps(&src_2d, rune_wgsl::WgslCapabilities::empty())
+                .expect("2d f16 validate");
+        assert!(m2d.enables_f16());
 
         let src_arr = format!(
             "enable f16;\n{FULLSCREEN_VS_WGSL}\n{SGSR_RCAS_COMMON_F16_WGSL}\n{SGSR_RCAS_ARRAY_HELPER_F16_WGSL}\n{SGSR_RCAS_ARRAY_SLICE_ENTRY_WGSL}"
         );
-        let marr = wgsl::parse_str(&src_arr).expect("array f16 parse");
-        Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16)
-            .validate(&marr)
-            .expect("array f16 validate");
+        let marr =
+            rune_wgsl::parse_and_validate_with_caps(&src_arr, rune_wgsl::WgslCapabilities::empty())
+                .expect("array f16 validate");
+        assert!(marr.enables_f16());
     }
 
     #[test]

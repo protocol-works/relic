@@ -1083,7 +1083,7 @@ impl EffectComposer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        belt: &mut wgpu::util::StagingBelt,
+        belt: &mut crate::upload::StagingBelt,
         camera: &Camera,
         output: &OffscreenTarget,
     ) {
@@ -1127,7 +1127,7 @@ impl EffectComposer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        mut belt: Option<&mut wgpu::util::StagingBelt>,
+        mut belt: Option<&mut crate::upload::StagingBelt>,
         camera: &Camera,
         dst_view: &wgpu::TextureView,
         dst_format: wgpu::TextureFormat,

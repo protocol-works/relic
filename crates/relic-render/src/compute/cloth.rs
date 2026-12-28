@@ -2642,20 +2642,14 @@ mod bicubic_laplacian_tests {
 
     #[test]
     fn cloth_render_wgsl_f32_and_f16_validate() {
-        use wgpu::naga::front::wgsl;
-        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
-
         use crate::compute::cloth_wgsl::cloth_render_wgsl;
 
-        for (label, f16_on, caps) in [
-            ("f32", false, Capabilities::empty()),
-            ("f16", true, Capabilities::SHADER_FLOAT16),
-        ] {
+        for (label, f16_on) in [("f32", false), ("f16", true)] {
             let src = cloth_render_wgsl(f16_on);
-            let module = wgsl::parse_str(&src).unwrap_or_else(|e| panic!("parse {label}: {e}"));
-            Validator::new(ValidationFlags::all(), caps)
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("validate {label}: {e}"));
+            let validated =
+                rune_wgsl::parse_and_validate_with_caps(&src, rune_wgsl::WgslCapabilities::empty())
+                    .unwrap_or_else(|e| panic!("validate {label}: {e}"));
+            assert_eq!(validated.enables_f16(), f16_on);
         }
     }
 }

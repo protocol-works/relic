@@ -1,23 +1,201 @@
-//! Batched per-frame dynamic GPU buffer uploads backed by [`wgpu::util::StagingBelt`].
+//! Batched per-frame dynamic GPU buffer uploads backed by [`StagingBelt`].
 //!
 //! Dynamic per-frame uniform, instance, vertex, and indirect-argument writes inside
 //! [`crate::Renderer`] route through [`BufferUploader`], which sub-allocates slices from a
-//! ring-buffered [`wgpu::util::StagingBelt`] and records `copy_buffer_to_buffer` commands onto
+//! ring-buffered [`StagingBelt`] and records `copy_buffer_to_buffer` commands onto
 //! the active [`wgpu::CommandEncoder`]. Call sites without an active encoder (such as standalone
 //! [`crate::Renderer::prepare`]) fall back transparently to [`wgpu::Queue::write_buffer`].
 
-use wgpu::util::StagingBelt;
+use std::fmt;
+use std::sync::{Arc, Mutex};
 
-/// Default [`wgpu::util::StagingBelt`] chunk size (512 KiB).
+/// Default [`StagingBelt`] chunk size (512 KiB).
 ///
 /// Large enough to absorb a full frame's dynamic scene uniforms, light arrays, shadow-slot
 /// matrices, post-processing UBOs, and medium instance buffers in a single mapped staging chunk
 /// without excessive idle memory overhead.
 pub const DEFAULT_STAGING_BELT_CHUNK_SIZE: wgpu::BufferAddress = 512 * 1024;
 
-/// Minimum allowed [`wgpu::util::StagingBelt`] chunk size (64 KiB, aligned to
+/// Minimum allowed [`StagingBelt`] chunk size (64 KiB, aligned to
 /// [`wgpu::COPY_BUFFER_ALIGNMENT`]).
 const MIN_STAGING_BELT_CHUNK_SIZE: wgpu::BufferAddress = 64 * 1024;
+
+struct Chunk {
+    buffer: wgpu::Buffer,
+    offset: wgpu::BufferAddress,
+}
+
+impl Chunk {
+    fn align_up(offset: wgpu::BufferAddress, align: wgpu::BufferAddress) -> wgpu::BufferAddress {
+        let mask = align.saturating_sub(1);
+        (offset.saturating_add(mask)) & !mask
+    }
+
+    fn can_allocate(&self, size: wgpu::BufferSize, align: wgpu::BufferAddress) -> bool {
+        let start = Self::align_up(self.offset, align);
+        start
+            .checked_add(size.get())
+            .is_some_and(|end| end <= self.buffer.size())
+    }
+
+    fn allocate(
+        &mut self,
+        size: wgpu::BufferSize,
+        align: wgpu::BufferAddress,
+    ) -> wgpu::BufferAddress {
+        let start = Self::align_up(self.offset, align);
+        self.offset = start.saturating_add(size.get());
+        start
+    }
+}
+
+/// Safe (`#![forbid(unsafe_code)]`) ring-buffered `MAP_WRITE | COPY_SRC` staging belt compatible
+/// with `rune-gpu`'s `Buffer` and `CommandEncoder::map_buffer_on_submit`.
+pub struct StagingBelt {
+    device: wgpu::Device,
+    chunk_size: wgpu::BufferAddress,
+    active_chunks: Vec<Chunk>,
+    closed_chunks: Vec<Chunk>,
+    free_chunks: Vec<Chunk>,
+    returned: Arc<Mutex<Vec<Chunk>>>,
+}
+
+impl fmt::Debug for StagingBelt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StagingBelt")
+            .field("device", &self.device)
+            .field("chunk_size", &self.chunk_size)
+            .field("active_chunks", &self.active_chunks.len())
+            .field("closed_chunks", &self.closed_chunks.len())
+            .field("free_chunks", &self.free_chunks.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl StagingBelt {
+    /// Creates a new ring-buffered staging belt allocating chunks of at least `chunk_size` bytes.
+    pub fn new(device: wgpu::Device, chunk_size: wgpu::BufferAddress) -> Self {
+        Self {
+            device,
+            chunk_size: sanitize_chunk_size(chunk_size),
+            active_chunks: Vec::new(),
+            closed_chunks: Vec::new(),
+            free_chunks: Vec::new(),
+            returned: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn receive_chunks(&mut self) {
+        let mut guard = self
+            .returned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for mut chunk in guard.drain(..) {
+            chunk.offset = 0;
+            self.free_chunks.push(chunk);
+        }
+    }
+
+    pub(crate) fn try_write_buffer(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Buffer,
+        offset: wgpu::BufferAddress,
+        size: wgpu::BufferSize,
+    ) -> Option<wgpu::BufferViewMut> {
+        let align = wgpu::MAP_ALIGNMENT.max(wgpu::COPY_BUFFER_ALIGNMENT);
+        if !offset.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+            || !size.get().is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+        {
+            return None;
+        }
+        let mut chunk = if let Some(idx) = self
+            .active_chunks
+            .iter()
+            .position(|c| c.can_allocate(size, align))
+        {
+            self.active_chunks.swap_remove(idx)
+        } else {
+            self.receive_chunks();
+            if let Some(idx) = self
+                .free_chunks
+                .iter()
+                .position(|c| c.can_allocate(size, align))
+            {
+                self.free_chunks.swap_remove(idx)
+            } else {
+                Chunk {
+                    buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("relic-staging-belt-chunk"),
+                        size: self.chunk_size.max(size.get()),
+                        usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                        mapped_at_creation: true,
+                    }),
+                    offset: 0,
+                }
+            }
+        };
+        let src_offset = chunk.allocate(size, align);
+        let end = src_offset.saturating_add(size.get());
+        self.active_chunks.push(chunk);
+        let idx = self.active_chunks.len() - 1;
+        let slice = self.active_chunks[idx].buffer.slice(src_offset..end);
+        let view = slice.get_mapped_range_mut().ok()?;
+        encoder.copy_buffer_to_buffer(
+            &self.active_chunks[idx].buffer,
+            src_offset,
+            target,
+            offset,
+            size.get(),
+        );
+        Some(view)
+    }
+
+    /// Unmaps all active chunks so encoded copies can be submitted to the queue.
+    pub fn finish(&mut self) {
+        for chunk in self.active_chunks.drain(..) {
+            chunk.buffer.unmap();
+            self.closed_chunks.push(chunk);
+        }
+    }
+
+    /// Asynchronously remaps closed chunks for reuse once prior GPU submissions complete.
+    pub fn recall(&mut self) {
+        self.receive_chunks();
+        for chunk in self.closed_chunks.drain(..) {
+            let returned = Arc::clone(&self.returned);
+            let buffer = chunk.buffer.clone();
+            buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Write, move |res| {
+                    if res.is_ok() {
+                        returned
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(chunk);
+                    }
+                });
+        }
+    }
+
+    /// Unmaps active chunks and schedules automatic remap onto `encoder` when submitted.
+    pub fn finish_and_recall_on_submit(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        self.finish();
+        self.receive_chunks();
+        for chunk in self.closed_chunks.drain(..) {
+            let returned = Arc::clone(&self.returned);
+            let buffer = chunk.buffer.clone();
+            encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Write, .., move |res| {
+                if res.is_ok() {
+                    returned
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(chunk);
+                }
+            });
+        }
+    }
+}
 
 /// Clamps `chunk_size` to at least [`MIN_STAGING_BELT_CHUNK_SIZE`] and rounds up to a multiple of
 /// [`wgpu::COPY_BUFFER_ALIGNMENT`].
@@ -111,8 +289,8 @@ impl<'a> BufferUploader<'a> {
                 if offset.is_multiple_of(align)
                     && len.is_multiple_of(align)
                     && let Some(size) = wgpu::BufferSize::new(len)
+                    && let Some(mut view) = belt.try_write_buffer(encoder, buffer, offset, size)
                 {
-                    let mut view = belt.write_buffer(encoder, buffer, offset, size);
                     view.copy_from_slice(data);
                 } else {
                     queue.write_buffer(buffer, offset, data);

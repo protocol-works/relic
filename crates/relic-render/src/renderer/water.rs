@@ -311,7 +311,7 @@ impl WaterState {
     pub(super) fn step_ripples(
         &mut self,
         device: &wgpu::Device,
-        belt: &mut wgpu::util::StagingBelt,
+        belt: &mut crate::upload::StagingBelt,
         encoder: &mut wgpu::CommandEncoder,
         scene: &Scene,
         frame: u64,
