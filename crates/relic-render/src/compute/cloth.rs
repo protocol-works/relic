@@ -131,6 +131,7 @@ impl GpuSpringCloth {
         if !supports_compute(device) || cols < 2 || rows < 2 {
             return None;
         }
+        rune_wgsl_gpu::install();
         let limits = device.limits();
         if limits.max_compute_invocations_per_workgroup < CLOTH_WORKGROUP_SIZE
             || limits.max_compute_workgroup_storage_size < 10_368

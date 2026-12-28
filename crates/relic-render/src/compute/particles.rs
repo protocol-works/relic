@@ -366,6 +366,7 @@ impl GpuParticleSystem {
         if !supports_compute(device) {
             return None;
         }
+        rune_wgsl_gpu::install();
         let limits = device.limits();
         if limits.max_compute_workgroup_size_x < PARTICLE_WORKGROUP_SIZE
             || limits.max_compute_invocations_per_workgroup < PARTICLE_WORKGROUP_SIZE

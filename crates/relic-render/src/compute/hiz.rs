@@ -103,6 +103,7 @@ impl HiZPyramid {
         if !supports_hiz(device) {
             return None;
         }
+        rune_wgsl_gpu::install();
 
         let depth_entry = |binding: u32, multisampled: bool| wgpu::BindGroupLayoutEntry {
             binding,
