@@ -237,6 +237,10 @@ impl Renderer {
         self.transmission_grab = None;
         self.offscreen.release(&mut self.textures);
         self.release_gpu_cull_transient_targets();
+        #[cfg(feature = "meshlets")]
+        if let Some(mp) = &mut self.meshlet_pass {
+            mp.reset_hiz_history();
+        }
     }
 
     /// Number of shadow-atlas slots rendered for the most recently prepared frame.
@@ -298,6 +302,22 @@ impl Renderer {
         }
     }
 
+    /// Number of lazily-compiled pipelines in the internal `MeshletPass` (`0` when the `meshlets`
+    /// feature is disabled).
+    #[inline]
+    pub fn compiled_meshlet_pipeline_count(&self) -> usize {
+        #[cfg(feature = "meshlets")]
+        {
+            self.meshlet_pass
+                .as_ref()
+                .map_or(0, crate::meshlet::MeshletPass::compiled_pipeline_count)
+        }
+        #[cfg(not(feature = "meshlets"))]
+        {
+            0
+        }
+    }
+
     /// Total compiled GPU pipelines currently held across this renderer's passes.
     pub fn compiled_pipeline_count(&self) -> u32 {
         #[cfg(feature = "xr")]
@@ -309,6 +329,7 @@ impl Renderer {
         let total = self.mesh_shared.compiled_pipeline_count()
             + self.compiled_skinned_pipeline_count()
             + self.compiled_vat_pipeline_count()
+            + self.compiled_meshlet_pipeline_count()
             + self
                 .shader_pass
                 .as_ref()

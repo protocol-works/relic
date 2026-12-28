@@ -75,6 +75,8 @@ mod irradiance_volume;
 mod light_clusters;
 pub mod line;
 pub mod mesh;
+#[cfg(feature = "meshlets")]
+pub mod meshlet;
 mod parallel_compile;
 pub mod points;
 pub mod post;
@@ -153,6 +155,8 @@ pub use mesh::{
     MAX_LIGHTS, MAX_SPOT_GOBOS, Material, MeshPipelineKey, SceneLighting, StandardMaterial,
     decode_f16, decode_oct_snorm16, encode_f16, encode_oct_snorm16,
 };
+#[cfg(feature = "meshlets")]
+pub use meshlet::{GpuMeshletCluster, GpuMeshletVertex, MeshletDrawUniforms, MeshletPass};
 pub use points::{PointInstance, PointsPass, PointsUniforms};
 #[cfg(feature = "weather-rain")]
 pub use post::RainConfig;
@@ -193,6 +197,13 @@ pub use relic_core::{
 pub use relic_core::{
     DEFAULT_DUST_MOTE_COUNT, DEFAULT_DUST_MOTE_TINT_HEX, DustMotesConfig, MAX_DUST_MOTE_SIZE,
     MAX_DUST_MOTES, MIN_DUST_MOTE_SIZE,
+};
+#[cfg(feature = "meshlets")]
+pub use relic_core::{
+    DEFAULT_LOD_ERROR_THRESHOLD_PX, DagCutResult, MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES,
+    MeshletCluster, MeshletCullParams, MeshletDag, MeshletGroup, MeshletMesh, MeshletMeshEntry,
+    MeshletStats, build_meshlet_dag, build_meshlet_dag_indexed, is_cluster_backfacing,
+    projected_sphere_error_px, select_dag_cut,
 };
 #[cfg(feature = "skinned")]
 pub use relic_core::{DualQuat, SkinningMode};

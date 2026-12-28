@@ -24,6 +24,7 @@ mod grass_meadow;
 mod instancing;
 mod light_shafts;
 mod living_water;
+mod meshlet_lod;
 mod neon_crt;
 mod pbr_papers;
 mod primitives;
@@ -66,6 +67,7 @@ pub use grass_meadow::GrassMeadow;
 pub use instancing::Instancing;
 pub use light_shafts::LightShaftHall;
 pub use living_water::LivingWater;
+pub use meshlet_lod::MeshletLod;
 pub use neon_crt::NeonCrt;
 pub use pbr_papers::PbrPapers;
 pub use primitives::Primitives;
@@ -239,6 +241,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: CharacterLab::INFO,
         build: || Box::new(CharacterLab::new()),
+    },
+    FeatureEntry {
+        info: MeshletLod::INFO,
+        build: || Box::new(MeshletLod::new()),
     },
 ];
 

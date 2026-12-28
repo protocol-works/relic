@@ -83,6 +83,18 @@ fn vat_meshes() {
     });
 }
 
+#[cfg(feature = "meshlets")]
+#[test]
+fn meshlet_meshes() {
+    on_every_device(|device, formats, mask, hook| {
+        if mask.is_none() {
+            let shared = Arc::new(SharedMeshResources::new(device).rehooked(hook.cloned()));
+            crate::MeshletPass::with_shared_resources(device, formats, shared)
+                .compile_every_shader();
+        }
+    });
+}
+
 #[cfg(feature = "skinned")]
 #[test]
 fn skinned_meshes() {

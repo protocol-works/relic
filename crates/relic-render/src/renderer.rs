@@ -302,6 +302,8 @@ pub struct Renderer {
     grass: Option<crate::grass::GrassPass>,
     #[cfg(feature = "dust-motes")]
     dust_motes: Option<crate::dust_motes::DustMotesPass>,
+    #[cfg(feature = "meshlets")]
+    meshlet_pass: Option<crate::meshlet::MeshletPass>,
     points_draws: Vec<PrimDraw>,
     line_verts: Vec<LineVertex>,
     sprite_instances: Vec<SpriteInstance>,
@@ -450,6 +452,8 @@ impl Renderer {
             grass: None,
             #[cfg(feature = "dust-motes")]
             dust_motes: None,
+            #[cfg(feature = "meshlets")]
+            meshlet_pass: None,
             points_draws: Vec::new(),
             line_verts: Vec::new(),
             sprite_instances: Vec::new(),
@@ -783,6 +787,19 @@ impl Renderer {
             &mut scratch.sorted,
             &mut caster_bounds,
         );
+        #[cfg(feature = "meshlets")]
+        self.collect_meshlets(
+            device,
+            queue,
+            scene,
+            worlds,
+            camera,
+            &camera_frustum,
+            collect_shadow_casters,
+            frame,
+            &mut caster_bounds,
+            &mut scratch.collected_meshlets,
+        );
 
         let visible_nodes = scene.graph().world_visibility_slice();
         self.collect_sprites(
@@ -856,6 +873,7 @@ impl Renderer {
             &lighting,
             &lit,
             frame,
+            target_size,
             &scratch,
         );
         let formats = self.formats;
@@ -1002,6 +1020,10 @@ impl Renderer {
         self.encode_shadows(encoder);
         let clear = clear_color(scene);
         let keep_depth = store_depth(self);
+        #[cfg(feature = "meshlets")]
+        let prepass_ran = self
+            .encode_cull_and_depth_prepass_with_meshlets(device, queue, encoder, camera, target);
+        #[cfg(not(feature = "meshlets"))]
         let prepass_ran =
             self.encode_cull_and_depth_prepass(device, queue, encoder, camera, target);
         let has_dust_motes = {
@@ -1118,6 +1140,8 @@ mod instanced_lod;
 mod lighting;
 mod lod;
 mod material_cache;
+#[cfg(feature = "meshlets")]
+mod meshlets;
 mod motion;
 mod offscreen;
 mod opaque;

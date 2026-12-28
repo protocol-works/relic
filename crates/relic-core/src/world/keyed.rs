@@ -32,6 +32,8 @@ pub(crate) enum NodeAttachment {
     BatchedMesh(usize),
     SkinnedMesh(usize),
     VatMesh(usize),
+    #[cfg(feature = "meshlets")]
+    MeshletMesh(usize),
     Lod(usize),
     Sprite(usize),
     Lines(usize),
@@ -126,6 +128,21 @@ impl Scene {
                     let _ = self.vat_meshes.swap_remove(i);
                     if let Some(swapped) = self.vat_meshes.get(i) {
                         self.set_node_attachment(swapped.node, Some(NodeAttachment::VatMesh(i)));
+                    }
+                }
+            }
+            #[cfg(feature = "meshlets")]
+            NodeAttachment::MeshletMesh(i) => {
+                if i < self.meshlet_meshes.len() {
+                    let removed = self.meshlet_meshes.swap_remove(i);
+                    if removed.material.transmission > 0.0 {
+                        self.invalidate_transmissive_materials();
+                    }
+                    if let Some(swapped) = self.meshlet_meshes.get(i) {
+                        self.set_node_attachment(
+                            swapped.node,
+                            Some(NodeAttachment::MeshletMesh(i)),
+                        );
                     }
                 }
             }

@@ -48,6 +48,8 @@ dynamic-bounce = []
 dust-motes = []
 # Opt-in dual-lobe anisotropic velvet / hair / brushed microfiber strand shading (`StrandParams`).
 pbr-strand = []
+# Opt-in Nanite-lite spatial meshlet clustering, QEM continuous simplification DAG LOD, and cluster culling (`MeshletDag`, `MeshletMesh`).
+meshlets = []
 
 [dependencies]
 bytemuck.workspace = true

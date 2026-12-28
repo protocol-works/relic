@@ -115,6 +115,9 @@ dust-motes = ["relic-core/dust-motes"]
 # (`StrandParams`) in the `FullPhysical` PBR shader. Default OFF so slim default/WASM builds pay
 # zero code size when unused.
 pbr-strand = ["relic-core/pbr-strand"]
+# Opt-in Nanite-lite meshlet DAG LOD & GPU two-phase Hi-Z / backface-cone cluster culling (`MeshletPass`).
+# Default OFF so slim default/WASM builds pay zero code size when unused.
+meshlets = ["relic-core/meshlets"]
 
 [dependencies]
 bytemuck.workspace = true

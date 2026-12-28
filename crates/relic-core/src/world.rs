@@ -49,6 +49,8 @@ mod instanced;
 mod keyed;
 mod lights;
 mod mesh;
+#[cfg(feature = "meshlets")]
+mod meshlet;
 mod occlusion;
 mod offscreen;
 mod pick_tlas;
@@ -87,6 +89,8 @@ pub struct Scene {
     pub(crate) batched_meshes: Vec<BatchedMeshEntry>,
     skinned_meshes: Vec<SkinnedMeshEntry>,
     vat_meshes: Vec<VatMeshEntry>,
+    #[cfg(feature = "meshlets")]
+    pub(crate) meshlet_meshes: Vec<crate::meshlet::MeshletMeshEntry>,
     lods: Vec<LodEntry>,
     sprites: Vec<SpriteEntry>,
     lines: Vec<LineEntry>,
@@ -187,6 +191,8 @@ impl Scene {
             batched_meshes: Vec::new(),
             skinned_meshes: Vec::new(),
             vat_meshes: Vec::new(),
+            #[cfg(feature = "meshlets")]
+            meshlet_meshes: Vec::new(),
             lods: Vec::new(),
             sprites: Vec::new(),
             lines: Vec::new(),
@@ -992,6 +998,10 @@ impl Scene {
                 self.skinned_meshes.get_mut(i).map(|s| &mut s.material)
             }
             NodeAttachment::VatMesh(i) => self.vat_meshes.get_mut(i).map(|v| &mut v.material),
+            #[cfg(feature = "meshlets")]
+            NodeAttachment::MeshletMesh(i) => {
+                self.meshlet_meshes.get_mut(i).map(|m| &mut m.material)
+            }
             NodeAttachment::Lod(i) => self.lods.get_mut(i).map(|l| &mut l.material),
             NodeAttachment::InstancedMesh(i) => self
                 .instanced_meshes

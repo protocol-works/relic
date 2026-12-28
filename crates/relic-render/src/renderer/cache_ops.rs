@@ -65,6 +65,10 @@ impl Renderer {
         if let Some(dust_motes) = &mut self.dust_motes {
             dust_motes.clear_frame();
         }
+        #[cfg(feature = "meshlets")]
+        if let Some(meshlet_pass) = &mut self.meshlet_pass {
+            meshlet_pass.clear_frame();
+        }
         self.points_draws.clear();
         self.line_verts.clear();
         self.sprite_instances.clear();
@@ -359,6 +363,10 @@ impl Renderer {
         #[cfg(feature = "vat")]
         if let Some(vat_pass) = &mut self.vat_pass {
             vat_pass.evict_stale(frame, EVICT_AFTER_FRAMES, self.vat_state.sources.len());
+        }
+        #[cfg(feature = "meshlets")]
+        if let Some(meshlet_pass) = &mut self.meshlet_pass {
+            meshlet_pass.evict_stale(frame);
         }
         self.evict_stale_gpu_cull();
     }
