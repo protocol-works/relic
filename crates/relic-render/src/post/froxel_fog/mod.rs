@@ -11,6 +11,7 @@
 
 mod pipelines;
 mod shaders;
+mod shaders_resolve;
 mod sources;
 
 use glam::Mat4;
@@ -19,8 +20,8 @@ use relic_core::{Camera, VolumetricFogConfig};
 use self::pipelines::{
     FogPipelines, build_compute_pipelines, build_fallback_pipeline, create_3d_volume,
 };
-use self::sources::FroxelFogUniforms;
 pub use self::sources::VolumetricFogSources;
+use self::sources::{FroxelFogUniforms, build_slice_cull_masks};
 use super::EffectComposer;
 use super::froxel_sources::MAX_FROXEL_LIGHTS;
 use super::shafts_config::{VolumetricGoboFallback, pack_volumetric_bounds};
@@ -56,13 +57,16 @@ pub(super) const PREMULTIPLIED_FOG_BLEND: wgpu::BlendState = wgpu::BlendState {
     },
 };
 
-/// Returns `true` when `device` supports compute dispatches and `160 × 90 × 64` 3D `Rgba16Float`
+/// Returns `true` when `device` supports compute dispatches and `200 × 112 × 80` 3D `Rgba16Float`
 /// storage textures for [`FroxelFogPass`].
 #[must_use]
 pub fn supports_froxel_fog_compute(device: &wgpu::Device) -> bool {
     let limits = device.limits();
     limits.max_storage_textures_per_shader_stage >= 1
-        && limits.max_compute_workgroup_size_x >= 64
+        && limits.max_compute_workgroup_size_x >= 8
+        && limits.max_compute_workgroup_size_y >= 8
+        && limits.max_compute_workgroup_size_z >= 4
+        && limits.max_compute_invocations_per_workgroup >= 64
         && limits.max_compute_workgroups_per_dimension >= VOLUMETRIC_FROXEL_X
         && limits.max_texture_dimension_3d >= VOLUMETRIC_FROXEL_X
 }
@@ -118,6 +122,7 @@ pub struct FroxelFogPass {
     prev_depth_lin: [f32; 4],
     prev_near: f32,
     prev_far: f32,
+    prev_bias: f32,
 }
 
 impl FroxelFogPass {
@@ -171,6 +176,7 @@ impl FroxelFogPass {
             prev_depth_lin: [0.0; 4],
             prev_near: 0.1,
             prev_far: 80.0,
+            prev_bias: 3.6,
         }
     }
 
@@ -364,12 +370,28 @@ impl FroxelFogPass {
         let cfg = sources.config;
         let proj = cx.camera.proj_matrix();
         let view_proj = proj * cx.camera.view_matrix();
+        let inv_view_proj = view_proj.inverse();
         let (cam_near, cam_far) = camera_near_far(cx.camera);
         let fog_near = cam_near.max(0.05);
         let fog_far = cfg.max_distance.max(fog_near + 0.5);
-        let ratio = (fog_far / fog_near).max(1.0001);
+        // Shifted-exponential depth bias avoids wasting 39% of Z slices inside 0.1..1.0 m while
+        // preserving ~5-6 cm near slices and ~1.7x finer depth slices across 2..35 m.
+        let fog_bias = ((fog_far - fog_near) * 0.045).max(0.5);
+        let shifted_near = fog_near + fog_bias;
+        let shifted_far = fog_far + fog_bias;
+        let ratio = (shifted_far / shifted_near).max(1.0001);
         let inv_log_ratio = 1.0 / ratio.ln();
-        let prev_ratio = (self.prev_far / self.prev_near.max(1e-4)).max(1.0001);
+        let inv_z = 1.0 / VOLUMETRIC_FROXEL_Z as f32;
+        let slice_step_ratio = ratio.powf(inv_z);
+        let sqrt_step = slice_step_ratio.sqrt();
+        let slice_thickness_factor = (sqrt_step - 1.0 / sqrt_step).max(1e-6);
+
+        let (slice_active_bits, slice_masks) =
+            build_slice_cull_masks(cx.camera, fog_near, fog_far, fog_bias, ratio, &cfg, sources);
+
+        let prev_shifted_near = (self.prev_near + self.prev_bias).max(1e-4);
+        let prev_shifted_far = (self.prev_far + self.prev_bias).max(prev_shifted_near * 1.0001);
+        let prev_ratio = (prev_shifted_far / prev_shifted_near).max(1.0001);
         let prev_inv_log_ratio = 1.0 / prev_ratio.ln();
         let depth_lin = [proj.z_axis.z, proj.w_axis.z, proj.z_axis.w, proj.w_axis.w];
 
@@ -389,13 +411,23 @@ impl FroxelFogPass {
                 || (prev.ambient_scatter - cfg.ambient_scatter).abs() > 1e-3
                 || (prev.light_scatter - cfg.light_scatter).abs() > 1e-3
                 || (prev.sun_scatter - cfg.sun_scatter).abs() > 1e-3
+                || (prev.turbulence - cfg.turbulence).abs() > 1e-3
                 || !bounds_near(prev.bounds, cfg.bounds)
         }) || self.prev_volume_count != sources.volume_count;
 
         let temporal_blend = cfg.temporal_blend.clamp(0.0, 0.95);
         let use_history =
             self.history_valid && !camera_cut && !hook_changed && !cfg_cut && temporal_blend > 0.0;
-        let jitter_scale = if use_history { 0.85 } else { 0.0 };
+        let camera_stationary = use_history
+            && self.prev_view_proj == view_proj
+            && (self.prev_near - fog_near).abs() <= 1e-5
+            && (self.prev_far - fog_far).abs() <= 1e-5;
+        let jitter_scale = if use_history { 1.0 } else { 0.0 };
+        let cur_to_prev_clip = if use_history {
+            self.prev_view_proj * inv_view_proj
+        } else {
+            Mat4::IDENTITY
+        };
 
         let lights = &sources.lights;
         let mut light_gobo_slots = [[-1_i32; 4]; MAX_FROXEL_LIGHTS / 4];
@@ -404,24 +436,27 @@ impl FroxelFogPass {
                 light_gobo_slots[idx / 4][idx % 4] = slot;
             }
         }
-        let (bounds_min, bounds_max) = pack_volumetric_bounds(cfg.bounds);
+        let (bounds_min, mut bounds_max) = pack_volumetric_bounds(cfg.bounds);
+        bounds_max[3] = slice_thickness_factor;
 
         let uniforms = FroxelFogUniforms {
-            inv_view_proj: view_proj.inverse().to_cols_array_2d(),
-            prev_view_proj: if use_history {
-                self.prev_view_proj.to_cols_array_2d()
-            } else {
-                view_proj.to_cols_array_2d()
-            },
-            camera_pos: [cx.camera.eye.x, cx.camera.eye.y, cx.camera.eye.z, 0.0],
+            inv_view_proj: inv_view_proj.to_cols_array_2d(),
+            cur_to_prev_clip: cur_to_prev_clip.to_cols_array_2d(),
+            camera_pos: [cx.camera.eye.x, cx.camera.eye.y, cx.camera.eye.z, fog_bias],
             grid_dims: [
                 VOLUMETRIC_FROXEL_X as f32,
                 VOLUMETRIC_FROXEL_Y as f32,
                 VOLUMETRIC_FROXEL_Z as f32,
-                1.0 / VOLUMETRIC_FROXEL_Z as f32,
+                inv_z,
+            ],
+            inv_grid_and_texels: [
+                1.0 / VOLUMETRIC_FROXEL_X as f32,
+                1.0 / VOLUMETRIC_FROXEL_Y as f32,
+                1.0 / shifted_near.max(1e-4),
+                1.0 / prev_shifted_near.max(1e-4),
             ],
             depth_range: [fog_near, fog_far, cam_near, cam_far],
-            depth_ratio: [ratio, inv_log_ratio, self.prev_near, prev_inv_log_ratio],
+            depth_ratio: [ratio, inv_log_ratio, prev_shifted_near, prev_inv_log_ratio],
             depth_lin,
             prev_depth_lin: if use_history {
                 self.prev_depth_lin
@@ -431,7 +466,7 @@ impl FroxelFogPass {
             temporal_params: [
                 temporal_blend,
                 if use_history { 1.0 } else { 0.0 },
-                self.prev_far,
+                if camera_stationary { 1.0 } else { 0.0 },
                 jitter_scale,
             ],
             global_fog: [
@@ -456,7 +491,13 @@ impl FroxelFogPass {
                 lights.ambient_color[0].max(0.0),
                 lights.ambient_color[1].max(0.0),
                 lights.ambient_color[2].max(0.0),
-                0.0,
+                self.prev_bias,
+            ],
+            turbulence_params: [
+                cfg.turbulence,
+                cfg.turbulence_scale,
+                sources.time * cfg.turbulence_speed,
+                slice_step_ratio,
             ],
             counts: [
                 lights.light_count as u32,
@@ -466,6 +507,8 @@ impl FroxelFogPass {
             ],
             bounds_min,
             bounds_max,
+            slice_active_bits,
+            slice_masks,
             light_gobo_slots,
             lights: lights.lights,
             shadows: lights.slots,
@@ -491,8 +534,11 @@ impl FroxelFogPass {
                     ..
                 } = &**bgs;
                 let write_i = self.write_idx;
-                let wg_x = VOLUMETRIC_FROXEL_X.div_ceil(8);
-                let wg_y = VOLUMETRIC_FROXEL_Y.div_ceil(8);
+                let wg2_x = VOLUMETRIC_FROXEL_X.div_ceil(8);
+                let wg2_y = VOLUMETRIC_FROXEL_Y.div_ceil(8);
+                let wg3_x = VOLUMETRIC_FROXEL_X.div_ceil(4);
+                let wg3_y = VOLUMETRIC_FROXEL_Y.div_ceil(4);
+                let wg3_z = VOLUMETRIC_FROXEL_Z.div_ceil(4);
 
                 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -502,7 +548,7 @@ impl FroxelFogPass {
                     });
                     pass.set_pipeline(&pipes.inject);
                     pass.set_bind_group(0, inject, &[]);
-                    pass.dispatch_workgroups(wg_x, wg_y, VOLUMETRIC_FROXEL_Z);
+                    pass.dispatch_workgroups(wg2_x, wg2_y, VOLUMETRIC_FROXEL_Z);
                 }
                 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -512,7 +558,7 @@ impl FroxelFogPass {
                     });
                     pass.set_pipeline(&pipes.temporal);
                     pass.set_bind_group(0, &temporal[write_i], &[]);
-                    pass.dispatch_workgroups(wg_x, wg_y, VOLUMETRIC_FROXEL_Z);
+                    pass.dispatch_workgroups(wg3_x, wg3_y, wg3_z);
                 }
                 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -522,7 +568,7 @@ impl FroxelFogPass {
                     });
                     pass.set_pipeline(&pipes.integrate);
                     pass.set_bind_group(0, &integrate[write_i], &[]);
-                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                    pass.dispatch_workgroups(wg2_x, wg2_y, 1);
                 }
                 encode_blend_pass(
                     encoder,
@@ -545,6 +591,7 @@ impl FroxelFogPass {
                 self.prev_depth_lin = depth_lin;
                 self.prev_near = fog_near;
                 self.prev_far = fog_far;
+                self.prev_bias = fog_bias;
             }
             (Some(FogPipelines::Fallback { pipe, .. }), Some(FogBindGroups::Fallback { bg })) => {
                 encode_blend_pass(

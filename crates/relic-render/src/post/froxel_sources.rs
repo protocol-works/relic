@@ -85,7 +85,18 @@ impl FroxelFogLights {
                 } else {
                     -1
                 };
-                out.lights[out.light_count] = *light;
+                let mut packed = *light;
+                if kind < 0.5 || (kind - 2.0).abs() < 0.25 {
+                    let [dx, dy, dz, w] = packed.dir_range;
+                    let len2 = dx * dx + dy * dy + dz * dz;
+                    if len2 > 1e-12 {
+                        let inv_len = 1.0 / len2.sqrt();
+                        packed.dir_range = [dx * inv_len, dy * inv_len, dz * inv_len, w];
+                    } else {
+                        packed.dir_range = [0.0, 1.0, 0.0, w];
+                    }
+                }
+                out.lights[out.light_count] = packed;
                 out.gobo_slots[out.light_count] = if (0..MAX_SPOT_GOBOS as i32).contains(&raw_gobo)
                 {
                     raw_gobo

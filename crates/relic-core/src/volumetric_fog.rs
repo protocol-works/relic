@@ -57,6 +57,15 @@ pub struct VolumetricFogConfig {
     /// Multiplier on directional sun radiance (occluded by the CSM shadow atlas) scattered into
     /// the volume (default `1.0`).
     pub sun_scatter: f32,
+    /// Optional 3D animated mist wisp turbulence strength in `0.0..=1.0` (`0.0` = smooth
+    /// analytical medium with zero noise ALU overhead; default `0.0`).
+    pub turbulence: f32,
+    /// World-space spatial frequency (radians per metre) of the 3D gyroid mist wisps when
+    /// [`Self::turbulence`] is positive (default `0.55`).
+    pub turbulence_scale: f32,
+    /// Convection drift speed (metres per second, driven deterministically by `Scene::time`) of
+    /// the 3D mist wisps when [`Self::turbulence`] is positive (default `0.35`).
+    pub turbulence_speed: f32,
     /// Optional world-space axis-aligned bounding box `(min, max)` clipping froxel density and
     /// ray integration strictly inside an interior room or portal volume (default `None`).
     pub bounds: Option<([f32; 3], [f32; 3])>,
@@ -86,6 +95,9 @@ impl VolumetricFogConfig {
             ambient_scatter: 0.35,
             light_scatter: 1.0,
             sun_scatter: 1.0,
+            turbulence: 0.0,
+            turbulence_scale: 0.55,
+            turbulence_speed: 0.35,
             bounds: None,
         }
     }
@@ -196,6 +208,31 @@ impl VolumetricFogConfig {
         self
     }
 
+    /// Sets the 3D animated mist wisp turbulence strength (`0.0..=1.0` on upload; `0.0` disables
+    /// turbulence with zero shader overhead).
+    #[inline]
+    #[must_use]
+    pub const fn with_turbulence(mut self, turbulence: f32) -> Self {
+        self.turbulence = turbulence;
+        self
+    }
+
+    /// Sets the spatial frequency (radians per metre) of the 3D mist wisp turbulence.
+    #[inline]
+    #[must_use]
+    pub const fn with_turbulence_scale(mut self, turbulence_scale: f32) -> Self {
+        self.turbulence_scale = turbulence_scale;
+        self
+    }
+
+    /// Sets the deterministic drift speed (metres per second) of the 3D mist wisp turbulence.
+    #[inline]
+    #[must_use]
+    pub const fn with_turbulence_speed(mut self, turbulence_speed: f32) -> Self {
+        self.turbulence_speed = turbulence_speed;
+        self
+    }
+
     /// Clips froxel density and ray integration strictly inside the world-space axis-aligned box
     /// `[min, max]`, preventing volumetric fog and light beams from leaking outside room walls.
     #[inline]
@@ -243,6 +280,9 @@ impl VolumetricFogConfig {
             ambient_scatter: clamp_finite(self.ambient_scatter, 0.0, 32.0, 0.35),
             light_scatter: clamp_finite(self.light_scatter, 0.0, 32.0, 1.0),
             sun_scatter: clamp_finite(self.sun_scatter, 0.0, 32.0, 1.0),
+            turbulence: clamp_finite(self.turbulence, 0.0, 1.0, 0.0),
+            turbulence_scale: clamp_finite(self.turbulence_scale, 0.01, 32.0, 0.55),
+            turbulence_speed: clamp_finite(self.turbulence_speed, -32.0, 32.0, 0.35),
             bounds,
         }
     }
@@ -637,6 +677,9 @@ mod tests {
             .with_ambient_scatter(0.4)
             .with_light_scatter(1.5)
             .with_sun_scatter(1.2)
+            .with_turbulence(0.35)
+            .with_turbulence_scale(0.8)
+            .with_turbulence_speed(0.45)
             .with_bounds([5.0, 4.0, 6.0], [-5.0, 0.0, -6.0]);
         let clean = custom.sanitized();
         assert!((clean.density - 0.04).abs() < 1e-6);
@@ -648,6 +691,9 @@ mod tests {
         assert!((clean.ambient_scatter - 0.4).abs() < 1e-6);
         assert!((clean.light_scatter - 1.5).abs() < 1e-6);
         assert!((clean.sun_scatter - 1.2).abs() < 1e-6);
+        assert!((clean.turbulence - 0.35).abs() < 1e-6);
+        assert!((clean.turbulence_scale - 0.8).abs() < 1e-6);
+        assert!((clean.turbulence_speed - 0.45).abs() < 1e-6);
         assert_eq!(clean.bounds, Some(([-5.0, 0.0, -6.0], [5.0, 4.0, 6.0])));
         assert_eq!(clean.without_bounds().bounds, None);
 

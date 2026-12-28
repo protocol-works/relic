@@ -1,7 +1,8 @@
 //! Feature scene `froxel-fog`: flooded Victorian stone conservatory and vaulted hall filled with
-//! `160 × 90 × 64` 3D froxel volumetric fog (`--features volumetric-fog`) — showcasing golden
+//! `200 × 112 × 80` 3D froxel volumetric fog (`--features volumetric-fog`) — showcasing golden
 //! sunbeams carved by CSM shadows through high clerestory windows, warm amber and cool cyan local
-//! point/spot lamps, and drifting low-lying [`relic_core::FogVolume`] mist banks.
+//! point/spot lamps, and drifting low-lying [`relic_core::FogVolume`] mist banks with subtle 3D
+//! convection wisps.
 
 use std::f32::consts::TAU;
 
@@ -27,17 +28,17 @@ const ANISOTROPY_RANGE: (f32, f32) = (-0.50, 0.90);
 const TEMPORAL_RANGE: (f32, f32) = (0.0, 0.95);
 const LIGHT_SCATTER_RANGE: (f32, f32) = (0.0, 3.0);
 
-const DEFAULT_DENSITY: f32 = 0.032;
-const DEFAULT_ANISOTROPY: f32 = 0.62;
+const DEFAULT_DENSITY: f32 = 0.028;
+const DEFAULT_ANISOTROPY: f32 = 0.64;
 const DEFAULT_TEMPORAL_BLEND: f32 = 0.88;
-const DEFAULT_LIGHT_SCATTER: f32 = 1.35;
+const DEFAULT_LIGHT_SCATTER: f32 = 1.25;
 
 /// Interior room AABB clipping froxel density flush inside the clerestory windows and vaulted
 /// ceiling so sunbeams originate cleanly at the window bays without exterior haze bleed.
 #[cfg(feature = "volumetric-fog")]
-const HALL_BOUNDS_MIN: [f32; 3] = [-5.35, 0.02, -8.20];
+const HALL_BOUNDS_MIN: [f32; 3] = [-5.28, 0.02, -8.20];
 #[cfg(feature = "volumetric-fog")]
-const HALL_BOUNDS_MAX: [f32; 3] = [5.55, 6.20, 5.40];
+const HALL_BOUNDS_MAX: [f32; 3] = [5.55, 6.20, 6.10];
 
 /// Builds a deterministic `256 × 256` weathered ashlar limestone or wet dark-basalt flagstone
 /// `(albedo, tangent_normal)` texture pair.
@@ -155,16 +156,16 @@ impl FroxelFogHall {
     pub const INFO: FeatureInfo = FeatureInfo {
         id: "froxel-fog",
         title: "Volumetric Fog",
-        summary: "Frustum-aligned 160x90x64 3D froxel volumetric fog inside a flooded stone \
+        summary: "Frustum-aligned 200x112x80 3D froxel volumetric fog inside a flooded stone \
                   conservatory: golden sunbeams carved by CSM shadows through high clerestory \
                   windows, warm amber and cool cyan local lamps, and drifting low-lying FogVolume \
                   mist banks.",
         background_hex: BACKGROUND_HEX,
         home: CameraPreset {
-            focus: Vec3::new(0.0, 2.05, -1.9),
-            yaw: 0.22,
-            pitch: 0.08,
-            distance: 10.4,
+            focus: Vec3::new(-0.15, 2.10, -2.0),
+            yaw: 0.24,
+            pitch: 0.07,
+            distance: 10.2,
             fov_y: 0.72,
         },
     };
@@ -192,79 +193,83 @@ impl FroxelFogHall {
             let cfg = VolumetricFogConfig::new()
                 .with_enabled(true)
                 .with_density(self.density)
-                .with_albedo_hex(0xe8eef8)
+                .with_albedo_hex(0xedf2fa)
                 .with_anisotropy(self.anisotropy)
-                .with_height_falloff(0.24)
-                .with_base_height(0.35)
-                .with_max_distance(36.0)
+                .with_height_falloff(0.26)
+                .with_base_height(0.32)
+                .with_max_distance(24.0)
                 .with_temporal_blend(self.temporal_blend)
-                .with_ambient_scatter(0.28)
+                .with_ambient_scatter(0.24)
                 .with_light_scatter(self.light_scatter)
-                .with_sun_scatter(1.15)
+                .with_sun_scatter(1.28)
+                .with_turbulence(0.28)
+                .with_turbulence_scale(0.64)
+                .with_turbulence_speed(0.32)
                 .with_bounds(HALL_BOUNDS_MIN, HALL_BOUNDS_MAX);
             self.scene.set_volumetric_fog(Some(cfg));
 
             self.scene.clear_fog_volumes();
             if self.local_volumes {
                 let t = self.scene.time;
-                // Low-lying cool mist banks drifting gently across the sunken conservatory pool.
-                let drift_a = (t * 0.62).sin() * 1.45;
-                let drift_b = (t * 0.50 + 1.9).cos() * 1.35;
-                let drift_c = (t * 0.72 + 3.6).sin() * 1.15;
+                // Low-lying cool mist banks hovering gently just above the sunken conservatory pool.
+                let drift_a = (t * 0.62).sin() * 1.35;
+                let drift_b = (t * 0.50 + 1.9).cos() * 1.25;
+                let drift_c = (t * 0.72 + 3.6).sin() * 1.05;
 
                 self.scene.add_fog_volume(
                     FogVolume::box_volume(
-                        Vec3::new(-0.35 + drift_a * 0.45, 0.46, -3.3 + drift_a * 0.75),
-                        Vec3::new(2.65, 0.52, 2.15),
+                        Vec3::new(-0.35 + drift_a * 0.42, 0.36, -3.35 + drift_a * 0.70),
+                        Vec3::new(2.70, 0.36, 2.25),
                     )
-                    .with_density(0.18)
-                    .with_albedo_hex(0xc8ecff)
-                    .with_edge_falloff(0.75),
+                    .with_density(0.15)
+                    .with_albedo_hex(0xd2eeff)
+                    .with_edge_falloff(0.82),
                 );
                 self.scene.add_fog_volume(
                     FogVolume::box_volume(
-                        Vec3::new(0.45 + drift_b * 0.45, 0.42, 0.55 + drift_b * 0.65),
-                        Vec3::new(2.50, 0.48, 2.05),
+                        Vec3::new(0.45 + drift_b * 0.42, 0.34, 0.55 + drift_b * 0.60),
+                        Vec3::new(2.55, 0.34, 2.15),
                     )
-                    .with_density(0.16)
-                    .with_albedo_hex(0xdceeff)
-                    .with_edge_falloff(0.76),
+                    .with_density(0.14)
+                    .with_albedo_hex(0xe0f0ff)
+                    .with_edge_falloff(0.82),
                 );
 
-                // Glowing cyan pool-vent mist spheres catching the sunken lamps without clipping.
+                // Subtle teal pool-vent mist pockets catching the sunken bollard lamps without
+                // blowing out the lantern globes or plinth base.
                 self.scene.add_fog_volume(
                     FogVolume::sphere(
-                        Vec3::new(-1.95 + drift_c * 0.45, 0.78, -3.25 + drift_a * 0.35),
-                        1.45,
+                        Vec3::new(-2.05 + drift_c * 0.32, 0.62, -3.30 + drift_a * 0.25),
+                        1.35,
                     )
-                    .with_density(0.20)
-                    .with_albedo_hex(0x66ecff)
-                    .with_edge_falloff(0.82)
-                    .with_emission_hex(0x14b8f0, 0.08),
+                    .with_density(0.11)
+                    .with_albedo_hex(0x64e4ff)
+                    .with_edge_falloff(0.86)
+                    .with_emission_hex(0x10a8e0, 0.024),
                 );
                 self.scene.add_fog_volume(
                     FogVolume::sphere(
-                        Vec3::new(1.95 - drift_a * 0.42, 0.76, -1.25 - drift_b * 0.35),
-                        1.40,
+                        Vec3::new(2.02 - drift_a * 0.30, 0.60, -1.22 - drift_b * 0.25),
+                        1.30,
                     )
-                    .with_density(0.19)
-                    .with_albedo_hex(0x6ef0ff)
-                    .with_edge_falloff(0.82)
-                    .with_emission_hex(0x16c0f5, 0.07),
+                    .with_density(0.10)
+                    .with_albedo_hex(0x6ce8ff)
+                    .with_edge_falloff(0.86)
+                    .with_emission_hex(0x12b0e8, 0.022),
                 );
 
                 // Warm amber lantern haze pockets along the shadowed right arcade.
                 self.scene.add_fog_volume(
-                    FogVolume::sphere(Vec3::new(3.75, 2.15 + 0.18 * (t * 0.6).sin(), -4.50), 1.95)
-                        .with_density(0.22)
+                    FogVolume::sphere(Vec3::new(3.75, 2.15 + 0.16 * (t * 0.6).sin(), -4.50), 1.90)
+                        .with_density(0.17)
                         .with_albedo_hex(0xffcfa0)
-                        .with_edge_falloff(0.78),
+                        .with_edge_falloff(0.82),
                 );
                 self.scene.add_fog_volume(
-                    FogVolume::sphere(Vec3::new(3.75, 2.10 + 0.18 * (t * 0.6).cos(), 0.70), 1.90)
-                        .with_density(0.22)
+                    FogVolume::sphere(Vec3::new(3.75, 2.10 + 0.16 * (t * 0.6).cos(), 0.70), 1.85)
+                        .with_density(0.17)
                         .with_albedo_hex(0xffcfa0)
-                        .with_edge_falloff(0.78),
+                        .with_edge_falloff(0.82),
                 );
             }
         }
@@ -281,10 +286,10 @@ impl FroxelFogHall {
             spot1.intensity = 30.0 * pulse_b;
         }
         if let Some(pt0) = self.scene.point_lights_mut().get_mut(0) {
-            pt0.intensity = 2.6 * pulse_b;
+            pt0.intensity = 1.75 * pulse_b;
         }
         if let Some(pt1) = self.scene.point_lights_mut().get_mut(1) {
-            pt1.intensity = 2.4 * pulse_a;
+            pt1.intensity = 1.65 * pulse_a;
         }
         if let Some(ring0) = self.armillary_rings[0]
             && let Some(mut node) = self.scene.node_mut_by_id(ring0)
@@ -311,10 +316,10 @@ impl FroxelFogHall {
         let mut scene = Scene::new()
             .with_background(BACKGROUND_HEX)
             .with_atmosphere(AtmosphereConfig::golden_hour())
-            .with_ambient_light(AmbientLight::new(0x1a2434, 0.15))
-            .with_hemisphere_light(HemisphereLight::new(0x4b6a94, 0x241c15, 0.24));
-        scene.environment_intensity = 0.22;
-        scene.studio_fill_intensity = 0.06;
+            .with_ambient_light(AmbientLight::new(0x28364a, 0.26))
+            .with_hemisphere_light(HemisphereLight::new(0x587aa6, 0x33261b, 0.30));
+        scene.environment_intensity = 0.26;
+        scene.studio_fill_intensity = 0.08;
 
         let wall_tex: TextureId = scene.add_texture(stone_alb);
         let wall_nrm: TextureId = scene.add_texture(stone_nrm);
@@ -363,9 +368,9 @@ impl FroxelFogHall {
         // Low golden-hour directional sun shining from the left (-X) through the three high
         // clerestory window bays, casting sharp CSM-occluded sunbeams diagonally across the hall.
         let sun_dir = Vec3::new(-0.78, 0.49, -0.39).normalize();
-        scene.directional_light = DirectionalLight::new(sun_dir, 5.4)
-            .with_color_hex(0xffcb80)
-            .with_csm(3, 38.0)
+        scene.directional_light = DirectionalLight::new(sun_dir, 5.8)
+            .with_color_hex(0xffc97a)
+            .with_csm(3, 30.0)
             .with_cast_shadow(true);
 
         // Warm amber spotlights & point fill lanterns mounted on the shadowed right arcade piers.
@@ -388,15 +393,15 @@ impl FroxelFogHall {
         // lantern omni glow.
         scene.add_point_light(PointLight::new(
             Vec3::new(-2.15, 0.92, -3.35),
-            0x26dcff,
-            2.6,
-            6.2,
+            0x20d2f8,
+            1.75,
+            5.8,
         ));
         scene.add_point_light(PointLight::new(
             Vec3::new(2.10, 0.92, -1.20),
-            0x2ae0ff,
-            2.4,
-            6.2,
+            0x24d6fa,
+            1.65,
+            5.8,
         ));
         scene.add_point_light(PointLight::new(
             Vec3::new(4.25, 3.50, -4.50),
@@ -438,43 +443,75 @@ impl FroxelFogHall {
             Mesh::new(BoxGeometry::new(5.6, 0.36, 3.0), wet_basalt).with_xyz(0.0, 0.18, 4.9),
         );
 
-        // Left clerestory wall (x = -5.65) with three tall mullioned arched windows.
+        // Left clerestory wall (x = -5.65) with three tall mullioned windows and enclosed near
+        // masonry bay so no exterior void appears at the left edge of the camera frustum.
+        // Non-overlapping Y bands: sill wall [0.00..1.56], piers [1.56..4.96], upper wall [4.96..6.30].
         scene.add_mesh(
-            Mesh::new(BoxGeometry::new(0.90, 1.55, 15.6), limestone_wall)
-                .with_xyz(-5.65, 0.775, -1.5),
+            Mesh::new(BoxGeometry::new(0.92, 1.56, 18.4), limestone_wall)
+                .with_xyz(-5.65, 0.78, -0.4),
         );
         scene.add_mesh(
-            Mesh::new(BoxGeometry::new(1.05, 1.50, 15.8), limestone_wall)
-                .with_xyz(-5.65, 5.75, -1.5),
+            Mesh::new(BoxGeometry::new(1.06, 1.34, 18.6), limestone_wall)
+                .with_xyz(-5.65, 5.63, -0.4),
         );
-        for &pz in &[-7.2_f32, -3.4, 0.4, 4.2] {
+        // Stone sill & cornice moldings proud of the wall face without coplanar Z overlap.
+        scene.add_mesh(
+            Mesh::new(BoxGeometry::new(0.14, 0.14, 18.4), limestone_pier)
+                .with_xyz(-5.05, 5.03, -0.4),
+        );
+        scene.add_mesh(
+            Mesh::new(BoxGeometry::new(0.12, 0.10, 18.4), limestone_pier)
+                .with_xyz(-5.13, 1.51, -0.4),
+        );
+        // Four stone piers separating the three window bays + solid foreground left wall closure.
+        for &(pz, depth_z) in &[
+            (-7.25_f32, 1.55_f32),
+            (-3.40, 1.45),
+            (0.40, 1.45),
+            (4.20, 1.45),
+            (6.60, 3.35),
+        ] {
             scene.add_mesh(
-                Mesh::new(BoxGeometry::new(1.05, 3.55, 1.45), limestone_pier)
-                    .with_xyz(-5.65, 3.30, pz),
-            );
-            scene.add_mesh(
-                Mesh::new(BoxGeometry::new(1.26, 0.24, 1.68), limestone_pier)
-                    .with_xyz(-5.65, 4.92, pz),
+                Mesh::new(BoxGeometry::new(1.06, 3.40, depth_z), limestone_pier)
+                    .with_xyz(-5.65, 3.26, pz),
             );
         }
-        // Slender iron window mullions & arched stone haunches carving finer sub-shafts inside
-        // each clerestory window bay.
-        for &wz in &[-5.3_f32, -1.5, 2.3] {
+        // Warm golden-hour sunlit horizon mist backdrop outside the clerestory windows
+        // (`cast_shadow = false` so incoming CSM sunbeams pass completely unobstructed while
+        // downward sightlines through the lower window panes see luminous golden sky haze instead
+        // of dark below-horizon ground).
+        let exterior_haze = StandardMaterial::from_hex(0xffebd0)
+            .with_roughness(1.0)
+            .with_emissive(1.85);
+        scene.add_mesh(
+            Mesh::new(BoxGeometry::new(0.20, 8.40, 22.0), exterior_haze)
+                .with_xyz(-9.40, 3.40, -1.2)
+                .with_cast_shadow(false),
+        );
+        // Slender wrought-iron window mullions and transoms carving crisp multi-shaft sunbeams
+        // inside each clerestory window bay.
+        for &wz in &[-5.32_f32, -1.50, 2.30] {
             scene.add_mesh(
-                Mesh::new(BoxGeometry::new(0.22, 3.40, 0.16), wrought_iron)
-                    .with_xyz(-5.58, 3.25, wz),
-            );
-            scene.add_mesh(
-                Mesh::new(BoxGeometry::new(0.20, 0.14, 2.35), wrought_iron)
-                    .with_xyz(-5.58, 3.35, wz),
+                Mesh::new(BoxGeometry::new(0.18, 3.40, 0.14), wrought_iron)
+                    .with_xyz(-5.62, 3.26, wz),
             );
             for &side in &[-1.0_f32, 1.0_f32] {
                 scene.add_mesh(
-                    Mesh::new(BoxGeometry::new(1.05, 0.68, 0.62), limestone_pier)
-                        .with_xyz(-5.65, 4.86, wz + side * 0.90)
-                        .with_rotation(Quat::from_rotation_x(side * 0.40)),
+                    Mesh::new(BoxGeometry::new(0.10, 3.40, 0.08), wrought_iron).with_xyz(
+                        -5.64,
+                        3.26,
+                        wz + side * 0.62,
+                    ),
                 );
             }
+            scene.add_mesh(
+                Mesh::new(BoxGeometry::new(0.16, 0.12, 2.36), wrought_iron)
+                    .with_xyz(-5.62, 3.16, wz),
+            );
+            scene.add_mesh(
+                Mesh::new(BoxGeometry::new(0.13, 0.09, 2.36), wrought_iron)
+                    .with_xyz(-5.63, 4.18, wz),
+            );
         }
 
         // Back apse wall (z = -8.55), right shadowed enclosure wall (x = 5.85), and vaulted roof.
@@ -488,15 +525,15 @@ impl FroxelFogHall {
             );
         }
         scene.add_mesh(
-            Mesh::new(BoxGeometry::new(0.95, 6.8, 15.8), limestone_wall).with_xyz(5.85, 3.4, -1.5),
+            Mesh::new(BoxGeometry::new(0.95, 6.8, 18.6), limestone_wall).with_xyz(5.85, 3.4, -0.4),
         );
         scene.add_mesh(
-            Mesh::new(BoxGeometry::new(13.2, 0.65, 16.2), limestone_wall).with_xyz(0.1, 6.55, -1.5),
+            Mesh::new(BoxGeometry::new(13.2, 0.65, 19.0), limestone_wall).with_xyz(0.1, 6.62, -0.4),
         );
-        for &rz in &[-6.2_f32, -3.4, -0.6, 2.2, 4.8] {
+        for &rz in &[-6.2_f32, -3.4, -0.6, 2.2, 5.0] {
             scene.add_mesh(
-                Mesh::new(BoxGeometry::new(11.6, 0.46, 0.52), limestone_pier)
-                    .with_xyz(0.1, 6.05, rz),
+                Mesh::new(BoxGeometry::new(11.6, 0.44, 0.52), limestone_pier)
+                    .with_xyz(0.1, 6.08, rz),
             );
         }
 
@@ -643,7 +680,7 @@ impl FeatureScene for FroxelFogHall {
     fn readouts(&self) -> Vec<Readout> {
         let vol_count = if self.local_volumes { 6 } else { 0 };
         vec![
-            Readout::new("Froxel grid", "160 × 90 × 64"),
+            Readout::new("Froxel grid", "200 × 112 × 80"),
             Readout::new("Fog volumes", format!("{vol_count} active")),
         ]
     }

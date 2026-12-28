@@ -662,6 +662,36 @@ mod volumetric_fog_pass_tests {
             "non-compute fallback must still render illuminated analytical height fog"
         );
         assert_eq!(composer.estimated_post_attachment_bytes(), 0);
+
+        // Deterministic 3D gyroid mist turbulence modulates density cleanly across `Scene::time`
+        // and replays bit-identically for the same timestamp.
+        composer.set_volumetric_fog_force_fallback(false);
+        scene.set_volumetric_fog(Some(
+            VolumetricFogConfig::new()
+                .with_density(0.08)
+                .with_height_falloff(0.0)
+                .with_max_distance(24.0)
+                .with_temporal_blend(0.0)
+                .with_turbulence(0.45)
+                .with_turbulence_scale(0.85)
+                .with_turbulence_speed(0.60),
+        ));
+        scene.time = 1.25;
+        renderer.render_with_composer(&mut composer, &gpu.device, &gpu.queue, &scene, &cam, &out);
+        let turb_t0_a = out.read_rgba(&gpu.device, &gpu.queue).expect("turb t0 a");
+        renderer.render_with_composer(&mut composer, &gpu.device, &gpu.queue, &scene, &cam, &out);
+        let turb_t0_b = out.read_rgba(&gpu.device, &gpu.queue).expect("turb t0 b");
+        assert_eq!(
+            turb_t0_a, turb_t0_b,
+            "3D mist turbulence must replay deterministically for identical Scene::time"
+        );
+        scene.time = 3.75;
+        renderer.render_with_composer(&mut composer, &gpu.device, &gpu.queue, &scene, &cam, &out);
+        let turb_t1 = out.read_rgba(&gpu.device, &gpu.queue).expect("turb t1");
+        assert_ne!(
+            turb_t0_a, turb_t1,
+            "advancing Scene::time must drift 3D mist turbulence wisps"
+        );
     }
 
     /// Simple `RenderPassHook` multiplying HDR RGB by `2.0` to verify `RenderPassHook` composes
@@ -901,7 +931,8 @@ fn color_hook(rgb: vec3<f32>, at: vec4<f32>) -> vec3<f32> {
                         .with_density(0.035)
                         .with_anisotropy(0.62)
                         .with_max_distance(36.0)
-                        .with_temporal_blend(0.88),
+                        .with_temporal_blend(0.88)
+                        .with_bounds([-5.35, 0.02, -8.20], [5.55, 6.20, 5.40]),
                 );
             for i in 0..6 {
                 let z = -2.0 - i as f32 * 1.5;
@@ -930,67 +961,117 @@ fn color_hook(rgb: vec3<f32>, at: vec4<f32>) -> vec3<f32> {
             let tcam = PerspectiveCamera::new(0.72, tw as f32 / th as f32, 0.1, 60.0)
                 .look_at(Vec3::new(0.0, 2.2, 8.2), Vec3::new(0.0, 1.8, -2.0));
 
-            for _ in 0..12 {
-                trend.render_with_composer(
-                    &mut tcomp,
-                    &gpu.device,
-                    &gpu.queue,
-                    &bench_scene,
-                    &tcam,
-                    &tout,
-                );
-            }
-            let mut samples = Vec::with_capacity(24);
-            for _ in 0..24 {
-                trend.render_with_composer(
-                    &mut tcomp,
-                    &gpu.device,
-                    &gpu.queue,
-                    &bench_scene,
-                    &tcam,
-                    &tout,
-                );
-                gpu.device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .expect("poll");
-                if let Some(t) = trend.gpu_timings()
-                    && let Some(ms) = t.pass_ms("froxel fog")
-                {
-                    samples.push(ms);
+            let run_bench = |trend: &mut Renderer,
+                             tcomp: &mut EffectComposer,
+                             tout: &OffscreenTarget,
+                             scene: &Scene,
+                             cam: &PerspectiveCamera,
+                             label: &str| {
+                trend.set_gpu_timing_detail(&gpu.queue, GpuTimingDetail::Coarse);
+                for _ in 0..12 {
+                    trend.render_with_composer(tcomp, &gpu.device, &gpu.queue, scene, cam, tout);
                 }
-            }
-            if !samples.is_empty() {
-                samples.sort_by(f64::total_cmp);
-                let median = samples[samples.len() / 2];
-                let p90 = samples[(samples.len() * 9) / 10];
+                let mut samples = Vec::with_capacity(24);
+                for _ in 0..24 {
+                    trend.render_with_composer(tcomp, &gpu.device, &gpu.queue, scene, cam, tout);
+                    gpu.device
+                        .poll(wgpu::PollType::wait_indefinitely())
+                        .expect("poll");
+                    if let Some(t) = trend.gpu_timings()
+                        && let Some(ms) = t.pass_ms("froxel fog")
+                    {
+                        samples.push(ms);
+                    }
+                }
+                if !samples.is_empty() {
+                    samples.sort_by(f64::total_cmp);
+                    let median = samples[samples.len() / 2];
+                    let p90 = samples[(samples.len() * 9) / 10];
+                    eprintln!(
+                        "[{label}] median={median:.3} ms, p90={p90:.3} ms (n={})",
+                        samples.len()
+                    );
+                }
+                trend.set_gpu_timing_detail(&gpu.queue, GpuTimingDetail::Detailed);
+                for _ in 0..8 {
+                    trend.render_with_composer(tcomp, &gpu.device, &gpu.queue, scene, cam, tout);
+                }
+                let mut sub = [Vec::with_capacity(16), Vec::new(), Vec::new(), Vec::new()];
+                for _ in 0..16 {
+                    trend.render_with_composer(tcomp, &gpu.device, &gpu.queue, scene, cam, tout);
+                    gpu.device
+                        .poll(wgpu::PollType::wait_indefinitely())
+                        .expect("poll");
+                    if let Some(t) = trend.gpu_timings() {
+                        for (dst, name) in sub.iter_mut().zip([
+                            "froxel fog:inject",
+                            "froxel fog:temporal",
+                            "froxel fog:integrate",
+                            "froxel fog:composite",
+                        ]) {
+                            if let Some(ms) = t.pass_ms(name) {
+                                dst.push(ms);
+                            }
+                        }
+                    }
+                }
+                let med = |v: &mut Vec<f64>| {
+                    if v.is_empty() {
+                        0.0
+                    } else {
+                        v.sort_by(f64::total_cmp);
+                        v[v.len() / 2]
+                    }
+                };
                 eprintln!(
-                    "[froxel-fog 160x90x64 @ 1600x900 Metal] median={median:.3} ms, p90={p90:.3} ms (n={})",
-                    samples.len()
+                    "[{label} subpasses] inject={:.3} ms, temporal={:.3} ms, integrate={:.3} ms, composite={:.3} ms",
+                    med(&mut sub[0]),
+                    med(&mut sub[1]),
+                    med(&mut sub[2]),
+                    med(&mut sub[3]),
                 );
+            };
+
+            // 1. Bounded conservatory scene @ 1600×900 (matches `froxel-fog` showcase).
+            run_bench(
+                &mut trend,
+                &mut tcomp,
+                &tout,
+                &bench_scene,
+                &tcam,
+                "froxel-fog bounded 200x112x80 @ 1600x900 Metal",
+            );
+
+            // 2. Unbounded outdoor scene @ 1600×900 (exact apples-to-apples with original bench_scene).
+            if let Some(cfg) = bench_scene.volumetric_fog_mut() {
+                *cfg = cfg.without_bounds();
             }
-            trend.set_gpu_timing_detail(&gpu.queue, GpuTimingDetail::Detailed);
-            for _ in 0..10 {
-                trend.render_with_composer(
-                    &mut tcomp,
-                    &gpu.device,
-                    &gpu.queue,
-                    &bench_scene,
-                    &tcam,
-                    &tout,
-                );
-                gpu.device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .expect("poll");
+            run_bench(
+                &mut trend,
+                &mut tcomp,
+                &tout,
+                &bench_scene,
+                &tcam,
+                "froxel-fog unbounded 200x112x80 @ 1600x900 Metal",
+            );
+
+            // 3. Bounded conservatory scene @ 2560×1440 QHD.
+            if let Some(cfg) = bench_scene.volumetric_fog_mut() {
+                *cfg = cfg.with_bounds([-5.35, 0.02, -8.20], [5.55, 6.20, 5.40]);
             }
-            if let Some(t) = trend.gpu_timings() {
-                eprintln!(
-                    "[froxel-fog subpasses @ 1600x900 Metal] inject={:.3} ms, temporal={:.3} ms, integrate={:.3} ms, composite={:.3} ms",
-                    t.pass_ms("froxel fog:inject").unwrap_or(0.0),
-                    t.pass_ms("froxel fog:temporal").unwrap_or(0.0),
-                    t.pass_ms("froxel fog:integrate").unwrap_or(0.0),
-                    t.pass_ms("froxel fog:composite").unwrap_or(0.0),
-                );
-            }
+            let (qw, qh) = (2560_u32, 1440_u32);
+            let qout = OffscreenTarget::new(&gpu.device, qw, qh, TargetFormats::single_sample());
+            tcomp.ensure_output_size(&gpu.device, qw, qh);
+            let qcam = PerspectiveCamera::new(0.72, qw as f32 / qh as f32, 0.1, 60.0)
+                .look_at(Vec3::new(0.0, 2.2, 8.2), Vec3::new(0.0, 1.8, -2.0));
+            run_bench(
+                &mut trend,
+                &mut tcomp,
+                &qout,
+                &bench_scene,
+                &qcam,
+                "froxel-fog bounded 200x112x80 @ 2560x1440 Metal",
+            );
         }
     }
 }
