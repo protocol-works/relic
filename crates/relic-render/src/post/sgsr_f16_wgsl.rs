@@ -49,14 +49,11 @@ fn sgsr_rcas_apply_h(
     return clamp(rcas, vec3<f16>(0.0h), vec3<f16>(1.0h));
 }
 
-fn sgsr_lanczos2_h(d2: f16, neg_lobe: f16) -> f16 {
-    if d2 >= 4.0h {
-        return 0.0h;
-    }
-    let win = 1.0h - 0.25h * d2;
+fn sgsr_lanczos2_4_h(d2: vec4<f16>, neg_lobe: f16) -> vec4<f16> {
+    let win = max(vec4<f16>(1.0h) - 0.25h * d2, vec4<f16>(0.0h));
     let win3 = win * win * win;
-    let lobe = 1.0h - d2;
-    return select(neg_lobe, 1.0h, lobe >= 0.0h) * lobe * win3;
+    let lobe = vec4<f16>(1.0h) - d2;
+    return select(vec4<f16>(neg_lobe), vec4<f16>(1.0h), lobe >= vec4<f16>(0.0h)) * lobe * win3;
 }
 
 fn sgsr_cross_tensor_f32(l_up: f16, l_left: f16, l_right: f16, l_down: f16, w: f32) -> vec3<f32> {
@@ -70,6 +67,7 @@ fn sgsr_cross_tensor_f32(l_up: f16, l_left: f16, l_right: f16, l_down: f16, w: f
 fn sgsr_eval_12tap_h(
     frac: vec2<f32>,
     sharpness: f16,
+    bilin: vec4<f16>,
     lf: f16,
     lg: f16,
     lj: f16,
@@ -155,38 +153,48 @@ fn sgsr_eval_12tap_h(
     let my_2 = m_yy * dy_2 * dy_2;
 
     let neg_lobe = 0.85h + 0.25h * clamp(sharpness, 0.0h, 1.0h);
-    let wb = sgsr_lanczos2_h(mx_0 + my_m1 + m_xy * dx_0 * dy_m1, neg_lobe);
-    let wc = sgsr_lanczos2_h(mx_1 + my_m1 + m_xy * dx_1 * dy_m1, neg_lobe);
-    let we = sgsr_lanczos2_h(mx_m1 + my_0 + m_xy * dx_m1 * dy_0, neg_lobe);
-    let wf = sgsr_lanczos2_h(mx_0 + my_0 + m_xy * dx_0 * dy_0, neg_lobe);
-    let wg = sgsr_lanczos2_h(mx_1 + my_0 + m_xy * dx_1 * dy_0, neg_lobe);
-    let wh = sgsr_lanczos2_h(mx_2 + my_0 + m_xy * dx_2 * dy_0, neg_lobe);
-    let wi = sgsr_lanczos2_h(mx_m1 + my_1 + m_xy * dx_m1 * dy_1, neg_lobe);
-    let wj = sgsr_lanczos2_h(mx_0 + my_1 + m_xy * dx_0 * dy_1, neg_lobe);
-    let wk = sgsr_lanczos2_h(mx_1 + my_1 + m_xy * dx_1 * dy_1, neg_lobe);
-    let wl = sgsr_lanczos2_h(mx_2 + my_1 + m_xy * dx_2 * dy_1, neg_lobe);
-    let wn = sgsr_lanczos2_h(mx_0 + my_2 + m_xy * dx_0 * dy_2, neg_lobe);
-    let wo = sgsr_lanczos2_h(mx_1 + my_2 + m_xy * dx_1 * dy_2, neg_lobe);
+    let w0 = sgsr_lanczos2_4_h(
+        vec4<f16>(
+            mx_0 + my_m1 + m_xy * dx_0 * dy_m1,
+            mx_1 + my_m1 + m_xy * dx_1 * dy_m1,
+            mx_m1 + my_0 + m_xy * dx_m1 * dy_0,
+            mx_0 + my_0 + m_xy * dx_0 * dy_0,
+        ),
+        neg_lobe,
+    );
+    let w1 = sgsr_lanczos2_4_h(
+        vec4<f16>(
+            mx_1 + my_0 + m_xy * dx_1 * dy_0,
+            mx_2 + my_0 + m_xy * dx_2 * dy_0,
+            mx_m1 + my_1 + m_xy * dx_m1 * dy_1,
+            mx_0 + my_1 + m_xy * dx_0 * dy_1,
+        ),
+        neg_lobe,
+    );
+    let w2 = sgsr_lanczos2_4_h(
+        vec4<f16>(
+            mx_1 + my_1 + m_xy * dx_1 * dy_1,
+            mx_2 + my_1 + m_xy * dx_2 * dy_1,
+            mx_0 + my_2 + m_xy * dx_0 * dy_2,
+            mx_1 + my_2 + m_xy * dx_1 * dy_2,
+        ),
+        neg_lobe,
+    );
 
-    let w_sum = wb + wc + we + wf + wg + wh + wi + wj + wk + wl + wn + wo;
-    let fg_x = mix(f.rgb, g.rgb, fx_h);
-    let jk_x = mix(j.rgb, k.rgb, fx_h);
-    let bilin_rgb = mix(fg_x, jk_x, fy_h);
-    let bilin_a = mix(mix(f.a, g.a, fx_h), mix(j.a, k.a, fx_h), fy_h);
-
+    let w_sum = dot(w0 + w1 + w2, vec4<f16>(1.0h));
     let min4 = min(min(f.rgb, g.rgb), min(j.rgb, k.rgb));
     let max4 = max(max(f.rgb, g.rgb), max(j.rgb, k.rgb));
 
-    var rgb = bilin_rgb;
+    var rgb = bilin.rgb;
     if abs(w_sum) > 1e-4h {
-        let accum = b * wb + c * wc
-            + e * we + f.rgb * wf + g.rgb * wg + h * wh
-            + i * wi + j.rgb * wj + k.rgb * wk + l * wl
-            + n * wn + o * wo;
+        let accum = b * w0.x + c * w0.y + e * w0.z + f.rgb * w0.w
+            + g.rgb * w1.x + h * w1.y + i * w1.z + j.rgb * w1.w
+            + k.rgb * w2.x + l * w2.y + n * w2.z + o * w2.w;
         rgb = clamp(accum / w_sum, min4, max4);
     }
 
     if sharpness > 0.0h {
+        let fg_x = mix(f.rgb, g.rgb, fx_h);
         let n_sub = mix(mix(b, c, fx_h), fg_x, fy_h);
         let s_sub = mix(fg_x, mix(n, o, fx_h), fy_h);
         let w_sub = mix(mix(e, f.rgb, fx_h), mix(i, j.rgb, fx_h), fy_h);
@@ -194,7 +202,7 @@ fn sgsr_eval_12tap_h(
         rgb = clamp(sgsr_rcas_apply_h(rgb, n_sub, s_sub, w_sub, e_sub, sharpness), min4, max4);
     }
 
-    return vec4<f16>(clamp(rgb, vec3<f16>(0.0h), vec3<f16>(1.0h)), clamp(bilin_a, 0.0h, 1.0h));
+    return vec4<f16>(clamp(rgb, vec3<f16>(0.0h), vec3<f16>(1.0h)), clamp(bilin.a, 0.0h, 1.0h));
 }
 
 fn sgsr_sample_2d_h(
@@ -259,7 +267,7 @@ fn sgsr_sample_2d_h(
         );
     }
 
-    return sgsr_eval_12tap_h(frac, sharpness, lf, lg, lj, lk, b, c, e, f, g, h, i, j, k, l, n, o);
+    return sgsr_eval_12tap_h(frac, sharpness, bilin, lf, lg, lj, lk, b, c, e, f, g, h, i, j, k, l, n, o);
 }
 "#;
 
@@ -389,7 +397,7 @@ fn sgsr_eval_array_layer(frag_xy: vec2<f32>, layer: i32) -> vec4<f32> {
                 );
             } else {
                 out_c = sgsr_eval_12tap_h(
-                    frac, sharpness, lf, lg, lj, lk, b, c, e, f, g, h, i, j, k, l, n, o,
+                    frac, sharpness, bilin, lf, lg, lj, lk, b, c, e, f, g, h, i, j, k, l, n, o,
                 );
             }
         }

@@ -64,17 +64,14 @@ fn sgsr_rcas_apply(
     return clamp(rcas, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// Fast C^2 polynomial windowed Lanczos2 approximation on squared distance `d2` in [0, 4):
+// Fast branchless C^2 polynomial windowed Lanczos2 approximation on 4 squared distances `d2`:
 // exact `1.0` at `d2 = 0`, exact `0.0` zero-crossing at `d2 = 1`, negative sharpening lobe on
-// `(1, 4)` scaled by `neg_lobe`, and smooth C^2 cutoff at `d2 = 4` (4 multiplies, zero trig).
-fn sgsr_lanczos2(d2: f32, neg_lobe: f32) -> f32 {
-    if d2 >= 4.0 {
-        return 0.0;
-    }
-    let win = 1.0 - 0.25 * d2;
+// `(1, 4)` scaled by `neg_lobe`, and exact `0.0` for `d2 >= 4` (`win = max(1 - 0.25*d2, 0)`).
+fn sgsr_lanczos2_4(d2: vec4<f32>, neg_lobe: f32) -> vec4<f32> {
+    let win = max(vec4<f32>(1.0) - 0.25 * d2, vec4<f32>(0.0));
     let win3 = win * win * win;
-    let lobe = 1.0 - d2;
-    return select(neg_lobe, 1.0, lobe >= 0.0) * lobe * win3;
+    let lobe = vec4<f32>(1.0) - d2;
+    return select(vec4<f32>(neg_lobe), vec4<f32>(1.0), lobe >= vec4<f32>(0.0)) * lobe * win3;
 }
 
 // Accumulates the double-angle 2D structure tensor `(gx^2 - gy^2, 2*gx*gy, gx^2 + gy^2)` for one
@@ -93,6 +90,7 @@ fn sgsr_cross_tensor(l_up: f32, l_left: f32, l_right: f32, l_down: f32, w: f32) 
 fn sgsr_eval_12tap(
     frac: vec2<f32>,
     sharpness: f32,
+    bilin: vec4<f32>,
     lf: f32,
     lg: f32,
     lj: f32,
@@ -180,38 +178,48 @@ fn sgsr_eval_12tap(
     let my_2 = m_yy * dy_2 * dy_2;
 
     let neg_lobe = 0.85 + 0.25 * clamp(sharpness, 0.0, 1.0);
-    let wb = sgsr_lanczos2(mx_0 + my_m1 + m_xy * dx_0 * dy_m1, neg_lobe);
-    let wc = sgsr_lanczos2(mx_1 + my_m1 + m_xy * dx_1 * dy_m1, neg_lobe);
-    let we = sgsr_lanczos2(mx_m1 + my_0 + m_xy * dx_m1 * dy_0, neg_lobe);
-    let wf = sgsr_lanczos2(mx_0 + my_0 + m_xy * dx_0 * dy_0, neg_lobe);
-    let wg = sgsr_lanczos2(mx_1 + my_0 + m_xy * dx_1 * dy_0, neg_lobe);
-    let wh = sgsr_lanczos2(mx_2 + my_0 + m_xy * dx_2 * dy_0, neg_lobe);
-    let wi = sgsr_lanczos2(mx_m1 + my_1 + m_xy * dx_m1 * dy_1, neg_lobe);
-    let wj = sgsr_lanczos2(mx_0 + my_1 + m_xy * dx_0 * dy_1, neg_lobe);
-    let wk = sgsr_lanczos2(mx_1 + my_1 + m_xy * dx_1 * dy_1, neg_lobe);
-    let wl = sgsr_lanczos2(mx_2 + my_1 + m_xy * dx_2 * dy_1, neg_lobe);
-    let wn = sgsr_lanczos2(mx_0 + my_2 + m_xy * dx_0 * dy_2, neg_lobe);
-    let wo = sgsr_lanczos2(mx_1 + my_2 + m_xy * dx_1 * dy_2, neg_lobe);
+    let w0 = sgsr_lanczos2_4(
+        vec4<f32>(
+            mx_0 + my_m1 + m_xy * dx_0 * dy_m1,
+            mx_1 + my_m1 + m_xy * dx_1 * dy_m1,
+            mx_m1 + my_0 + m_xy * dx_m1 * dy_0,
+            mx_0 + my_0 + m_xy * dx_0 * dy_0,
+        ),
+        neg_lobe,
+    );
+    let w1 = sgsr_lanczos2_4(
+        vec4<f32>(
+            mx_1 + my_0 + m_xy * dx_1 * dy_0,
+            mx_2 + my_0 + m_xy * dx_2 * dy_0,
+            mx_m1 + my_1 + m_xy * dx_m1 * dy_1,
+            mx_0 + my_1 + m_xy * dx_0 * dy_1,
+        ),
+        neg_lobe,
+    );
+    let w2 = sgsr_lanczos2_4(
+        vec4<f32>(
+            mx_1 + my_1 + m_xy * dx_1 * dy_1,
+            mx_2 + my_1 + m_xy * dx_2 * dy_1,
+            mx_0 + my_2 + m_xy * dx_0 * dy_2,
+            mx_1 + my_2 + m_xy * dx_1 * dy_2,
+        ),
+        neg_lobe,
+    );
 
-    let w_sum = wb + wc + we + wf + wg + wh + wi + wj + wk + wl + wn + wo;
-    let fg_x = mix(f.rgb, g.rgb, frac.x);
-    let jk_x = mix(j.rgb, k.rgb, frac.x);
-    let bilin_rgb = mix(fg_x, jk_x, frac.y);
-    let bilin_a = f.a * wf_b + g.a * wg_b + j.a * wj_b + k.a * wk_b;
-
+    let w_sum = dot(w0 + w1 + w2, vec4<f32>(1.0));
     let min4 = min(min(f.rgb, g.rgb), min(j.rgb, k.rgb));
     let max4 = max(max(f.rgb, g.rgb), max(j.rgb, k.rgb));
 
-    var rgb = bilin_rgb;
+    var rgb = bilin.rgb;
     if abs(w_sum) > 1e-5 {
-        let accum = b * wb + c * wc
-            + e * we + f.rgb * wf + g.rgb * wg + h * wh
-            + i * wi + j.rgb * wj + k.rgb * wk + l * wl
-            + n * wn + o * wo;
+        let accum = b * w0.x + c * w0.y + e * w0.z + f.rgb * w0.w
+            + g.rgb * w1.x + h * w1.y + i * w1.z + j.rgb * w1.w
+            + k.rgb * w2.x + l * w2.y + n * w2.z + o * w2.w;
         rgb = clamp(accum / w_sum, min4, max4);
     }
 
     if sharpness > 0.0 {
+        let fg_x = mix(f.rgb, g.rgb, frac.x);
         let n_sub = mix(mix(b, c, frac.x), fg_x, frac.y);
         let s_sub = mix(fg_x, mix(n, o, frac.x), frac.y);
         let w_sub = mix(mix(e, f.rgb, frac.x), mix(i, j.rgb, frac.x), frac.y);
@@ -219,7 +227,7 @@ fn sgsr_eval_12tap(
         rgb = clamp(sgsr_rcas_apply(rgb, n_sub, s_sub, w_sub, e_sub, sharpness), min4, max4);
     }
 
-    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(bilin_a, 0.0, 1.0));
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(bilin.a, 0.0, 1.0));
 }
 
 // Samples a 2D texture using `filter_mode` (`0` = None/Native, `1` = Bilinear, `2` = SpatialEdge)
@@ -286,7 +294,7 @@ fn sgsr_sample_2d(
     let l = textureLoad(tex, clamp(base + vec2<i32>(2, 1), vec2<i32>(0), max_px), 0).rgb;
     let n = textureLoad(tex, clamp(base + vec2<i32>(0, 2), vec2<i32>(0), max_px), 0).rgb;
     let o = textureLoad(tex, clamp(base + vec2<i32>(1, 2), vec2<i32>(0), max_px), 0).rgb;
-    return sgsr_eval_12tap(frac, sharpness, lf, lg, lj, lk, b, c, e, f, g, h, i, j, k, l, n, o);
+    return sgsr_eval_12tap(frac, sharpness, bilin, lf, lg, lj, lk, b, c, e, f, g, h, i, j, k, l, n, o);
 }
 "#;
 
@@ -420,7 +428,7 @@ fn sgsr_eval_array_layer(frag_xy: vec2<f32>, layer: i32) -> vec4<f32> {
             let l = textureLoad(src_arr, clamp(base + vec2<i32>(2, 1), vec2<i32>(0), max_px), layer, 0).rgb;
             let n = textureLoad(src_arr, clamp(base + vec2<i32>(0, 2), vec2<i32>(0), max_px), layer, 0).rgb;
             let o = textureLoad(src_arr, clamp(base + vec2<i32>(1, 2), vec2<i32>(0), max_px), layer, 0).rgb;
-            out_c = sgsr_eval_12tap(frac, sharpness, lf, lg, lj, lk, b, c, e, f, g, h, i, j, k, l, n, o);
+            out_c = sgsr_eval_12tap(frac, sharpness, bilin, lf, lg, lj, lk, b, c, e, f, g, h, i, j, k, l, n, o);
         }
     }
 

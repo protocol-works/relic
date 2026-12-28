@@ -126,39 +126,27 @@ fn fs_bloom_prefilter_wide(in: FsOut) -> @location(0) vec4<f32> {
     if n == 2 {
         let uv = in.uv;
         let dt2 = dt * 2.0;
-        let r_a00 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt2.x, -dt2.y), 0.0).rgb;
-        let r_a10 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(   0.0, -dt2.y), 0.0).rgb;
-        let r_a20 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt2.x, -dt2.y), 0.0).rgb;
-        let r_a01 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt2.x,    0.0), 0.0).rgb;
-        let r_a11 = textureSampleLevel(src_tex, lin_sampler, uv, 0.0).rgb;
-        let r_a21 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt2.x,    0.0), 0.0).rgb;
-        let r_a02 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt2.x,  dt2.y), 0.0).rgb;
-        let r_a12 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(   0.0,  dt2.y), 0.0).rgb;
-        let r_a22 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt2.x,  dt2.y), 0.0).rgb;
-        let r_b00 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt.x, -dt.y), 0.0).rgb;
-        let r_b10 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt.x, -dt.y), 0.0).rgb;
-        let r_b01 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt.x,  dt.y), 0.0).rgb;
-        let r_b11 = textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt.x,  dt.y), 0.0).rgb;
+        // Evaluate in top and bottom strips so only the shared middle row (`a01, a11, a21`) stays
+        // live across both halves (cutting peak live registers from ~91 scalars down to ~28).
+        let a01 = prefilter_weighted(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt2.x, 0.0), 0.0).rgb, tp);
+        let a11 = prefilter_weighted(textureSampleLevel(src_tex, lin_sampler, uv, 0.0).rgb, tp);
+        let a21 = prefilter_weighted(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt2.x, 0.0), 0.0).rgb, tp);
 
-        let a00 = prefilter_weighted(r_a00, tp);
-        let a10 = prefilter_weighted(r_a10, tp);
-        let a20 = prefilter_weighted(r_a20, tp);
-        let a01 = prefilter_weighted(r_a01, tp);
-        let a11 = prefilter_weighted(r_a11, tp);
-        let a21 = prefilter_weighted(r_a21, tp);
-        let a02 = prefilter_weighted(r_a02, tp);
-        let a12 = prefilter_weighted(r_a12, tp);
-        let a22 = prefilter_weighted(r_a22, tp);
-        let b00 = prefilter_weighted(r_b00, tp);
-        let b10 = prefilter_weighted(r_b10, tp);
-        let b01 = prefilter_weighted(r_b01, tp);
-        let b11 = prefilter_weighted(r_b11, tp);
+        let a00 = prefilter_weighted(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt2.x, -dt2.y), 0.0).rgb, tp);
+        let a10 = prefilter_weighted(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(   0.0, -dt2.y), 0.0).rgb, tp);
+        let a20 = prefilter_weighted(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt2.x, -dt2.y), 0.0).rgb, tp);
+        let b00 = prefilter_weighted(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt.x, -dt.y), 0.0).rgb, tp);
+        let b10 = prefilter_weighted(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt.x, -dt.y), 0.0).rgb, tp);
+        let top_sum = karis_mix5(b00, a00, a10, a01, a11) + karis_mix5(b10, a10, a20, a11, a21);
 
-        let s00 = karis_mix5(b00, a00, a10, a01, a11);
-        let s10 = karis_mix5(b10, a10, a20, a11, a21);
-        let s01 = karis_mix5(b01, a01, a11, a02, a12);
-        let s11 = karis_mix5(b11, a11, a21, a12, a22);
-        return vec4<f32>((s00 + s10 + s01 + s11) * 0.25, 1.0);
+        let a02 = prefilter_weighted(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt2.x, dt2.y), 0.0).rgb, tp);
+        let a12 = prefilter_weighted(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(   0.0, dt2.y), 0.0).rgb, tp);
+        let a22 = prefilter_weighted(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt2.x, dt2.y), 0.0).rgb, tp);
+        let b01 = prefilter_weighted(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>(-dt.x, dt.y), 0.0).rgb, tp);
+        let b11 = prefilter_weighted(textureSampleLevel(src_tex, lin_sampler, uv + vec2<f32>( dt.x, dt.y), 0.0).rgb, tp);
+        let bot_sum = karis_mix5(b01, a01, a11, a02, a12) + karis_mix5(b11, a11, a21, a12, a22);
+
+        return vec4<f32>((top_sum + bot_sum) * 0.25, 1.0);
     }
 
     let first = 2.0 * dt;
