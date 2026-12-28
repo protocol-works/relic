@@ -29,7 +29,7 @@ pub(crate) struct GeoBatch {
     /// Geometry identity backing `pass`; prevents stale reuse across scenes that share a `NodeId`.
     pub(crate) geo_key: GeoKey,
     pub(super) mesh: Arc<MeshData>,
-    pub(super) tri_count: u64,
+    pub(crate) tri_count: u64,
     pub(super) instances: Vec<InstanceData>,
     /// Prefix of `instances` populated by camera-visible draws before offscreen shadow casters are
     /// appended; truncated back when all shadow-atlas tiles hit the static shadow cache.

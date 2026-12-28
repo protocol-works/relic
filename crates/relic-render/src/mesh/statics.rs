@@ -3,6 +3,11 @@
 
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(feature = "virtual-shadows")]
+use bytemuck::Zeroable;
+#[cfg(feature = "virtual-shadows")]
+use wgpu::util::DeviceExt;
+
 use crate::area_light::LtcLut;
 use crate::context::{supports_shader_f16, supports_subgroups, uniform_entry};
 use crate::ibl::DummyIbl;
@@ -32,6 +37,8 @@ pub(crate) struct SharedMeshStatics {
     pub(super) dummy_shadow_init_cmd: Mutex<Option<wgpu::CommandBuffer>>,
     _dummy_clusters_texture: wgpu::Texture,
     pub(super) dummy_clusters_view: wgpu::TextureView,
+    #[cfg(feature = "virtual-shadows")]
+    pub(super) dummy_vsm_buffer: wgpu::Buffer,
     pub(super) no_lightmap_uvs: wgpu::Buffer,
     /// `@group(2)` layout of a material's surface detail, read only by the surface-detail
     /// shader variants.
@@ -80,6 +87,12 @@ impl SharedMeshStatics {
         );
 
         let (dummy_clusters_texture, dummy_clusters_view) = create_cluster_texture(device, 1, 1);
+        #[cfg(feature = "virtual-shadows")]
+        let dummy_vsm_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("relic-mesh-dummy-vsm-uniforms"),
+            contents: bytemuck::bytes_of(&crate::virtual_shadows::VsmUniforms::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
         let gobo_nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("relic-spot-gobo-nearest-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -103,6 +116,8 @@ impl SharedMeshStatics {
             dummy_shadow_init_cmd: Mutex::new(Some(init_enc.finish())),
             _dummy_clusters_texture: dummy_clusters_texture,
             dummy_clusters_view,
+            #[cfg(feature = "virtual-shadows")]
+            dummy_vsm_buffer,
             no_lightmap_uvs: lightmap_uv::create_empty_buffer(device),
             detail_bgl,
             no_detail_bg,
@@ -156,6 +171,13 @@ impl SharedMeshStatics {
     /// Placeholder cluster-mask view for passes that visit every light.
     pub(crate) fn dummy_clusters_view(&self) -> &wgpu::TextureView {
         &self.dummy_clusters_view
+    }
+
+    /// Zeroed [`crate::VsmUniforms`] buffer (`enabled = 0`) bound when Virtual Shadow Maps are inactive.
+    #[cfg(feature = "virtual-shadows")]
+    #[inline]
+    pub(crate) fn dummy_vsm_buffer(&self) -> &wgpu::Buffer {
+        &self.dummy_vsm_buffer
     }
 
     /// `ClampToEdge` sampler for spotlight gobo projection (`Nearest` or trilinear `Linear`).

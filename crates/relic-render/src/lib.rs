@@ -64,10 +64,17 @@ pub mod compute;
 pub mod context;
 #[cfg(feature = "decals")]
 pub mod decal;
-#[cfg(any(feature = "water", feature = "decals", feature = "dust-motes"))]
+#[cfg(any(
+    feature = "water",
+    feature = "decals",
+    feature = "dust-motes",
+    feature = "dynamic-gi"
+))]
 mod depth_copy;
 #[cfg(feature = "dust-motes")]
 pub mod dust_motes;
+#[cfg(feature = "dynamic-gi")]
+pub mod dynamic_gi;
 #[cfg(feature = "grass-blades")]
 pub mod grass;
 pub mod ibl;
@@ -104,6 +111,8 @@ pub mod timing;
 mod upload;
 #[cfg(feature = "vat")]
 pub mod vat;
+#[cfg(feature = "virtual-shadows")]
+pub mod virtual_shadows;
 #[cfg(feature = "water")]
 mod water;
 mod wgsl_tokens;
@@ -141,6 +150,13 @@ pub use decal::{DecalGpu, DecalPass, DecalUniforms};
 #[cfg(feature = "dust-motes")]
 pub use dust_motes::{
     DUST_MOTE_TRIANGLES, DUST_MOTE_VERTICES, DustMotesPass, DustMotesUniforms, MAX_DUST_MOTE_SPOTS,
+};
+#[cfg(all(feature = "dynamic-gi", feature = "compute"))]
+pub use dynamic_gi::supports_dynamic_gi_compute;
+#[cfg(feature = "dynamic-gi")]
+pub use dynamic_gi::{
+    DynamicGiPass, DynamicGiStats, DynamicGiUniforms, GpuGiLight, GpuGiProxy,
+    MAX_DYNAMIC_GI_LIGHTS, MAX_DYNAMIC_GI_PROXIES,
 };
 #[cfg(feature = "grass-blades")]
 pub use grass::{GRASS_BLADE_TRIANGLES, GRASS_BLADE_VERTICES, GrassPass, GrassUniforms};
@@ -206,12 +222,27 @@ pub use relic_core::{
     DEFAULT_DUST_MOTE_COUNT, DEFAULT_DUST_MOTE_TINT_HEX, DustMotesConfig, MAX_DUST_MOTE_SIZE,
     MAX_DUST_MOTES, MIN_DUST_MOTE_SIZE,
 };
+#[cfg(feature = "dynamic-gi")]
+pub use relic_core::{
+    DEFAULT_DYNAMIC_GI_GRID_DIMS, DYNAMIC_GI_IRRADIANCE_OCT_SIZE, DYNAMIC_GI_MOMENTS_OCT_SIZE,
+    DynamicGiConfig, MAX_DYNAMIC_GI_AXIS, MAX_DYNAMIC_GI_PROBES, MAX_DYNAMIC_GI_RAYS_PER_PROBE,
+    MIN_DYNAMIC_GI_AXIS, MIN_DYNAMIC_GI_RAYS_PER_PROBE,
+};
 #[cfg(feature = "meshlets")]
 pub use relic_core::{
     DEFAULT_LOD_ERROR_THRESHOLD_PX, DagCutResult, MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES,
     MeshletCluster, MeshletCullParams, MeshletDag, MeshletGroup, MeshletMesh, MeshletMeshEntry,
     MeshletStats, build_meshlet_dag, build_meshlet_dag_indexed, is_cluster_backfacing,
     projected_sphere_error_px, select_dag_cut,
+};
+#[cfg(feature = "virtual-shadows")]
+pub use relic_core::{
+    DEFAULT_VSM_BIAS, DEFAULT_VSM_CLIPMAP_LEVELS, DEFAULT_VSM_FIRST_EXTENT,
+    DEFAULT_VSM_NORMAL_BIAS, DEFAULT_VSM_PAGES_PER_CLIPMAP, DEFAULT_VSM_PCF_RADIUS,
+    DEFAULT_VSM_PHYSICAL_POOL_PAGES, MAX_VSM_CLIPMAP_LEVELS, MAX_VSM_PAGES_PER_CLIPMAP,
+    MAX_VSM_PHYSICAL_POOL_PAGES, MIN_VSM_CLIPMAP_LEVELS, MIN_VSM_PAGES_PER_CLIPMAP,
+    MIN_VSM_PHYSICAL_POOL_PAGES, VSM_PAGE_GUARD_TEXELS, VSM_PAGE_INNER_TEXELS, VSM_PAGE_TEXELS,
+    VirtualShadowConfig,
 };
 #[cfg(feature = "skinned")]
 pub use relic_core::{DualQuat, SkinningMode};
@@ -266,6 +297,12 @@ pub use timing::{
 pub use upload::DEFAULT_STAGING_BELT_CHUNK_SIZE;
 #[cfg(feature = "vat")]
 pub use vat::{GpuVatCarrierVertex, VatCarrierKey, VatEvalMode, VatMeshPass, VatUniforms};
+#[cfg(feature = "virtual-shadows")]
+pub use virtual_shadows::{
+    GpuVsmClipmap, MAX_VSM_TOTAL_VIRTUAL_PAGES, VSM_PAGE_RENDERED_THIS_FRAME_BIT,
+    VSM_PAGE_RESIDENT_BIT, VSM_PAGE_TABLE_VEC4S, VSM_SHADOW_SLOT_SENTINEL, VSM_UNIFORM_BINDING,
+    VirtualShadowPass, VirtualShadowStats, VsmUniforms, pack_vsm_page_entry,
+};
 #[cfg(feature = "water")]
 pub use water::MAX_WATER_REFLECTIONS;
 /// Most water surfaces that reflect the scene itself in one frame; further ones reflect the

@@ -199,6 +199,10 @@ pub(crate) struct LitFrameBindings {
     /// when all visible transmissive surfaces are clear `< 0.08` roughness so `mip 1..=4` were
     /// skipped; `None` defaults to `4.0` when a grab texture is bound).
     pub(crate) grab_max_mip: Option<f32>,
+    /// Demand-paged Virtual Shadow Map uniform buffer bound at `@group(0) @binding(12)` when
+    /// active (`None` binds the zeroed dummy buffer).
+    #[cfg(feature = "virtual-shadows")]
+    pub(crate) vsm_buffer: Option<wgpu::Buffer>,
 }
 
 impl LitFrameBindings {
@@ -238,6 +242,14 @@ impl LitFrameBindings {
     /// The `ClampToEdge` sampler for spotlight gobo projection.
     pub(crate) fn gobo_sampler<'a>(&self, shared: &'a SharedMeshResources) -> &'a wgpu::Sampler {
         shared.gobo_sampler(self.gobo.as_ref().is_some_and(|g| g.nearest))
+    }
+
+    /// Active [`crate::VsmUniforms`] buffer, or the zeroed dummy buffer (`enabled = 0`) when VSM is off.
+    #[cfg(feature = "virtual-shadows")]
+    pub(crate) fn vsm_buffer<'a>(&'a self, shared: &'a SharedMeshResources) -> &'a wgpu::Buffer {
+        self.vsm_buffer
+            .as_ref()
+            .unwrap_or_else(|| shared.dummy_vsm_buffer())
     }
 
     /// Whether fog is multiplied by probe light this frame: it opted in and there is a volume.

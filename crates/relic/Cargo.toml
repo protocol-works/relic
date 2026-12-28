@@ -88,6 +88,10 @@ pbr-strand = ["relic-core/pbr-strand", "relic-render/pbr-strand"]
 meshlets = ["relic-core/meshlets", "relic-render/meshlets"]
 # Opt-in 160×90×64 3D froxel volumetric fog & local world-space fog volumes (`VolumetricFogConfig`, `FogVolume`).
 volumetric-fog = ["relic-core/volumetric-fog", "relic-render/volumetric-fog"]
+# Opt-in dynamic world-space DDGI-lite irradiance probe GI (`DynamicGiConfig`, `DynamicGiPass`).
+dynamic-gi = ["relic-core/dynamic-gi", "relic-render/dynamic-gi"]
+# Opt-in demand-paged toroidal clipmap Virtual Shadow Maps (`VirtualShadowConfig`, `VirtualShadowPass`, `VirtualShadowStats`).
+virtual-shadows = ["relic-core/virtual-shadows", "relic-render/virtual-shadows"]
 # Opt-in character animation, spring inertialization, blend spaces, IK, spring bones, and motion
 # matching (`relic::anim` / `relic-anim`).
 anim = ["dep:relic-anim"]

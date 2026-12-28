@@ -27,6 +27,8 @@ dust-motes = ["relic-core/dust-motes"]
 pbr-strand = ["relic-core/pbr-strand"]
 meshlets = ["relic-core/meshlets"]
 volumetric-fog = ["relic-core/volumetric-fog"]
+dynamic-gi = ["relic-core/dynamic-gi"]
+virtual-shadows = ["relic-core/virtual-shadows"]
 anim = ["dep:relic-anim"]
 character = ["dep:relic-character", "anim"]
 

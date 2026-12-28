@@ -1,7 +1,8 @@
-//! Dynamic light lists of a [`Scene`]: extra directional, point, spot, and rectangular area lights.
+//! Dynamic light lists of a [`Scene`]: extra directional, point, spot, and LTC area lights
+//! ([`RectAreaLight`], [`DiscAreaLight`], and [`TubeAreaLight`]).
 
 use super::Scene;
-use crate::area_light::RectAreaLight;
+use crate::area_light::{DiscAreaLight, RectAreaLight, TubeAreaLight};
 use crate::material::{DirectionalLight, PointLight, SpotLight};
 
 impl Scene {
@@ -74,7 +75,41 @@ impl Scene {
         &mut self.rect_area_lights
     }
 
-    /// Clears all dynamic extra directional, point, spot, and rectangular area lights (keeping
+    /// Appends a [`DiscAreaLight`] and returns its index in [`Self::disc_area_lights`].
+    pub fn add_disc_area_light(&mut self, light: DiscAreaLight) -> usize {
+        let idx = self.disc_area_lights.len();
+        self.disc_area_lights.push(light);
+        idx
+    }
+
+    /// Registered circular disc area lights.
+    pub fn disc_area_lights(&self) -> &[DiscAreaLight] {
+        &self.disc_area_lights
+    }
+
+    /// Mutable access to registered circular disc area lights for per-frame animation.
+    pub fn disc_area_lights_mut(&mut self) -> &mut [DiscAreaLight] {
+        &mut self.disc_area_lights
+    }
+
+    /// Appends a [`TubeAreaLight`] and returns its index in [`Self::tube_area_lights`].
+    pub fn add_tube_area_light(&mut self, light: TubeAreaLight) -> usize {
+        let idx = self.tube_area_lights.len();
+        self.tube_area_lights.push(light);
+        idx
+    }
+
+    /// Registered capsule / tube area lights.
+    pub fn tube_area_lights(&self) -> &[TubeAreaLight] {
+        &self.tube_area_lights
+    }
+
+    /// Mutable access to registered capsule / tube area lights for per-frame animation.
+    pub fn tube_area_lights_mut(&mut self) -> &mut [TubeAreaLight] {
+        &mut self.tube_area_lights
+    }
+
+    /// Clears all dynamic extra directional, point, spot, and area lights (keeping
     /// [`Self::ambient_light`], [`Self::hemisphere_light`], and primary
     /// [`Self::directional_light`]).
     pub fn clear_extra_lights(&mut self) {
@@ -84,5 +119,7 @@ impl Scene {
         self.dynamic_bounce_lights.clear();
         self.spot_lights.clear();
         self.rect_area_lights.clear();
+        self.disc_area_lights.clear();
+        self.tube_area_lights.clear();
     }
 }

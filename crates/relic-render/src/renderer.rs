@@ -56,7 +56,7 @@ use color_hook::clear_color;
 use edge_cache::EdgeCache;
 pub(crate) use geo_key::GeoKey;
 use geo_key::{base_mesh, base_scale};
-use material_cache::{MatTexId, MaterialBindCache};
+pub(crate) use material_cache::{MatTexId, MaterialBindCache};
 use pipeline_key::{
     is_solid_opaque, mesh_pipeline_key, mesh_shading_profile, pipeline_bucket,
     quantized_front_to_back_depth,
@@ -251,6 +251,10 @@ pub struct Renderer {
     shadow_cache: shadow_cache::ShadowAtlasCache,
     shadow_last_used_frame: u64,
     shadow_pass: Option<ShadowPass>,
+    #[cfg(feature = "virtual-shadows")]
+    virtual_shadows: Option<crate::VirtualShadowPass>,
+    #[cfg(feature = "virtual-shadows")]
+    vsm_last_used_frame: u64,
     shadow_count: usize,
     shadow_is_octa: [bool; MAX_SHADOW_MAPS],
     shaft_lights: LightShaftLights,
@@ -306,6 +310,8 @@ pub struct Renderer {
     dust_motes: Option<crate::dust_motes::DustMotesPass>,
     #[cfg(feature = "meshlets")]
     meshlet_pass: Option<crate::meshlet::MeshletPass>,
+    #[cfg(feature = "dynamic-gi")]
+    dynamic_gi: Option<crate::dynamic_gi::DynamicGiPass>,
     points_draws: Vec<PrimDraw>,
     line_verts: Vec<LineVertex>,
     sprite_instances: Vec<SpriteInstance>,
@@ -401,6 +407,10 @@ impl Renderer {
             shadow_cache: shadow_cache::ShadowAtlasCache::default(),
             shadow_last_used_frame: 0,
             shadow_pass: None,
+            #[cfg(feature = "virtual-shadows")]
+            virtual_shadows: None,
+            #[cfg(feature = "virtual-shadows")]
+            vsm_last_used_frame: 0,
             shadow_count: 0,
             shadow_is_octa: [false; MAX_SHADOW_MAPS],
             shaft_lights: LightShaftLights::default(),
@@ -456,6 +466,8 @@ impl Renderer {
             dust_motes: None,
             #[cfg(feature = "meshlets")]
             meshlet_pass: None,
+            #[cfg(feature = "dynamic-gi")]
+            dynamic_gi: None,
             points_draws: Vec::new(),
             line_verts: Vec::new(),
             sprite_instances: Vec::new(),
@@ -925,6 +937,13 @@ impl Renderer {
                 self.viewport[1].max(1.0) as u32,
             ]),
         );
+        #[cfg(feature = "dynamic-gi")]
+        if single_eye
+            && self.offscreen.pass.is_none()
+            && let Some(size) = target_size
+        {
+            self.prepare_dynamic_gi(device, queue, scene, camera, size);
+        }
 
         // 5. Finalize exact RenderStats across shadow + main passes.
         let upload_us = phase_clock.lap();
@@ -1020,6 +1039,13 @@ impl Renderer {
         self.textures.flush_pending_mips(device, encoder);
         self.encode_gpu_cull_syncs(device, queue, encoder);
         self.encode_shadows(encoder);
+        #[cfg(feature = "dynamic-gi")]
+        if self.offscreen.pass.is_none()
+            && let Some(dynamic_gi) = &mut self.dynamic_gi
+        {
+            let timer = self.gpu_timer.as_ref().map(crate::timing::GpuTimer::passes);
+            dynamic_gi.encode_probe_update(device, queue, encoder, &mut self.staging_belt, timer);
+        }
         let clear = clear_color(scene);
         let keep_depth = store_depth(self);
         #[cfg(feature = "meshlets")]
@@ -1028,6 +1054,13 @@ impl Renderer {
         #[cfg(not(feature = "meshlets"))]
         let prepass_ran =
             self.encode_cull_and_depth_prepass(device, queue, encoder, camera, target);
+        #[cfg(all(feature = "virtual-shadows", feature = "compute"))]
+        if prepass_ran
+            && self.offscreen.pass.is_none()
+            && let Some(vsm) = &mut self.virtual_shadows
+        {
+            vsm.encode_depth_demand_mark(device, queue, encoder, target, camera);
+        }
         let has_dust_motes = {
             #[cfg(feature = "dust-motes")]
             {
@@ -1040,7 +1073,21 @@ impl Renderer {
                 false
             }
         };
-        if self.scene_capture.any() || self.decals.has_draws() || has_dust_motes {
+        let has_dynamic_gi = {
+            #[cfg(feature = "dynamic-gi")]
+            {
+                self.offscreen.pass.is_none()
+                    && self
+                        .dynamic_gi
+                        .as_ref()
+                        .is_some_and(crate::dynamic_gi::DynamicGiPass::has_draws)
+            }
+            #[cfg(not(feature = "dynamic-gi"))]
+            {
+                false
+            }
+        };
+        if self.scene_capture.any() || self.decals.has_draws() || has_dust_motes || has_dynamic_gi {
             {
                 let ts = self.pass_timestamps("scene opaque");
                 let mut pass = if prepass_ran {
@@ -1068,11 +1115,29 @@ impl Renderer {
             if let Some(dust_motes) = &mut self.dust_motes {
                 dust_motes.capture_depth(device, encoder, target);
             }
+            #[cfg(feature = "dynamic-gi")]
+            if self.offscreen.pass.is_none()
+                && let Some(dynamic_gi) = &mut self.dynamic_gi
+            {
+                dynamic_gi.capture_scene(device, encoder, target);
+            }
             {
                 let ts = self.pass_timestamps("scene transparent");
                 let mut pass = target.begin_load_pass(encoder, keep_depth, ts);
                 self.decals.draw(&mut pass);
+                #[cfg(feature = "dynamic-gi")]
+                if self.offscreen.pass.is_none()
+                    && let Some(dynamic_gi) = &self.dynamic_gi
+                {
+                    dynamic_gi.draw_composite(&mut pass);
+                }
                 self.draw_transmissive_and_transparent_phase(&mut pass);
+                #[cfg(feature = "dynamic-gi")]
+                if self.offscreen.pass.is_none()
+                    && let Some(dynamic_gi) = &self.dynamic_gi
+                {
+                    dynamic_gi.draw_debug_probes(&mut pass);
+                }
                 custom_draws(self, &mut pass);
             }
         } else {
@@ -1130,6 +1195,8 @@ mod cull;
 mod decals;
 mod draw;
 mod draw_lists;
+#[cfg(feature = "dynamic-gi")]
+mod dynamic_gi;
 mod edge_cache;
 pub(crate) mod geo_key;
 mod gpu_cull;
@@ -1170,6 +1237,8 @@ mod texture_cache;
 #[cfg(feature = "vat")]
 mod vat_encode;
 mod viewport;
+#[cfg(feature = "virtual-shadows")]
+mod virtual_shadows;
 mod warm;
 mod warm_hook;
 mod warm_pipelines;

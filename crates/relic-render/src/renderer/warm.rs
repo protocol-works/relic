@@ -940,6 +940,15 @@ impl Renderer {
         if self.shadow_pass.is_none() && scene_has_shadow_casters(scene) {
             tracker.queue_or_defer(WarmPipelineTask::ShadowPass);
         }
+        #[cfg(feature = "virtual-shadows")]
+        if self.virtual_shadows.is_none() && self.uses_virtual_shadows_for_primary_sun(scene) {
+            if tracker.compiled_pipelines < tracker.budget.max_pipelines {
+                self.virtual_shadows = Some(crate::VirtualShadowPass::new(device));
+                tracker.compiled_pipelines += 1;
+            } else {
+                tracker.pending_extra_pipelines += 1;
+            }
+        }
         #[cfg(feature = "xr")]
         {
             if self.hidden_area_mask.is_active() {

@@ -84,6 +84,14 @@ impl Renderer {
                 device, formats, hook,
             ));
         }
+        #[cfg(feature = "dynamic-gi")]
+        if units.take(
+            self.dynamic_gi.is_none() && scene.dynamic_gi.as_ref().is_some_and(|g| g.active()),
+        ) {
+            self.dynamic_gi = Some(crate::dynamic_gi::DynamicGiPass::with_hook(
+                device, formats, hook,
+            ));
+        }
         #[cfg(feature = "vat")]
         self.warm_hooked_vat(device, scene, &mut units);
         #[cfg(feature = "meshlets")]
@@ -213,6 +221,10 @@ mod tests {
                     .with_cast_shadow(false)
                     .with_frustum_culled(false),
             );
+        }
+        #[cfg(feature = "dynamic-gi")]
+        {
+            scene.dynamic_gi = Some(relic_core::DynamicGiConfig::new());
         }
         #[cfg(feature = "atmosphere")]
         scene.set_atmosphere(Some(relic_core::AtmosphereConfig::golden_hour()));

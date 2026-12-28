@@ -7,8 +7,9 @@
 //! renderer's content watch.
 
 use relic_core::{
-    AmbientLight, AtmosphereConfig, ColorHookValues, DirectionalLight, EnvironmentConfig, Fog,
-    HemisphereLight, PointLight, RectAreaLight, Scene, SpotLight,
+    AmbientLight, AtmosphereConfig, ColorHookValues, DirectionalLight, DiscAreaLight,
+    EnvironmentConfig, Fog, HemisphereLight, PointLight, RectAreaLight, Scene, SpotLight,
+    TubeAreaLight,
 };
 #[cfg(feature = "volumetric-fog")]
 use relic_core::{FogVolume, VolumetricFogConfig};
@@ -138,11 +139,15 @@ pub(super) struct SceneWatch {
     ambient: Option<AmbientLight>,
     hemisphere: Option<HemisphereLight>,
     directional: Option<DirectionalLight>,
+    #[cfg(feature = "virtual-shadows")]
+    virtual_shadows: Option<relic_core::VirtualShadowConfig>,
     fog: Option<Fog>,
     extra_directional: Vec<DirectionalLight>,
     points: Vec<PointLight>,
     spots: Vec<SpotLight>,
     areas: Vec<RectAreaLight>,
+    disc_areas: Vec<DiscAreaLight>,
+    tube_areas: Vec<TubeAreaLight>,
     #[cfg(feature = "volumetric-fog")]
     volumetric_fog: Option<VolumetricFogConfig>,
     #[cfg(feature = "volumetric-fog")]
@@ -219,6 +224,10 @@ impl SceneWatch {
         changed |= update(&mut self.ambient, Some(scene.ambient_light));
         changed |= update(&mut self.hemisphere, scene.hemisphere_light);
         changed |= update(&mut self.directional, Some(scene.directional_light));
+        #[cfg(feature = "virtual-shadows")]
+        {
+            changed |= update(&mut self.virtual_shadows, scene.virtual_shadows().copied());
+        }
         changed |= update(&mut self.fog, scene.fog);
         changed |= update_list(
             &mut self.extra_directional,
@@ -227,6 +236,8 @@ impl SceneWatch {
         changed |= update_list(&mut self.points, scene.point_lights());
         changed |= update_list(&mut self.spots, scene.spot_lights());
         changed |= update_list(&mut self.areas, scene.rect_area_lights());
+        changed |= update_list(&mut self.disc_areas, scene.disc_area_lights());
+        changed |= update_list(&mut self.tube_areas, scene.tube_area_lights());
         #[cfg(feature = "volumetric-fog")]
         {
             changed |= update(&mut self.volumetric_fog, scene.volumetric_fog);

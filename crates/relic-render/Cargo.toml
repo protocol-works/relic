@@ -122,6 +122,13 @@ meshlets = ["relic-core/meshlets"]
 # `VolumetricFogConfig`, `FogVolume`). Default OFF so slim default/WASM builds pay zero code size
 # when unused.
 volumetric-fog = ["relic-core/volumetric-fog"]
+# Opt-in dynamic world-space DDGI-lite irradiance + Chebyshev visibility probe grid (`DynamicGiPass`,
+# `DynamicGiConfig`). Default OFF so slim default/WASM builds pay zero code size when unused.
+dynamic-gi = ["relic-core/dynamic-gi"]
+# Opt-in demand-paged toroidal clipmap Virtual Shadow Maps (`VirtualShadowPass`,
+# `VirtualShadowStats`, `VirtualShadowConfig`). Default OFF so slim default/WASM builds pay zero
+# code size when unused.
+virtual-shadows = ["relic-core/virtual-shadows"]
 
 [dependencies]
 bytemuck.workspace = true

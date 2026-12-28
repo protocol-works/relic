@@ -624,7 +624,7 @@ pub(crate) use depth_wgsl::{MeshColorMode, OpaqueColorMode};
 pub(crate) use lean_wgsl::MeshShadingProfile;
 pub use pipeline_key::{GpuBlendMode, MeshPipelineKey};
 pub(crate) use shared::{
-    ActiveMeshDrawState, LitPipelineLayoutKind, MeshDrawEncoder, SharedLitScene,
+    ActiveMeshDrawState, LitPipelineLayoutKind, MeshDrawEncoder, SceneBindGroupKey, SharedLitScene,
     SharedMeshPipelines, SharedMeshResources, lit_layout_kind,
 };
 
@@ -645,43 +645,6 @@ pub(crate) const INSTANCE_ATTRS: [wgpu::VertexAttribute; 12] = wgpu::vertex_attr
     13 => Float32x4,
     14 => Float32x4
 ];
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SceneBindGroupKey {
-    pub(crate) shadow_view: wgpu::TextureView,
-    pub(crate) shadow_sampler: wgpu::Sampler,
-    pub(crate) ibl_sampler: wgpu::Sampler,
-    pub(crate) irr_view: wgpu::TextureView,
-    pub(crate) pref_view: wgpu::TextureView,
-    pub(crate) lut_view: wgpu::TextureView,
-    pub(crate) grab_view: wgpu::TextureView,
-    pub(crate) clusters_view: wgpu::TextureView,
-    pub(crate) volume_view: wgpu::TextureView,
-    pub(crate) gobo_view: wgpu::TextureView,
-    pub(crate) gobo_sampler: wgpu::Sampler,
-}
-
-impl SceneBindGroupKey {
-    #[inline]
-    pub(crate) fn matches(
-        &self,
-        shadow_view: &wgpu::TextureView,
-        shadow_sampler: &wgpu::Sampler,
-        ibl_sampler: &wgpu::Sampler,
-        irr_view: &wgpu::TextureView,
-        pref_view: &wgpu::TextureView,
-        lut_view: &wgpu::TextureView,
-        grab_view: &wgpu::TextureView,
-    ) -> bool {
-        self.shadow_view == *shadow_view
-            && self.shadow_sampler == *shadow_sampler
-            && self.ibl_sampler == *ibl_sampler
-            && self.irr_view == *irr_view
-            && self.pref_view == *pref_view
-            && self.lut_view == *lut_view
-            && self.grab_view == *grab_view
-    }
-}
 
 /// Draws up to `capacity` [`InstanceData`] transforms of a [`MeshData`] with multi-light PBR
 /// shading, PCF shadow sampling, 4-slot material textures, and 12 on-demand blend/depth/cull

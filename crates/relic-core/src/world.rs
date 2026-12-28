@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec4};
 
-use crate::area_light::RectAreaLight;
+use crate::area_light::{DiscAreaLight, RectAreaLight, TubeAreaLight};
 use crate::atmosphere::AtmosphereConfig;
 #[cfg(feature = "audio-reactive")]
 use crate::audio_spectrum::AudioSpectrum;
@@ -17,6 +17,8 @@ use crate::color::{hex_rgb, srgb_to_linear};
 use crate::color_hook::ColorHookValues;
 #[cfg(feature = "dust-motes")]
 use crate::dust_motes::DustMotesConfig;
+#[cfg(feature = "dynamic-gi")]
+use crate::dynamic_gi::DynamicGiConfig;
 use crate::environment::EnvironmentConfig;
 #[cfg(feature = "grass-blades")]
 use crate::grass::GrassFieldConfig;
@@ -36,6 +38,8 @@ use crate::skin::{
 use crate::terrain::TerrainConfig;
 use crate::texture::{Texture2D, TextureId};
 use crate::view::Key3d;
+#[cfg(feature = "virtual-shadows")]
+use crate::virtual_shadows::VirtualShadowConfig;
 #[cfg(feature = "volumetric-fog")]
 use crate::volumetric_fog::{FogVolume, VolumetricFogConfig};
 #[cfg(feature = "foliage-wind")]
@@ -80,7 +84,7 @@ pub use vat::{VatMesh, VatMeshEntry, VatSource};
 /// A Three.js-style 3D scene: hierarchical [`SceneGraph`], [`Mesh`] / [`Sprite`] /
 /// [`LineSegments`] / [`Points`] attachments, [`RibbonCurve`]s, [`Texture2D`] arena, lights
 /// ([`AmbientLight`], [`HemisphereLight`], [`DirectionalLight`]s, [`PointLight`]s, [`SpotLight`]s,
-/// [`RectAreaLight`]s), and optional [`Fog`].
+/// [`RectAreaLight`]s, [`DiscAreaLight`]s, [`TubeAreaLight`]s), and optional [`Fog`].
 #[derive(Clone, Debug)]
 pub struct Scene {
     /// See [`Self::id`].
@@ -106,6 +110,8 @@ pub struct Scene {
     pub(crate) dynamic_bounce_lights: Vec<PointLight>,
     spot_lights: Vec<SpotLight>,
     rect_area_lights: Vec<RectAreaLight>,
+    disc_area_lights: Vec<DiscAreaLight>,
+    tube_area_lights: Vec<TubeAreaLight>,
     outlined_nodes: Vec<NodeId>,
     pub(crate) node_outlined_gen: Vec<Option<u32>>,
     pub(crate) offscreen: offscreen::OffscreenViews,
@@ -180,6 +186,12 @@ pub struct Scene {
     /// Local world-space box/sphere fog and mist volumes (`--features volumetric-fog`).
     #[cfg(feature = "volumetric-fog")]
     pub(crate) fog_volumes: Vec<FogVolume>,
+    /// Optional dynamic world-space DDGI-lite irradiance probe GI (`--features dynamic-gi`).
+    #[cfg(feature = "dynamic-gi")]
+    pub dynamic_gi: Option<DynamicGiConfig>,
+    /// Optional demand-paged clipmap Virtual Shadow Maps (`--features virtual-shadows`).
+    #[cfg(feature = "virtual-shadows")]
+    pub virtual_shadows: Option<VirtualShadowConfig>,
 }
 
 impl Default for Scene {
@@ -214,6 +226,8 @@ impl Scene {
             dynamic_bounce_lights: Vec::new(),
             spot_lights: Vec::new(),
             rect_area_lights: Vec::new(),
+            disc_area_lights: Vec::new(),
+            tube_area_lights: Vec::new(),
             outlined_nodes: Vec::new(),
             node_outlined_gen: Vec::new(),
             offscreen: offscreen::OffscreenViews::default(),
@@ -255,6 +269,10 @@ impl Scene {
             volumetric_fog: None,
             #[cfg(feature = "volumetric-fog")]
             fog_volumes: Vec::new(),
+            #[cfg(feature = "dynamic-gi")]
+            dynamic_gi: None,
+            #[cfg(feature = "virtual-shadows")]
+            virtual_shadows: None,
         }
     }
 

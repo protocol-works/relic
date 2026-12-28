@@ -15,7 +15,7 @@
 //! * [`Curve`] / [`CurvePath`] / [`CurveFrames`] / [`Path2D`] / [`Shape2D`] / [`ShapeGeometry`] / [`ExtrudeGeometry`] / [`TubeGeometry`] / [`LatheGeometry`] — Bézier, Catmull-Rom & elliptical curves with arc-length sampling and parallel-transport frames, hole-aware triangulated 2D shapes, and beveled extrusions, tubes & lathes.
 //! * [`Font`] / [`TextLayout`] / [`TextGeometry`] / [`SdfFontAtlas`] / [`SdfTextGeometry`] — dependency-free TrueType outline parsing, kerned multi-line layout, beveled extruded 3D lettering, and signed-distance-field label quads.
 //! * [`StandardMaterial`] / [`PhysicalMaterial`] / [`ShaderMaterial`] / [`BlendMode`] / [`Texture2D`] / [`EnvironmentMap`] — PBR, physical clearcoat/refraction/absorption/sheen/anisotropy/iridescence, HDR IBL & custom shader appearance.
-//! * [`AmbientLight`] / [`HemisphereLight`] / [`DirectionalLight`] / [`PointLight`] / [`SpotLight`] / [`RectAreaLight`] / [`Fog`] / [`ColorHookValues`] — scene lighting & atmosphere, and the values of the renderer's colour hook.
+//! * [`AmbientLight`] / [`HemisphereLight`] / [`DirectionalLight`] / [`PointLight`] / [`SpotLight`] / [`RectAreaLight`] / [`DiscAreaLight`] / [`TubeAreaLight`] / [`Fog`] / [`ColorHookValues`] — scene lighting & atmosphere, and the values of the renderer's colour hook.
 //! * [`Raycaster`] / [`Bvh`] — exact rays vs. spheres, OBBs, quads, and 12-bin SAH-accelerated Möller–Trumbore triangle meshes.
 //! * [`Frustum`] / [`Lod`] — Gribb–Hartmann `0..=1` clip-depth view-frustum culling and discrete distance Level-of-Detail descriptors.
 //! * [`TransformControls`] / [`DecalGeometry`] / [`BoxHelper`] / [`SkeletonHelper`] / [`LightHelper`] / [`BvhHelper`] / [`AnchorProjection`] — interactive 3D gizmos, BVH-projected surface decals, debug helpers, and depth-tested 3D-to-2D UI anchors.
@@ -75,6 +75,8 @@ mod draws_like;
 pub mod dust_motes;
 #[cfg(feature = "dynamic-bounce")]
 pub mod dynamic_bounce;
+#[cfg(feature = "dynamic-gi")]
+pub mod dynamic_gi;
 pub mod environment;
 pub mod extrude;
 pub mod font;
@@ -121,6 +123,8 @@ pub mod terrain;
 pub mod text;
 pub mod texture;
 pub mod view;
+#[cfg(feature = "virtual-shadows")]
+pub mod virtual_shadows;
 #[cfg(feature = "volumetric-fog")]
 pub mod volumetric_fog;
 pub mod water;
@@ -133,7 +137,7 @@ pub use animation::{
     ActionId, AnimationAction, AnimationClip, AnimationMixer, ClipId, CubicKeyframes,
     CubicMorphValues, Interpolation, KeyframeTrack, LoopMode, TrackTarget, TrackValues,
 };
-pub use area_light::RectAreaLight;
+pub use area_light::{DiscAreaLight, RectAreaLight, TubeAreaLight};
 pub use assets::{
     AssetError, GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfLoadOptions, GltfSceneInstance,
     ImageDecoder, ImportedAlphaMode, ImportedAnimation, ImportedAnimationChannel,
@@ -183,6 +187,12 @@ pub use dust_motes::{
 pub use dynamic_bounce::{
     BounceEmitter, BounceLightSample, DEFAULT_BOUNCE_DAMPING, DEFAULT_BOUNCE_NORMAL_OFFSET,
     DynamicBounceConfig, DynamicBounceSolver, MAX_BOUNCE_CONE_RAYS, MAX_DYNAMIC_BOUNCE_LIGHTS,
+};
+#[cfg(feature = "dynamic-gi")]
+pub use dynamic_gi::{
+    DEFAULT_DYNAMIC_GI_GRID_DIMS, DYNAMIC_GI_IRRADIANCE_OCT_SIZE, DYNAMIC_GI_MOMENTS_OCT_SIZE,
+    DynamicGiConfig, MAX_DYNAMIC_GI_AXIS, MAX_DYNAMIC_GI_PROBES, MAX_DYNAMIC_GI_RAYS_PER_PROBE,
+    MIN_DYNAMIC_GI_AXIS, MIN_DYNAMIC_GI_RAYS_PER_PROBE,
 };
 pub use environment::{
     EnvPreset, EnvironmentConfig, EnvironmentMap, cubemap_face_direction, load_hdr_from_path,
@@ -287,6 +297,15 @@ pub use texture::{
 pub use view::{
     BackgroundClickHandler, CameraView, Cx3d, HitEvent, HitHandler, HoverChangeHandler, Key3d,
     OrbitSpec, PointerOutcome, SceneHost,
+};
+#[cfg(feature = "virtual-shadows")]
+pub use virtual_shadows::{
+    DEFAULT_VSM_BIAS, DEFAULT_VSM_CLIPMAP_LEVELS, DEFAULT_VSM_FIRST_EXTENT,
+    DEFAULT_VSM_NORMAL_BIAS, DEFAULT_VSM_PAGES_PER_CLIPMAP, DEFAULT_VSM_PCF_RADIUS,
+    DEFAULT_VSM_PHYSICAL_POOL_PAGES, MAX_VSM_CLIPMAP_LEVELS, MAX_VSM_PAGES_PER_CLIPMAP,
+    MAX_VSM_PHYSICAL_POOL_PAGES, MIN_VSM_CLIPMAP_LEVELS, MIN_VSM_PAGES_PER_CLIPMAP,
+    MIN_VSM_PHYSICAL_POOL_PAGES, VSM_PAGE_GUARD_TEXELS, VSM_PAGE_INNER_TEXELS, VSM_PAGE_TEXELS,
+    VirtualShadowConfig,
 };
 #[cfg(feature = "volumetric-fog")]
 pub use volumetric_fog::{FogVolume, FogVolumeShape, MAX_FOG_VOLUMES, VolumetricFogConfig};

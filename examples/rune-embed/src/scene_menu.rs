@@ -90,7 +90,9 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
         SceneKind::Feature(id) => match id.info().id {
             "area-lights" | "light-shafts" | "baked-light" | "vbgi-atmosphere" | "sky-clouds"
             | "wet-reflections" | "aerial-gtso" | "rain-storm" | "dynamic-bounce"
-            | "dust-motes" | "froxel-fog" => SceneCategory::Lighting,
+            | "dust-motes" | "froxel-fog" | "dynamic-gi" | "virtual-shadows" => {
+                SceneCategory::Lighting
+            }
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
             | "grass-meadow" | "dispersion-decals" | "subsurface-sss" | "velvet-strand" => {
                 SceneCategory::Materials
@@ -114,7 +116,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
         SceneKind::Tier3Studio => "3D gizmos, IBL studio & anchors",
         SceneKind::Tier4Arena => "Rigid-body physics & GPU particles",
         SceneKind::Feature(id) => match id.info().id {
-            "area-lights" => "LTC rect & disk physical area lights",
+            "area-lights" => "LTC rect, disc & tube physical area lights",
             "light-shafts" => "Volumetric crepuscular god-rays",
             "baked-light" => "Directional lightmaps & bounce GI",
             "vbgi-atmosphere" => "1-bounce VBGI, physical sky & LOD",
@@ -124,7 +126,9 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "rain-storm" => "Depth-occluded rain streaks & puddle ripples",
             "dynamic-bounce" => "1-bounce flashlight & spotlight VPL GI",
             "dust-motes" => "Illuminated Mie-sparkling dust motes in sunbeams",
-            "froxel-fog" => "160x90x64 3D froxel volumetric fog & mist banks",
+            "froxel-fog" => "200x112x80 3D froxel volumetric fog & mist banks",
+            "dynamic-gi" => "World-space DDGI probes & Chebyshev wall guard",
+            "virtual-shadows" => "Demand-paged clipmap virtual shadow maps",
             "fine-detail" => "Micro-normal & parallax relief detail",
             "surface-detail" => "Layered roughness & normal maps",
             "pbr-papers" => "Sheen, anisotropy & iridescence BRDFs",
@@ -173,6 +177,8 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "dynamic-bounce",
             "dust-motes",
             "froxel-fog",
+            "dynamic-gi",
+            "virtual-shadows",
         ],
         SceneCategory::Materials => &[
             "fine-detail",
@@ -683,7 +689,7 @@ mod tests {
             );
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
-        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 11);
+        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 13);
         assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 9);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 7);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 8);

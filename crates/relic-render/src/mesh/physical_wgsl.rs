@@ -1,142 +1,30 @@
 //! WGSL shared by the instanced, VAT, and skinned mesh shaders for the lobes layered on top of
-//! the base Cook-Torrance surface: rectangular area lights (Linearly Transformed Cosines),
-//! anisotropic GGX, and thin-film iridescence.
+//! the base Cook-Torrance surface: rectangular, disc, and tube area lights (Linearly Transformed
+//! Cosines), anisotropic GGX, and thin-film iridescence.
 //!
 //! The chunk reads layer `1` of `brdf_ltc_lut` (`@group(0) @binding(6)`) and relies on the
 //! including module for `PI`, `pow5`, `f_schlick`, `BrdfSurface`, `ibl_sampler`, `brdf_ltc_lut`,
 //! and `sample_brdf_lut`.
 
-pub(crate) const PHYSICAL_EXT_WGSL: &str = r#"
-// ---- Rectangular area lights -------------------------------------------------------------
+#[path = "ltc_wgsl.rs"]
+pub(crate) mod ltc_wgsl;
 
-// One edge's share of a spherical polygon's vector form factor, `cross(v1, v2) * theta /
-// (2 pi sin(theta))`, with a rational fit standing in for the inverse trigonometry.
-fn ltc_edge(v1: vec3<f32>, v2: vec3<f32>) -> vec3<f32> {
-    let x = dot(v1, v2);
-    let y = abs(x);
-    let a = 0.8543985 + (0.4965155 + 0.0145206 * y) * y;
-    let b = 3.4175940 + (4.1616724 + y) * y;
-    let v = a / b;
-    var theta_over_sin = v;
-    if x <= 0.0 {
-        theta_over_sin = 0.5 * inverseSqrt(max(1.0 - x * x, 1e-7)) - v;
-    }
-    return cross(v1, v2) * theta_over_sin;
-}
+use ltc_wgsl::{ltc_coated_surface_evals_f32_literal, ltc_common_wgsl_literal};
 
-// Form factor of the sphere whose vector form factor is `f`, clipped by the z = 0 horizon.
-// Exact for a polygon that is entirely above the horizon, where it reduces to `f.z`.
-fn ltc_clipped_form_factor(f: vec3<f32>) -> f32 {
-    let len = length(f);
-    if len <= 1e-7 {
-        return 0.0;
-    }
-    let cos_t = clamp(f.z / len, -1.0, 1.0);
-    let sin2_sigma = min(len, 0.9999);
-    if cos_t * cos_t >= sin2_sigma {
-        return max(f.z, 0.0);
-    }
-    let sin_t = sqrt(1.0 - cos_t * cos_t);
-    let x = sqrt(1.0 / sin2_sigma - 1.0);
-    let y = clamp(-x * (cos_t / sin_t), -1.0, 1.0);
-    let s = sin_t * sqrt(max(1.0 - y * y, 0.0));
-    return max(((cos_t * acos(y) - x * s) * sin2_sigma + atan(s / x)) / PI, 0.0);
-}
-
-// Horizon-clipped form factor of a quad after `m` maps it into a +Z-up frame. The corners are
-// relative to the shaded point and wind counter-clockwise around the axis towards the quad.
-fn ltc_polygon(m: mat3x3<f32>, c0: vec3<f32>, c1: vec3<f32>, c2: vec3<f32>, c3: vec3<f32>) -> f32 {
-    let l0 = normalize(m * c0);
-    let l1 = normalize(m * c1);
-    let l2 = normalize(m * c2);
-    let l3 = normalize(m * c3);
-    return ltc_clipped_form_factor(
-        ltc_edge(l0, l1) + ltc_edge(l1, l2) + ltc_edge(l2, l3) + ltc_edge(l3, l0),
-    );
-}
-
-// World -> tangent rotation with the view vector in the +X half of the XZ plane, the frame the
-// LTC table was fitted in.
-fn ltc_frame(n: vec3<f32>, v: vec3<f32>) -> mat3x3<f32> {
-    var t1 = v - n * dot(v, n);
-    let len2 = dot(t1, t1);
-    if len2 > 1e-8 {
-        t1 = t1 * inverseSqrt(len2);
-    } else {
-        // Head-on the lobe is isotropic, so any tangent works.
-        let axis = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.9);
-        t1 = normalize(axis - n * dot(axis, n));
-    }
-    return transpose(mat3x3<f32>(t1, cross(n, t1), n));
-}
-
-// GGX specular integral over the quad as `(f0 weight, (1 - f0) weight)`.
-fn ltc_specular(
-    frame: mat3x3<f32>,
-    ndotv: f32,
-    roughness: f32,
-    c0: vec3<f32>,
-    c1: vec3<f32>,
-    c2: vec3<f32>,
-    c3: vec3<f32>,
-) -> vec2<f32> {
-    let uv = vec2<f32>(roughness, sqrt(clamp(1.0 - ndotv, 0.0, 1.0))) * (63.0 / 64.0)
-        + vec2<f32>(0.5 / 64.0);
-    let ltc_y = uv.y * 0.5;
-    let t = textureSampleLevel(brdf_ltc_lut, ibl_sampler, vec2<f32>(uv.x * 0.5, ltc_y), 1, 0.0);
-    let albedo = textureSampleLevel(brdf_ltc_lut, ibl_sampler, vec2<f32>(uv.x * 0.5 + 0.5, ltc_y), 1, 0.0).xy;
-    let m_inv = mat3x3<f32>(
-        vec3<f32>(t.x, 0.0, t.y),
-        vec3<f32>(0.0, 1.0, 0.0),
-        vec3<f32>(t.z, 0.0, t.w),
-    );
-    return albedo * ltc_polygon(m_inv * frame, c0, c1, c2, c3);
-}
-
-// Outgoing radiance from a one-sided rectangular emitter centred `rel` away from the shaded
-// point, spanning `+-half_x +-half_y` and shining along `cross(half_y, half_x)`.
-fn eval_rect_area_light(
-    surf: BrdfSurface,
-    roughness: f32,
-    cc_rough: f32,
-    sheen_rough: f32,
-    rel: vec3<f32>,
-    half_x: vec3<f32>,
-    half_y: vec3<f32>,
-    radiance: vec3<f32>,
-) -> vec3<f32> {
-    if dot(cross(half_y, half_x), rel) >= 0.0 {
-        return vec3<f32>(0.0);
-    }
-    let c0 = rel + half_x + half_y;
-    let c1 = rel - half_x + half_y;
-    let c2 = rel - half_x - half_y;
-    let c3 = rel + half_x - half_y;
-    let frame = ltc_frame(surf.n, surf.v);
-
-    let diffuse = ltc_polygon(frame, c0, c1, c2, c3);
-    let spec = ltc_specular(frame, surf.ndotv, roughness, c0, c1, c2, c3);
-    let kd = vec3<f32>(1.0) - f_schlick(surf.ndotv, surf.f0);
-    var lit = kd * surf.albedo_diff * (PI * diffuse)
-        + surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y;
-
-    if surf.sheen_inv_alpha > 0.0 {
-        let sheen_albedo = sample_brdf_lut(vec2<f32>(surf.ndotv, sheen_rough)).z;
-        lit += surf.sheen_scaled * (sheen_albedo * diffuse);
-    }
-    if surf.clearcoat > 0.0 {
-        let coat = ltc_specular(frame, surf.ndotv, cc_rough, c0, c1, c2, c3);
-        let f_coat = 0.04 + 0.96 * pow5(clamp(1.0 - surf.ndotv, 0.0, 1.0));
-        lit = lit * (1.0 - surf.clearcoat * f_coat)
-            + vec3<f32>(surf.clearcoat * (0.04 * coat.x + 0.96 * coat.y));
-    }
-    return lit * radiance;
-}
-
+pub(crate) const PHYSICAL_EXT_WGSL: &str = concat!(
+    ltc_common_wgsl_literal!(),
+    ltc_coated_surface_evals_f32_literal!(
+        "BrdfSurface",
+        "eval_rect_area_light",
+        "eval_disc_area_light",
+        "eval_tube_area_light"
+    ),
+    r#"
 // ---- Anisotropy --------------------------------------------------------------------------
 
 // Unit world-space direction of the anisotropic stretch: the UV tangent turned by `dir`
 // (cos, sin) towards the bitangent, or an arbitrary tangent where the UVs are degenerate.
+
 fn aniso_direction(
     n: vec3<f32>,
     dp1: vec3<f32>,
@@ -283,4 +171,5 @@ fn iridescent_f0(
     let film_f0 = clamp((fresnel - vec3<f32>(x5)) / max(1.0 - x5, 1e-3), vec3<f32>(0.0), vec3<f32>(1.0));
     return mix(base_f0, film_f0, factor);
 }
-"#;
+"#,
+);

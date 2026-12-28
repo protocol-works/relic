@@ -69,6 +69,10 @@ impl Renderer {
         if let Some(meshlet_pass) = &mut self.meshlet_pass {
             meshlet_pass.clear_frame();
         }
+        #[cfg(feature = "dynamic-gi")]
+        if let Some(dynamic_gi) = &mut self.dynamic_gi {
+            dynamic_gi.clear_frame();
+        }
         self.points_draws.clear();
         self.line_verts.clear();
         self.sprite_instances.clear();
@@ -346,6 +350,14 @@ impl Renderer {
             && !fresh(self.shadow_last_used_frame)
         {
             self.shadow_atlas.release_atlas();
+        }
+        #[cfg(feature = "virtual-shadows")]
+        if let Some(vsm) = &mut self.virtual_shadows
+            && vsm.has_pool()
+            && !vsm.is_active()
+            && !fresh(self.vsm_last_used_frame)
+        {
+            vsm.release_pool();
         }
         if self.transmission_grab.is_some()
             && !self.scene_capture.any()
