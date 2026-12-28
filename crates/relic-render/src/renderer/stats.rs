@@ -2,7 +2,7 @@
 
 use crate::context::SceneUniforms;
 use crate::line::LineVertex;
-use crate::mesh::{InstanceData, MAX_LIGHTS, SceneLighting};
+use crate::mesh::{InstanceData, MAX_LIGHTS, MeshPipelineKey, MeshShadingProfile, SceneLighting};
 use crate::points::PointInstance;
 use crate::ribbon::RibbonVertex;
 #[cfg(feature = "skinned")]
@@ -14,7 +14,8 @@ use crate::vat::VatMeshPass;
 #[cfg(feature = "skinned")]
 use super::SkinnedItem;
 use super::batch_arena::{BatchArena, BatchId};
-use super::{Renderer, SortedDraw, TransmissiveDraw};
+use super::material_cache::MatTexId;
+use super::{MeshDraw, Renderer, SortedDraw, TransmissiveDraw};
 
 /// Zero-allocation CPU frame-phase timings (in microseconds) and frame-level cache telemetry
 /// recorded on [`RenderStats::cpu`].
@@ -342,468 +343,39 @@ impl Renderer {
         shader_tri_counts: &[u64],
         cpu_phases: CpuPhaseSamples,
     ) {
-        let mut draw_calls = 0_u32;
-        let mut triangles = 0_u64;
-        let mut pipeline_switches = 0_u32;
-        let mut bind_group_switches = 0_u32;
-        let mut vertex_buffer_switches = 0_u32;
-
-        let batch_tris = |id: BatchId, batches: &BatchArena| -> u64 {
-            batches.get_id(id).map_or(0, |b| b.tri_count)
-        };
-
-        // Shadow pass draw calls, triangles, and encoder state switches for dirty tiles.
-        for slot in 0..self.shadow_count {
-            if !self.shadow_cache.is_dirty(slot) {
-                continue;
-            }
-            let mut shadow_pipe_bound = false;
-            let mut prev_shadow_batch: Option<BatchId> = None;
-            for d in &self.shadow_draws[slot] {
-                let count = d.range.len() as u64;
-                let tris = batch_tris(d.batch_id, &self.batches);
-                if count > 0 && tris > 0 {
-                    draw_calls = draw_calls.saturating_add(1);
-                    triangles = triangles.saturating_add(tris * count);
-                    if !shadow_pipe_bound {
-                        pipeline_switches = pipeline_switches.saturating_add(1);
-                        bind_group_switches = bind_group_switches.saturating_add(1);
-                        shadow_pipe_bound = true;
-                    }
-                    if prev_shadow_batch != Some(d.batch_id) {
-                        vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-                        prev_shadow_batch = Some(d.batch_id);
-                    }
-                }
-            }
+        let mut tally = DrawTally::default();
+        self.tally_shadow_stats(
             #[cfg(feature = "skinned")]
-            {
-                let mut skinned_pipe_bound = false;
-                for range in &self.skinned_shadow_draws[slot] {
-                    for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
-                        if item.tri_count > 0 {
-                            draw_calls = draw_calls.saturating_add(1);
-                            triangles = triangles.saturating_add(item.tri_count);
-                            if !skinned_pipe_bound {
-                                pipeline_switches = pipeline_switches.saturating_add(1);
-                                skinned_pipe_bound = true;
-                            }
-                            bind_group_switches = bind_group_switches.saturating_add(1);
-                            vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-                        }
-                    }
-                }
-            }
-            #[cfg(feature = "vat")]
-            {
-                let mut vat_pipe_bound = false;
-                for d in &self.vat_state.shadow_draws[slot] {
-                    let count = d.range.len() as u64;
-                    let tris = d.carrier.triangle_count();
-                    if count > 0 && tris > 0 {
-                        draw_calls = draw_calls.saturating_add(1);
-                        triangles = triangles.saturating_add(tris * count);
-                        if !vat_pipe_bound {
-                            pipeline_switches = pipeline_switches.saturating_add(1);
-                            vat_pipe_bound = true;
-                        }
-                        bind_group_switches = bind_group_switches.saturating_add(1);
-                        vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-                    }
-                }
-            }
-        }
+            skinned_items,
+            &mut tally,
+        );
+        self.tally_opaque_stats(
+            #[cfg(feature = "skinned")]
+            skinned_items,
+            shader_tri_counts,
+            &mut tally,
+        );
+        self.tally_transmissive_stats(
+            #[cfg(feature = "skinned")]
+            skinned_items,
+            &mut tally,
+        );
+        self.tally_sorted_stats(
+            #[cfg(feature = "skinned")]
+            skinned_items,
+            shader_tri_counts,
+            &mut tally,
+        );
+        self.tally_transparent_prim_stats(&mut tally);
 
-        // Opaque camera-pass draws.
-        {
-            let mut prev_pipe = None;
-            let mut prev_tex = None;
-            let mut prev_batch = None;
-            let mut mesh_bound = false;
-            for d in &self.opaque_draws {
-                let count = d.range.len() as u64;
-                let tris = batch_tris(d.batch_id, &self.batches);
-                if count > 0 && tris > 0 {
-                    draw_calls = draw_calls.saturating_add(1);
-                    triangles = triangles.saturating_add(tris * count);
-                    if !mesh_bound {
-                        bind_group_switches = bind_group_switches.saturating_add(2);
-                        mesh_bound = true;
-                    }
-                    let pipe_key = (d.pipeline, d.profile);
-                    if prev_pipe != Some(pipe_key) {
-                        pipeline_switches = pipeline_switches.saturating_add(1);
-                        prev_pipe = Some(pipe_key);
-                    }
-                    if prev_tex != Some(d.tex) {
-                        bind_group_switches = bind_group_switches.saturating_add(1);
-                        prev_tex = Some(d.tex);
-                    }
-                    if prev_batch != Some(d.batch_id) {
-                        vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-                        prev_batch = Some(d.batch_id);
-                    }
-                }
-            }
-        }
-        #[cfg(feature = "vat")]
-        {
-            let mut prev_pipe = None;
-            let mut prev_tex = None;
-            let mut prev_carrier = None;
-            for d in &self.vat_state.opaque_draws {
-                let count = d.range.len() as u64;
-                let tris = d.carrier.triangle_count();
-                if count > 0 && tris > 0 {
-                    draw_calls = draw_calls.saturating_add(1);
-                    triangles = triangles.saturating_add(tris * count);
-                    let pipe_key = (d.pipeline, d.eval_mode);
-                    if prev_pipe != Some(pipe_key) {
-                        pipeline_switches = pipeline_switches.saturating_add(1);
-                        prev_pipe = Some(pipe_key);
-                    }
-                    if prev_tex != Some((d.source_slot, d.tex)) {
-                        bind_group_switches = bind_group_switches.saturating_add(1);
-                        prev_tex = Some((d.source_slot, d.tex));
-                    }
-                    if prev_carrier != Some(d.carrier) {
-                        vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-                        prev_carrier = Some(d.carrier);
-                    }
-                }
-            }
-        }
-        #[cfg(feature = "skinned")]
-        {
-            let mut prev_pipe = None;
-            for item in skinned_items.iter().take(self.opaque_skinned_count) {
-                if item.tri_count > 0 {
-                    draw_calls = draw_calls.saturating_add(1);
-                    triangles = triangles.saturating_add(item.tri_count);
-                    if prev_pipe != Some(item.pipeline) {
-                        pipeline_switches = pipeline_switches.saturating_add(1);
-                        prev_pipe = Some(item.pipeline);
-                    }
-                    bind_group_switches = bind_group_switches.saturating_add(1);
-                    vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-                }
-            }
-        }
-        for &tris in shader_tri_counts.iter().take(self.opaque_shader_count) {
-            if tris > 0 {
-                draw_calls = draw_calls.saturating_add(1);
-                triangles = triangles.saturating_add(tris);
-                pipeline_switches = pipeline_switches.saturating_add(1);
-                bind_group_switches = bind_group_switches.saturating_add(1);
-                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-            }
-        }
-        let opaque_lines = self.opaque_line_draws.len() as u32;
-        if opaque_lines > 0 {
-            draw_calls = draw_calls.saturating_add(opaque_lines);
-            pipeline_switches = pipeline_switches.saturating_add(1);
-            bind_group_switches = bind_group_switches.saturating_add(1);
-            vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-        }
-        #[cfg(feature = "wide-lines")]
-        {
-            let wide_opaque = self.wide_lines.opaque_draw_count();
-            if wide_opaque > 0 {
-                draw_calls = draw_calls.saturating_add(wide_opaque);
-                pipeline_switches = pipeline_switches.saturating_add(1);
-                bind_group_switches = bind_group_switches.saturating_add(1);
-                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-            }
-        }
-        #[cfg(feature = "terrain-clipmaps")]
-        if let Some(terrain) = &self.terrain {
-            let terrain_draws = terrain.draw_count();
-            if terrain_draws > 0 {
-                draw_calls = draw_calls.saturating_add(terrain_draws);
-                triangles = triangles.saturating_add(u64::from(terrain.triangle_count()));
-                pipeline_switches = pipeline_switches.saturating_add(1);
-                bind_group_switches = bind_group_switches.saturating_add(1);
-                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-            }
-        }
-        #[cfg(feature = "grass-blades")]
-        if let Some(grass) = &self.grass {
-            let grass_draws = grass.draw_count();
-            if grass_draws > 0 {
-                draw_calls = draw_calls.saturating_add(grass_draws);
-                triangles = triangles.saturating_add(grass.triangle_count());
-                pipeline_switches = pipeline_switches.saturating_add(1);
-                bind_group_switches = bind_group_switches.saturating_add(1);
-                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-            }
-        }
-        #[cfg(feature = "dust-motes")]
-        if let Some(dust_motes) = &self.dust_motes {
-            let mote_draws = dust_motes.draw_count();
-            if mote_draws > 0 {
-                draw_calls = draw_calls.saturating_add(mote_draws);
-                triangles = triangles.saturating_add(dust_motes.triangle_count());
-                pipeline_switches = pipeline_switches.saturating_add(1);
-                bind_group_switches = bind_group_switches.saturating_add(1);
-                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-            }
-        }
-        if self.backdrop.is_active() {
-            draw_calls = draw_calls.saturating_add(1);
-            triangles = triangles.saturating_add(1);
-            pipeline_switches = pipeline_switches.saturating_add(1);
-            bind_group_switches = bind_group_switches.saturating_add(1);
-        }
-
-        // Back-to-front sorted refractive transmission draws.
-        {
-            let mut prev_pipe = None;
-            let mut prev_tex = None;
-            let mut prev_batch = None;
-            let mut mesh_bound = false;
-            for draw in &self.transmissive_draws {
-                match draw {
-                    TransmissiveDraw::Mesh(d) => {
-                        let count = d.range.len() as u64;
-                        let tris = batch_tris(d.batch_id, &self.batches);
-                        if count > 0 && tris > 0 {
-                            draw_calls = draw_calls.saturating_add(1);
-                            triangles = triangles.saturating_add(tris * count);
-                            if !mesh_bound {
-                                bind_group_switches = bind_group_switches.saturating_add(2);
-                                mesh_bound = true;
-                            }
-                            let pipe_key = (d.pipeline, d.profile);
-                            if prev_pipe != Some(pipe_key) {
-                                pipeline_switches = pipeline_switches.saturating_add(1);
-                                prev_pipe = Some(pipe_key);
-                            }
-                            if prev_tex != Some(d.tex) {
-                                bind_group_switches = bind_group_switches.saturating_add(1);
-                                prev_tex = Some(d.tex);
-                            }
-                            if prev_batch != Some(d.batch_id) {
-                                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-                                prev_batch = Some(d.batch_id);
-                            }
-                        }
-                    }
-                    #[cfg(feature = "vat")]
-                    TransmissiveDraw::Vat(d) => {
-                        let count = d.range.len() as u64;
-                        let tris = d.carrier.triangle_count();
-                        if count > 0 && tris > 0 {
-                            draw_calls = draw_calls.saturating_add(1);
-                            triangles = triangles.saturating_add(tris * count);
-                            prev_pipe = None;
-                            prev_tex = None;
-                            prev_batch = None;
-                            mesh_bound = false;
-                            pipeline_switches = pipeline_switches.saturating_add(1);
-                            bind_group_switches = bind_group_switches.saturating_add(2);
-                            vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-                        }
-                    }
-                    #[cfg(feature = "skinned")]
-                    TransmissiveDraw::Skinned(range) => {
-                        prev_pipe = None;
-                        prev_tex = None;
-                        prev_batch = None;
-                        mesh_bound = false;
-                        for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
-                            if item.tri_count > 0 {
-                                draw_calls = draw_calls.saturating_add(1);
-                                triangles = triangles.saturating_add(item.tri_count);
-                                pipeline_switches = pipeline_switches.saturating_add(1);
-                                bind_group_switches = bind_group_switches.saturating_add(1);
-                                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Back-to-front sorted transparent draws.
-        {
-            let mut prev_pipe = None;
-            let mut prev_tex = None;
-            let mut prev_batch = None;
-            let mut mesh_bound = false;
-            for draw in &self.sorted_draws {
-                match draw {
-                    SortedDraw::Mesh(d) => {
-                        let count = d.range.len() as u64;
-                        let tris = batch_tris(d.batch_id, &self.batches);
-                        if count > 0 && tris > 0 {
-                            draw_calls = draw_calls.saturating_add(1);
-                            triangles = triangles.saturating_add(tris * count);
-                            if !mesh_bound {
-                                bind_group_switches = bind_group_switches.saturating_add(2);
-                                mesh_bound = true;
-                            }
-                            let pipe_key = (d.pipeline, d.profile);
-                            if prev_pipe != Some(pipe_key) {
-                                pipeline_switches = pipeline_switches.saturating_add(1);
-                                prev_pipe = Some(pipe_key);
-                            }
-                            if prev_tex != Some(d.tex) {
-                                bind_group_switches = bind_group_switches.saturating_add(1);
-                                prev_tex = Some(d.tex);
-                            }
-                            if prev_batch != Some(d.batch_id) {
-                                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-                                prev_batch = Some(d.batch_id);
-                            }
-                        }
-                    }
-                    #[cfg(feature = "vat")]
-                    SortedDraw::Vat(d) => {
-                        let count = d.range.len() as u64;
-                        let tris = d.carrier.triangle_count();
-                        if count > 0 && tris > 0 {
-                            draw_calls = draw_calls.saturating_add(1);
-                            triangles = triangles.saturating_add(tris * count);
-                            prev_pipe = None;
-                            prev_tex = None;
-                            prev_batch = None;
-                            mesh_bound = false;
-                            pipeline_switches = pipeline_switches.saturating_add(1);
-                            bind_group_switches = bind_group_switches.saturating_add(2);
-                            vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-                        }
-                    }
-                    #[cfg(feature = "skinned")]
-                    SortedDraw::Skinned(range) => {
-                        prev_pipe = None;
-                        prev_tex = None;
-                        prev_batch = None;
-                        mesh_bound = false;
-                        for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
-                            if item.tri_count > 0 {
-                                draw_calls = draw_calls.saturating_add(1);
-                                triangles = triangles.saturating_add(item.tri_count);
-                                pipeline_switches = pipeline_switches.saturating_add(1);
-                                bind_group_switches = bind_group_switches.saturating_add(1);
-                                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-                            }
-                        }
-                    }
-                    SortedDraw::Shader(range) => {
-                        prev_pipe = None;
-                        prev_tex = None;
-                        prev_batch = None;
-                        mesh_bound = false;
-                        for &tris in shader_tri_counts.get(range.clone()).unwrap_or(&[]) {
-                            if tris > 0 {
-                                draw_calls = draw_calls.saturating_add(1);
-                                triangles = triangles.saturating_add(tris);
-                                pipeline_switches = pipeline_switches.saturating_add(1);
-                                bind_group_switches = bind_group_switches.saturating_add(1);
-                                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-                            }
-                        }
-                    }
-                    SortedDraw::Sprite(prim) => {
-                        let count = prim.range.len() as u64;
-                        if count > 0 {
-                            draw_calls = draw_calls.saturating_add(1);
-                            triangles = triangles.saturating_add(count * 2);
-                            prev_pipe = None;
-                            prev_tex = None;
-                            prev_batch = None;
-                            mesh_bound = false;
-                            pipeline_switches = pipeline_switches.saturating_add(1);
-                            bind_group_switches = bind_group_switches.saturating_add(1);
-                            vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-                        }
-                    }
-                }
-            }
-        }
-
-        let trans_lines = self.transparent_line_draws.len() as u32;
-        if trans_lines > 0 {
-            draw_calls = draw_calls.saturating_add(trans_lines);
-            pipeline_switches = pipeline_switches.saturating_add(1);
-            bind_group_switches = bind_group_switches.saturating_add(1);
-            vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-        }
-        #[cfg(feature = "wide-lines")]
-        {
-            let wide_trans = self.wide_lines.transparent_draw_count();
-            if wide_trans > 0 {
-                draw_calls = draw_calls.saturating_add(wide_trans);
-                pipeline_switches = pipeline_switches.saturating_add(1);
-                bind_group_switches = bind_group_switches.saturating_add(1);
-                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-            }
-        }
-        if !self.points_draws.is_empty() {
-            let mut any_points = false;
-            for d in &self.points_draws {
-                let count = d.range.len() as u64;
-                if count > 0 {
-                    draw_calls = draw_calls.saturating_add(1);
-                    triangles = triangles.saturating_add(count * 2);
-                    any_points = true;
-                    bind_group_switches = bind_group_switches.saturating_add(1);
-                }
-            }
-            if any_points {
-                pipeline_switches = pipeline_switches.saturating_add(1);
-                vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-            }
-        }
-        if !self.ribbon_verts.is_empty() {
-            draw_calls = draw_calls.saturating_add(1);
-            triangles = triangles.saturating_add((self.ribbon_verts.len() / 3) as u64);
-            pipeline_switches = pipeline_switches.saturating_add(1);
-            bind_group_switches = bind_group_switches.saturating_add(1);
-            vertex_buffer_switches = vertex_buffer_switches.saturating_add(1);
-        }
-
-        // Dynamic per-frame GPU buffer upload volume (uniforms, lights, shadows, instances, prims).
         let active_lights = lighting.lights.len().min(MAX_LIGHTS) as u64;
-        let mut bytes_uploaded = (std::mem::size_of::<SceneUniforms>() as u64)
-            .saturating_add(active_lights.saturating_mul(80))
-            .saturating_add(
-                (self.shadow_count as u64).saturating_mul(std::mem::size_of::<glam::Mat4>() as u64),
-            );
-        for &batch_id in &self.batch_order {
-            // Taken, so that a second eye sharing the upload does not count it again.
-            if let Some(batch) = self.batches.get_id_mut(batch_id) {
-                bytes_uploaded =
-                    bytes_uploaded.saturating_add(std::mem::take(&mut batch.written_bytes));
-            }
-        }
-        bytes_uploaded = bytes_uploaded
-            .saturating_add(
-                u64::from(self.stats.uploaded_instances)
-                    .saturating_mul(std::mem::size_of::<InstanceData>() as u64),
-            )
-            .saturating_add(
-                (self.sprite_instances.len() as u64)
-                    .saturating_mul(std::mem::size_of::<SpriteInstance>() as u64),
-            )
-            .saturating_add(
-                (self.line_verts.len() as u64)
-                    .saturating_mul(std::mem::size_of::<LineVertex>() as u64),
-            )
-            .saturating_add(
-                (self.point_instances.len() as u64)
-                    .saturating_mul(std::mem::size_of::<PointInstance>() as u64),
-            )
-            .saturating_add(
-                (self.ribbon_verts.len() as u64)
-                    .saturating_mul(std::mem::size_of::<RibbonVertex>() as u64),
-            );
+        let bytes_uploaded = self.compute_bytes_uploaded(active_lights);
 
-        self.stats.draw_calls = draw_calls;
-        self.stats.triangles = triangles;
-        self.stats.pipeline_switches = pipeline_switches;
-        self.stats.bind_group_switches = bind_group_switches;
-        self.stats.vertex_buffer_switches = vertex_buffer_switches;
+        self.stats.draw_calls = tally.draw_calls;
+        self.stats.triangles = tally.triangles;
+        self.stats.pipeline_switches = tally.pipeline_switches;
+        self.stats.bind_group_switches = tally.bind_group_switches;
+        self.stats.vertex_buffer_switches = tally.vertex_buffer_switches;
         self.stats.bytes_uploaded = bytes_uploaded;
         self.stats.active_lights = active_lights as u32;
         self.stats.shadow_tiles = self.shadow_count as u32;
@@ -846,6 +418,385 @@ impl Renderer {
             compiled_pipelines: self.compiled_pipeline_count(),
         };
         self.offscreen.fold_stats(&mut self.stats);
+    }
+
+    fn tally_shadow_stats(
+        &self,
+        #[cfg(feature = "skinned")] skinned_items: &[SkinnedItem],
+        tally: &mut DrawTally,
+    ) {
+        for slot in 0..self.shadow_count {
+            if !self.shadow_cache.is_dirty(slot) {
+                continue;
+            }
+            let mut shadow_pipe_bound = false;
+            let mut prev_shadow_batch: Option<BatchId> = None;
+            for d in &self.shadow_draws[slot] {
+                let count = d.range.len() as u64;
+                let tris = batch_tris(d.batch_id, &self.batches);
+                if count > 0 && tris > 0 {
+                    tally.add_draw(tris * count);
+                    if !shadow_pipe_bound {
+                        tally.pipeline_switches = tally.pipeline_switches.saturating_add(1);
+                        tally.bind_group_switches = tally.bind_group_switches.saturating_add(1);
+                        shadow_pipe_bound = true;
+                    }
+                    if prev_shadow_batch != Some(d.batch_id) {
+                        tally.vertex_buffer_switches =
+                            tally.vertex_buffer_switches.saturating_add(1);
+                        prev_shadow_batch = Some(d.batch_id);
+                    }
+                }
+            }
+            #[cfg(feature = "skinned")]
+            {
+                let mut skinned_pipe_bound = false;
+                for range in &self.skinned_shadow_draws[slot] {
+                    for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
+                        if item.tri_count > 0 {
+                            tally.add_draw(item.tri_count);
+                            if !skinned_pipe_bound {
+                                tally.pipeline_switches = tally.pipeline_switches.saturating_add(1);
+                                skinned_pipe_bound = true;
+                            }
+                            tally.bind_group_switches = tally.bind_group_switches.saturating_add(1);
+                            tally.vertex_buffer_switches =
+                                tally.vertex_buffer_switches.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            #[cfg(feature = "vat")]
+            {
+                let mut vat_pipe_bound = false;
+                for d in &self.vat_state.shadow_draws[slot] {
+                    let count = d.range.len() as u64;
+                    let tris = d.carrier.triangle_count();
+                    if count > 0 && tris > 0 {
+                        tally.add_draw(tris * count);
+                        if !vat_pipe_bound {
+                            tally.pipeline_switches = tally.pipeline_switches.saturating_add(1);
+                            vat_pipe_bound = true;
+                        }
+                        tally.bind_group_switches = tally.bind_group_switches.saturating_add(1);
+                        tally.vertex_buffer_switches =
+                            tally.vertex_buffer_switches.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn tally_opaque_stats(
+        &self,
+        #[cfg(feature = "skinned")] skinned_items: &[SkinnedItem],
+        shader_tri_counts: &[u64],
+        tally: &mut DrawTally,
+    ) {
+        let mut mesh_tracker = MeshSwitchTracker::default();
+        for d in &self.opaque_draws {
+            tally.add_mesh_draw(&mut mesh_tracker, d, &self.batches);
+        }
+        #[cfg(feature = "vat")]
+        {
+            let mut prev_pipe = None;
+            let mut prev_tex = None;
+            let mut prev_carrier = None;
+            for d in &self.vat_state.opaque_draws {
+                let count = d.range.len() as u64;
+                let tris = d.carrier.triangle_count();
+                if count > 0 && tris > 0 {
+                    tally.add_draw(tris * count);
+                    let pipe_key = (d.pipeline, d.eval_mode);
+                    if prev_pipe != Some(pipe_key) {
+                        tally.pipeline_switches = tally.pipeline_switches.saturating_add(1);
+                        prev_pipe = Some(pipe_key);
+                    }
+                    if prev_tex != Some((d.source_slot, d.tex)) {
+                        tally.bind_group_switches = tally.bind_group_switches.saturating_add(1);
+                        prev_tex = Some((d.source_slot, d.tex));
+                    }
+                    if prev_carrier != Some(d.carrier) {
+                        tally.vertex_buffer_switches =
+                            tally.vertex_buffer_switches.saturating_add(1);
+                        prev_carrier = Some(d.carrier);
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "skinned")]
+        {
+            let mut prev_pipe = None;
+            for item in skinned_items.iter().take(self.opaque_skinned_count) {
+                if item.tri_count > 0 {
+                    tally.add_draw(item.tri_count);
+                    if prev_pipe != Some(item.pipeline) {
+                        tally.pipeline_switches = tally.pipeline_switches.saturating_add(1);
+                        prev_pipe = Some(item.pipeline);
+                    }
+                    tally.bind_group_switches = tally.bind_group_switches.saturating_add(1);
+                    tally.vertex_buffer_switches = tally.vertex_buffer_switches.saturating_add(1);
+                }
+            }
+        }
+        for &tris in shader_tri_counts.iter().take(self.opaque_shader_count) {
+            if tris > 0 {
+                tally.add_full_switch_draw(tris, 1);
+            }
+        }
+        tally.add_uniform_pass(self.opaque_line_draws.len() as u32, 0);
+        #[cfg(feature = "wide-lines")]
+        tally.add_uniform_pass(self.wide_lines.opaque_draw_count(), 0);
+        #[cfg(feature = "terrain-clipmaps")]
+        if let Some(terrain) = &self.terrain {
+            tally.add_uniform_pass(terrain.draw_count(), u64::from(terrain.triangle_count()));
+        }
+        #[cfg(feature = "grass-blades")]
+        if let Some(grass) = &self.grass {
+            tally.add_uniform_pass(grass.draw_count(), grass.triangle_count());
+        }
+        #[cfg(feature = "dust-motes")]
+        if let Some(dust_motes) = &self.dust_motes {
+            tally.add_uniform_pass(dust_motes.draw_count(), dust_motes.triangle_count());
+        }
+        if self.backdrop.is_active() {
+            tally.add_draw(1);
+            tally.pipeline_switches = tally.pipeline_switches.saturating_add(1);
+            tally.bind_group_switches = tally.bind_group_switches.saturating_add(1);
+        }
+    }
+
+    fn tally_transmissive_stats(
+        &self,
+        #[cfg(feature = "skinned")] skinned_items: &[SkinnedItem],
+        tally: &mut DrawTally,
+    ) {
+        let mut mesh_tracker = MeshSwitchTracker::default();
+        for draw in &self.transmissive_draws {
+            match draw {
+                TransmissiveDraw::Mesh(d) => {
+                    tally.add_mesh_draw(&mut mesh_tracker, d, &self.batches);
+                }
+                #[cfg(feature = "vat")]
+                TransmissiveDraw::Vat(d) => {
+                    let count = d.range.len() as u64;
+                    let tris = d.carrier.triangle_count();
+                    if count > 0 && tris > 0 {
+                        mesh_tracker.reset();
+                        tally.add_full_switch_draw(tris * count, 2);
+                    }
+                }
+                #[cfg(feature = "skinned")]
+                TransmissiveDraw::Skinned(range) => {
+                    mesh_tracker.reset();
+                    for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
+                        if item.tri_count > 0 {
+                            tally.add_full_switch_draw(item.tri_count, 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn tally_sorted_stats(
+        &self,
+        #[cfg(feature = "skinned")] skinned_items: &[SkinnedItem],
+        shader_tri_counts: &[u64],
+        tally: &mut DrawTally,
+    ) {
+        let mut mesh_tracker = MeshSwitchTracker::default();
+        for draw in &self.sorted_draws {
+            match draw {
+                SortedDraw::Mesh(d) => {
+                    tally.add_mesh_draw(&mut mesh_tracker, d, &self.batches);
+                }
+                #[cfg(feature = "vat")]
+                SortedDraw::Vat(d) => {
+                    let count = d.range.len() as u64;
+                    let tris = d.carrier.triangle_count();
+                    if count > 0 && tris > 0 {
+                        mesh_tracker.reset();
+                        tally.add_full_switch_draw(tris * count, 2);
+                    }
+                }
+                #[cfg(feature = "skinned")]
+                SortedDraw::Skinned(range) => {
+                    mesh_tracker.reset();
+                    for item in skinned_items.get(range.clone()).unwrap_or(&[]) {
+                        if item.tri_count > 0 {
+                            tally.add_full_switch_draw(item.tri_count, 1);
+                        }
+                    }
+                }
+                SortedDraw::Shader(range) => {
+                    mesh_tracker.reset();
+                    for &tris in shader_tri_counts.get(range.clone()).unwrap_or(&[]) {
+                        if tris > 0 {
+                            tally.add_full_switch_draw(tris, 1);
+                        }
+                    }
+                }
+                SortedDraw::Sprite(prim) => {
+                    let count = prim.range.len() as u64;
+                    if count > 0 {
+                        mesh_tracker.reset();
+                        tally.add_full_switch_draw(count * 2, 1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn tally_transparent_prim_stats(&self, tally: &mut DrawTally) {
+        tally.add_uniform_pass(self.transparent_line_draws.len() as u32, 0);
+        #[cfg(feature = "wide-lines")]
+        tally.add_uniform_pass(self.wide_lines.transparent_draw_count(), 0);
+        if !self.points_draws.is_empty() {
+            let mut any_points = false;
+            for d in &self.points_draws {
+                let count = d.range.len() as u64;
+                if count > 0 {
+                    tally.add_draw(count * 2);
+                    any_points = true;
+                    tally.bind_group_switches = tally.bind_group_switches.saturating_add(1);
+                }
+            }
+            if any_points {
+                tally.pipeline_switches = tally.pipeline_switches.saturating_add(1);
+                tally.vertex_buffer_switches = tally.vertex_buffer_switches.saturating_add(1);
+            }
+        }
+        if !self.ribbon_verts.is_empty() {
+            tally.add_full_switch_draw((self.ribbon_verts.len() / 3) as u64, 1);
+        }
+    }
+
+    fn compute_bytes_uploaded(&mut self, active_lights: u64) -> u64 {
+        let mut bytes_uploaded = (std::mem::size_of::<SceneUniforms>() as u64)
+            .saturating_add(active_lights.saturating_mul(80))
+            .saturating_add(
+                (self.shadow_count as u64).saturating_mul(std::mem::size_of::<glam::Mat4>() as u64),
+            );
+        for &batch_id in &self.batch_order {
+            // Taken, so that a second eye sharing the upload does not count it again.
+            if let Some(batch) = self.batches.get_id_mut(batch_id) {
+                bytes_uploaded =
+                    bytes_uploaded.saturating_add(std::mem::take(&mut batch.written_bytes));
+            }
+        }
+        bytes_uploaded
+            .saturating_add(
+                u64::from(self.stats.uploaded_instances)
+                    .saturating_mul(std::mem::size_of::<InstanceData>() as u64),
+            )
+            .saturating_add(
+                (self.sprite_instances.len() as u64)
+                    .saturating_mul(std::mem::size_of::<SpriteInstance>() as u64),
+            )
+            .saturating_add(
+                (self.line_verts.len() as u64)
+                    .saturating_mul(std::mem::size_of::<LineVertex>() as u64),
+            )
+            .saturating_add(
+                (self.point_instances.len() as u64)
+                    .saturating_mul(std::mem::size_of::<PointInstance>() as u64),
+            )
+            .saturating_add(
+                (self.ribbon_verts.len() as u64)
+                    .saturating_mul(std::mem::size_of::<RibbonVertex>() as u64),
+            )
+    }
+}
+
+#[inline]
+fn batch_tris(id: BatchId, batches: &BatchArena) -> u64 {
+    batches.get_id(id).map_or(0, |b| b.tri_count)
+}
+
+#[derive(Default)]
+struct MeshSwitchTracker {
+    prev_pipe: Option<(MeshPipelineKey, MeshShadingProfile)>,
+    prev_tex: Option<MatTexId>,
+    prev_batch: Option<BatchId>,
+    mesh_bound: bool,
+}
+
+impl MeshSwitchTracker {
+    #[inline]
+    fn reset(&mut self) {
+        self.prev_pipe = None;
+        self.prev_tex = None;
+        self.prev_batch = None;
+        self.mesh_bound = false;
+    }
+}
+
+#[derive(Default)]
+struct DrawTally {
+    draw_calls: u32,
+    triangles: u64,
+    pipeline_switches: u32,
+    bind_group_switches: u32,
+    vertex_buffer_switches: u32,
+}
+
+impl DrawTally {
+    #[inline]
+    fn add_draw(&mut self, tris: u64) {
+        self.draw_calls = self.draw_calls.saturating_add(1);
+        self.triangles = self.triangles.saturating_add(tris);
+    }
+
+    #[inline]
+    fn add_full_switch_draw(&mut self, tris: u64, bind_groups: u32) {
+        self.add_draw(tris);
+        self.pipeline_switches = self.pipeline_switches.saturating_add(1);
+        self.bind_group_switches = self.bind_group_switches.saturating_add(bind_groups);
+        self.vertex_buffer_switches = self.vertex_buffer_switches.saturating_add(1);
+    }
+
+    #[inline]
+    fn add_uniform_pass(&mut self, draws: u32, tris: u64) {
+        if draws > 0 {
+            self.draw_calls = self.draw_calls.saturating_add(draws);
+            self.triangles = self.triangles.saturating_add(tris);
+            self.pipeline_switches = self.pipeline_switches.saturating_add(1);
+            self.bind_group_switches = self.bind_group_switches.saturating_add(1);
+            self.vertex_buffer_switches = self.vertex_buffer_switches.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn add_mesh_draw(
+        &mut self,
+        tracker: &mut MeshSwitchTracker,
+        d: &MeshDraw,
+        batches: &BatchArena,
+    ) {
+        let count = d.range.len() as u64;
+        let tris = batch_tris(d.batch_id, batches);
+        if count == 0 || tris == 0 {
+            return;
+        }
+        self.add_draw(tris * count);
+        if !tracker.mesh_bound {
+            self.bind_group_switches = self.bind_group_switches.saturating_add(2);
+            tracker.mesh_bound = true;
+        }
+        let pipe_key = (d.pipeline, d.profile);
+        if tracker.prev_pipe != Some(pipe_key) {
+            self.pipeline_switches = self.pipeline_switches.saturating_add(1);
+            tracker.prev_pipe = Some(pipe_key);
+        }
+        if tracker.prev_tex != Some(d.tex) {
+            self.bind_group_switches = self.bind_group_switches.saturating_add(1);
+            tracker.prev_tex = Some(d.tex);
+        }
+        if tracker.prev_batch != Some(d.batch_id) {
+            self.vertex_buffer_switches = self.vertex_buffer_switches.saturating_add(1);
+            tracker.prev_batch = Some(d.batch_id);
+        }
     }
 }
 

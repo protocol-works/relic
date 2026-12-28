@@ -9,13 +9,41 @@ const MAX_MAPPINGS: usize = 0x11_0000;
 /// Upper bound on kerning pairs read across all subtables.
 const MAX_KERNING_PAIRS: usize = 1 << 20;
 
-/// Parses the best Unicode `cmap` subtable (or, failing that, the ASCII half of a Mac Roman one)
-/// into `(code point, glyph id)` pairs sorted by code point. Mappings to glyph `0` (`.notdef`) or beyond `glyph_count` are dropped.
-pub(super) fn parse_cmap(
-    r: Reader<'_>,
-    table: usize,
-    glyph_count: u16,
-) -> Result<Vec<(u32, u16)>, FontError> {
+struct CmapCollector {
+    map: Vec<(u32, u16)>,
+    glyph_count: u32,
+    code_limit: u32,
+    visits: usize,
+}
+
+impl CmapCollector {
+    fn new(glyph_count: u16, mac_roman: bool) -> Self {
+        Self {
+            map: Vec::new(),
+            glyph_count: u32::from(glyph_count),
+            // Mac Roman agrees with Unicode only across ASCII.
+            code_limit: if mac_roman { 0x80 } else { u32::MAX },
+            // Well-formed tables visit each code point at most once; the budget stops hostile
+            // ones (thousands of overlapping full-range segments) from spinning.
+            visits: MAX_MAPPINGS,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, code: u32, glyph: u32) -> bool {
+        if glyph != 0
+            && glyph < self.glyph_count
+            && code < self.code_limit
+            && char::from_u32(code).is_some()
+        {
+            self.map.push((code, glyph as u16));
+        }
+        self.visits = self.visits.saturating_sub(1);
+        self.visits > 0
+    }
+}
+
+fn select_cmap_subtable(r: Reader<'_>, table: usize) -> Result<(usize, bool), FontError> {
     let subtables = r.u16(offset(table, 2)?)?;
     // Prefer full-repertoire Unicode tables over BMP-only ones, and any Unicode table over a
     // legacy Mac Roman one.
@@ -39,96 +67,118 @@ pub(super) fn parse_cmap(
     }
     let (_, subtable, mac_roman) =
         best.ok_or(FontError::MissingTable("cmap (Unicode subtable)"))?;
-    // Mac Roman agrees with Unicode only across ASCII.
-    let code_limit = if mac_roman { 0x80 } else { u32::MAX };
+    Ok((subtable, mac_roman))
+}
 
-    let mut map: Vec<(u32, u16)> = Vec::new();
-    // Well-formed tables visit each code point at most once; the budget stops hostile ones
-    // (thousands of overlapping full-range segments) from spinning.
-    let mut visits = MAX_MAPPINGS;
-    let mut push = |code: u32, glyph: u32| -> bool {
-        if glyph != 0
-            && glyph < u32::from(glyph_count)
-            && code < code_limit
-            && char::from_u32(code).is_some()
-        {
-            map.push((code, glyph as u16));
+fn parse_cmap_format0(
+    r: Reader<'_>,
+    subtable: usize,
+    out: &mut CmapCollector,
+) -> Result<(), FontError> {
+    for code in 0..256_u32 {
+        out.push(code, u32::from(r.u8(subtable + 6 + code as usize)?));
+    }
+    Ok(())
+}
+
+fn parse_cmap_format4(
+    r: Reader<'_>,
+    subtable: usize,
+    out: &mut CmapCollector,
+) -> Result<(), FontError> {
+    let seg_count = usize::from(r.u16(subtable + 6)? / 2);
+    let ends = subtable + 14;
+    let starts = ends + seg_count * 2 + 2;
+    let deltas = starts + seg_count * 2;
+    let range_offsets = deltas + seg_count * 2;
+    for seg in 0..seg_count {
+        let end = r.u16(ends + seg * 2)?;
+        let start = r.u16(starts + seg * 2)?;
+        let delta = r.u16(deltas + seg * 2)?;
+        let range_offset_at = range_offsets + seg * 2;
+        let range_offset = usize::from(r.u16(range_offset_at)?);
+        if start > end {
+            continue;
         }
-        visits = visits.saturating_sub(1);
-        visits > 0
-    };
+        for code in start..=end {
+            if code == 0xFFFF {
+                break;
+            }
+            let glyph = if range_offset == 0 {
+                code.wrapping_add(delta)
+            } else {
+                let at = range_offset_at + range_offset + usize::from(code - start) * 2;
+                match r.u16(at)? {
+                    0 => 0,
+                    raw => raw.wrapping_add(delta),
+                }
+            };
+            if !out.push(u32::from(code), u32::from(glyph)) {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_cmap_format6(
+    r: Reader<'_>,
+    subtable: usize,
+    out: &mut CmapCollector,
+) -> Result<(), FontError> {
+    let first = u32::from(r.u16(subtable + 6)?);
+    let count = u32::from(r.u16(subtable + 8)?);
+    for i in 0..count {
+        out.push(first + i, u32::from(r.u16(subtable + 10 + i as usize * 2)?));
+    }
+    Ok(())
+}
+
+fn parse_cmap_format12(
+    r: Reader<'_>,
+    subtable: usize,
+    out: &mut CmapCollector,
+) -> Result<(), FontError> {
+    let groups = r.u32(subtable + 12)? as usize;
+    for group in 0..groups {
+        let record = offset(subtable, 16 + group.saturating_mul(12))?;
+        let start = r.u32(record)?;
+        let end = r.u32(record + 4)?.min(0x10_FFFF);
+        let first_glyph = r.u32(record + 8)?;
+        if start > end {
+            continue;
+        }
+        for code in start..=end {
+            if !out.push(code, first_glyph.saturating_add(code - start)) {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses the best Unicode `cmap` subtable (or, failing that, the ASCII half of a Mac Roman one)
+/// into `(code point, glyph id)` pairs sorted by code point. Mappings to glyph `0` (`.notdef`) or beyond `glyph_count` are dropped.
+pub(super) fn parse_cmap(
+    r: Reader<'_>,
+    table: usize,
+    glyph_count: u16,
+) -> Result<Vec<(u32, u16)>, FontError> {
+    let (subtable, mac_roman) = select_cmap_subtable(r, table)?;
+    let mut out = CmapCollector::new(glyph_count, mac_roman);
 
     match r.u16(subtable)? {
-        0 => {
-            for code in 0..256_u32 {
-                push(code, u32::from(r.u8(subtable + 6 + code as usize)?));
-            }
-        }
-        4 => {
-            let seg_count = usize::from(r.u16(subtable + 6)? / 2);
-            let ends = subtable + 14;
-            let starts = ends + seg_count * 2 + 2;
-            let deltas = starts + seg_count * 2;
-            let range_offsets = deltas + seg_count * 2;
-            'segments: for seg in 0..seg_count {
-                let end = r.u16(ends + seg * 2)?;
-                let start = r.u16(starts + seg * 2)?;
-                let delta = r.u16(deltas + seg * 2)?;
-                let range_offset_at = range_offsets + seg * 2;
-                let range_offset = usize::from(r.u16(range_offset_at)?);
-                if start > end {
-                    continue;
-                }
-                for code in start..=end {
-                    if code == 0xFFFF {
-                        break;
-                    }
-                    let glyph = if range_offset == 0 {
-                        code.wrapping_add(delta)
-                    } else {
-                        let at = range_offset_at + range_offset + usize::from(code - start) * 2;
-                        match r.u16(at)? {
-                            0 => 0,
-                            raw => raw.wrapping_add(delta),
-                        }
-                    };
-                    if !push(u32::from(code), u32::from(glyph)) {
-                        break 'segments;
-                    }
-                }
-            }
-        }
-        6 => {
-            let first = u32::from(r.u16(subtable + 6)?);
-            let count = u32::from(r.u16(subtable + 8)?);
-            for i in 0..count {
-                push(first + i, u32::from(r.u16(subtable + 10 + i as usize * 2)?));
-            }
-        }
-        12 => {
-            let groups = r.u32(subtable + 12)? as usize;
-            'groups: for group in 0..groups {
-                let record = offset(subtable, 16 + group.saturating_mul(12))?;
-                let start = r.u32(record)?;
-                let end = r.u32(record + 4)?.min(0x10_FFFF);
-                let first_glyph = r.u32(record + 8)?;
-                if start > end {
-                    continue;
-                }
-                for code in start..=end {
-                    if !push(code, first_glyph.saturating_add(code - start)) {
-                        break 'groups;
-                    }
-                }
-            }
-        }
+        0 => parse_cmap_format0(r, subtable, &mut out)?,
+        4 => parse_cmap_format4(r, subtable, &mut out)?,
+        6 => parse_cmap_format6(r, subtable, &mut out)?,
+        12 => parse_cmap_format12(r, subtable, &mut out)?,
         _ => return Err(FontError::MissingTable("cmap (Unicode subtable)")),
     }
 
     // Stable, so a code point mapped twice keeps its first mapping in table order.
-    map.sort_by_key(|&(code, _)| code);
-    map.dedup_by_key(|&mut (code, _)| code);
-    Ok(map)
+    out.map.sort_by_key(|&(code, _)| code);
+    out.map.dedup_by_key(|&mut (code, _)| code);
+    Ok(out.map)
 }
 
 /// Parses `hmtx` into one advance width (font units) per glyph.

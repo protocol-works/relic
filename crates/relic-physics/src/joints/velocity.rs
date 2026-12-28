@@ -1,22 +1,27 @@
 //! Velocity solving of joints. Everything that depends only on the poses and masses of the two
 //! bodies is worked out once per substep, because velocity iterations do not move them.
 
-use glam::{Mat3, Vec2, Vec3, Vec4};
+#[cfg(test)]
+use glam::{Mat3, Vec2};
+use glam::{Mat3A, Quat, Vec3, Vec3A, Vec4};
 
+#[cfg(test)]
+use super::point_to_point_mass_matrix;
 use super::{
-    DistanceJoint, HingeJoint, Linear3, StoredJoint, Symmetric2, effective_inv_mass_along,
-    hinge_twist_angle, point_to_point_mass_matrix,
+    DistanceJoint, HingeJoint, StoredJoint, Symmetric2Inv, effective_inv_mass_along,
+    hinge_twist_angle, invert_linear3_3a, point_to_point_mass_and_responses,
 };
+#[cfg(test)]
 use crate::body::RigidBody;
 use crate::collide::any_perpendicular_unit;
-use crate::solver::SolverVel;
+use crate::solver::{SolverMass, SolverVel};
 
 /// Velocities of the two bodies of a joint while it is solved.
 struct PairVelocity {
-    lin_a: Vec3,
-    ang_a: Vec3,
-    lin_b: Vec3,
-    ang_b: Vec3,
+    lin_a: Vec3A,
+    ang_a: Vec3A,
+    lin_b: Vec3A,
+    ang_b: Vec3A,
 }
 
 /// How impulses at the two anchors change the velocities of the two bodies.
@@ -24,14 +29,32 @@ struct PairVelocity {
 struct PairResponse {
     inv_ma: f32,
     inv_mb: f32,
-    inv_ia: Mat3,
-    inv_ib: Mat3,
-    ra: Vec3,
-    rb: Vec3,
+    inv_ia: Mat3A,
+    inv_ib: Mat3A,
+    ra: Vec3A,
+    rb: Vec3A,
 }
 
 impl PairResponse {
     /// `None` when neither body can be moved.
+    #[inline]
+    fn from_mass(ma: &SolverMass, mb: &SolverMass, anchor_a: Vec3, anchor_b: Vec3) -> Option<Self> {
+        let inv_ma = ma.inv_mass;
+        let inv_mb = mb.inv_mass;
+        if inv_ma + inv_mb <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            inv_ma,
+            inv_mb,
+            inv_ia: ma.inv_inertia,
+            inv_ib: mb.inv_inertia,
+            ra: Vec3A::from(ma.rotation * anchor_a),
+            rb: Vec3A::from(mb.rotation * anchor_b),
+        })
+    }
+
+    #[cfg(test)]
     fn new(ba: &RigidBody, bb: &RigidBody, anchor_a: Vec3, anchor_b: Vec3) -> Option<Self> {
         let inv_ma = ba.solver_inv_mass();
         let inv_mb = bb.solver_inv_mass();
@@ -41,31 +64,22 @@ impl PairResponse {
         Some(Self {
             inv_ma,
             inv_mb,
-            inv_ia: ba.solver_world_inv_inertia(),
-            inv_ib: bb.solver_world_inv_inertia(),
-            ra: ba.rotation * anchor_a,
-            rb: bb.rotation * anchor_b,
+            inv_ia: Mat3A::from(ba.solver_world_inv_inertia()),
+            inv_ib: Mat3A::from(bb.solver_world_inv_inertia()),
+            ra: Vec3A::from(ba.rotation * anchor_a),
+            rb: Vec3A::from(bb.rotation * anchor_b),
         })
     }
 
     /// Velocity of anchor `b` relative to anchor `a`.
     #[inline]
-    fn anchor_velocity(&self, v: &PairVelocity) -> Vec3 {
-        (v.lin_b + v.ang_b.cross(self.rb)) - (v.lin_a + v.ang_a.cross(self.ra))
-    }
-
-    #[inline]
-    fn apply_at_anchors(&self, v: &mut PairVelocity, p: Vec3) {
-        v.lin_a -= p * self.inv_ma;
-        v.ang_a -= self.inv_ia * self.ra.cross(p);
-        v.lin_b += p * self.inv_mb;
-        v.ang_b += self.inv_ib * self.rb.cross(p);
-    }
-
-    #[inline]
-    fn apply_angular(&self, v: &mut PairVelocity, p: Vec3) {
-        v.ang_a -= self.inv_ia * p;
-        v.ang_b += self.inv_ib * p;
+    fn from_mass_only(
+        ma: &SolverMass,
+        mb: &SolverMass,
+        anchor_a: Vec3,
+        anchor_b: Vec3,
+    ) -> Option<Self> {
+        Self::from_mass(ma, mb, anchor_a, anchor_b)
     }
 }
 
@@ -84,9 +98,18 @@ enum DistanceMode {
 
 #[derive(Clone, Copy, Debug)]
 struct PreparedDistance {
-    response: PairResponse,
     /// Unit direction from anchor `a` to anchor `b`.
-    direction: Vec3,
+    direction: Vec3A,
+    /// `r_a × dir` and `r_b × dir` for scalar-triple-product anchor velocity.
+    rna: Vec3A,
+    rnb: Vec3A,
+    /// Pre-scaled linear and angular velocity deltas per unit impulse.
+    lin_a: Vec3A,
+    lin_b: Vec3A,
+    ang_a: Vec3A,
+    ang_b: Vec3A,
+    inv_ma: f32,
+    inv_mb: f32,
     eff_mass: f32,
     mode: DistanceMode,
     impulse: f32,
@@ -94,19 +117,26 @@ struct PreparedDistance {
 
 impl PreparedDistance {
     /// `None` when the joint exerts nothing this substep, such as a slack rope.
-    fn new(spec: &DistanceJoint, ba: &RigidBody, bb: &RigidBody, h: f32) -> Option<Self> {
-        let response = PairResponse::new(ba, bb, spec.local_anchor_a, spec.local_anchor_b)?;
-        let d = (bb.position + response.rb) - (ba.position + response.ra);
+    fn from_response(
+        spec: &DistanceJoint,
+        response: PairResponse,
+        pos_a: Vec3,
+        pos_b: Vec3,
+        h: f32,
+    ) -> Option<Self> {
+        let ra_v3 = Vec3::from(response.ra);
+        let rb_v3 = Vec3::from(response.rb);
+        let d = (pos_b + rb_v3) - (pos_a + ra_v3);
         let dist = d.length();
-        let direction = if dist > 1e-6 { d / dist } else { Vec3::Y };
+        let direction_v3 = if dist > 1e-6 { d / dist } else { Vec3::Y };
         let k = effective_inv_mass_along(
             response.inv_ma,
-            response.inv_ia,
-            response.ra,
+            glam::Mat3::from(response.inv_ia),
+            ra_v3,
             response.inv_mb,
-            response.inv_ib,
-            response.rb,
-            direction,
+            glam::Mat3::from(response.inv_ib),
+            rb_v3,
+            direction_v3,
         );
         if k <= 1e-12 {
             return None;
@@ -147,9 +177,19 @@ impl PreparedDistance {
         } else {
             return None;
         };
+        let direction = Vec3A::from(direction_v3);
+        let rna = response.ra.cross(direction);
+        let rnb = response.rb.cross(direction);
         Some(Self {
-            response,
             direction,
+            rna,
+            rnb,
+            lin_a: direction * response.inv_ma,
+            lin_b: direction * response.inv_mb,
+            ang_a: response.inv_ia * rna,
+            ang_b: response.inv_ib * rnb,
+            inv_ma: response.inv_ma,
+            inv_mb: response.inv_mb,
             eff_mass,
             mode,
             impulse: 0.0,
@@ -158,7 +198,8 @@ impl PreparedDistance {
 
     #[inline]
     fn solve(&mut self, v: &mut PairVelocity) {
-        let vn = self.response.anchor_velocity(v).dot(self.direction);
+        let vn =
+            self.direction.dot(v.lin_b - v.lin_a) + self.rnb.dot(v.ang_b) - self.rna.dot(v.ang_a);
         let applied = match self.mode {
             DistanceMode::Soft { gamma, bias } => {
                 let delta = -(vn + bias + gamma * self.impulse) * self.eff_mass;
@@ -181,7 +222,10 @@ impl PreparedDistance {
                 applied
             }
         };
-        self.response.apply_at_anchors(v, self.direction * applied);
+        v.lin_a -= self.lin_a * applied;
+        v.ang_a -= self.ang_a * applied;
+        v.lin_b += self.lin_b * applied;
+        v.ang_b += self.ang_b * applied;
     }
 }
 
@@ -192,9 +236,13 @@ enum HingeStop {
     Upper { bias: f32 },
 }
 
-/// Motor and limits of a hinge about its axis.
+/// Motor and limits of a hinge about its axis, stored out-of-line so hinges with no active motor
+/// or limit pay zero twist payload in the inner velocity loop.
 #[derive(Clone, Copy, Debug)]
 struct PreparedTwist {
+    axis: Vec3A,
+    ia_axis: Vec3A,
+    ib_axis: Vec3A,
     eff_mass: f32,
     /// Target velocity and largest impulse.
     motor: Option<(f32, f32)>,
@@ -203,131 +251,381 @@ struct PreparedTwist {
     stop_impulse: f32,
 }
 
+impl PreparedTwist {
+    #[inline]
+    fn solve(&mut self, v: &mut PairVelocity) {
+        if let Some((target_vel, max_impulse)) = self.motor {
+            let w_ax = (v.ang_b - v.ang_a).dot(self.axis);
+            let delta = (target_vel - w_ax) * self.eff_mass;
+            let next = (self.motor_impulse + delta).clamp(-max_impulse, max_impulse);
+            let applied = next - self.motor_impulse;
+            self.motor_impulse = next;
+            v.ang_a -= self.ia_axis * applied;
+            v.ang_b += self.ib_axis * applied;
+        }
+        if let Some(stop) = self.stop {
+            let w_ax = (v.ang_b - v.ang_a).dot(self.axis);
+            let next = match stop {
+                HingeStop::Lower { bias } => {
+                    (self.stop_impulse + -(w_ax + bias) * self.eff_mass).max(0.0)
+                }
+                HingeStop::Upper { bias } => {
+                    (self.stop_impulse + -(w_ax + bias) * self.eff_mass).min(0.0)
+                }
+            };
+            let applied = next - self.stop_impulse;
+            self.stop_impulse = next;
+            v.ang_a -= self.ia_axis * applied;
+            v.ang_b += self.ib_axis * applied;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PreparedHinge {
-    response: PairResponse,
-    /// World hinge axis and two directions across it.
-    axis: Vec3,
-    across: [Vec3; 2],
-    across_mass: Symmetric2,
-    twist: Option<PreparedTwist>,
-    anchor_mass: Linear3,
+    /// Pre-multiplied 2-DOF angular lock dual vectors: `lambda_i = -(ang_b - ang_a) · j_i`.
+    j1: Vec3A,
+    j2: Vec3A,
+    /// Pre-multiplied `I⁻¹ · t_i` angular responses for the 2-DOF axis lock.
+    ia_t1: Vec3A,
+    ia_t2: Vec3A,
+    ib_t1: Vec3A,
+    ib_t2: Vec3A,
+    /// Lever arms for the 3-DOF anchor lock.
+    ra: Vec3A,
+    rb: Vec3A,
+    /// Pre-inverted 3x3 anchor effective mass matrix.
+    anchor_inv_mass: Mat3A,
+    /// Pre-multiplied `I_a⁻¹ [r_a]×` and `I_b⁻¹ [r_b]×` angular responses for the 3-DOF anchor lock.
+    inv_ia_x_ra: Mat3A,
+    inv_ib_x_rb: Mat3A,
+    inv_ma: f32,
+    inv_mb: f32,
+    /// Index into `PreparedJoints::twists`, or `u32::MAX` when no motor or stop is active.
+    twist_idx: u32,
 }
 
 impl PreparedHinge {
     /// `refs` are the local reference directions of [`StoredJoint::Hinge`] that measure twist.
-    fn new(
+    fn from_response(
         spec: &HingeJoint,
         refs: [Vec3; 3],
-        ba: &RigidBody,
-        bb: &RigidBody,
+        response: PairResponse,
+        rot_a: Quat,
+        rot_b: Quat,
         h: f32,
-    ) -> Option<Self> {
-        let response = PairResponse::new(ba, bb, spec.local_anchor_a, spec.local_anchor_b)?;
+    ) -> Option<(Self, Option<PreparedTwist>)> {
         let sum_inv_i = response.inv_ia + response.inv_ib;
-        let a1 = (ba.rotation * spec.local_axis_a).normalize_or(Vec3::Y);
-        let t1 = any_perpendicular_unit(a1);
-        let t2 = a1.cross(t1).normalize_or(Vec3::Z);
+        let a1_v3 = (rot_a * spec.local_axis_a).normalize_or(Vec3::Y);
+        let t1_v3 = any_perpendicular_unit(a1_v3);
+        let t2_v3 = a1_v3.cross(t1_v3).normalize_or(Vec3::Z);
+        let a1 = Vec3A::from(a1_v3);
+        let t1 = Vec3A::from(t1_v3);
+        let t2 = Vec3A::from(t2_v3);
 
         let k_ax = a1.dot(sum_inv_i * a1);
-        let twist = (k_ax > 1e-12).then(|| {
-            let stop = spec.limits.and_then(|(lo, hi)| {
-                let [a1, a2, b1] = refs;
-                let angle = hinge_twist_angle(ba.rotation, bb.rotation, a1, a2, b1);
-                let bias = |err: f32| if h > 1e-8 { (err / h) * 0.2 } else { 0.0 };
-                if angle <= lo {
-                    let bias = bias((angle - lo).min(0.0));
-                    Some(HingeStop::Lower { bias })
-                } else if angle >= hi {
-                    let bias = bias((angle - hi).max(0.0));
-                    Some(HingeStop::Upper { bias })
-                } else {
-                    None
-                }
-            });
-            PreparedTwist {
-                eff_mass: 1.0 / k_ax,
-                motor: (spec.motor_max_impulse > 0.0)
-                    .then_some((spec.motor_target_vel, spec.motor_max_impulse)),
-                motor_impulse: 0.0,
-                stop,
-                stop_impulse: 0.0,
-            }
-        });
+        let twist = (k_ax > 1e-12)
+            .then(|| {
+                let stop = spec.limits.and_then(|(lo, hi)| {
+                    let [a1, a2, b1] = refs;
+                    let angle = hinge_twist_angle(rot_a, rot_b, a1, a2, b1);
+                    let bias = |err: f32| if h > 1e-8 { (err / h) * 0.2 } else { 0.0 };
+                    if angle <= lo {
+                        let bias = bias((angle - lo).min(0.0));
+                        Some(HingeStop::Lower { bias })
+                    } else if angle >= hi {
+                        let bias = bias((angle - hi).max(0.0));
+                        Some(HingeStop::Upper { bias })
+                    } else {
+                        None
+                    }
+                });
+                let motor = (spec.motor_max_impulse > 0.0)
+                    .then_some((spec.motor_target_vel, spec.motor_max_impulse));
+                (motor.is_some() || stop.is_some()).then(|| PreparedTwist {
+                    axis: a1,
+                    ia_axis: response.inv_ia * a1,
+                    ib_axis: response.inv_ib * a1,
+                    eff_mass: 1.0 / k_ax,
+                    motor,
+                    motor_impulse: 0.0,
+                    stop,
+                    stop_impulse: 0.0,
+                })
+            })
+            .flatten();
 
-        Some(Self {
-            response,
-            axis: a1,
-            across: [t1, t2],
-            across_mass: Symmetric2::new(
-                t1.dot(sum_inv_i * t1),
-                t1.dot(sum_inv_i * t2),
-                t2.dot(sum_inv_i * t2),
-            ),
+        let ia_t1 = response.inv_ia * t1;
+        let ia_t2 = response.inv_ia * t2;
+        let ib_t1 = response.inv_ib * t1;
+        let ib_t2 = response.inv_ib * t2;
+        let sum_t1 = ia_t1 + ib_t1;
+        let sum_t2 = ia_t2 + ib_t2;
+        let across_mass = Symmetric2Inv::new(t1.dot(sum_t1), t1.dot(sum_t2), t2.dot(sum_t2));
+        let j1 = t1 * across_mass.m11 + t2 * across_mass.m12;
+        let j2 = t1 * across_mass.m12 + t2 * across_mass.m22;
+
+        let (k3, inv_ia_x_ra, inv_ib_x_rb) = point_to_point_mass_and_responses(
+            response.inv_ma,
+            response.inv_ia,
+            response.ra,
+            response.inv_mb,
+            response.inv_ib,
+            response.rb,
+        );
+
+        Some((
+            Self {
+                j1,
+                j2,
+                ia_t1,
+                ia_t2,
+                ib_t1,
+                ib_t2,
+                ra: response.ra,
+                rb: response.rb,
+                anchor_inv_mass: invert_linear3_3a(k3),
+                inv_ia_x_ra,
+                inv_ib_x_rb,
+                inv_ma: response.inv_ma,
+                inv_mb: response.inv_mb,
+                twist_idx: u32::MAX,
+            },
             twist,
-            anchor_mass: Linear3::new(point_to_point_mass_matrix(
-                response.inv_ma,
-                response.inv_ia,
-                response.ra,
-                response.inv_mb,
-                response.inv_ib,
-                response.rb,
-            )),
-        })
+        ))
     }
 
     #[inline]
-    fn solve(&mut self, v: &mut PairVelocity) {
-        // 1. 2-DOF angular axis lock perpendicular to the hinge axis (solved before the 3-DOF
-        //    anchor so the final point-to-point solve compensates any linear anchor shift from
-        //    angular impulses).
-        let [t1, t2] = self.across;
+    fn solve(&self, v: &mut PairVelocity, twists: &mut [PreparedTwist]) {
+        // 1. 2-DOF angular axis lock perpendicular to the hinge axis (2 dots + 4 FMAs, zero Mat3).
         let w_rel = v.ang_b - v.ang_a;
-        let rhs = Vec2::new(-w_rel.dot(t1), -w_rel.dot(t2));
-        let lambda = self.across_mass.solve(rhs);
-        self.response
-            .apply_angular(v, t1 * lambda.x + t2 * lambda.y);
+        let l1 = -w_rel.dot(self.j1);
+        let l2 = -w_rel.dot(self.j2);
+        v.ang_a -= self.ia_t1 * l1 + self.ia_t2 * l2;
+        v.ang_b += self.ib_t1 * l1 + self.ib_t2 * l2;
 
-        // 2. 1-DOF axial angular motor & limits.
-        if let Some(twist) = &mut self.twist {
-            if let Some((target_vel, max_impulse)) = twist.motor {
-                let w_ax = (v.ang_b - v.ang_a).dot(self.axis);
-                let delta = (target_vel - w_ax) * twist.eff_mass;
-                let next = (twist.motor_impulse + delta).clamp(-max_impulse, max_impulse);
-                let applied = next - twist.motor_impulse;
-                twist.motor_impulse = next;
-                self.response.apply_angular(v, self.axis * applied);
-            }
-            if let Some(stop) = twist.stop {
-                let w_ax = (v.ang_b - v.ang_a).dot(self.axis);
-                let next = match stop {
-                    HingeStop::Lower { bias } => {
-                        (twist.stop_impulse + -(w_ax + bias) * twist.eff_mass).max(0.0)
-                    }
-                    HingeStop::Upper { bias } => {
-                        (twist.stop_impulse + -(w_ax + bias) * twist.eff_mass).min(0.0)
-                    }
-                };
-                let applied = next - twist.stop_impulse;
-                twist.stop_impulse = next;
-                self.response.apply_angular(v, self.axis * applied);
-            }
+        // 2. 1-DOF axial angular motor & limits (only when active).
+        if self.twist_idx != u32::MAX {
+            twists[self.twist_idx as usize].solve(v);
         }
 
         // 3. 3-DOF point-to-point anchor velocity lock solved last in each sweep.
-        let v_rel = self.response.anchor_velocity(v);
-        let p = self.anchor_mass.solve(-v_rel);
-        self.response.apply_at_anchors(v, p);
+        let v_rel = (v.lin_b + v.ang_b.cross(self.rb)) - (v.lin_a + v.ang_a.cross(self.ra));
+        let p = self.anchor_inv_mass * (-v_rel);
+        v.lin_a -= p * self.inv_ma;
+        v.ang_a -= self.inv_ia_x_ra * p;
+        v.lin_b += p * self.inv_mb;
+        v.ang_b += self.inv_ib_x_rb * p;
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-enum PreparedKind {
-    Distance(PreparedDistance),
-    Hinge(PreparedHinge),
+struct PreparedDistanceEntry {
+    slot_a: u32,
+    slot_b: u32,
+    joint: PreparedDistance,
 }
 
-/// One joint, ready for the velocity iterations of a substep.
+#[derive(Clone, Copy, Debug)]
+struct PreparedHingeEntry {
+    slot_a: u32,
+    slot_b: u32,
+    joint: PreparedHinge,
+}
+
+const HINGE_TAG: u32 = 1 << 31;
+
+/// Prepared velocity joints split by kind so compact distance joints do not pay hinge padding,
+/// while `order` preserves exact creation-order PGS sweeps.
+#[derive(Default)]
+pub(crate) struct PreparedJoints {
+    distances: Vec<PreparedDistanceEntry>,
+    hinges: Vec<PreparedHingeEntry>,
+    twists: Vec<PreparedTwist>,
+    order: Vec<u32>,
+    order_waves: Vec<u32>,
+    order_scratch: Vec<u32>,
+    wave_counts: Vec<u32>,
+}
+
+impl PreparedJoints {
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.distances.clear();
+        self.hinges.clear();
+        self.twists.clear();
+        self.order.clear();
+        self.order_waves.clear();
+    }
+
+    /// Prepares `joint` from precomputed [`SolverMass`] entries and appends it with its
+    /// dependency-preserving topological `wave`.
+    #[inline]
+    pub(crate) fn push_from_mass(
+        &mut self,
+        joint: &StoredJoint,
+        ma: &SolverMass,
+        mb: &SolverMass,
+        h: f32,
+        wave: u32,
+    ) {
+        let (a, b) = joint.bodies();
+        let slot_a = a.index();
+        let slot_b = b.index();
+        if slot_a == slot_b {
+            return;
+        }
+        match joint {
+            StoredJoint::Distance { spec } => {
+                let Some(response) =
+                    PairResponse::from_mass_only(ma, mb, spec.local_anchor_a, spec.local_anchor_b)
+                else {
+                    return;
+                };
+                if let Some(prepared) =
+                    PreparedDistance::from_response(spec, response, ma.position, mb.position, h)
+                {
+                    let idx = self.distances.len() as u32;
+                    self.distances.push(PreparedDistanceEntry {
+                        slot_a: slot_a as u32,
+                        slot_b: slot_b as u32,
+                        joint: prepared,
+                    });
+                    self.order.push(idx);
+                    self.order_waves.push(wave);
+                }
+            }
+            StoredJoint::Hinge {
+                spec,
+                ref_perp_a1,
+                ref_perp_a2,
+                ref_perp_b1,
+            } => {
+                let Some(response) =
+                    PairResponse::from_mass_only(ma, mb, spec.local_anchor_a, spec.local_anchor_b)
+                else {
+                    return;
+                };
+                let refs = [*ref_perp_a1, *ref_perp_a2, *ref_perp_b1];
+                if let Some((mut prepared, twist)) =
+                    PreparedHinge::from_response(spec, refs, response, ma.rotation, mb.rotation, h)
+                {
+                    if let Some(tw) = twist {
+                        prepared.twist_idx = self.twists.len() as u32;
+                        self.twists.push(tw);
+                    }
+                    let idx = self.hinges.len() as u32;
+                    self.hinges.push(PreparedHingeEntry {
+                        slot_a: slot_a as u32,
+                        slot_b: slot_b as u32,
+                        joint: prepared,
+                    });
+                    self.order.push(idx | HINGE_TAG);
+                    self.order_waves.push(wave);
+                }
+            }
+        }
+    }
+
+    /// Stable counting-sorts `self.order` by topological wave so independent joints execute
+    /// back-to-back without read-after-write stalls while preserving exact creation order on
+    /// every shared dynamic body.
+    pub(crate) fn finalize_waves(&mut self, max_wave: u32) {
+        let n = self.order.len();
+        if n <= 1 || max_wave == 0 {
+            return;
+        }
+        let buckets = (max_wave as usize) + 1;
+        self.wave_counts.clear();
+        self.wave_counts.resize(buckets, 0);
+        for &w in &self.order_waves {
+            self.wave_counts[w as usize] += 1;
+        }
+        let mut sum = 0_u32;
+        for c in &mut self.wave_counts {
+            let cur = *c;
+            *c = sum;
+            sum += cur;
+        }
+        self.order_scratch.resize(n, 0);
+        for (&tag, &w) in self.order.iter().zip(self.order_waves.iter()) {
+            let pos = &mut self.wave_counts[w as usize];
+            self.order_scratch[*pos as usize] = tag;
+            *pos += 1;
+        }
+        std::mem::swap(&mut self.order, &mut self.order_scratch);
+    }
+
+    /// Runs one velocity iteration across all prepared joints in creation order.
+    pub(crate) fn solve_all(&mut self, vel_bodies: &mut [SolverVel]) {
+        if self.order.is_empty() || vel_bodies.is_empty() {
+            return;
+        }
+        let vel_mask = if vel_bodies.len().is_power_of_two() {
+            vel_bodies.len() - 1
+        } else {
+            usize::MAX
+        };
+        let distances = self.distances.as_mut_slice();
+        let hinges = self.hinges.as_slice();
+        let twists = self.twists.as_mut_slice();
+        for &tag in &self.order {
+            if (tag & HINGE_TAG) != 0 {
+                let entry = &hinges[(tag & !HINGE_TAG) as usize];
+                let ia = (entry.slot_a as usize) & vel_mask;
+                let ib = (entry.slot_b as usize) & vel_mask;
+                let mut v = PairVelocity {
+                    lin_a: Vec3A::from_vec4(vel_bodies[ia].lin_vel),
+                    ang_a: Vec3A::from_vec4(vel_bodies[ia].ang_vel),
+                    lin_b: Vec3A::from_vec4(vel_bodies[ib].lin_vel),
+                    ang_b: Vec3A::from_vec4(vel_bodies[ib].ang_vel),
+                };
+                entry.joint.solve(&mut v, twists);
+                if entry.joint.inv_ma > 0.0 {
+                    vel_bodies[ia].lin_vel = Vec4::from((v.lin_a, 0.0));
+                    vel_bodies[ia].ang_vel = Vec4::from((v.ang_a, 0.0));
+                }
+                if entry.joint.inv_mb > 0.0 {
+                    vel_bodies[ib].lin_vel = Vec4::from((v.lin_b, 0.0));
+                    vel_bodies[ib].ang_vel = Vec4::from((v.ang_b, 0.0));
+                }
+            } else {
+                let entry = &mut distances[tag as usize];
+                let ia = (entry.slot_a as usize) & vel_mask;
+                let ib = (entry.slot_b as usize) & vel_mask;
+                let mut v = PairVelocity {
+                    lin_a: Vec3A::from_vec4(vel_bodies[ia].lin_vel),
+                    ang_a: Vec3A::from_vec4(vel_bodies[ia].ang_vel),
+                    lin_b: Vec3A::from_vec4(vel_bodies[ib].lin_vel),
+                    ang_b: Vec3A::from_vec4(vel_bodies[ib].ang_vel),
+                };
+                entry.joint.solve(&mut v);
+                if entry.joint.inv_ma > 0.0 {
+                    vel_bodies[ia].lin_vel = Vec4::from((v.lin_a, 0.0));
+                    vel_bodies[ia].ang_vel = Vec4::from((v.ang_a, 0.0));
+                }
+                if entry.joint.inv_mb > 0.0 {
+                    vel_bodies[ib].lin_vel = Vec4::from((v.lin_b, 0.0));
+                    vel_bodies[ib].ang_vel = Vec4::from((v.ang_b, 0.0));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Test-only single-joint helper enum; production PreparedJoints stores distances and hinges in separate vectors."
+)]
+#[derive(Clone, Copy, Debug)]
+enum PreparedKind {
+    Distance(PreparedDistance),
+    Hinge(PreparedHinge, Option<PreparedTwist>),
+}
+
+/// One joint, ready for the velocity iterations of a substep (test helper).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PreparedJoint {
     slot_a: usize,
@@ -335,6 +633,7 @@ pub(crate) struct PreparedJoint {
     kind: PreparedKind,
 }
 
+#[cfg(test)]
 impl PreparedJoint {
     /// Prepares `joint` between the bodies `ba` and `bb` for a substep of `h` seconds. `None` when
     /// it cannot change a velocity: neither body can move, or the joint is slack.
@@ -345,7 +644,14 @@ impl PreparedJoint {
         }
         let kind = match joint {
             StoredJoint::Distance { spec } => {
-                PreparedKind::Distance(PreparedDistance::new(spec, ba, bb, h)?)
+                let response = PairResponse::new(ba, bb, spec.local_anchor_a, spec.local_anchor_b)?;
+                PreparedKind::Distance(PreparedDistance::from_response(
+                    spec,
+                    response,
+                    ba.position,
+                    bb.position,
+                    h,
+                )?)
             }
             StoredJoint::Hinge {
                 spec,
@@ -353,8 +659,20 @@ impl PreparedJoint {
                 ref_perp_a2,
                 ref_perp_b1,
             } => {
+                let response = PairResponse::new(ba, bb, spec.local_anchor_a, spec.local_anchor_b)?;
                 let refs = [*ref_perp_a1, *ref_perp_a2, *ref_perp_b1];
-                PreparedKind::Hinge(PreparedHinge::new(spec, refs, ba, bb, h)?)
+                let (mut hinge, twist) = PreparedHinge::from_response(
+                    spec,
+                    refs,
+                    response,
+                    ba.rotation,
+                    bb.rotation,
+                    h,
+                )?;
+                if twist.is_some() {
+                    hinge.twist_idx = 0;
+                }
+                PreparedKind::Hinge(hinge, twist)
             }
         };
         Some(Self {
@@ -371,14 +689,20 @@ impl PreparedJoint {
             return;
         };
         let mut v = PairVelocity {
-            lin_a: va.lin_vel.truncate(),
-            ang_a: va.ang_vel.truncate(),
-            lin_b: vb.lin_vel.truncate(),
-            ang_b: vb.ang_vel.truncate(),
+            lin_a: Vec3A::from_vec4(va.lin_vel),
+            ang_a: Vec3A::from_vec4(va.ang_vel),
+            lin_b: Vec3A::from_vec4(vb.lin_vel),
+            ang_b: Vec3A::from_vec4(vb.ang_vel),
         };
         match &mut self.kind {
             PreparedKind::Distance(joint) => joint.solve(&mut v),
-            PreparedKind::Hinge(joint) => joint.solve(&mut v),
+            PreparedKind::Hinge(joint, twist) => {
+                if let Some(tw) = twist.as_mut() {
+                    joint.solve(&mut v, core::slice::from_mut(tw));
+                } else {
+                    joint.solve(&mut v, &mut []);
+                }
+            }
         }
         va.lin_vel = Vec4::from((v.lin_a, 0.0));
         va.ang_vel = Vec4::from((v.ang_a, 0.0));

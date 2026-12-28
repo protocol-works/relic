@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance & Architecture — Wave 21: Physics Joints & 6k-Body Scaling, 3.58× Faster `1M SplatPass` CPU Sort & 50k-Mesh Cull/Opaque Tightening (`relic-physics`, `relic-render`, `relic-core`)
+
+- **Physics Joints, 6k-Body Scaling & `collide.rs` Split (`crates/relic-physics/src/{joints*,solver,world*,broadphase,collide*}.rs`):**
+  - Precomputed SIMD `Mat3A`/`Vec3A` joint Jacobians reusing `SolverMass`, added out-of-line `PreparedTwist`, `O(J)` dependency-preserving topological wave scheduling (bit-exact with creation order), and flat `PreparedPositionJoint` direct 3×3 cofactor solves (`5f. 1,400 joints in 100 chains`: `3.76 → 2.10 ms/step`, **-44.0% / 1.79× faster**).
+  - Added `StaticBroadphaseCache` (sorted wide-split static SoA swept in `O(dynamic)` setup) and persistent static solver slots skipping all static bodies in steady state (`5d. 50 awake among 5,000 statics`: `821 → 87 µs/step`, **-89.4% / 9.4× faster**; `5e. 1,000 awake over 5,000 props`: `1,697 → 970 µs/step`, **-42.8% / 1.75× faster**, 100% bit-exact).
+  - Split `collide.rs` (`1,516 → 571` lines) into `collide/{primitives,box_box,trimesh}.rs` (all `< 800` lines, removing the last library crate from `file-size-exceptions.txt`).
+- **`1M SplatPass` CPU Re-Sort & `splat.rs` Decomposition (`crates/relic-render/src/splat*`):**
+  - Switched CPU splat data to SoA with 4-wide `Vec4` SIMD projection, per-plane AABB `clip_mask`, fused 2-pass 10+12-bit LSD radix sort, and bit-exact native `std::thread::scope` parallel bucketing (`7. 1M SplatPass CPU re-sort + upload`: `5.98 → 1.67 ms/sort`, **-72.1% / 3.58× faster**), while decomposing `splat.rs` (`1,110 → 717` lines).
+- **Top-CC Decomposition & 50k-Mesh Opaque/Cull Optimization (`crates/relic-render/src/renderer/{cull/cache,opaque}.rs`, `crates/relic-core/src/{environment,world/occlusion,font*}.rs`):**
+  - Slashed cyclomatic complexity across `sync_and_cull_mesh_cache` (`64 → 20`), `assign_and_sort_opaque_draws` (`59 → 13`), `parse_hdr` (`63 → 9`), `is_anchor_occluded` (`62 → 8`), `parse_cmap` (`61 → 12`), and `Font::from_bytes` (`57 → 23`).
+  - Cached `mat_slot` key prefixes, eliminated 17.5k/frame random `graph_worlds` cache misses for origin-centered geometries, and accumulated `OpaqueRun` bounds in registers (`50k mesh nodes, every prop`: **-16.1% frame / -35.5% sort**), plus added a branchless 256-entry `RGBE_SCALE_LUT` and planar RLE `slice::fill` in `parse_hdr`.
+
+### Performance & Architecture — Wave 20: Complexity Reduction & Hot-Path Optimization (`relic-core`, `relic-render`, `relic-character`, `relic-anim`, `relic-rune`)
+
+- **Core Assets & Animation (`crates/relic-core/src/assets/**`, `animation.rs`):**
+  - Split the 5,106-line `assets.rs` into 11 cohesive submodules (all `< 800` non-test lines, removing `assets.rs` from `file-size-exceptions.txt`) and decomposed `decode_gltf_root` (CC `280 → 14`), `serialize_parts` (`81 → 1`), and `instantiate_animated_into` (`57 → 3`).
+  - Replaced `O(N²)` generation-collision `blend_entries` linear lookup in `AnimationMixer::update` with an `O(1)` reusable scratch map (`-81.9%`, `5.51×` faster on 500 colliding nodes; `-11.5%` on 500 live nodes), streamed `GlbBuilder::build` directly into the binary chunk (`-39.6%`), removed per-line allocations in `parse_obj` (`-15.4%`), and switched `parse_glb` binary chunks to zero-copy `Cow::Borrowed`.
+- **Renderer Orchestration & PostFX (`crates/relic-render/src/renderer/**`, `post/{warm,chain/**}`, `shader_pass/multiview.rs`):**
+  - Decomposed `warm_scene_inner` (CC `172 → 4`), `prepare_for_mode` (`145 → 12`, dropping `renderer.rs` from `2,175` to `1,155` lines and removing it from `file-size-exceptions.txt`), `populate_shadow_draws_and_cache` (`118 → 6`), `finalize_stats` (`88 → 3`), `build_lighting_with_shadow_camera` (`78 → 2`), `post/warm.rs::warm_pipelines_inner` (`132 → 4`), and `post/chain.rs::prepare_hdr_chain` (`74 → 9`, splitting `chain/{hdr,ldr}.rs` all `< 800` lines).
+  - Replaced linear scans in `SurfaceDetailCache::slot` / `LightmapCache::slot` with a hybrid inline/hash `SlotTable<T>`, flipped `build_shadow_draw_lists` from `O(S·N)` to a single `O(N)` pass scattering by `slot_mask`, and eliminated 4 per-frame clones in `prepare_hdr_chain`.
+- **Character, Animation & Rune Compositor (`crates/relic-character/**`, `crates/relic-anim/**`, `crates/relic-rune/src/compositor/**`):**
+  - Decomposed `compute_geodesic_skin_weights` (CC `66 → 5`), `step_multileg_creature` (`58 → 3`), `match_bone_score` (`59 → 6`, zero-alloc stack tokens), and `reconcile_mounted_slots` (`77 → 3`, splitting `compositor.rs` `1,433 → 429` lines across 4 `< 800`-line modules).
+  - Precomputed quantized axial Dijkstra step costs, hoisted cloth/sheet scratch buffers + compact `SkinPin`, vectorized 4-wide SDF skin-openness queries (`bench_character` humanoid `-6.8%`, `paint skin -9.8%`, `garments -9.0%`), and replaced `O(C²)` clip dedup + `O(C)` lookup in `EntryTable` with sort+dedup + `binary_search_by_key` (`BestMatch` table build `-29.2%`).
+
 ### Fixed — Browser Studio in Safari (`relic-core`, `relic-physics`)
 
 - Browser builds no longer contain relaxed SIMD instructions, which made Safari reject the whole

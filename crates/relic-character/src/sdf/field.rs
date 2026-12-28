@@ -319,7 +319,7 @@ impl SdfField {
 
     /// Distances of [`Self::eval_near_band`] at four points at once.
     #[inline]
-    fn eval_near_band_lanes(&self, points: [Vec3; 4], band: f32) -> [f32; 4] {
+    pub(crate) fn eval_near_band_lanes(&self, points: [Vec3; 4], band: f32) -> [f32; 4] {
         let p = Vec3x4::new(points);
         let mut acc = NOTHING;
         for entry in &self.entries {

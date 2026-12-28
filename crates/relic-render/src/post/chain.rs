@@ -6,14 +6,16 @@
 //! Each stage is created, compiled, and allocated only once its config enables it, and its
 //! screen-sized targets are freed as soon as it is disabled.
 
+mod hdr;
+mod ldr;
+
 use glam::Vec3;
-use relic_core::Camera;
 
 use super::EffectComposer;
 #[cfg(feature = "postfx-extended")]
 use super::bokeh::BokehStage;
 #[cfg(feature = "postfx-cinematic")]
-use super::cinematic::{CinematicEncodeArgs, CinematicStage};
+use super::cinematic::CinematicStage;
 #[cfg(feature = "volumetric-clouds")]
 use super::clouds::{CloudStage, VolumetricCloudSources};
 use super::color_hook::FedHook;
@@ -27,7 +29,7 @@ use super::lens_flare::LensFlareStage;
 use super::radiance_cascades::{RadianceCascadesStage, supports_radiance_cascades_compute};
 #[cfg(feature = "weather-rain")]
 use super::rain::RainStage;
-use super::render_pass::{RenderPassStage, RenderPasses};
+use super::render_pass::RenderPasses;
 use super::shafts::LightShaftSources;
 #[cfg(feature = "postfx-extended")]
 use super::shafts::ShaftStage;
@@ -38,7 +40,6 @@ use super::ssr::SsrStage;
 use super::ssr_surface::SsrSurfacePipeline;
 #[cfg(feature = "pbr-sss")]
 use super::sss::SssStage;
-use super::stage::StageCx;
 use super::taa_stage::TaaStage;
 use super::upscale::SpatialUpscaleStage;
 #[cfg(feature = "aerial-perspective")]
@@ -597,6 +598,7 @@ impl EffectComposer {
         let rain_active = cfg.rain_active();
         #[cfg(not(feature = "weather-rain"))]
         let rain_active = false;
+
         let hdr_reader = rc_active
             || cfg.ssr.active()
             || cfg.light_shafts.active()
@@ -608,635 +610,122 @@ impl EffectComposer {
             || aerial_active
             || sss_active
             || rain_active;
+
         let mut chain_freed = false;
-        if !(cfg.contact_shadows.active() || bent_gtso || (ssao && hdr_reader))
-            && let Some(stage) = &mut self.lazy.occlusion
-        {
-            chain_freed |= stage.has_attachments();
-            stage.release();
-        }
+        chain_freed |= release_if_disabled(
+            cfg.contact_shadows.active() || bent_gtso || (ssao && hdr_reader),
+            &mut self.lazy.occlusion,
+            |s| s.has_attachments(),
+            |s| s.release(),
+        );
         #[cfg(feature = "pbr-sss")]
-        if !sss_active && let Some(stage) = &mut self.lazy.sss {
-            chain_freed |= stage.has_attachments();
-            stage.release();
+        {
+            chain_freed |= release_if_disabled(
+                sss_active,
+                &mut self.lazy.sss,
+                |s| s.has_attachments(),
+                |s| s.release(),
+            );
         }
         #[cfg(feature = "aerial-perspective")]
-        if !aerial_active && let Some(stage) = &mut self.lazy.aerial {
-            chain_freed |= stage.has_attachments();
-            stage.release();
+        {
+            chain_freed |= release_if_disabled(
+                aerial_active,
+                &mut self.lazy.aerial,
+                |s| s.has_attachments(),
+                |s| s.release(),
+            );
         }
         #[cfg(feature = "compute")]
-        if !rc_active && let Some(stage) = &mut self.lazy.radiance_cascades {
-            chain_freed |= stage.has_attachments();
-            stage.release();
+        {
+            chain_freed |= release_if_disabled(
+                rc_active,
+                &mut self.lazy.radiance_cascades,
+                |s| s.has_attachments(),
+                |s| s.release(),
+            );
+            chain_freed |= release_if_disabled(
+                froxel_active,
+                &mut self.lazy.froxel,
+                |s| s.has_attachments(),
+                |s| s.release(),
+            );
         }
         #[cfg(feature = "postfx-extended")]
-        if !cfg.ssr.active()
-            && let Some(stage) = &mut self.lazy.ssr
         {
-            chain_freed |= stage.has_attachments();
-            stage.release();
-        }
-        #[cfg(feature = "postfx-extended")]
-        if !cfg.light_shafts.active()
-            && let Some(stage) = &mut self.lazy.shafts
-        {
-            chain_freed |= stage.has_attachments();
-            stage.release();
-        }
-        #[cfg(feature = "compute")]
-        if !froxel_active && let Some(stage) = &mut self.lazy.froxel {
-            chain_freed |= stage.has_attachments();
-            stage.release();
-        }
-        #[cfg(feature = "postfx-extended")]
-        if !cfg.bokeh.active()
-            && let Some(stage) = &mut self.lazy.bokeh
-        {
-            chain_freed |= stage.has_attachments();
-            stage.release();
-        }
-        #[cfg(feature = "postfx-extended")]
-        if !cfg.smaa_active()
-            && let Some(stage) = &mut self.lazy.smaa
-        {
-            stage.release();
+            chain_freed |= release_if_disabled(
+                cfg.ssr.active(),
+                &mut self.lazy.ssr,
+                |s| s.has_attachments(),
+                |s| s.release(),
+            );
+            chain_freed |= release_if_disabled(
+                cfg.light_shafts.active(),
+                &mut self.lazy.shafts,
+                |s| s.has_attachments(),
+                |s| s.release(),
+            );
+            chain_freed |= release_if_disabled(
+                cfg.bokeh.active(),
+                &mut self.lazy.bokeh,
+                |s| s.has_attachments(),
+                |s| s.release(),
+            );
+            release_if_disabled(
+                cfg.smaa_active(),
+                &mut self.lazy.smaa,
+                |_| false,
+                |s| s.release(),
+            );
         }
         #[cfg(feature = "postfx-cinematic")]
-        if !cfg.cinematic_active()
-            && let Some(stage) = &mut self.lazy.cinematic
-        {
-            stage.release();
-        }
+        release_if_disabled(
+            cfg.cinematic_active(),
+            &mut self.lazy.cinematic,
+            |_| false,
+            |s| s.release(),
+        );
         #[cfg(feature = "volumetric-clouds")]
-        if !clouds_active && let Some(stage) = &mut self.lazy.clouds {
-            chain_freed |= stage.has_attachments();
-            stage.release();
+        {
+            chain_freed |= release_if_disabled(
+                clouds_active,
+                &mut self.lazy.clouds,
+                |s| s.has_attachments(),
+                |s| s.release(),
+            );
         }
         #[cfg(feature = "lens-flare")]
-        if !cfg.lens_flare_active()
-            && let Some(stage) = &mut self.lazy.lens_flare
-        {
-            stage.release();
-        }
+        release_if_disabled(
+            cfg.lens_flare_active(),
+            &mut self.lazy.lens_flare,
+            |_| false,
+            |s| s.release(),
+        );
         #[cfg(feature = "weather-rain")]
-        if !rain_active && let Some(stage) = &mut self.lazy.rain {
-            chain_freed |= stage.has_attachments();
-            stage.release();
-        }
-        if !cfg.taa.enabled
-            && let Some(stage) = &mut self.lazy.taa
         {
-            chain_freed |= stage.has_attachments();
-            stage.release();
+            chain_freed |= release_if_disabled(
+                rain_active,
+                &mut self.lazy.rain,
+                |s| s.has_attachments(),
+                |s| s.release(),
+            );
         }
-        if !cfg.upscale.active()
-            && let Some(stage) = &mut self.lazy.upscale
-        {
-            stage.release();
-        }
+        chain_freed |= release_if_disabled(
+            cfg.taa.enabled,
+            &mut self.lazy.taa,
+            |s| s.has_attachments(),
+            |s| s.release(),
+        );
+        release_if_disabled(
+            cfg.upscale.active(),
+            &mut self.lazy.upscale,
+            |_| false,
+            |s| s.release(),
+        );
+
         // The stage may be re-enabled before the next frame and allocate a new output while the
         // set of running stages looks unchanged, so every reader of the chain must rebind.
         self.lazy.dirty |= chain_freed;
-    }
-
-    /// Decides which HDR chain stages run this frame and allocates their targets and bind
-    /// groups. Must run after SSAO attachments are settled and before bloom / composite bind
-    /// groups are built, because both read [`LazyStages::tail`].
-    pub(super) fn prepare_hdr_chain(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        camera: &Camera,
-        run_ssao: bool,
-    ) {
-        let cfg = self.config;
-        let stamped = std::mem::take(&mut self.lazy.ssr_surface_stamped);
-        let contact = cfg.contact_shadows.active() && self.lazy.light_dir.is_some();
-        #[cfg(feature = "postfx-extended")]
-        let ssr =
-            cfg.ssr.active() && stamped && self.lazy.ssr.as_ref().is_some_and(|s| s.has_surface());
-        #[cfg(not(feature = "postfx-extended"))]
-        let ssr = {
-            let _ = stamped;
-            false
-        };
-        // Shafts need a light with a shadow map: a light that casts no shadow forms none.
-        #[cfg(feature = "postfx-extended")]
-        let shaft_sources =
-            self.lazy.shaft_sources.clone().filter(|s| {
-                cfg.light_shafts.active() && s.lights().any(cfg.light_shafts.spot_lights)
-            });
-        #[cfg(feature = "postfx-extended")]
-        let shafts = shaft_sources.is_some();
-        #[cfg(not(feature = "postfx-extended"))]
-        let shafts = false;
-        let froxel = self.froxel_fog_active();
-        let rc = self.radiance_cascades_active();
-        #[cfg(feature = "postfx-extended")]
-        let bokeh = cfg.bokeh.active();
-        #[cfg(not(feature = "postfx-extended"))]
-        let bokeh = false;
-        let taa = cfg.taa.enabled;
-        #[cfg(feature = "volumetric-clouds")]
-        let clouds = self.lazy.cloud_sources.is_some();
-        #[cfg(not(feature = "volumetric-clouds"))]
-        let clouds = false;
-        #[cfg(feature = "aerial-perspective")]
-        let aerial = self.lazy.aerial_sources.is_some();
-        #[cfg(not(feature = "aerial-perspective"))]
-        let aerial = false;
-        #[cfg(feature = "pbr-sss")]
-        let sss = cfg.subsurface_active();
-        #[cfg(not(feature = "pbr-sss"))]
-        let sss = false;
-        #[cfg(feature = "weather-rain")]
-        let rain = cfg.rain_active();
-        #[cfg(not(feature = "weather-rain"))]
-        let rain = false;
-        let pass_bits = self.refresh_render_passes();
-        let bent_gtso = run_ssao && cfg.ssao.bent_normals_active();
-        // Ambient occlusion (or GTSO + bent-normal IBL steering) is folded into the HDR color
-        // before subsurface scattering, aerial perspective, and any stage that reads HDR color.
-        let occlusion = contact
-            || bent_gtso
-            || (run_ssao
-                && (sss
-                    || aerial
-                    || clouds
-                    || rc
-                    || ssr
-                    || shafts
-                    || froxel
-                    || rain
-                    || bokeh
-                    || taa
-                    || pass_bits != 0));
-        #[cfg(feature = "compute")]
-        let froxel_bit = u16::from(froxel) * FROXEL_BIT;
-        #[cfg(not(feature = "compute"))]
-        let froxel_bit = 0;
-        #[cfg(feature = "compute")]
-        let rc_bit = u16::from(rc) * RADIANCE_CASCADES_BIT;
-        #[cfg(not(feature = "compute"))]
-        let rc_bit = 0;
-        #[cfg(feature = "volumetric-clouds")]
-        let clouds_bit = u16::from(clouds) * CLOUDS_BIT;
-        #[cfg(not(feature = "volumetric-clouds"))]
-        let clouds_bit = 0;
-        #[cfg(feature = "aerial-perspective")]
-        let aerial_bit = u16::from(aerial) * AERIAL_BIT;
-        #[cfg(not(feature = "aerial-perspective"))]
-        let aerial_bit = 0;
-        #[cfg(feature = "pbr-sss")]
-        let sss_bit = u16::from(sss) * SSS_BIT;
-        #[cfg(not(feature = "pbr-sss"))]
-        let sss_bit = 0;
-        #[cfg(feature = "weather-rain")]
-        let rain_bit = u16::from(rain) * RAIN_BIT;
-        #[cfg(not(feature = "weather-rain"))]
-        let rain_bit = 0;
-        #[cfg(feature = "postfx-extended")]
-        let extended_bits = (u16::from(ssr) * SSR_BIT)
-            | (u16::from(shafts) * SHAFT_BIT)
-            | (u16::from(bokeh) * BOKEH_BIT);
-        #[cfg(not(feature = "postfx-extended"))]
-        let extended_bits = 0;
-        let mask = (u16::from(occlusion) * OCCLUSION_BIT)
-            | sss_bit
-            | aerial_bit
-            | clouds_bit
-            | rc_bit
-            | extended_bits
-            | froxel_bit
-            | rain_bit
-            | pass_bits
-            | (u16::from(taa) * TAA_BIT);
-
-        if !occlusion && let Some(stage) = &mut self.lazy.occlusion {
-            stage.release();
-        }
-        #[cfg(feature = "pbr-sss")]
-        if !sss && let Some(stage) = &mut self.lazy.sss {
-            stage.release();
-        }
-        #[cfg(feature = "aerial-perspective")]
-        if !aerial && let Some(stage) = &mut self.lazy.aerial {
-            stage.release();
-        }
-        #[cfg(feature = "volumetric-clouds")]
-        if !clouds && let Some(stage) = &mut self.lazy.clouds {
-            stage.release();
-        }
-        #[cfg(feature = "compute")]
-        if !rc && let Some(stage) = &mut self.lazy.radiance_cascades {
-            stage.release();
-        }
-        #[cfg(feature = "postfx-extended")]
-        if !ssr && let Some(stage) = &mut self.lazy.ssr {
-            stage.release();
-        }
-        #[cfg(feature = "postfx-extended")]
-        if !shafts && let Some(stage) = &mut self.lazy.shafts {
-            stage.release();
-        }
-        #[cfg(feature = "compute")]
-        if !froxel && let Some(stage) = &mut self.lazy.froxel {
-            stage.release();
-        }
-        #[cfg(feature = "weather-rain")]
-        if !rain && let Some(stage) = &mut self.lazy.rain {
-            stage.release();
-        }
-        #[cfg(feature = "postfx-extended")]
-        if !bokeh && let Some(stage) = &mut self.lazy.bokeh {
-            stage.release();
-        }
-        if !taa && let Some(stage) = &mut self.lazy.taa {
-            stage.release();
-        }
-
-        // Only touch the depth view when a stage runs: the default config pays nothing here.
-        let depth = (mask != 0)
-            .then(|| self.hdr_target.depth_view().cloned())
-            .flatten();
-        let Some(depth) = depth else {
-            if self.lazy.tail.take().is_some() {
-                // Bloom and the composite fall back to the raw HDR scene color.
-                self.attachments.bloom = None;
-                self.attachments.composite_bg_dirty = true;
-            }
-            self.lazy.mask = 0;
-            self.lazy.ao_folded = false;
-            return;
-        };
-
-        let rebuild =
-            self.lazy.dirty || self.attachments.composite_bg_dirty || mask != self.lazy.mask;
-        let sampler = self.linear_sampler.clone();
-        let color_hook = self.lazy.color_hook.clone();
-        let cx = StageCx {
-            device,
-            queue,
-            camera,
-            width: self.hdr_target.width(),
-            height: self.hdr_target.height(),
-            taa_output: self.taa_output_size(),
-            msaa: self.hdr_target.samples() > 1,
-            hdr_format: self.hdr_format(),
-            depth: &depth,
-            sampler: &sampler,
-            rebuild,
-            color_hook: color_hook.as_ref().map(FedHook::stage),
-            timer: None,
-        };
-        let mut color = self.hdr_target.resolve_view().clone();
-        if occlusion {
-            let (ao, ao_norm) = if let Some(v) = &self.attachments.vbgi {
-                (&v.gi_view, &v.norm_view)
-            } else if let Some(s) = &self.attachments.ssao {
-                (&s.ao_blur_view, &s.ao_raw_view)
-            } else {
-                (
-                    &self.attachments.dummy_ao_view,
-                    &self.attachments.dummy_ao_view,
-                )
-            };
-            color = self
-                .lazy
-                .occlusion
-                .get_or_insert_with(|| Box::new(OcclusionStage::new(device)))
-                .prepare(
-                    &cx,
-                    &color,
-                    ao,
-                    ao_norm,
-                    self.lazy.occlusion_ibl.as_ref(),
-                    contact,
-                    run_ssao,
-                    &cfg.ssao,
-                );
-        }
-        #[cfg(feature = "pbr-sss")]
-        if sss {
-            color = self
-                .lazy
-                .sss
-                .get_or_insert_with(|| Box::new(SssStage::new(device)))
-                .prepare(&cx, &color);
-        }
-        #[cfg(feature = "aerial-perspective")]
-        if let Some(sources) = &self.lazy.aerial_sources {
-            color = self
-                .lazy
-                .aerial
-                .get_or_insert_with(|| Box::new(AerialPerspectiveStage::new(device)))
-                .prepare(&cx, &color, sources);
-        }
-        #[cfg(feature = "volumetric-clouds")]
-        if clouds {
-            color = self
-                .lazy
-                .clouds
-                .get_or_insert_with(|| Box::new(CloudStage::new(device)))
-                .prepare(&cx, &color);
-        }
-        #[cfg(feature = "compute")]
-        if rc && let Some(rc_cfg) = &cfg.radiance_cascades {
-            color = self
-                .lazy
-                .radiance_cascades
-                .get_or_insert_with(|| Box::new(RadianceCascadesStage::new(device)))
-                .prepare(&cx, &color, rc_cfg);
-        }
-        #[cfg(feature = "postfx-extended")]
-        if ssr {
-            let taa_motion = self
-                .lazy
-                .taa
-                .as_ref()
-                .and_then(|t| t.motion_views())
-                .map(|(v, d, _)| (v, d));
-            if let Some(stage) = &mut self.lazy.ssr
-                && let Some(out) = stage.prepare(&cx, &color, cfg.ssr.temporal, taa_motion)
-            {
-                color = out;
-            }
-        }
-        #[cfg(feature = "postfx-extended")]
-        if let Some(sources) = &shaft_sources {
-            color = self
-                .lazy
-                .shafts
-                .get_or_insert_with(|| Box::new(ShaftStage::new(device)))
-                .prepare(&cx, &color, sources, cfg.light_shafts.temporal);
-        }
-        #[cfg(feature = "compute")]
-        if froxel {
-            let froxel_sources = self.lazy.froxel_sources.as_ref();
-            color = self
-                .lazy
-                .froxel
-                .get_or_insert_with(|| Box::new(FroxelStage::new(device)))
-                .prepare(&cx, &color, froxel_sources);
-        }
-        #[cfg(feature = "weather-rain")]
-        if rain {
-            color = self
-                .lazy
-                .rain
-                .get_or_insert_with(|| Box::new(RainStage::new(device)))
-                .prepare(&cx, &color);
-        }
-        #[cfg(feature = "postfx-extended")]
-        if bokeh {
-            color = self
-                .lazy
-                .bokeh
-                .get_or_insert_with(|| Box::new(BokehStage::new(device)))
-                .prepare(&cx, &color);
-        }
-        let before_taa = RenderPassStage::BeforeTaa;
-        color = self.lazy.passes.prepare(before_taa, &cx, color);
-        if taa {
-            // After everything of the engine that writes HDR color, so that all of it is
-            // accumulated and bloom and tone mapping see the active ping-pong output slot.
-            let taa_area = self.taa_input_area();
-            color = self
-                .lazy
-                .taa
-                .get_or_insert_with(|| Box::new(TaaStage::new(device)))
-                .prepare(&cx, &color, &cfg, taa_area);
-        }
-        let before_bloom = RenderPassStage::BeforeBloom;
-        color = self.lazy.passes.prepare(before_bloom, &cx, color);
-
-        if rebuild {
-            // Bloom's first downsample and the composite read the chain's final color.
-            self.lazy.tail = Some(color);
-            self.attachments.bloom = None;
-            self.attachments.composite_bg_dirty = true;
-        } else if self.lazy.tail.as_ref() != Some(&color) {
-            self.lazy.tail = Some(color);
-        }
-        self.lazy.mask = mask;
-        self.lazy.dirty = false;
-        self.lazy.ao_folded = occlusion && run_ssao;
-    }
-
-    /// Records the HDR chain stages chosen by [`Self::prepare_hdr_chain`].
-    pub(super) fn encode_hdr_chain(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        mut belt: Option<&mut wgpu::util::StagingBelt>,
-        camera: &Camera,
-    ) {
-        let mask = self.lazy.mask;
-        // The sources belong to this frame only: dropping them here keeps a composer that is no
-        // longer fed from holding the shadow atlas or marching another frame's lights.
-        let shaft_sources = self.lazy.shaft_sources.take();
-        #[cfg(not(feature = "postfx-extended"))]
-        let _ = shaft_sources;
-        let froxel_sources = self.lazy.froxel_sources.take();
-        #[cfg(not(feature = "compute"))]
-        let _ = froxel_sources;
-        #[cfg(feature = "volumetric-clouds")]
-        let cloud_sources = self.lazy.cloud_sources.take();
-        #[cfg(feature = "aerial-perspective")]
-        let aerial_sources = self.lazy.aerial_sources.take();
-        let occlusion_ibl = self.lazy.occlusion_ibl.take();
-        let Some(depth) = self.hdr_target.depth_view().filter(|_| mask != 0) else {
-            return;
-        };
-        let cx = StageCx {
-            device,
-            queue,
-            camera,
-            width: self.hdr_target.width(),
-            height: self.hdr_target.height(),
-            taa_output: self.taa_output_size(),
-            msaa: self.hdr_target.samples() > 1,
-            hdr_format: self.hdr_format(),
-            depth,
-            sampler: &self.linear_sampler,
-            rebuild: false,
-            color_hook: self.lazy.color_hook.as_ref().map(FedHook::stage),
-            timer: self.pass_timer.as_ref(),
-        };
-        if mask & OCCLUSION_BIT != 0
-            && let Some(stage) = &self.lazy.occlusion
-        {
-            stage.encode(
-                &cx,
-                encoder,
-                belt.as_deref_mut(),
-                &self.config.contact_shadows,
-                self.lazy.light_dir,
-                occlusion_ibl.as_ref(),
-                self.lazy.ao_folded,
-                &self.config.ssao,
-            );
-        }
-        #[cfg(feature = "pbr-sss")]
-        if mask & SSS_BIT != 0
-            && let Some(stage) = &self.lazy.sss
-        {
-            stage.encode(&cx, encoder, belt.as_deref_mut(), &self.config.subsurface);
-        }
-        #[cfg(feature = "aerial-perspective")]
-        if mask & AERIAL_BIT != 0
-            && let (Some(stage), Some(sources)) = (&self.lazy.aerial, &aerial_sources)
-        {
-            stage.encode(&cx, encoder, belt.as_deref_mut(), sources);
-        }
-        #[cfg(feature = "volumetric-clouds")]
-        if mask & CLOUDS_BIT != 0
-            && let (Some(stage), Some(sources)) = (&mut self.lazy.clouds, &cloud_sources)
-        {
-            stage.encode(&cx, encoder, belt.as_deref_mut(), sources);
-        }
-        #[cfg(feature = "compute")]
-        if mask & RADIANCE_CASCADES_BIT != 0
-            && let (Some(stage), Some(cfg)) = (
-                &mut self.lazy.radiance_cascades,
-                &self.config.radiance_cascades,
-            )
-        {
-            stage.encode(&cx, encoder, belt.as_deref_mut(), cfg);
-        }
-        #[cfg(feature = "postfx-extended")]
-        if mask & SSR_BIT != 0 {
-            let velocity_stamped = self
-                .lazy
-                .taa
-                .as_ref()
-                .and_then(|t| t.motion_views())
-                .is_some_and(|(_, _, stamped)| stamped);
-            if let Some(stage) = &mut self.lazy.ssr {
-                stage.encode(
-                    &cx,
-                    encoder,
-                    belt.as_deref_mut(),
-                    &self.config.ssr,
-                    velocity_stamped,
-                );
-            }
-        }
-        #[cfg(feature = "postfx-extended")]
-        if mask & SHAFT_BIT != 0
-            && let (Some(stage), Some(sources)) = (&mut self.lazy.shafts, &shaft_sources)
-        {
-            stage.encode(
-                &cx,
-                encoder,
-                belt.as_deref_mut(),
-                &self.config.light_shafts,
-                sources,
-            );
-        }
-        #[cfg(feature = "compute")]
-        if mask & FROXEL_BIT != 0
-            && let (Some(stage), Some(cfg)) = (&mut self.lazy.froxel, &self.config.froxel_fog)
-        {
-            stage.encode(
-                &cx,
-                encoder,
-                belt.as_deref_mut(),
-                cfg,
-                froxel_sources.as_ref(),
-            );
-        }
-        #[cfg(feature = "weather-rain")]
-        if mask & RAIN_BIT != 0
-            && let Some(stage) = &self.lazy.rain
-        {
-            stage.encode(&cx, encoder, belt.as_deref_mut(), &self.config.rain);
-        }
-        #[cfg(feature = "postfx-extended")]
-        if mask & BOKEH_BIT != 0
-            && let Some(stage) = &self.lazy.bokeh
-        {
-            stage.encode(&cx, encoder, belt.as_deref_mut(), &self.config.bokeh);
-        }
-        let passes = &mut self.lazy.passes;
-        let before_taa = RenderPassStage::BeforeTaa;
-        passes.encode(before_taa, &cx, encoder, belt.as_deref_mut());
-        if mask & TAA_BIT != 0
-            && let Some(stage) = &mut self.lazy.taa
-        {
-            stage.encode(&cx, encoder, belt.as_deref_mut());
-        }
-        passes.encode(RenderPassStage::BeforeBloom, &cx, encoder, belt);
-    }
-
-    /// Allocates (or frees) the SMAA targets over the LDR intermediate. `ldr_replaced` is `true`
-    /// when that intermediate was reallocated this frame.
-    pub(super) fn prepare_smaa(
-        &mut self,
-        device: &wgpu::Device,
-        dst_format: wgpu::TextureFormat,
-        ldr_replaced: bool,
-    ) {
-        #[cfg(feature = "postfx-extended")]
-        {
-            let ldr = self
-                .attachments
-                .fxaa
-                .as_ref()
-                .filter(|_| self.config.smaa_active());
-            let Some(ldr) = ldr else {
-                if let Some(stage) = &mut self.lazy.smaa {
-                    stage.release();
-                }
-                return;
-            };
-            self.lazy
-                .smaa
-                .get_or_insert_with(|| Box::new(SmaaStage::new(device)))
-                .prepare(
-                    device,
-                    &self.linear_sampler,
-                    &ldr.fxaa_ldr_view,
-                    ldr.width,
-                    ldr.height,
-                    dst_format,
-                    ldr_replaced,
-                );
-        }
-        #[cfg(not(feature = "postfx-extended"))]
-        {
-            let _ = (device, dst_format, ldr_replaced);
-        }
-    }
-
-    /// Records the three SMAA passes from the LDR intermediate into `dst_view`.
-    pub(super) fn encode_smaa(
-        &self,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        belt: Option<&mut wgpu::util::StagingBelt>,
-        dst_view: &wgpu::TextureView,
-        dst_format: wgpu::TextureFormat,
-    ) {
-        #[cfg(feature = "postfx-extended")]
-        if let Some(stage) = &self.lazy.smaa {
-            let timer = self.pass_timer.as_ref();
-            stage.encode(
-                queue,
-                encoder,
-                belt,
-                &self.config.smaa,
-                dst_view,
-                dst_format,
-                timer,
-            );
-        }
-        #[cfg(not(feature = "postfx-extended"))]
-        {
-            let _ = (queue, encoder, belt, dst_view, dst_format);
-        }
     }
 
     /// Returns `true` if the opt-in cinematic post-processing stage has an allocated intermediate
@@ -1289,159 +778,21 @@ impl EffectComposer {
     pub fn has_rain_attachments(&self) -> bool {
         self.lazy.rain.as_ref().is_some_and(|s| s.has_attachments())
     }
+}
 
-    /// Prepares the opt-in cinematic stage, allocating an AA intermediate target only when both
-    /// FXAA/SMAA and cinematic post-FX run in the same frame.
-    #[cfg(feature = "postfx-cinematic")]
-    pub(super) fn prepare_cinematic(&mut self, device: &wgpu::Device, aa_active: bool) {
-        if !self.config.cinematic_active() {
-            if let Some(stage) = &mut self.lazy.cinematic {
-                stage.release();
-            }
-            return;
-        }
-        let (w, h) = self.scene_color_size();
-        self.lazy
-            .cinematic
-            .get_or_insert_with(|| Box::new(CinematicStage::new(device)))
-            .prepare_aa_intermediate(device, aa_active, w, h);
+fn release_if_disabled<T>(
+    active: bool,
+    slot: &mut Option<Box<T>>,
+    has_attachments: impl FnOnce(&T) -> bool,
+    release: impl FnOnce(&mut T),
+) -> bool {
+    if active {
+        return false;
     }
-
-    /// Target view for FXAA / SMAA when cinematic post-FX follows them.
-    #[cfg(feature = "postfx-cinematic")]
-    pub(super) fn cinematic_aa_target_view(&self) -> Option<&wgpu::TextureView> {
-        self.lazy
-            .cinematic
-            .as_ref()
-            .and_then(|s| s.aa_intermediate_view())
-    }
-
-    /// Records the opt-in cinematic post-processing pass into `dst_view`.
-    #[cfg(feature = "postfx-cinematic")]
-    pub(super) fn encode_cinematic(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        belt: Option<&mut wgpu::util::StagingBelt>,
-        camera: &Camera,
-        aa_active: bool,
-        dst_view: &wgpu::TextureView,
-        dst_format: wgpu::TextureFormat,
-    ) {
-        let Some(depth_view) = self.hdr_target.depth_view().cloned() else {
-            return;
-        };
-        let src_view = if aa_active {
-            self.lazy
-                .cinematic
-                .as_ref()
-                .and_then(|s| s.aa_intermediate_view().cloned())
-        } else {
-            self.attachments
-                .fxaa
-                .as_ref()
-                .map(|f| f.fxaa_ldr_view.clone())
-        };
-        let Some(src_view) = src_view else {
-            return;
-        };
-        let velocity_view = self
-            .lazy
-            .taa
-            .as_ref()
-            .and_then(|t| t.velocity_view().cloned());
-        let (width, height) = self.scene_color_size();
-        let depth_msaa = self.hdr_target.samples() > 1;
-        let cfg = self.config.cinematic;
-        let sampler = self.linear_sampler.clone();
-        let timer = self.pass_timer.as_ref();
-        if let Some(stage) = &mut self.lazy.cinematic {
-            let args = CinematicEncodeArgs {
-                camera,
-                cfg: &cfg,
-                src_view: &src_view,
-                depth_view: &depth_view,
-                depth_msaa,
-                velocity_view: velocity_view.as_ref(),
-                sampler: &sampler,
-                dst_view,
-                dst_format,
-                width,
-                height,
-                timer,
-            };
-            stage.encode(device, queue, encoder, belt, &args);
-        }
-    }
-
-    /// Prepares the single-pass spatial upscaling + `RCAS` sharpening stage, allocating an
-    /// internal-resolution LDR intermediate only when an earlier LDR pass (`FXAA`, `SMAA`, or
-    /// `Cinematic`) writes between tone mapping and spatial upscaling.
-    pub(super) fn prepare_spatial_upscale(
-        &mut self,
-        device: &wgpu::Device,
-        active: bool,
-        needs_intermediate: bool,
-    ) {
-        if !active {
-            if let Some(stage) = &mut self.lazy.upscale {
-                stage.release();
-            }
-            return;
-        }
-        let (w, h) = self.scene_color_size();
-        self.lazy
-            .upscale
-            .get_or_insert_with(|| Box::new(SpatialUpscaleStage::new(device)))
-            .prepare_intermediate(device, needs_intermediate, w, h);
-    }
-
-    /// Internal-resolution LDR intermediate written by `FXAA`, `SMAA`, or `Cinematic` when
-    /// [`SpatialUpscaleStage`] follows them.
-    pub(super) fn spatial_upscale_intermediate_view(&self) -> Option<&wgpu::TextureView> {
-        self.lazy
-            .upscale
-            .as_ref()
-            .and_then(|s| s.intermediate_view())
-    }
-
-    /// Records the single-pass 12-tap `SGSR 1` + `FSR RCAS` spatial upscaling / sharpening pass
-    /// into `dst_view`.
-    pub(super) fn encode_spatial_upscale(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        belt: Option<&mut wgpu::util::StagingBelt>,
-        from_intermediate: bool,
-        dst_view: &wgpu::TextureView,
-        dst_format: wgpu::TextureFormat,
-    ) {
-        let src_view = if from_intermediate {
-            self.spatial_upscale_intermediate_view().cloned()
-        } else {
-            self.attachments
-                .fxaa
-                .as_ref()
-                .map(|f| f.fxaa_ldr_view.clone())
-        };
-        let Some(src_view) = src_view else {
-            return;
-        };
-        let src_extent = self.scene_color_size();
-        let dst_extent = self.output_size;
-        let cfg = self.config.upscale;
-        let timestamps = crate::timing::sub_pass_writes(
-            self.pass_timer.as_ref(),
-            "spatial upscale",
-            "upscale:sgsr-rcas",
-        );
-        if let Some(stage) = &mut self.lazy.upscale {
-            stage.pass.encode_slot_timed(
-                0, device, queue, encoder, belt, &src_view, src_extent, cfg, dst_view, dst_format,
-                dst_extent, false, timestamps,
-            );
-        }
-    }
+    let Some(stage) = slot else {
+        return false;
+    };
+    let freed = has_attachments(stage);
+    release(stage);
+    freed
 }

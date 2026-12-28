@@ -178,115 +178,143 @@ pub(crate) fn transform_custom_wgsl(
         return src.to_owned();
     }
 
-    let vs_entry = if has_scene {
-        find_entry_fn(src, "vertex", "vs_main")
-    } else {
-        None
-    };
-    let fs_entry = if has_scene || direct_mode != DirectShaderMode::None {
-        find_entry_fn(src, "fragment", "fs_main")
-    } else {
-        None
-    };
+    let vs_entry = has_scene
+        .then(|| find_entry_fn(src, "vertex", "vs_main"))
+        .flatten();
+    let fs_entry = find_entry_fn(src, "fragment", "fs_main");
 
     let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(4);
     if let Some(decl_span) = scene_decl {
         edits.push((decl_span, STEREO_SCENE_REPLACEMENT_WGSL.to_owned()));
     }
+    if let Some(vs) = vs_entry.as_ref() {
+        push_vs_scene_edits(src, vs, multiview, &mut edits);
+    }
 
-    if let Some(vs) = vs_entry {
+    let suffix = match fs_entry.as_ref() {
+        Some(fs) => match build_fs_edits(src, fs, has_scene, multiview, direct_mode, &mut edits) {
+            Some(s) => s,
+            None => return src.to_owned(),
+        },
+        None => String::new(),
+    };
+
+    let prepend_direct = !has_scene && direct_mode != DirectShaderMode::None;
+    apply_wgsl_edits(src, prepend_direct, edits, &suffix).unwrap_or_else(|| src.to_owned())
+}
+
+fn push_vs_scene_edits(
+    src: &str,
+    vs: &EntryFnSpan,
+    multiview: bool,
+    edits: &mut Vec<(Range<usize>, String)>,
+) {
+    if multiview {
+        let orig_params = &src[vs.params_open + 1..vs.params_close];
+        edits.push((
+            vs.params_open + 1..vs.params_close,
+            with_view_index(orig_params),
+        ));
+        edits.push((
+            vs.body_open..vs.body_open + 1,
+            "{ scene = _relic_stereo_scene.eyes[min(_relic_view_idx, 1u)];".to_owned(),
+        ));
+    } else {
+        edits.push((
+            vs.body_open..vs.body_open + 1,
+            "{ scene = _relic_stereo_scene.eyes[0u];".to_owned(),
+        ));
+    }
+}
+
+fn build_fs_edits(
+    src: &str,
+    fs: &EntryFnSpan,
+    has_scene: bool,
+    multiview: bool,
+    direct_mode: DirectShaderMode,
+    edits: &mut Vec<(Range<usize>, String)>,
+) -> Option<String> {
+    let orig_params = &src[fs.params_open + 1..fs.params_close];
+    if direct_mode == DirectShaderMode::None {
         if multiview {
-            let orig_params = &src[vs.params_open + 1..vs.params_close];
-            let new_params = with_view_index(orig_params);
-            edits.push((vs.params_open + 1..vs.params_close, new_params));
             edits.push((
-                vs.body_open..vs.body_open + 1,
+                fs.params_open + 1..fs.params_close,
+                with_view_index(orig_params),
+            ));
+            edits.push((
+                fs.body_open..fs.body_open + 1,
                 "{ scene = _relic_stereo_scene.eyes[min(_relic_view_idx, 1u)];".to_owned(),
             ));
-        } else {
-            edits.push((
-                vs.body_open..vs.body_open + 1,
-                "{ scene = _relic_stereo_scene.eyes[0u];".to_owned(),
-            ));
         }
+        return Some(String::new());
     }
 
-    let mut suffix = String::new();
-    if let Some(fs) = fs_entry {
-        let orig_params = &src[fs.params_open + 1..fs.params_close];
-        match direct_mode {
-            DirectShaderMode::None => {
-                if multiview {
-                    let new_params = with_view_index(orig_params);
-                    edits.push((fs.params_open + 1..fs.params_close, new_params));
-                    edits.push((
-                        fs.body_open..fs.body_open + 1,
-                        "{ scene = _relic_stereo_scene.eyes[min(_relic_view_idx, 1u)];".to_owned(),
-                    ));
-                }
-            }
-            DirectShaderMode::Agx | DirectShaderMode::Additive => {
-                let Some(arrow_end) = fs.arrow_end else {
-                    return src.to_owned();
-                };
-                let orig_ret = src[arrow_end..fs.body_open].trim();
-                let stripped_ret = strip_leading_wgsl_attrs(orig_ret).trim();
-                let (stripped_params, call_args) = strip_fn_params(orig_params);
-                let helper_header =
-                    format!("fn _relic_user_fs_main({stripped_params}) -> {stripped_ret} {{");
-                edits.push((fs.attr_start..fs.body_open + 1, helper_header));
+    let arrow_end = fs.arrow_end?;
+    let orig_ret = src[arrow_end..fs.body_open].trim();
+    let stripped_ret = strip_leading_wgsl_attrs(orig_ret).trim();
+    let (stripped_params, call_args) = strip_fn_params(orig_params);
+    edits.push((
+        fs.attr_start..fs.body_open + 1,
+        format!("fn _relic_user_fs_main({stripped_params}) -> {stripped_ret} {{"),
+    ));
 
-                let outer_params = if multiview && has_scene {
-                    with_view_index(orig_params)
-                } else {
-                    orig_params.trim().to_owned()
-                };
-                let finish_wgsl = match direct_mode {
-                    DirectShaderMode::Agx => FINISH_AGX_WGSL,
-                    DirectShaderMode::Additive => FINISH_ADDITIVE_WGSL,
-                    DirectShaderMode::None => "",
-                };
-                let scene_init = if !has_scene {
-                    ""
-                } else if multiview {
-                    "    scene = _relic_stereo_scene.eyes[min(_relic_view_idx, 1u)];\n"
-                } else {
-                    "    scene = _relic_stereo_scene.eyes[0u];\n"
-                };
-                let finish = match FragmentReturn::of(src, stripped_ret) {
-                    // The colour is one member of a struct, whose others pass as they are.
-                    Some(FragmentReturn::Member(member)) => format!(
-                        "    var _relic_raw = _relic_user_fs_main({call_args});\n    _relic_raw.{member} = _relic_finish_color(_relic_raw.{member});\n    return _relic_raw;"
-                    ),
-                    _ => format!(
-                        "    let _relic_raw = _relic_user_fs_main({call_args});\n    return _relic_finish_color(_relic_raw);"
-                    ),
-                };
-                suffix = format!(
-                    "\n{finish_wgsl}\n@fragment\nfn fs_main({outer_params}) -> {orig_ret} {{\n{scene_init}{finish}\n}}\n"
-                );
-            }
-        }
+    let outer_params = if multiview && has_scene {
+        with_view_index(orig_params)
+    } else {
+        orig_params.trim().to_owned()
+    };
+    let finish_wgsl = match direct_mode {
+        DirectShaderMode::Agx => FINISH_AGX_WGSL,
+        DirectShaderMode::Additive => FINISH_ADDITIVE_WGSL,
+        DirectShaderMode::None => "",
+    };
+    let scene_init = match (has_scene, multiview) {
+        (false, _) => "",
+        (true, true) => "    scene = _relic_stereo_scene.eyes[min(_relic_view_idx, 1u)];\n",
+        (true, false) => "    scene = _relic_stereo_scene.eyes[0u];\n",
+    };
+    let finish = format_fs_finish_body(src, stripped_ret, &call_args);
+    Some(format!(
+        "\n{finish_wgsl}\n@fragment\nfn fs_main({outer_params}) -> {orig_ret} {{\n{scene_init}{finish}\n}}\n"
+    ))
+}
+
+fn format_fs_finish_body(src: &str, stripped_ret: &str, call_args: &str) -> String {
+    match FragmentReturn::of(src, stripped_ret) {
+        // The colour is one member of a struct, whose others pass as they are.
+        Some(FragmentReturn::Member(member)) => format!(
+            "    var _relic_raw = _relic_user_fs_main({call_args});\n    _relic_raw.{member} = _relic_finish_color(_relic_raw.{member});\n    return _relic_raw;"
+        ),
+        _ => format!(
+            "    let _relic_raw = _relic_user_fs_main({call_args});\n    return _relic_finish_color(_relic_raw);"
+        ),
     }
+}
 
+fn apply_wgsl_edits(
+    src: &str,
+    prepend_direct_uniform: bool,
+    mut edits: Vec<(Range<usize>, String)>,
+    suffix: &str,
+) -> Option<String> {
     edits.sort_by_key(|(range, _)| range.start);
-
     let mut out = String::with_capacity(src.len() + 1024);
-    if !has_scene && direct_mode != DirectShaderMode::None {
+    if prepend_direct_uniform {
         out.push_str(DIRECT_ONLY_UNIFORM_WGSL);
     }
     let mut cursor = 0;
     for (range, replacement) in edits {
         if range.start < cursor || range.end > src.len() {
-            return src.to_owned();
+            return None;
         }
         out.push_str(&src[cursor..range.start]);
         out.push_str(&replacement);
         cursor = range.end;
     }
     out.push_str(&src[cursor..]);
-    out.push_str(&suffix);
-    out
+    out.push_str(suffix);
+    Some(out)
 }
 
 #[derive(Clone, Debug)]
@@ -395,75 +423,88 @@ pub(super) fn find_entry_fn(src: &str, stage_attr: &str, fn_name: &str) -> Optio
             pos = attr_name.span.end;
             continue;
         }
-        let attr_start = tok.span.start;
-        let mut cursor = attr_name.span.end;
-        let mut attrs_end = cursor;
-
-        // Skip any additional attributes preceding `fn` (for example `@must_use` or `@diagnostic(...)`).
-        loop {
-            let next = next_token(src, cursor)?;
-            if next.text == "@" {
-                let extra_name = next_token(src, next.span.end)?;
-                cursor = extra_name.span.end;
-                if let Some(maybe_paren) = next_token(src, cursor)
-                    && maybe_paren.text == "("
-                {
-                    let close = skip_paren_group(src, maybe_paren.span.end)?;
-                    cursor = close.end;
-                }
-                attrs_end = cursor;
-                continue;
-            }
-            if next.text == "fn" {
-                cursor = next.span.end;
-                break;
-            }
-            cursor = next.span.start;
-            break;
+        if let Some(entry) =
+            parse_entry_fn_after_stage(src, tok.span.start, attr_name.span.end, fn_name)
+        {
+            return Some(entry);
         }
-
-        let name_tok = next_token(src, cursor)?;
-        if name_tok.text != fn_name {
-            pos = attr_name.span.end;
-            continue;
-        }
-        let open_tok = next_token(src, name_tok.span.end)?;
-        if open_tok.text != "(" {
-            pos = open_tok.span.end;
-            continue;
-        }
-        let close_span = skip_paren_group(src, open_tok.span.end)?;
-        let after_params = next_token(src, close_span.end)?;
-        let (arrow_end, search_brace_from) = if after_params.text == "->" {
-            (Some(after_params.span.end), after_params.span.end)
-        } else {
-            (None, close_span.end)
-        };
-
-        let mut brace_cursor = search_brace_from;
-        let mut paren_depth = 0_u32;
-        let body_open = loop {
-            let t = next_token(src, brace_cursor)?;
-            if t.text == "(" {
-                paren_depth += 1;
-            } else if t.text == ")" {
-                paren_depth = paren_depth.saturating_sub(1);
-            } else if t.text == "{" && paren_depth == 0 {
-                break t.span.start;
-            }
-            brace_cursor = t.span.end;
-        };
-
-        return Some(EntryFnSpan {
-            attr_start,
-            extra_attrs: attr_name.span.end..attrs_end,
-            params_open: open_tok.span.start,
-            params_close: close_span.start,
-            arrow_end,
-            body_open,
-        });
+        pos = attr_name.span.end;
     }
     None
+}
+
+fn parse_entry_fn_after_stage(
+    src: &str,
+    attr_start: usize,
+    stage_end: usize,
+    fn_name: &str,
+) -> Option<EntryFnSpan> {
+    let (attrs_end, after_fn) = skip_extra_attrs_to_fn(src, stage_end)?;
+    let name_tok = next_token(src, after_fn)?;
+    if name_tok.text != fn_name {
+        return None;
+    }
+    let open_tok = next_token(src, name_tok.span.end)?;
+    if open_tok.text != "(" {
+        return None;
+    }
+    let close_span = skip_paren_group(src, open_tok.span.end)?;
+    let after_params = next_token(src, close_span.end)?;
+    let (arrow_end, search_brace_from) = if after_params.text == "->" {
+        (Some(after_params.span.end), after_params.span.end)
+    } else {
+        (None, close_span.end)
+    };
+    let body_open = find_fn_body_open(src, search_brace_from)?;
+    Some(EntryFnSpan {
+        attr_start,
+        extra_attrs: stage_end..attrs_end,
+        params_open: open_tok.span.start,
+        params_close: close_span.start,
+        arrow_end,
+        body_open,
+    })
+}
+
+/// Skips any additional attributes preceding `fn` (for example `@must_use` or `@diagnostic(...)`).
+fn skip_extra_attrs_to_fn(src: &str, start: usize) -> Option<(usize, usize)> {
+    let mut cursor = start;
+    let mut attrs_end = start;
+    loop {
+        let next = next_token(src, cursor)?;
+        if next.text == "@" {
+            let extra_name = next_token(src, next.span.end)?;
+            cursor = extra_name.span.end;
+            if let Some(maybe_paren) = next_token(src, cursor)
+                && maybe_paren.text == "("
+            {
+                cursor = skip_paren_group(src, maybe_paren.span.end)?.end;
+            }
+            attrs_end = cursor;
+            continue;
+        }
+        let after_fn = if next.text == "fn" {
+            next.span.end
+        } else {
+            next.span.start
+        };
+        return Some((attrs_end, after_fn));
+    }
+}
+
+fn find_fn_body_open(src: &str, mut cursor: usize) -> Option<usize> {
+    let mut paren_depth = 0_u32;
+    loop {
+        let t = next_token(src, cursor)?;
+        if t.text == "(" {
+            paren_depth += 1;
+        } else if t.text == ")" {
+            paren_depth = paren_depth.saturating_sub(1);
+        } else if t.text == "{" && paren_depth == 0 {
+            return Some(t.span.start);
+        }
+        cursor = t.span.end;
+    }
 }
 
 /// `raw_params` with [`VIEW_INDEX_PARAM`].

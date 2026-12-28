@@ -36,6 +36,39 @@ struct Link {
     rest: f32,
 }
 
+#[derive(Clone, Copy)]
+struct PreparedLink {
+    a: u16,
+    b: u16,
+    rest: f32,
+    rest2: f32,
+    wa: f32,
+    wb: f32,
+}
+
+impl PreparedLink {
+    fn from_link(link: Link, free: &[f32], stiffness: f32) -> Self {
+        let (a, b) = (usize::from(link.a), usize::from(link.b));
+        let inv_share = stiffness / (free[a] + free[b]);
+        Self {
+            a: link.a,
+            b: link.b,
+            rest: link.rest,
+            rest2: link.rest * link.rest,
+            wa: free[a] * inv_share,
+            wb: free[b] * inv_share,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SkinPin {
+    skin: Vec3,
+    normal: Vec3,
+    origin: Vec3,
+    clearance: f32,
+}
+
 impl Sheet {
     /// Simulates the sheet from where it is until it rests.
     pub(super) fn settle<F, G, H>(&mut self, cloth: &Cloth<F, G, H>)
@@ -47,7 +80,15 @@ impl Sheet {
         let points = &self.points;
         let at = |i: u16| points[usize::from(i)].pos;
         let ease: Vec<[f32; 2]> = points.iter().map(&cloth.ease).collect();
-        let clearance: Vec<f32> = points.iter().map(&cloth.clearance).collect();
+        let pins: Vec<SkinPin> = points
+            .iter()
+            .map(|p| SkinPin {
+                skin: p.skin,
+                normal: p.normal,
+                origin: p.pos,
+                clearance: (cloth.clearance)(p),
+            })
+            .collect();
         let free: Vec<f32> = points
             .iter()
             .map(|p| (1.0 - (cloth.hold)(p)).clamp(0.0, 1.0))
@@ -61,64 +102,72 @@ impl Sheet {
             for (a, b, c) in [(a, b, c), (b, c, a), (c, a, b)] {
                 let key = (a.min(b), a.max(b));
                 if let Some(&d) = corners.get(&key) {
-                    bends.push(Link {
-                        a: c,
-                        b: d,
-                        rest: at(c).distance(at(d)),
-                    });
+                    if free[usize::from(c)] + free[usize::from(d)] > 0.0 {
+                        bends.push(Link {
+                            a: c,
+                            b: d,
+                            rest: at(c).distance(at(d)),
+                        });
+                    }
                     continue;
                 }
                 corners.insert(key, c);
-                let d = at(b) - at(a);
-                let [up, around] =
-                    [0, 1].map(|k| 1.0 + 0.5 * (ease[usize::from(a)][k] + ease[usize::from(b)][k]));
-                let rest = Vec3::new(d.x * around, d.y * up, d.z * around).length();
-                edges.push(Link { a, b, rest });
+                if free[usize::from(a)] + free[usize::from(b)] > 0.0 {
+                    let d = at(b) - at(a);
+                    let [up, around] = [0, 1]
+                        .map(|k| 1.0 + 0.5 * (ease[usize::from(a)][k] + ease[usize::from(b)][k]));
+                    let rest = Vec3::new(d.x * around, d.y * up, d.z * around).length();
+                    edges.push(Link { a, b, rest });
+                }
             }
         }
 
-        let edges = in_waves(&edges, points.len());
-        let bends = in_waves(&bends, points.len());
+        let edges: Vec<PreparedLink> = in_waves(&edges, points.len())
+            .into_iter()
+            .map(|link| PreparedLink::from_link(link, &free, 1.0))
+            .collect();
+        let bends: Vec<PreparedLink> = in_waves(&bends, points.len())
+            .into_iter()
+            .map(|link| PreparedLink::from_link(link, &free, cloth.stiffness))
+            .collect();
 
         let mut x: Vec<Vec3> = points.iter().map(|p| p.pos).collect();
         // Something has to decide which way the cloth buckles first.
         for (i, x) in x.iter_mut().enumerate() {
-            *x += points[i].normal * (0.0012 * hash(i as i32, 61) * free[i]);
+            *x += pins[i].normal * (0.0012 * hash(i as i32, 61) * free[i]);
         }
+        let mut before = x.clone();
         let mut v = vec![Vec3::ZERO; x.len()];
+        const TETHER2: f32 = TETHER * TETHER;
         for _ in 0..STEPS {
-            let before = x.clone();
+            before.copy_from_slice(&x);
             for i in 0..x.len() {
                 v[i].y -= GRAVITY * DT;
                 x[i] += v[i] * (DT * free[i]);
             }
             for _ in 0..SWEEPS {
                 for link in &edges {
-                    pull(&mut x, &free, link, 1.0);
+                    pull_prepared(&mut x, link);
                 }
                 for link in &bends {
-                    let (a, b) = (usize::from(link.a), usize::from(link.b));
-                    // Only folding is resisted, not flattening.
-                    if x[a].distance_squared(x[b]) < link.rest * link.rest {
-                        pull(&mut x, &free, link, cloth.stiffness);
-                    }
+                    pull_bend(&mut x, link);
                 }
-                for (i, p) in points.iter().enumerate() {
-                    let gap = (x[i] - p.skin).dot(p.normal);
-                    if gap < clearance[i] {
-                        x[i] += p.normal * (clearance[i] - gap);
+                for (xi, pin) in x.iter_mut().zip(&pins) {
+                    let gap = (*xi - pin.skin).dot(pin.normal);
+                    if gap < pin.clearance {
+                        *xi += pin.normal * (pin.clearance - gap);
                     }
-                    let slid = x[i] - p.pos;
-                    let far = slid.length();
-                    if far > TETHER {
-                        x[i] = p.pos + slid * (TETHER / far);
+                    let slid = *xi - pin.origin;
+                    let far2 = slid.length_squared();
+                    if far2 > TETHER2 {
+                        *xi = pin.origin + slid * (TETHER / far2.sqrt());
                     }
                 }
             }
-            for (i, p) in points.iter().enumerate() {
+            for (i, pin) in pins.iter().enumerate() {
                 v[i] = (x[i] - before[i]) * (0.85 / DT);
                 // Friction on the skin.
-                if (x[i] - p.skin).dot(p.normal) < clearance[i] + 0.0005 {
+                if (x[i] - pin.skin).dot(pin.normal) < pin.clearance + 0.0005 {
                     v[i] *= 0.35;
                 }
             }
@@ -127,6 +176,35 @@ impl Sheet {
             p.pos = x;
         }
     }
+}
+
+#[inline]
+fn pull_prepared(x: &mut [Vec3], link: &PreparedLink) {
+    let (a, b) = (usize::from(link.a), usize::from(link.b));
+    let d = x[b] - x[a];
+    let len2 = d.length_squared();
+    if len2 < 1e-14 {
+        return;
+    }
+    let length = len2.sqrt();
+    let corr = (length - link.rest) / length;
+    x[a] += d * (corr * link.wa);
+    x[b] -= d * (corr * link.wb);
+}
+
+#[inline]
+fn pull_bend(x: &mut [Vec3], link: &PreparedLink) {
+    let (a, b) = (usize::from(link.a), usize::from(link.b));
+    let d = x[b] - x[a];
+    let len2 = d.length_squared();
+    // Only folding is resisted, not flattening.
+    if len2 >= link.rest2 || len2 < 1e-14 {
+        return;
+    }
+    let length = len2.sqrt();
+    let corr = (length - link.rest) / length;
+    x[a] += d * (corr * link.wa);
+    x[b] -= d * (corr * link.wb);
 }
 
 /// Sorts `links` between `points` into waves: each link comes right after the last one that shares
@@ -151,6 +229,7 @@ fn in_waves(links: &[Link], points: usize) -> Vec<Link> {
     waves.into_iter().map(|(_, link)| link).collect()
 }
 
+#[cfg(test)]
 fn pull(x: &mut [Vec3], free: &[f32], link: &Link, stiffness: f32) {
     let (a, b) = (usize::from(link.a), usize::from(link.b));
     let share = free[a] + free[b];
