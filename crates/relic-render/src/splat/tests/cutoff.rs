@@ -74,3 +74,57 @@ fn both_fragment_cutoffs_draw_the_same_picture() {
         }
     }
 }
+
+#[cfg(feature = "compute")]
+#[test]
+fn gpu_projected_and_hi_t_cull_matches_cpu_reference() {
+    let Ok(gpu) = GpuContext::headless() else {
+        return;
+    };
+    for samples in [1u32, 4u32] {
+        let formats = TargetFormats {
+            samples,
+            ..TargetFormats::default()
+        };
+        let target = OffscreenTarget::new(&gpu.device, SIZE.0, SIZE.1, formats);
+        let pass = SplatPass::new(&gpu.device, formats);
+        if !pass.supports_gpu_sort() {
+            return;
+        }
+        // 1. Deterministic Z-stratified dense cloud (16k splats, unique 16-bit depth buckets)
+        //    so PSNR isolates Hi-T occlusion culling + pre-projection from bucket tie-breaking.
+        let stratified = GaussianSplatCloud::from_splats(
+            (0..16_000)
+                .map(|i| {
+                    let unit = |channel| hash(i, channel) * 2.0 - 1.0;
+                    let z = -1.5 + (i as f32) * (3.0 / 16_000.0);
+                    let shape = Vec3::new(0.02 + 0.06 * hash(i, 4), 0.02, 0.02 + 0.04 * hash(i, 5));
+                    GaussianSplat::new(
+                        Vec3::new(unit(1) * 1.2, unit(2) * 1.2, z),
+                        shape,
+                        Quat::from_euler(glam::EulerRot::XYZ, unit(6) * 3.0, unit(7), 0.0),
+                    )
+                    .with_color([hash(i, 8), hash(i, 9), hash(i, 10)])
+                    .with_opacity(0.6)
+                })
+                .collect(),
+        );
+        let camera = camera_at(Vec3::new(0.0, 0.0, 4.0));
+        let mut cpu_mesh = pass
+            .upload(&gpu.device, &gpu.queue, &stratified)
+            .unwrap()
+            .with_sort_mode(SplatSortMode::Cpu);
+        let mut gpu_mesh = pass
+            .upload(&gpu.device, &gpu.queue, &stratified)
+            .unwrap()
+            .with_sort_mode(SplatSortMode::Auto);
+        let img_cpu = render(&gpu, &pass, &target, &mut [&mut cpu_mesh], &camera);
+        let img_gpu = render(&gpu, &pass, &target, &mut [&mut gpu_mesh], &camera);
+        let score = psnr(&img_cpu, &img_gpu);
+        eprintln!("Hi-T parity {samples}x MSAA (16k dense stratified): PSNR = {score:.2} dB");
+        assert!(
+            score > 55.0,
+            "Hi-T + projected GPU path must preserve PSNR > 55 dB ({samples}x: {score:.2} dB)"
+        );
+    }
+}

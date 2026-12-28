@@ -15,6 +15,7 @@ use super::composite::CompositePipelines;
 use super::contact::OcclusionStage;
 #[cfg(feature = "compute")]
 use super::froxel::{FroxelStage, supports_froxel_compute};
+use super::fused_wgsl::FusedCompositePipelines;
 use super::outline::OutlineOverlayPipelines;
 use super::outline_mask::OutlineMaskPipeline;
 #[cfg(feature = "compute")]
@@ -39,6 +40,10 @@ use crate::parallel_compile::run_parallel;
 
 enum CoreWarmTask {
     Composite {
+        format: wgpu::TextureFormat,
+        key: CompositeKey,
+    },
+    FusedComposite {
         format: wgpu::TextureFormat,
         key: CompositeKey,
     },
@@ -98,6 +103,12 @@ enum PostWarmTask {
 
 enum CoreWarmResult {
     Composite {
+        format: wgpu::TextureFormat,
+        key: CompositeKey,
+        shader: Option<wgpu::ShaderModule>,
+        pipeline: wgpu::RenderPipeline,
+    },
+    FusedComposite {
         format: wgpu::TextureFormat,
         key: CompositeKey,
         shader: Option<wgpu::ShaderModule>,
@@ -203,6 +214,7 @@ struct WarmCompileCx<'a> {
     device: &'a wgpu::Device,
     multisampled: bool,
     composite_ref: Option<&'a CompositePipelines>,
+    fused_composite_ref: Option<&'a FusedCompositePipelines>,
     outline_ref: Option<&'a OutlineOverlayPipelines>,
     fxaa_pl: &'a wgpu::PipelineLayout,
     fxaa_shader: &'a wgpu::ShaderModule,
@@ -230,6 +242,20 @@ impl WarmCompileCx<'_> {
                     comp.build_pipeline(device, format, key)
                 };
                 CoreWarmResult::Composite {
+                    format,
+                    key,
+                    shader,
+                    pipeline,
+                }
+            }
+            CoreWarmTask::FusedComposite { format, key } => {
+                let (shader, pipeline) = if let Some(comp) = self.fused_composite_ref {
+                    comp.build_pipeline(device, format, key)
+                } else {
+                    let comp = FusedCompositePipelines::new(device, self.multisampled);
+                    comp.build_pipeline(device, format, key)
+                };
+                CoreWarmResult::FusedComposite {
                     format,
                     key,
                     shader,
@@ -438,6 +464,11 @@ impl EffectComposer {
                 self.composite_msaa.as_ref(),
                 self.composite_1x.as_ref(),
             ),
+            fused_composite_ref: pick_msaa(
+                multisampled,
+                self.fused_composite_msaa.as_ref(),
+                self.fused_composite_1x.as_ref(),
+            ),
             outline_ref: pick_msaa(
                 multisampled,
                 self.outline_msaa.as_ref(),
@@ -490,22 +521,45 @@ impl EffectComposer {
             color_format
         };
 
+        #[cfg(feature = "lens-flare")]
+        let lens_flare_on = cfg.lens_flare_active();
+        #[cfg(not(feature = "lens-flare"))]
+        let lens_flare_on = false;
+
         for comp_key in [Some(plain_key), passes_key].into_iter().flatten() {
-            let composite = if multisampled {
-                &mut self.composite_msaa
+            if comp_key.bloom && !lens_flare_on {
+                let fused = if multisampled {
+                    &mut self.fused_composite_msaa
+                } else {
+                    &mut self.fused_composite_1x
+                };
+                let missing = !fused
+                    .as_ref()
+                    .is_some_and(|c| c.get(composite_format, comp_key).is_some());
+                plan.push_if(missing, || {
+                    fused.get_or_insert_with(|| FusedCompositePipelines::new(device, multisampled));
+                    PostWarmTask::Core(CoreWarmTask::FusedComposite {
+                        format: composite_format,
+                        key: comp_key,
+                    })
+                });
             } else {
-                &mut self.composite_1x
-            };
-            let missing = !composite
-                .as_ref()
-                .is_some_and(|c| c.get(composite_format, comp_key).is_some());
-            plan.push_if(missing, || {
-                composite.get_or_insert_with(|| CompositePipelines::new(device, multisampled));
-                PostWarmTask::Core(CoreWarmTask::Composite {
-                    format: composite_format,
-                    key: comp_key,
-                })
-            });
+                let composite = if multisampled {
+                    &mut self.composite_msaa
+                } else {
+                    &mut self.composite_1x
+                };
+                let missing = !composite
+                    .as_ref()
+                    .is_some_and(|c| c.get(composite_format, comp_key).is_some());
+                plan.push_if(missing, || {
+                    composite.get_or_insert_with(|| CompositePipelines::new(device, multisampled));
+                    PostWarmTask::Core(CoreWarmTask::Composite {
+                        format: composite_format,
+                        key: comp_key,
+                    })
+                });
+            }
         }
 
         // The project's own passes, on this thread: they may hold anything.
@@ -716,6 +770,20 @@ impl EffectComposer {
                     &mut self.composite_1x,
                 )
                 .get_or_insert_with(|| CompositePipelines::new(device, multisampled));
+                comp.insert_pipeline(format, key, shader, pipeline);
+            }
+            CoreWarmResult::FusedComposite {
+                format,
+                key,
+                shader,
+                pipeline,
+            } => {
+                let comp = pick_msaa(
+                    multisampled,
+                    &mut self.fused_composite_msaa,
+                    &mut self.fused_composite_1x,
+                )
+                .get_or_insert_with(|| FusedCompositePipelines::new(device, multisampled));
                 comp.insert_pipeline(format, key, shader, pipeline);
             }
             CoreWarmResult::Fxaa { format, pipeline } => {

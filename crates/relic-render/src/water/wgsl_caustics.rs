@@ -120,12 +120,18 @@ fn has_foreground_in_quad(uv: vec2<f32>, surface_depth: f32) -> bool {
     return min(min(d00, d10), min(d01, d11)) <= surface_depth;
 }
 
+fn pow5(x: f32) -> f32 {
+    let x2 = x * x;
+    return x2 * x2 * x;
+}
+
 fn texel_is_underwater(
     texel: vec2<i32>,
-    size: vec2<f32>,
+    inv_size: vec2<f32>,
     max_texel: vec2<i32>,
-    surface_pos: vec3<f32>,
-    up: vec3<f32>,
+    inv_vp_up: vec4<f32>,
+    inv_vp_w: vec4<f32>,
+    max_under_h: f32,
     surface_depth: f32,
 ) -> bool {
     let clamped = clamp(texel, vec2<i32>(0), max_texel);
@@ -133,11 +139,10 @@ fn texel_is_underwater(
     if (depth <= surface_depth) || (depth >= 1.0) {
         return false;
     }
-    let uv = (vec2<f32>(clamped) + vec2<f32>(0.5)) / size;
+    let uv = (vec2<f32>(clamped) + vec2<f32>(0.5)) * inv_size;
     let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    let world = u.inv_view_proj * ndc;
-    let pos = world.xyz / world.w;
-    return dot(surface_pos - pos, up) > 0.002;
+    let world_h = dot(ndc, inv_vp_up) / dot(ndc, inv_vp_w);
+    return world_h < max_under_h;
 }
 
 // Validates that a refracted tap lands inside the viewport, behind the water surface, and below
@@ -153,12 +158,26 @@ fn valid_underwater_tap(
         return vec4<f32>(0.0);
     }
     let size = vec2<f32>(textureDimensions(scene_depth));
+    let inv_size = vec2<f32>(1.0) / size;
     let max_texel = vec2<i32>(size) - vec2<i32>(1);
     let base = vec2<i32>(floor(uv * size - vec2<f32>(0.5)));
-    if !texel_is_underwater(base, size, max_texel, surface_pos, up, surface_depth)
-        || !texel_is_underwater(base + vec2<i32>(1, 0), size, max_texel, surface_pos, up, surface_depth)
-        || !texel_is_underwater(base + vec2<i32>(0, 1), size, max_texel, surface_pos, up, surface_depth)
-        || !texel_is_underwater(base + vec2<i32>(1, 1), size, max_texel, surface_pos, up, surface_depth)
+    let inv_vp_up = vec4<f32>(
+        dot(u.inv_view_proj[0].xyz, up),
+        dot(u.inv_view_proj[1].xyz, up),
+        dot(u.inv_view_proj[2].xyz, up),
+        dot(u.inv_view_proj[3].xyz, up),
+    );
+    let inv_vp_w = vec4<f32>(
+        u.inv_view_proj[0].w,
+        u.inv_view_proj[1].w,
+        u.inv_view_proj[2].w,
+        u.inv_view_proj[3].w,
+    );
+    let max_under_h = dot(surface_pos, up) - 0.002;
+    if !texel_is_underwater(base, inv_size, max_texel, inv_vp_up, inv_vp_w, max_under_h, surface_depth)
+        || !texel_is_underwater(base + vec2<i32>(1, 0), inv_size, max_texel, inv_vp_up, inv_vp_w, max_under_h, surface_depth)
+        || !texel_is_underwater(base + vec2<i32>(0, 1), inv_size, max_texel, inv_vp_up, inv_vp_w, max_under_h, surface_depth)
+        || !texel_is_underwater(base + vec2<i32>(1, 1), inv_size, max_texel, inv_vp_up, inv_vp_w, max_under_h, surface_depth)
     {
         return vec4<f32>(0.0);
     }
@@ -271,7 +290,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let sin2_t = eta_uw * eta_uw * max(1.0 - cos_i * cos_i, 0.0);
         let k = 1.0 - sin2_t;
         let cos_t = sqrt(max(k, 0.0));
-        let fresnel_uw = select(1.0, f0 + (1.0 - f0) * pow(1.0 - cos_t, 5.0), k > 0.0);
+        let fresnel_uw = select(1.0, f0 + (1.0 - f0) * pow5(1.0 - cos_t), k > 0.0);
         let sigma = max(-log(clamp(u.shallow_clarity.rgb, vec3<f32>(0.04), vec3<f32>(0.98))), vec3<f32>(0.08));
 
         var window_lit = vec3<f32>(0.0);
@@ -330,7 +349,13 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
             }
 
             let sun_align = max(dot(air_dir, sun_dir), 0.0);
-            let sun_glow = (pow(sun_align, 96.0) * 1.4 + pow(sun_align, 12.0) * 0.14)
+            let sa2 = sun_align * sun_align;
+            let sa4 = sa2 * sa2;
+            let sa12 = sa4 * sa4 * sa4;
+            let sa24 = sa12 * sa12;
+            let sa48 = sa24 * sa24;
+            let sa96 = sa48 * sa48;
+            let sun_glow = (sa96 * 1.4 + sa12 * 0.14)
                 * smoothstep(0.0, 0.08, dot(sun_dir, up));
     //@hook:            window_lit += _relic_hook_sky(u.sun_flags.rgb * sun_glow, air_dir);
             window_lit += u.sun_flags.rgb * sun_glow; //@nohook
@@ -397,7 +422,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     }
 
     let ndotv = clamp(dot(normal, view), 0.0, 1.0);
-    let fresnel = f0 + (1.0 - f0) * pow(1.0 - ndotv, 5.0);
+    let fresnel = f0 + (1.0 - f0) * pow5(1.0 - ndotv);
 
     // The reflected ray never dips under the surface.
     var refl = reflect(-view, normal);
@@ -436,7 +461,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let ndoth = clamp(dot(normal, half_dir), 0.0, 1.0);
         let denom = ndoth * ndoth * (alpha * alpha - 1.0) + 1.0;
         let lobe = alpha * alpha / (3.14159265 * denom * denom);
-        let f_half = f0 + (1.0 - f0) * pow(1.0 - clamp(dot(half_dir, view), 0.0, 1.0), 5.0);
+        let f_half = f0 + (1.0 - f0) * pow5(1.0 - clamp(dot(half_dir, view), 0.0, 1.0));
         glitter = u.sun_flags.rgb * min(lobe * f_half * 0.25 / max(ndotv, 0.1), 64.0)
             * smoothstep(0.0, 0.05, dot(sun_dir, up));
     }
