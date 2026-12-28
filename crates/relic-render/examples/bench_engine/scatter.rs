@@ -2,6 +2,7 @@
 //! one `Mesh` node per prop.
 
 use super::*;
+use relic_core::BlendMode;
 
 pub(crate) const SCATTER_COUNT: usize = 50_000;
 pub(crate) const SCATTER_PICKS: usize = 2_000;
@@ -128,6 +129,39 @@ pub(crate) fn scatter_scene(scatter: Scatter) -> (Scene, Camera, NodeId) {
         900.0,
     );
     (scene, camera, root)
+}
+
+/// Pillars of [`fading_scene`].
+pub(crate) const FADING_COUNT: usize = 20_000;
+
+/// A dense field of half-faded pillars with two levels of detail in one [`InstancedMesh`], which hide
+/// one another if they write depth and show through one another if not.
+pub(crate) fn fading_scene(depth_write: bool) -> (Scene, Camera) {
+    let mut scene =
+        Scene::new().with_directional_light(DirectionalLight::new(Vec3::new(-0.5, 0.8, 0.3), 1.2));
+    let mut material = StandardMaterial::dielectric_hex(0xd0d4dc, 0.5);
+    material.opacity = 0.5;
+    material.blend_mode = BlendMode::Alpha;
+    material.depth_write = depth_write;
+    let at = (0..FADING_COUNT).map(|i| {
+        let k = i as i32;
+        Transform::from_xyz((hash(k, 0) - 0.5) * 160.0, 1.0, (hash(k, 2) - 0.5) * 160.0)
+            .with_rotation(Quat::from_rotation_y(hash(k, 3) * TAU))
+    });
+    scene.add_instanced_mesh(
+        InstancedMesh::from_transforms(CapsuleGeometry::new(0.3, 1.4, 8, 24), material, at)
+            .with_lod_level(30.0, CapsuleGeometry::new(0.3, 1.4, 3, 8)),
+    );
+    let camera = Camera::perspective(
+        Vec3::new(0.0, 3.0, 80.0),
+        Vec3::new(0.0, 0.0, 20.0),
+        Vec3::Y,
+        0.9,
+        RETINA_WIDTH as f32 / RETINA_HEIGHT as f32,
+        0.1,
+        300.0,
+    );
+    (scene, camera)
 }
 
 /// Time of one `Scene::pick_screen` over a grid of screen positions, and how many rays hit.

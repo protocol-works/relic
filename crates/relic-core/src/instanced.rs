@@ -38,8 +38,9 @@ const ZERO_AABB: Aabb = Aabb {
 /// A translucent material is sorted against the rest of the scene as one object, which
 /// [`Self::render_order`] overrides. Among themselves only the instances of a mesh with levels of
 /// detail are sorted: farthest first, or nearest first if [`StandardMaterial::depth_write`] is set,
-/// so that each hides what is behind it and all of them fade as one. [`StandardMaterial::wireframe`] is not drawn, and the
-/// instances are lit by the scene environment, never by a [`crate::CubeCamera`] probe.
+/// so that each hides what is behind it and all of them fade as one.
+/// [`StandardMaterial::wireframe`] is not drawn, and the instances are lit by the scene environment,
+/// never by a [`crate::CubeCamera`] probe.
 #[derive(Debug)]
 pub struct InstancedMesh {
     /// Label of the scene node this mesh is attached to.
