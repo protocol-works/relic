@@ -22,6 +22,11 @@ use super::create_2d_attachment;
 #[cfg(feature = "postfx-extended")]
 use super::ssr_surface::{SURFACE_NORMAL_FORMAT, SURFACE_SPECULAR_FORMAT, SsrSurfacePipeline};
 #[cfg(feature = "postfx-extended")]
+mod f16_wgsl;
+
+#[cfg(feature = "postfx-extended")]
+use self::f16_wgsl::SSR_COMPOSITE_F16_WGSL;
+#[cfg(feature = "postfx-extended")]
 use super::ssr_wgsl::{
     SSR_COMPOSITE_WGSL, SSR_FILTER_WGSL, SSR_HIZ_DOWN_WGSL, SSR_HIZ_MIP0_WGSL,
     SSR_PYRAMID_DOWN_WGSL, SSR_TRACE_WGSL, SSR_UNIFORMS_WGSL,
@@ -29,8 +34,8 @@ use super::ssr_wgsl::{
 #[cfg(feature = "postfx-extended")]
 use super::stage::{
     Attachment, StageCx, buffer_entry, camera_near, depth_entry, fullscreen_pass,
-    fullscreen_pipeline, fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer,
-    view_entry,
+    fullscreen_pipeline, fullscreen_shader, fullscreen_shader_maybe_f16, sampler_bind,
+    sampler_entry, uniform_buffer, view_entry,
 };
 #[cfg(feature = "postfx-extended")]
 use super::taa::{is_camera_cut, reprojection_matrix};
@@ -869,6 +874,7 @@ impl SsrStage {
             count: None,
         };
 
+        let use_f16 = crate::context::supports_shader_f16(device);
         let hiz_mip0_src = format!("{SSR_UNIFORMS_WGSL}\n{SSR_HIZ_MIP0_WGSL}");
         let hiz_mip0_shader = fullscreen_shader(
             device,
@@ -890,11 +896,19 @@ impl SsrStage {
         let filter_src = format!("{SSR_UNIFORMS_WGSL}\n{SSR_FILTER_WGSL}");
         let filter_shader =
             fullscreen_shader(device, "relic-ssr-filter-shader", Some(msaa), &filter_src);
-        let composite_src = format!("{SSR_UNIFORMS_WGSL}\n{SSR_COMPOSITE_WGSL}");
-        let composite_shader = fullscreen_shader(
+        let composite_src = format!(
+            "{SSR_UNIFORMS_WGSL}\n{}",
+            if use_f16 {
+                SSR_COMPOSITE_F16_WGSL
+            } else {
+                SSR_COMPOSITE_WGSL
+            }
+        );
+        let composite_shader = fullscreen_shader_maybe_f16(
             device,
             "relic-ssr-composite-shader",
             Some(msaa),
+            use_f16,
             &composite_src,
         );
 

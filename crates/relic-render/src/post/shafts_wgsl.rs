@@ -125,13 +125,15 @@ fn shaft_gobo_slot(light_idx: u32) -> i32 {
     }
 }
 
-fn sample_shaft_gobo(slot_idx: u32, p: vec3<f32>) -> vec3<f32> {
-    let slot = u.gobos[min(slot_idx, 7u)];
-    let tile_size = slot.atlas_rect.z;
-    if slot.atlas_rect.w < 0.5 || tile_size <= 0.0 {
+fn sample_shaft_gobo_clip(
+    clip: vec4<f32>,
+    atlas_rect: vec4<f32>,
+    half_texel: vec2<f32>,
+) -> vec3<f32> {
+    let tile_size = atlas_rect.z;
+    if atlas_rect.w < 0.5 || tile_size <= 0.0 {
         return vec3<f32>(1.0);
     }
-    let clip = slot.light_view_proj * vec4<f32>(p, 1.0);
     if clip.w <= 1e-5 {
         return vec3<f32>(0.0);
     }
@@ -140,9 +142,7 @@ fn sample_shaft_gobo(slot_idx: u32, p: vec3<f32>) -> vec3<f32> {
     if local_uv.x < 0.0 || local_uv.x > 1.0 || local_uv.y < 0.0 || local_uv.y > 1.0 {
         return vec3<f32>(0.0);
     }
-    let tile_min = slot.atlas_rect.xy;
-    let dims = vec2<f32>(max(textureDimensions(gobo_atlas, 0), vec2<u32>(1u)));
-    let half_texel = vec2<f32>(0.5) / dims;
+    let tile_min = atlas_rect.xy;
     let uv = clamp(
         tile_min + local_uv * tile_size,
         tile_min + half_texel,
@@ -222,99 +222,65 @@ struct March {
     half_texel: vec2<f32>,
 };
 
-// Light of a directional light reaching each sample, summed with the haze's attenuation: the
-// first cascade that contains a sample decides, then the first one it lies past the far side of.
-// Cascade coordinates are affine along the ray, so each step is one addition per cascade.
-fn march_directional(base_slot: u32, cascades: u32, m: March) -> f32 {
-    let margin = select(0.0, 0.02, cascades > 1u);
-    let s0 = u.shadows[min(base_slot, 15u)];
-    let s1 = u.shadows[min(base_slot + 1u, 15u)];
-    let s2 = u.shadows[min(base_slot + 2u, 15u)];
-    let s3 = u.shadows[min(base_slot + 3u, 15u)];
-    var clip0 = s0.light_view_proj * vec4<f32>(m.p0, 1.0);
-    var clip1 = s1.light_view_proj * vec4<f32>(m.p0, 1.0);
-    var clip2 = s2.light_view_proj * vec4<f32>(m.p0, 1.0);
-    var clip3 = s3.light_view_proj * vec4<f32>(m.p0, 1.0);
-    let dclip0 = s0.light_view_proj * vec4<f32>(m.dp, 0.0);
-    let dclip1 = s1.light_view_proj * vec4<f32>(m.dp, 0.0);
-    let dclip2 = s2.light_view_proj * vec4<f32>(m.dp, 0.0);
-    let dclip3 = s3.light_view_proj * vec4<f32>(m.dp, 0.0);
+fn is_ortho_matrix(mat: mat4x4<f32>) -> bool {
+    return abs(mat[0].w) < 1e-4
+        && abs(mat[1].w) < 1e-4
+        && abs(mat[2].w) < 1e-4
+        && abs(mat[3].w - 1.0) < 1e-4;
+}
+
+fn march_directional_ortho(base_slot: u32, cascades: u32, margin: f32, m: March) -> f32 {
     let lo = margin;
     let hi = 1.0 - margin;
-    let ortho = abs(clip0.w - 1.0) < 1e-4 && abs(dclip0.w) < 1e-4
-        && (cascades <= 1u || (abs(clip1.w - 1.0) < 1e-4 && abs(dclip1.w) < 1e-4))
-        && (cascades <= 2u || (abs(clip2.w - 1.0) < 1e-4 && abs(dclip2.w) < 1e-4))
-        && (cascades <= 3u || (abs(clip3.w - 1.0) < 1e-4 && abs(dclip3.w) < 1e-4));
+    let s0_idx = min(base_slot, 15u);
+    let s1_idx = min(base_slot + 1u, 15u);
+    let s2_idx = min(base_slot + 2u, 15u);
+    let s3_idx = min(base_slot + 3u, 15u);
+
+    let m0 = u.shadows[s0_idx].light_view_proj;
+    let c0 = m0[0].xyz * m.p0.x + m0[1].xyz * m.p0.y + m0[2].xyz * m.p0.z + m0[3].xyz;
+    let dc0 = m0[0].xyz * m.dp.x + m0[1].xyz * m.dp.y + m0[2].xyz * m.dp.z;
+    var uvz0 = vec3<f32>(c0.x * 0.5 + 0.5, 0.5 - c0.y * 0.5, c0.z);
+    let duvz0 = vec3<f32>(dc0.x * 0.5, -dc0.y * 0.5, dc0.z);
+
+    var uvz1 = vec3<f32>(0.0);
+    var duvz1 = vec3<f32>(0.0);
+    if cascades > 1u {
+        let m1 = u.shadows[s1_idx].light_view_proj;
+        let c1 = m1[0].xyz * m.p0.x + m1[1].xyz * m.p0.y + m1[2].xyz * m.p0.z + m1[3].xyz;
+        let dc1 = m1[0].xyz * m.dp.x + m1[1].xyz * m.dp.y + m1[2].xyz * m.dp.z;
+        uvz1 = vec3<f32>(c1.x * 0.5 + 0.5, 0.5 - c1.y * 0.5, c1.z);
+        duvz1 = vec3<f32>(dc1.x * 0.5, -dc1.y * 0.5, dc1.z);
+    }
+
+    var uvz2 = vec3<f32>(0.0);
+    var duvz2 = vec3<f32>(0.0);
+    if cascades > 2u {
+        let m2 = u.shadows[s2_idx].light_view_proj;
+        let c2 = m2[0].xyz * m.p0.x + m2[1].xyz * m.p0.y + m2[2].xyz * m.p0.z + m2[3].xyz;
+        let dc2 = m2[0].xyz * m.dp.x + m2[1].xyz * m.dp.y + m2[2].xyz * m.dp.z;
+        uvz2 = vec3<f32>(c2.x * 0.5 + 0.5, 0.5 - c2.y * 0.5, c2.z);
+        duvz2 = vec3<f32>(dc2.x * 0.5, -dc2.y * 0.5, dc2.z);
+    }
+
+    var uvz3 = vec3<f32>(0.0);
+    var duvz3 = vec3<f32>(0.0);
+    if cascades > 3u {
+        let m3 = u.shadows[s3_idx].light_view_proj;
+        let c3 = m3[0].xyz * m.p0.x + m3[1].xyz * m.p0.y + m3[2].xyz * m.p0.z + m3[3].xyz;
+        let dc3 = m3[0].xyz * m.dp.x + m3[1].xyz * m.dp.y + m3[2].xyz * m.dp.z;
+        uvz3 = vec3<f32>(c3.x * 0.5 + 0.5, 0.5 - c3.y * 0.5, c3.z);
+        duvz3 = vec3<f32>(dc3.x * 0.5, -dc3.y * 0.5, dc3.z);
+    }
 
     var atten = m.atten0;
     var vis_accum = 0.0;
-    if ortho {
-        var uvz0 = vec3<f32>(clip0.x * 0.5 + 0.5, 0.5 - clip0.y * 0.5, clip0.z);
-        var uvz1 = vec3<f32>(clip1.x * 0.5 + 0.5, 0.5 - clip1.y * 0.5, clip1.z);
-        var uvz2 = vec3<f32>(clip2.x * 0.5 + 0.5, 0.5 - clip2.y * 0.5, clip2.z);
-        var uvz3 = vec3<f32>(clip3.x * 0.5 + 0.5, 0.5 - clip3.y * 0.5, clip3.z);
-        let duvz0 = vec3<f32>(dclip0.x * 0.5, -dclip0.y * 0.5, dclip0.z);
-        let duvz1 = vec3<f32>(dclip1.x * 0.5, -dclip1.y * 0.5, dclip1.z);
-        let duvz2 = vec3<f32>(dclip2.x * 0.5, -dclip2.y * 0.5, dclip2.z);
-        let duvz3 = vec3<f32>(dclip3.x * 0.5, -dclip3.y * 0.5, dclip3.z);
-        for (var i: u32 = 0u; i < m.steps; i = i + 1u) {
-            var vis = 1.0;
-            var decided = false;
-            var past_far = vec2<f32>(1.0, 0.0);
-
-            let l0 = slot_light_uvz(uvz0, s0.atlas_rect_bias, lo, hi, m.half_texel);
-            if l0.y > 0.75 {
-                vis = l0.x;
-                decided = true;
-            } else if l0.y > 0.25 {
-                past_far = l0;
-            }
-            if !decided && cascades > 1u {
-                let l1 = slot_light_uvz(uvz1, s1.atlas_rect_bias, lo, hi, m.half_texel);
-                if l1.y > 0.75 {
-                    vis = l1.x;
-                    decided = true;
-                } else if l1.y > 0.25 && past_far.y < 0.25 {
-                    past_far = l1;
-                }
-            }
-            if !decided && cascades > 2u {
-                let l2 = slot_light_uvz(uvz2, s2.atlas_rect_bias, lo, hi, m.half_texel);
-                if l2.y > 0.75 {
-                    vis = l2.x;
-                    decided = true;
-                } else if l2.y > 0.25 && past_far.y < 0.25 {
-                    past_far = l2;
-                }
-            }
-            if !decided && cascades > 3u {
-                let l3 = slot_light_uvz(uvz3, s3.atlas_rect_bias, lo, hi, m.half_texel);
-                if l3.y > 0.75 {
-                    vis = l3.x;
-                    decided = true;
-                } else if l3.y > 0.25 && past_far.y < 0.25 {
-                    past_far = l3;
-                }
-            }
-            if !decided {
-                vis = past_far.x;
-            }
-            vis_accum += vis * atten;
-            uvz0 += duvz0;
-            if cascades > 1u { uvz1 += duvz1; }
-            if cascades > 2u { uvz2 += duvz2; }
-            if cascades > 3u { uvz3 += duvz3; }
-            atten *= m.atten_step;
-        }
-        return vis_accum;
-    }
-
     for (var i: u32 = 0u; i < m.steps; i = i + 1u) {
         var vis = 1.0;
         var decided = false;
         var past_far = vec2<f32>(1.0, 0.0);
 
-        let l0 = slot_light_clip(clip0, s0.atlas_rect_bias, margin, m.half_texel);
+        let l0 = slot_light_uvz(uvz0, u.shadows[s0_idx].atlas_rect_bias, lo, hi, m.half_texel);
         if l0.y > 0.75 {
             vis = l0.x;
             decided = true;
@@ -322,7 +288,7 @@ fn march_directional(base_slot: u32, cascades: u32, m: March) -> f32 {
             past_far = l0;
         }
         if !decided && cascades > 1u {
-            let l1 = slot_light_clip(clip1, s1.atlas_rect_bias, margin, m.half_texel);
+            let l1 = slot_light_uvz(uvz1, u.shadows[s1_idx].atlas_rect_bias, lo, hi, m.half_texel);
             if l1.y > 0.75 {
                 vis = l1.x;
                 decided = true;
@@ -331,7 +297,7 @@ fn march_directional(base_slot: u32, cascades: u32, m: March) -> f32 {
             }
         }
         if !decided && cascades > 2u {
-            let l2 = slot_light_clip(clip2, s2.atlas_rect_bias, margin, m.half_texel);
+            let l2 = slot_light_uvz(uvz2, u.shadows[s2_idx].atlas_rect_bias, lo, hi, m.half_texel);
             if l2.y > 0.75 {
                 vis = l2.x;
                 decided = true;
@@ -340,7 +306,7 @@ fn march_directional(base_slot: u32, cascades: u32, m: March) -> f32 {
             }
         }
         if !decided && cascades > 3u {
-            let l3 = slot_light_clip(clip3, s3.atlas_rect_bias, margin, m.half_texel);
+            let l3 = slot_light_uvz(uvz3, u.shadows[s3_idx].atlas_rect_bias, lo, hi, m.half_texel);
             if l3.y > 0.75 {
                 vis = l3.x;
                 decided = true;
@@ -352,13 +318,59 @@ fn march_directional(base_slot: u32, cascades: u32, m: March) -> f32 {
             vis = past_far.x;
         }
         vis_accum += vis * atten;
-        clip0 += dclip0;
-        clip1 += dclip1;
-        clip2 += dclip2;
-        clip3 += dclip3;
+        uvz0 += duvz0;
+        if cascades > 1u { uvz1 += duvz1; }
+        if cascades > 2u { uvz2 += duvz2; }
+        if cascades > 3u { uvz3 += duvz3; }
         atten *= m.atten_step;
     }
     return vis_accum;
+}
+
+fn march_directional_persp(base_slot: u32, cascades: u32, margin: f32, m: March) -> f32 {
+    var p = m.p0;
+    var atten = m.atten0;
+    var vis_accum = 0.0;
+    for (var i: u32 = 0u; i < m.steps; i = i + 1u) {
+        var vis = 1.0;
+        var decided = false;
+        var past_far = vec2<f32>(1.0, 0.0);
+        for (var c: u32 = 0u; c < cascades; c = c + 1u) {
+            let slot_idx = min(base_slot + c, 15u);
+            let clip = u.shadows[slot_idx].light_view_proj * vec4<f32>(p, 1.0);
+            let l = slot_light_clip(clip, u.shadows[slot_idx].atlas_rect_bias, margin, m.half_texel);
+            if l.y > 0.75 {
+                vis = l.x;
+                decided = true;
+                break;
+            }
+            if l.y > 0.25 && past_far.y < 0.25 {
+                past_far = l;
+            }
+        }
+        if !decided {
+            vis = past_far.x;
+        }
+        vis_accum += vis * atten;
+        p += m.dp;
+        atten *= m.atten_step;
+    }
+    return vis_accum;
+}
+
+// Light of a directional light reaching each sample, summed with the haze's attenuation: the
+// first cascade that contains a sample decides, then the first one it lies past the far side of.
+// Cascade coordinates are affine along the ray, so each step is one addition per cascade.
+fn march_directional(base_slot: u32, cascades: u32, m: March) -> f32 {
+    let margin = select(0.0, 0.02, cascades > 1u);
+    let ortho = is_ortho_matrix(u.shadows[min(base_slot, 15u)].light_view_proj)
+        && (cascades <= 1u || is_ortho_matrix(u.shadows[min(base_slot + 1u, 15u)].light_view_proj))
+        && (cascades <= 2u || is_ortho_matrix(u.shadows[min(base_slot + 2u, 15u)].light_view_proj))
+        && (cascades <= 3u || is_ortho_matrix(u.shadows[min(base_slot + 3u, 15u)].light_view_proj));
+    if ortho {
+        return march_directional_ortho(base_slot, cascades, margin, m);
+    }
+    return march_directional_persp(base_slot, cascades, margin, m);
 }
 
 // Light of a directional light scattered toward the camera, summed over the samples.
@@ -449,9 +461,22 @@ fn march_spot(li: u32, light: ShaftLight, m: March) -> vec3<f32> {
     let axis_ray = dot(axis, m.ray);
     let shadowed = light.spot_shadow.z >= -0.25;
     let slot = u.shadows[min(u32(max(light.spot_shadow.z, 0.0) + 0.5), 15u)];
-    var clip = slot.light_view_proj * vec4<f32>(m.p0 + m.dp * f32(first_i), 1.0);
+    let p_start = m.p0 + m.dp * f32(first_i);
+    var clip = slot.light_view_proj * vec4<f32>(p_start, 1.0);
     let dclip = slot.light_view_proj * vec4<f32>(m.dp, 0.0);
     let gobo_slot = shaft_gobo_slot(li);
+    var gobo_clip = vec4<f32>(0.0);
+    var gobo_dclip = vec4<f32>(0.0);
+    var gobo_rect = vec4<f32>(0.0);
+    var gobo_half_texel = vec2<f32>(0.0);
+    if gobo_slot >= 0 {
+        let g = u.gobos[min(u32(gobo_slot), 7u)];
+        gobo_rect = g.atlas_rect;
+        gobo_clip = g.light_view_proj * vec4<f32>(p_start, 1.0);
+        gobo_dclip = g.light_view_proj * vec4<f32>(m.dp, 0.0);
+        let gdims = vec2<f32>(max(textureDimensions(gobo_atlas, 0), vec2<u32>(1u)));
+        gobo_half_texel = vec2<f32>(0.5) / gdims;
+    }
     var atten = m.atten0 * exp(-u.params.x * m.step_len * f32(first_i));
     var sum = vec3<f32>(0.0);
     for (var i: u32 = first_i; i < end_i; i = i + 1u) {
@@ -469,12 +494,15 @@ fn march_spot(li: u32, light: ShaftLight, m: March) -> vec3<f32> {
             if vis > 0.0 {
                 var beam = vec3<f32>(vis * phase(-s * inv_dist, g) * atten);
                 if gobo_slot >= 0 {
-                    beam *= sample_shaft_gobo(u32(gobo_slot), m.p0 + m.dp * f32(i));
+                    beam *= sample_shaft_gobo_clip(gobo_clip, gobo_rect, gobo_half_texel);
                 }
                 sum += beam;
             }
         }
         clip += dclip;
+        if gobo_slot >= 0 {
+            gobo_clip += gobo_dclip;
+        }
         atten *= m.atten_step;
     }
     return sum * (light.color_intensity.rgb * light.color_intensity.w);
@@ -713,9 +741,8 @@ fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
     );
     let w = b * dw;
     let weight = dot(w, vec4<f32>(1.0));
-    let sum = s00.rgb * w.x + s10.rgb * w.y + s01.rgb * w.z + s11.rgb * w.w;
-    let plain = s00.rgb * b.x + s10.rgb * b.y + s01.rgb * b.z + s11.rgb * b.w;
-    let shafts = select(plain, sum / max(weight, 1e-5), weight > 1e-3);
+    let w_final = select(b, w * (1.0 / max(weight, 1e-5)), weight > 1e-3);
+    let shafts = s00.rgb * w_final.x + s10.rgb * w_final.y + s01.rgb * w_final.z + s11.rgb * w_final.w;
     return vec4<f32>(max(shafts, vec3<f32>(0.0)), 0.0);
 }
 "#;
