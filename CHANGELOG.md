@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Features — Wave 24: Nanite-Lite Meshlet DAG LOD, 3D Froxel Volumetric Fog & Per-Object TAA Motion Vectors (`relic-core`, `relic-render`, `relic`, `relic-rune`, `examples/scenes`, `examples/rune-embed`)
+
+- **Nanite-Lite Meshlet Clustering, QEM Continuous DAG LOD & GPU Two-Phase Hi-Z / Cone Cluster Culling (opt-in `--features meshlets`, default OFF, `0 KB` default WASM bloat):**
+  - Added spatial KD-median + greedy frontier meshlet clustering (`<= 64` verts / `<= 124` tris, Forsyth vertex-cache ordering, Ritter tight spheres, conservative normal cones) and a bottom-up boundary-locked `f64` Garland–Heckbert QEM continuous simplification DAG (`build_meshlet_dag[_indexed]`, `MeshletDag`, `MeshletMesh`, `select_dag_cut`) with strictly monotonic `parent_error > lod_error` guaranteeing crack-free per-cluster LOD cuts.
+  - Added `MeshletPass` (`crates/relic-render/src/meshlet/`) with `@invariant` depth prepass, shadow-atlas casting, full 128-light PBR, `ColorHook`, `warm_hook`, and two-phase GPU compute cluster culling (`cs_cull_clusters` + `cs_pack_indices` → `draw_indexed_indirect` under `--features compute`, with CPU fallback when `!supports_compute`; `wgpu::Features::empty()` + `Limits::downlevel_defaults()`).
+  - Added `meshlet-lod` (`"Meshlet DAG LOD"`) showcase scene (`1,062,912` source triangles / `44,500` DAG clusters reduced 62.5% before Hi-Z at `1.5 px` error in 39 draws).
+- **3D Froxel Volumetric Fog & Local-Light Volumetrics (opt-in `--features volumetric-fog`, default OFF, `0 KB` default WASM bloat):**
+  - Added `VolumetricFogConfig` and local world-space `FogVolume` (box & sphere volumes) on `Scene`, plus `FroxelFogPass` (`160×90×64` frustum-aligned 3D volume: compute `inject` with CSM sunbeams + point/spot Henyey-Greenstein scattering + local volumes → `temporal` reprojection → Beer-Lambert `integrate` → premultiplied fullscreen `composite`, **`0.629 ms` median** @ `1600×900` on M5 Metal; analytical fallback when `!supports_compute`).
+  - Added `froxel-fog` (`"Volumetric Fog"`) showcase scene in `rune-embed`.
+- **Per-Object Motion Vectors & Reactive Mask for Zero-Ghosting TAA / TAAU (`crates/relic-render/src/motion*`, `post/taa*`):**
+  - Added previous-frame world/instance/skeletal (LBS & DQS) transform tracking, lazy `1× Rg16Float` velocity + `Depth32Float` prepass (`0.000 ms` on still scenes), depth-tested `1× R8Unorm` reactive mask (water, glass, particles, splats, cutouts), and closest-depth `3×3` velocity dilation + disocclusion rejection in `f32`/`f16` TAA & TAAU resolve (**-87.6%** native TAA / **-54.9%** 50% TAAU / **-93.4%** instanced / **-82.8%** skinned trailing-wake ghosting RMSE).
+
 ### Performance — Wave 22: GPU Frame-Time Optimization across VAT, Cloth/Particles/Points, PostFX & Core PBR/POM (`relic-render`)
 
 - **VAT GPU Specialization, Strip-Tiled `Uint16` Carriers & Bicubic ALU (`crates/relic-render/src/vat*`, `renderer/vat_encode.rs`):**

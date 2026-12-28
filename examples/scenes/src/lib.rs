@@ -49,8 +49,8 @@ pub use feature::{
     FeatureId, FeatureInfo, FeatureLensFlare, FeatureRain, FeatureScene, FeatureSsao, FeatureSsr,
     FeatureStereo, FeatureStereoMode, FeatureSubsurface, FeatureToneMapping, FeatureVbgi,
     FileExport, FineDetail, FroxelFogHall, GaussianSplats, Gesture, GltfRoundTrip, GrassMeadow,
-    HostSetup, LightShaftHall, LightShafts, LivingWater, MeshletLod, NeonCrt, PbrPapers, Primitives,
-    ProceduralGeometry, RainStorm, Readout, RigKind, SkyClouds, SplatLayer, StereoXr,
+    HostSetup, LightShaftHall, LightShafts, LivingWater, MeshletLod, NeonCrt, PbrPapers,
+    Primitives, ProceduralGeometry, RainStorm, Readout, RigKind, SkyClouds, SplatLayer, StereoXr,
     SubsurfaceSss, SurfaceDetail, SynthPattern, TerrainCdlod, Typography, VbgiAtmosphere,
     WetReflections, find_system_font,
 };

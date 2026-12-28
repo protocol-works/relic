@@ -131,7 +131,7 @@ fn build_masonry_textures(seed: u32, wet_basalt: bool) -> (Texture2D, Texture2D)
 }
 
 /// Vaulted stone hall & flooded conservatory showcase for `160 × 90 × 64` 3D froxel volumetric
-/// fog, local point/spot scattering, and drifting world-space [`FogVolume`] mist banks.
+/// fog, local point/spot scattering, and drifting world-space `FogVolume` mist banks.
 #[derive(Clone, Debug)]
 pub struct FroxelFogHall {
     scene: Scene,
