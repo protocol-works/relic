@@ -115,7 +115,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
         SceneKind::Tier3Studio => "3D gizmos, IBL studio & anchors",
         SceneKind::Tier4Arena => "Rigid-body physics & GPU particles",
         SceneKind::Feature(id) => match id.info().id {
-            "area-lights" => "LTC rect & disk physical area lights",
+            "area-lights" => "LTC rect, disc & tube physical area lights",
             "light-shafts" => "Volumetric crepuscular god-rays",
             "baked-light" => "Directional lightmaps & bounce GI",
             "vbgi-atmosphere" => "1-bounce VBGI, physical sky & LOD",
@@ -684,7 +684,7 @@ mod tests {
             );
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
-        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 11);
+        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 12);
         assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 9);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 8);
