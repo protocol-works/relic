@@ -16,10 +16,11 @@ use super::{
     Bounds, EVICT_AFTER_FRAMES, FastHashMap, MatTexId, Renderer, SortedItem, SortedKind,
     TransmissiveItem, TransmissiveKind, mesh_pipeline_key,
 };
+use crate::mesh::instance_ext::{decode_lod_fade, decode_shadow_mode, unpack_ao_and_glints};
 use crate::mesh::{InstanceData, MeshPipelineKey};
 use crate::shadow::MAX_SHADOW_MAPS;
 use crate::texture::{GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode};
-use crate::vat::{VatCarrierKey, VatEvalMode, VatMeshPass, VatUniforms};
+use crate::vat::{VatCarrierKey, VatEvalMode, VatFragmentProfile, VatMeshPass, VatUniforms};
 
 /// Default projected control-cell angular size (in radians, ~`0.7°`) below which a distant VAT
 /// mesh automatically drops from 16-tap Catmull-Rom bicubic to 4-tap bilinear vertex evaluation.
@@ -260,6 +261,77 @@ impl VatFrameState {
         self.source_slots.insert(key, slot);
         slot
     }
+}
+
+/// Classifies the leanest exact [`VatFragmentProfile`] for a VAT instance.
+#[inline]
+fn vat_fragment_profile_for_instance(
+    inst: &InstanceData,
+    pipeline: MeshPipelineKey,
+    tex: MatTexId,
+) -> VatFragmentProfile {
+    let lod_fade = decode_lod_fade(inst.shadow_flags[0]);
+    let solid =
+        !pipeline.alpha_to_coverage && inst.shadow_flags[2] == 0.0 && lod_fade.abs() <= 1e-4;
+
+    let wet = inst.scale_fog[3] < 0.0 || inst.scale_fog[3] > 1.0;
+    let shadow_catcher = decode_shadow_mode(inst.shadow_flags[0]) >= 1.5;
+    let (_, glint_strength, _) = unpack_ao_and_glints(inst.shadow_flags[1]);
+    let clearcoat = inst.physical_params[0] > 0.0;
+    let transmission_or_disp = inst.physical_params[2] != 0.0;
+    let custom_ior = (inst.physical_params[3] - 1.5).abs() > 1e-4;
+    let sheen =
+        inst.sheen_params[0] > 0.0 || inst.sheen_params[1] > 0.0 || inst.sheen_params[2] > 0.0;
+    let translucent = inst.shadow_flags[3] < 0.0;
+    let volume_or_irid_or_strand = inst.volume_iridescence[0] != 0.0
+        || inst.volume_iridescence[1] != 0.0
+        || inst.volume_iridescence[2] != 0.0
+        || inst.volume_iridescence[3] != 0.0;
+    let aniso = inst.aniso_film[0] != 0.0 || inst.aniso_film[1] != 0.0;
+
+    let lean = !wet
+        && !shadow_catcher
+        && glint_strength <= 0.0
+        && !clearcoat
+        && !transmission_or_disp
+        && !custom_ior
+        && !sheen
+        && !translucent
+        && !volume_or_irid_or_strand
+        && !aniso;
+
+    if lean {
+        if solid && tex == super::material_cache::NO_TEXTURES && inst.material_params[3] == 0.0 {
+            VatFragmentProfile::LeanUntextured
+        } else if solid {
+            VatFragmentProfile::LeanTexturedSolid
+        } else {
+            VatFragmentProfile::LeanTextured
+        }
+    } else if solid {
+        VatFragmentProfile::FullPhysicalSolid
+    } else {
+        VatFragmentProfile::FullPhysical
+    }
+}
+
+#[inline]
+fn vat_fragment_profile_for_range(
+    instances: &[InstanceData],
+    range: Range<u32>,
+    pipeline: MeshPipelineKey,
+    tex: MatTexId,
+) -> VatFragmentProfile {
+    let start = (range.start as usize).min(instances.len());
+    let end = (range.end as usize).min(instances.len());
+    let mut profile = VatFragmentProfile::LeanUntextured;
+    for inst in &instances[start..end] {
+        profile = profile.merge(vat_fragment_profile_for_instance(inst, pipeline, tex));
+        if profile == VatFragmentProfile::FullPhysical {
+            break;
+        }
+    }
+    profile
 }
 
 pub(super) fn push_vat_draw(list: &mut Vec<VatDraw>, draw: VatDraw) {
@@ -648,13 +720,17 @@ impl Renderer {
                 item.carrier.sub_rows,
                 item.carrier.lightmap_uvs,
                 item.eval_mode,
+                vat_fragment_profile_for_instance(&item.instance, item.pipeline, item.tex),
                 !item.cast_shadow,
                 item.pipeline.index(),
                 item.tex,
             )
         });
+        let mut prev_profile: Option<VatFragmentProfile> = None;
         for item in &*opaque_vat {
             let start = self.vat_state.instances.len() as u32;
+            let profile =
+                vat_fragment_profile_for_instance(&item.instance, item.pipeline, item.tex);
             self.vat_state.instances.push(item.instance);
             if item.outlined {
                 push_outline_vat_draw(
@@ -676,17 +752,20 @@ impl Renderer {
                     eval_mode: item.eval_mode,
                 });
             }
-            push_vat_draw(
-                &mut self.vat_state.opaque_draws,
-                VatDraw {
-                    source_slot: item.source_slot,
-                    carrier: item.carrier,
-                    range: start..start + 1,
-                    pipeline: item.pipeline,
-                    tex: item.tex,
-                    eval_mode: item.eval_mode,
-                },
-            );
+            let draw = VatDraw {
+                source_slot: item.source_slot,
+                carrier: item.carrier,
+                range: start..start + 1,
+                pipeline: item.pipeline,
+                tex: item.tex,
+                eval_mode: item.eval_mode,
+            };
+            if prev_profile == Some(profile) {
+                push_vat_draw(&mut self.vat_state.opaque_draws, draw);
+            } else {
+                self.vat_state.opaque_draws.push(draw);
+            }
+            prev_profile = Some(profile);
         }
     }
 
@@ -815,7 +894,13 @@ impl Renderer {
             return;
         };
         let material_bg = self.material_bgs.get(draw.tex);
-        vat_pass.draw_styled_mode(
+        let profile = vat_fragment_profile_for_range(
+            &self.vat_state.instances,
+            draw.range.clone(),
+            draw.pipeline,
+            draw.tex,
+        );
+        vat_pass.draw_styled_profile(
             pass,
             draw.carrier,
             draw.source_slot,
@@ -823,6 +908,7 @@ impl Renderer {
             material_bg,
             draw.range.clone(),
             draw.eval_mode,
+            profile,
         );
     }
 }

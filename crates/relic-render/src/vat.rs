@@ -8,8 +8,12 @@
 //! Requires only [`wgpu::Features::empty()`] and [`wgpu::Limits::downlevel_defaults()`]: zero
 //! compute shaders, zero storage buffers, and `<= 16 KiB` uniform buffers.
 
+mod carrier;
 mod lightmap;
 mod wgsl;
+
+pub(crate) use carrier::VatFragmentProfile;
+use carrier::{CachedCarrierGpu, build_carrier_gpu};
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -23,6 +27,7 @@ use wgpu::util::DeviceExt;
 use crate::context::{COVERAGE_BLEND, DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
 use crate::ibl::IblEnvironment;
 use crate::irradiance_volume::LitFrameBindings;
+use crate::mesh::lean_wgsl::{LEAN_TEXTURED_INSTANCE_ATTRS, LEAN_UNTEXTURED_INSTANCE_ATTRS};
 use crate::mesh::lightmap_uv::LIGHTMAP_UV_STRIDE;
 use crate::mesh::{
     INSTANCE_ATTRS, InstanceData, LIGHTMAP_UV_ATTRS, Lighting, MeshPipelineKey, MeshUniforms,
@@ -116,14 +121,6 @@ const VAT_AUX_INSTANCE_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_arr
 ];
 
 #[derive(Debug)]
-struct CachedCarrierGpu {
-    vertex_buf: wgpu::Buffer,
-    index_buf: wgpu::Buffer,
-    index_count: u32,
-    last_used_frame: u64,
-}
-
-#[derive(Debug)]
 struct PooledVatSourceSlot {
     uniform_buf: wgpu::Buffer,
     last_uniforms: Option<VatUniforms>,
@@ -164,12 +161,13 @@ pub struct VatMeshPass {
     device: wgpu::Device,
     formats: TargetFormats,
     pbr_layout: wgpu::PipelineLayout,
+    lean_untextured_layout: wgpu::PipelineLayout,
     aux_layout: wgpu::PipelineLayout,
     octa_layout: wgpu::PipelineLayout,
-    pbr_shaders: [OnceLock<wgpu::ShaderModule>; 4],
+    pbr_shaders: [OnceLock<wgpu::ShaderModule>; VatFragmentProfile::TOTAL_SHADERS],
     aux_shaders: [OnceLock<wgpu::ShaderModule>; 2],
     octa_shaders: [OnceLock<wgpu::ShaderModule>; 2],
-    pipelines: [OnceLock<wgpu::RenderPipeline>; 48],
+    pipelines: Box<[OnceLock<wgpu::RenderPipeline>]>,
     shadow_pipelines: [OnceLock<wgpu::RenderPipeline>; 4],
     octa_shadow_pipelines: [OnceLock<wgpu::RenderPipeline>; 4],
     outline_mask_pipelines: [OnceLock<wgpu::RenderPipeline>; 2],
@@ -239,6 +237,12 @@ impl VatMeshPass {
             ],
             immediate_size: 0,
         });
+        let lean_untextured_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("relic-vat-lean-untextured-pl"),
+                bind_group_layouts: &[Some(&shared.scene_bgl), Some(&vat_bgl)],
+                immediate_size: 0,
+            });
         let aux_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("relic-vat-aux-pl"),
             bind_group_layouts: &[Some(&proj_bgl), Some(&vat_bgl)],
@@ -332,12 +336,16 @@ impl VatMeshPass {
             device: device.clone(),
             formats,
             pbr_layout,
+            lean_untextured_layout,
             aux_layout,
             octa_layout,
             pbr_shaders: std::array::from_fn(|_| OnceLock::new()),
             aux_shaders: [OnceLock::new(), OnceLock::new()],
             octa_shaders: [OnceLock::new(), OnceLock::new()],
-            pipelines: std::array::from_fn(|_| OnceLock::new()),
+            pipelines: (0..VatFragmentProfile::TOTAL_PIPELINES)
+                .map(|_| OnceLock::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             shadow_pipelines: std::array::from_fn(|_| OnceLock::new()),
             octa_shadow_pipelines: std::array::from_fn(|_| OnceLock::new()),
             outline_mask_pipelines: [OnceLock::new(), OnceLock::new()],
@@ -406,6 +414,41 @@ impl VatMeshPass {
         ]
     }
 
+    fn lean_textured_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 3] {
+        [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GpuVatCarrierVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &VAT_CARRIER_ATTRS,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<InstanceData>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &LEAN_TEXTURED_INSTANCE_ATTRS,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: LIGHTMAP_UV_STRIDE,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &LIGHTMAP_UV_ATTRS,
+            }),
+        ]
+    }
+
+    fn lean_untextured_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
+        [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GpuVatCarrierVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &VAT_CARRIER_ATTRS,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<InstanceData>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &LEAN_UNTEXTURED_INSTANCE_ATTRS,
+            }),
+        ]
+    }
+
     fn aux_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
         [
             Some(wgpu::VertexBufferLayout {
@@ -421,17 +464,48 @@ impl VatMeshPass {
         ]
     }
 
-    fn pbr_shader(&self, coverage: bool, eval_mode: VatEvalMode) -> &wgpu::ShaderModule {
+    fn pbr_shader(
+        &self,
+        profile: VatFragmentProfile,
+        coverage: bool,
+        eval_mode: VatEvalMode,
+    ) -> &wgpu::ShaderModule {
         let bilinear = eval_mode.is_bilinear();
-        let label = match (coverage, bilinear) {
-            (false, false) => "relic-vat-pbr-shader",
-            (true, false) => "relic-vat-pbr-coverage-shader",
-            (false, true) => "relic-vat-pbr-bilinear-shader",
-            (true, true) => "relic-vat-pbr-bilinear-coverage-shader",
+        let idx = profile.shader_slot(coverage, eval_mode);
+        let label = match (profile, coverage, bilinear) {
+            (VatFragmentProfile::LeanUntextured, _, false) => "relic-vat-lean-untextured-shader",
+            (VatFragmentProfile::LeanUntextured, _, true) => {
+                "relic-vat-lean-untextured-bilinear-shader"
+            }
+            (VatFragmentProfile::LeanTexturedSolid, _, false) => {
+                "relic-vat-lean-textured-solid-shader"
+            }
+            (VatFragmentProfile::LeanTexturedSolid, _, true) => {
+                "relic-vat-lean-textured-solid-bilinear-shader"
+            }
+            (VatFragmentProfile::LeanTextured, false, false) => "relic-vat-lean-textured-shader",
+            (VatFragmentProfile::LeanTextured, true, false) => {
+                "relic-vat-lean-textured-coverage-shader"
+            }
+            (VatFragmentProfile::LeanTextured, false, true) => {
+                "relic-vat-lean-textured-bilinear-shader"
+            }
+            (VatFragmentProfile::LeanTextured, true, true) => {
+                "relic-vat-lean-textured-bilinear-coverage-shader"
+            }
+            (VatFragmentProfile::FullPhysicalSolid, _, false) => "relic-vat-pbr-solid-shader",
+            (VatFragmentProfile::FullPhysicalSolid, _, true) => {
+                "relic-vat-pbr-solid-bilinear-shader"
+            }
+            (VatFragmentProfile::FullPhysical, false, false) => "relic-vat-pbr-shader",
+            (VatFragmentProfile::FullPhysical, true, false) => "relic-vat-pbr-coverage-shader",
+            (VatFragmentProfile::FullPhysical, false, true) => "relic-vat-pbr-bilinear-shader",
+            (VatFragmentProfile::FullPhysical, true, true) => {
+                "relic-vat-pbr-bilinear-coverage-shader"
+            }
         };
-        let idx = usize::from(coverage) + eval_mode.index() * 2;
         self.pbr_shaders[idx].get_or_init(|| {
-            let pbr_wgsl = wgsl::build_vat_pbr_wgsl(coverage, bilinear);
+            let pbr_wgsl = wgsl::build_vat_pbr_wgsl(profile, coverage, bilinear);
             crate::shader_module::create(
                 &self.device,
                 label,
@@ -463,36 +537,87 @@ impl VatMeshPass {
     #[cfg(test)]
     pub(crate) fn compile_every_shader(&self) {
         for eval_mode in [VatEvalMode::Bicubic, VatEvalMode::Bilinear] {
-            for coverage in [false, true] {
-                let key = MeshPipelineKey::OPAQUE.with_alpha_to_coverage(coverage);
-                self.pipeline(key, eval_mode);
+            for profile in [
+                VatFragmentProfile::LeanUntextured,
+                VatFragmentProfile::LeanTexturedSolid,
+                VatFragmentProfile::FullPhysicalSolid,
+            ] {
+                self.pipeline_for_profile(MeshPipelineKey::OPAQUE, eval_mode, profile);
+            }
+            for profile in [
+                VatFragmentProfile::LeanTextured,
+                VatFragmentProfile::FullPhysical,
+            ] {
+                for coverage in [false, true] {
+                    let key = MeshPipelineKey::OPAQUE.with_alpha_to_coverage(coverage);
+                    self.pipeline_for_profile(key, eval_mode, profile);
+                }
             }
         }
     }
 
-    fn pipeline_slot(&self, key: MeshPipelineKey, eval_mode: VatEvalMode) -> usize {
-        key.index()
-            + usize::from(key.covers(self.formats.samples)) * MeshPipelineKey::KEY_COUNT
-            + eval_mode.index() * (MeshPipelineKey::KEY_COUNT * 2)
+    fn pipeline_slot(
+        &self,
+        key: MeshPipelineKey,
+        eval_mode: VatEvalMode,
+        profile: VatFragmentProfile,
+    ) -> usize {
+        let coverage = match profile {
+            VatFragmentProfile::LeanTextured | VatFragmentProfile::FullPhysical => {
+                key.covers(self.formats.samples)
+            }
+            VatFragmentProfile::LeanUntextured
+            | VatFragmentProfile::LeanTexturedSolid
+            | VatFragmentProfile::FullPhysicalSolid => false,
+        };
+        key.index() + profile.shader_slot(coverage, eval_mode) * MeshPipelineKey::KEY_COUNT
     }
 
     /// Whether the lit pipeline for `key` is compiled.
     pub(crate) fn has_pipeline(&self, key: MeshPipelineKey, eval_mode: VatEvalMode) -> bool {
-        self.pipelines[self.pipeline_slot(key, eval_mode)]
+        self.pipelines[self.pipeline_slot(key, eval_mode, VatFragmentProfile::FullPhysical)]
             .get()
             .is_some()
     }
 
     /// Compiles the lit pipeline for `key` ahead of its first draw.
     pub(crate) fn warm_pipeline(&self, key: MeshPipelineKey, eval_mode: VatEvalMode) {
-        let _ = self.pipeline(key, eval_mode);
+        let _ = self.pipeline_for_profile(key, eval_mode, VatFragmentProfile::FullPhysical);
     }
 
-    fn pipeline(&self, key: MeshPipelineKey, eval_mode: VatEvalMode) -> &wgpu::RenderPipeline {
-        let coverage = key.covers(self.formats.samples);
-        self.pipelines[self.pipeline_slot(key, eval_mode)].get_or_init(|| {
-            let pbr_shader = self.pbr_shader(coverage, eval_mode);
+    fn pipeline_for_profile(
+        &self,
+        key: MeshPipelineKey,
+        eval_mode: VatEvalMode,
+        profile: VatFragmentProfile,
+    ) -> &wgpu::RenderPipeline {
+        let coverage = match profile {
+            VatFragmentProfile::LeanTextured | VatFragmentProfile::FullPhysical => {
+                key.covers(self.formats.samples)
+            }
+            VatFragmentProfile::LeanUntextured
+            | VatFragmentProfile::LeanTexturedSolid
+            | VatFragmentProfile::FullPhysicalSolid => false,
+        };
+        self.pipelines[self.pipeline_slot(key, eval_mode, profile)].get_or_init(|| {
+            let pbr_shader = self.pbr_shader(profile, coverage, eval_mode);
             let pbr_buffers = Self::pbr_buffers();
+            let lean_tex_buffers = Self::lean_textured_buffers();
+            let lean_untex_buffers = Self::lean_untextured_buffers();
+            let (layout, buffers): (
+                &wgpu::PipelineLayout,
+                &[Option<wgpu::VertexBufferLayout<'_>>],
+            ) = match profile {
+                VatFragmentProfile::LeanUntextured => {
+                    (&self.lean_untextured_layout, &lean_untex_buffers)
+                }
+                VatFragmentProfile::LeanTexturedSolid | VatFragmentProfile::LeanTextured => {
+                    (&self.pbr_layout, &lean_tex_buffers)
+                }
+                VatFragmentProfile::FullPhysicalSolid | VatFragmentProfile::FullPhysical => {
+                    (&self.pbr_layout, &pbr_buffers)
+                }
+            };
             let compare = wgpu::CompareFunction::LessEqual;
             let cull_mode = if key.double_sided {
                 None
@@ -507,12 +632,12 @@ impl VatMeshPass {
             self.device
                 .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("relic-vat-pbr-pipeline"),
-                    layout: Some(&self.pbr_layout),
+                    layout: Some(layout),
                     vertex: wgpu::VertexState {
                         module: pbr_shader,
                         entry_point: Some("vs_main"),
                         compilation_options: Default::default(),
-                        buffers: &pbr_buffers,
+                        buffers,
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: pbr_shader,
@@ -747,49 +872,10 @@ impl VatMeshPass {
         frame: u64,
     ) -> u64 {
         self.stamp_lightmap_uvs(key, frame);
-        let entry = self.carriers.entry(key.grid()).or_insert_with(|| {
-            let sc = key.sub_cols.max(2) as usize;
-            let sr = key.sub_rows.max(2) as usize;
-            let inv_u = 1.0 / (sc - 1) as f32;
-            let inv_v = 1.0 / (sr - 1) as f32;
-
-            let mut verts = Vec::with_capacity(sc * sr);
-            for r in 0..sr {
-                let v = r as f32 * inv_v;
-                for c in 0..sc {
-                    let u = c as f32 * inv_u;
-                    verts.push(GpuVatCarrierVertex { uv: [u, v] });
-                }
-            }
-
-            let mut indices = Vec::with_capacity((sc - 1) * (sr - 1) * 6);
-            for r in 0..(sr - 1) {
-                for c in 0..(sc - 1) {
-                    let i00 = (r * sc + c) as u32;
-                    let i10 = i00 + 1;
-                    let i01 = ((r + 1) * sc + c) as u32;
-                    let i11 = i01 + 1;
-                    indices.extend_from_slice(&[i00, i01, i11, i00, i11, i10]);
-                }
-            }
-
-            let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("relic-vat-carrier-vb"),
-                contents: bytemuck::cast_slice(&verts),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-            let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("relic-vat-carrier-ib"),
-                contents: bytemuck::cast_slice(&indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
-            CachedCarrierGpu {
-                vertex_buf,
-                index_buf,
-                index_count: indices.len() as u32,
-                last_used_frame: frame,
-            }
-        });
+        let entry = self
+            .carriers
+            .entry(key.grid())
+            .or_insert_with(|| build_carrier_gpu(device, key, frame));
         entry.last_used_frame = frame;
         key.triangle_count()
     }
@@ -1069,6 +1155,30 @@ impl VatMeshPass {
         instance_range: Range<u32>,
         eval_mode: VatEvalMode,
     ) {
+        self.draw_styled_profile(
+            pass,
+            carrier,
+            source_slot,
+            key,
+            material_bg,
+            instance_range,
+            eval_mode,
+            VatFragmentProfile::FullPhysical,
+        );
+    }
+
+    /// Records a hardware-instanced PBR VAT draw using `eval_mode` and fragment `profile`.
+    pub(crate) fn draw_styled_profile(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        carrier: VatCarrierKey,
+        source_slot: usize,
+        key: MeshPipelineKey,
+        material_bg: Option<&wgpu::BindGroup>,
+        instance_range: Range<u32>,
+        eval_mode: VatEvalMode,
+        profile: VatFragmentProfile,
+    ) {
         let start = instance_range.start.min(self.instance_count);
         let end = instance_range.end.min(self.instance_count);
         if start >= end {
@@ -1095,18 +1205,22 @@ impl VatMeshPass {
         } else {
             self.default_scene_bg()
         };
-        let mat_bg = material_bg.unwrap_or_else(|| self.shared.defaults.bind_group());
 
-        pass.set_pipeline(self.pipeline(key, eval_mode));
+        pass.set_pipeline(self.pipeline_for_profile(key, eval_mode, profile));
         pass.set_bind_group(0, scene_bg, &[]);
-        pass.set_bind_group(1, mat_bg, &[]);
-        pass.set_bind_group(2, vat_bg, &[]);
         pass.set_vertex_buffer(0, grid.vertex_buf.slice(..));
         pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-        // Without a second UV set the lightmap is read through the grid's own UVs.
-        let lightmap_uvs = self.lightmap_uv_stream(carrier);
-        pass.set_vertex_buffer(2, lightmap_uvs.unwrap_or(&grid.vertex_buf).slice(..));
-        pass.set_index_buffer(grid.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+        if profile == VatFragmentProfile::LeanUntextured {
+            pass.set_bind_group(1, vat_bg, &[]);
+        } else {
+            let mat_bg = material_bg.unwrap_or_else(|| self.shared.defaults.bind_group());
+            pass.set_bind_group(1, mat_bg, &[]);
+            pass.set_bind_group(2, vat_bg, &[]);
+            // Without a second UV set the lightmap is read through the grid's own UVs.
+            let lightmap_uvs = self.lightmap_uv_stream(carrier);
+            pass.set_vertex_buffer(2, lightmap_uvs.unwrap_or(&grid.vertex_buf).slice(..));
+        }
+        pass.set_index_buffer(grid.index_buf.slice(..), grid.index_format);
         pass.draw_indexed(0..grid.index_count, 0, start..end);
     }
 
@@ -1168,7 +1282,7 @@ impl VatMeshPass {
         pass.set_bind_group(1, vat_bg, &[]);
         pass.set_vertex_buffer(0, grid.vertex_buf.slice(..));
         pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-        pass.set_index_buffer(grid.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+        pass.set_index_buffer(grid.index_buf.slice(..), grid.index_format);
         pass.draw_indexed(0..grid.index_count, 0, start..end);
     }
 
@@ -1214,7 +1328,7 @@ impl VatMeshPass {
         pass.set_bind_group(1, vat_bg, &[]);
         pass.set_vertex_buffer(0, grid.vertex_buf.slice(..));
         pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-        pass.set_index_buffer(grid.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+        pass.set_index_buffer(grid.index_buf.slice(..), grid.index_format);
         pass.draw_indexed(0..grid.index_count, 0, start..end);
     }
 
@@ -1269,7 +1383,7 @@ impl VatMeshPass {
         pass.set_bind_group(1, vat_bg, &[]);
         pass.set_vertex_buffer(0, grid.vertex_buf.slice(..));
         pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-        pass.set_index_buffer(grid.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+        pass.set_index_buffer(grid.index_buf.slice(..), grid.index_format);
         pass.draw_indexed(0..grid.index_count, 0, start..end);
     }
 }
@@ -1301,5 +1415,120 @@ mod tests {
         );
         assert_eq!(u.bounds_min_cols, [-1.0, -2.0, -0.5, 48.0]);
         assert_eq!(u.bounds_ext_rows, [2.5, 4.0, 1.0, 32.0]);
+    }
+
+    #[test]
+    fn vat_lean_untextured_and_solid_profiles_match_full_physical_above_60db() {
+        use std::f32::consts::TAU;
+
+        use relic_core::{PerspectiveCamera, StandardMaterial, pack_vat_position_texture};
+
+        use crate::texture::{GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode};
+        use crate::{GpuContext, OffscreenTarget};
+
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let formats = TargetFormats {
+            samples: 1,
+            ..TargetFormats::default()
+        };
+        let target = OffscreenTarget::new(&gpu.device, 192, 192, formats);
+        let (cols, rows) = (32_u32, 32_u32);
+        let bounds = Aabb::new(Vec3::new(-1.0, -1.0, -0.2), Vec3::new(1.0, 1.0, 0.2));
+        let wave: Vec<Vec3> = (0..rows * cols)
+            .map(|i| {
+                let (u, v) = ((i % cols) as f32 / 31.0, (i / cols) as f32 / 31.0);
+                Vec3::new(
+                    u * 2.0 - 1.0,
+                    1.0 - v * 2.0,
+                    0.2 * (u * TAU).sin() * (v * TAU).cos(),
+                )
+            })
+            .collect();
+        let cpu_tex = pack_vat_position_texture(cols, rows, bounds, &wave);
+        let desc = GpuTextureDesc::linear(cpu_tex.width(), cpu_tex.height())
+            .with_wrap(GpuWrapMode::ClampToEdge)
+            .with_filter(GpuFilterMode::Nearest);
+        let gpu_tex = GpuTexture2D::new(&gpu.device, &gpu.queue, desc, cpu_tex.rgba());
+
+        let material = StandardMaterial::from_hex(0xd8c8a8).with_roughness(0.5);
+        let inst = InstanceData::for_material(
+            &material,
+            false,
+            Vec3::ZERO,
+            (Vec3::ONE, Vec3::ONE),
+            glam::Quat::IDENTITY,
+        );
+        let camera = PerspectiveCamera::new(0.82, 1.0, 0.2, 60.0)
+            .look_at(Vec3::new(0.0, 0.0, 3.2), Vec3::ZERO)
+            .into_camera();
+        let lighting = Lighting::default();
+
+        let mut pass = VatMeshPass::new(&gpu.device, formats);
+        let carrier = VatCarrierKey::new(cols, rows, 4);
+        pass.ensure_carrier(&gpu.device, carrier);
+        pass.prepare_source_slot(
+            &gpu.device,
+            &gpu.queue,
+            0,
+            VatUniforms::new(cols, rows, bounds),
+            gpu_tex.view(),
+        );
+        pass.upload(&gpu.device, &gpu.queue, &camera, &lighting, &[inst]);
+
+        let render_profile = |eval_mode: VatEvalMode, profile: VatFragmentProfile| -> Vec<u8> {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            {
+                let mut rp = target.begin(&mut enc, wgpu::Color::BLACK);
+                pass.draw_styled_profile(
+                    &mut rp,
+                    carrier,
+                    0,
+                    MeshPipelineKey::OPAQUE,
+                    None,
+                    0..1,
+                    eval_mode,
+                    profile,
+                );
+            }
+            gpu.queue.submit([enc.finish()]);
+            target
+                .read_rgba(&gpu.device, &gpu.queue)
+                .expect("readback must succeed")
+        };
+
+        let psnr_db = |a: &[u8], b: &[u8]| -> f64 {
+            let mse: f64 = a
+                .iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| {
+                    let d = f64::from(x) - f64::from(y);
+                    d * d
+                })
+                .sum::<f64>()
+                / a.len().max(1) as f64;
+            if mse == 0.0 {
+                f64::INFINITY
+            } else {
+                10.0 * ((255.0_f64 * 255.0_f64) / mse).log10()
+            }
+        };
+
+        for eval_mode in [VatEvalMode::Bicubic, VatEvalMode::Bilinear] {
+            let px_full = render_profile(eval_mode, VatFragmentProfile::FullPhysical);
+            for profile in [
+                VatFragmentProfile::LeanUntextured,
+                VatFragmentProfile::LeanTexturedSolid,
+                VatFragmentProfile::FullPhysicalSolid,
+            ] {
+                let px = render_profile(eval_mode, profile);
+                let psnr = psnr_db(&px_full, &px);
+                assert!(
+                    psnr >= 60.0,
+                    "{profile:?} ({eval_mode:?}) must match FullPhysical (got PSNR={psnr:.2} dB)"
+                );
+            }
+        }
     }
 }
