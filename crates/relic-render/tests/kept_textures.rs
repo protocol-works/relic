@@ -2,7 +2,8 @@
 
 use glam::Vec3;
 use relic_core::{
-    BoxGeometry, Camera, Mesh, PerspectiveCamera, Scene, StandardMaterial, Texture2D, TextureId,
+    BoxGeometry, Camera, DirectionalLight, Mesh, PerspectiveCamera, Scene, StandardMaterial,
+    Texture2D, TextureId,
 };
 use relic_render::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
 
@@ -129,4 +130,48 @@ fn each_of_several_missing_textures_is_counted_and_shown_once_it_is_back() {
         assert_eq!(stage.renderer.missing_textures(), 0);
         assert_eq!(stage.green(), [HALF, HALF]);
     }
+}
+
+/// A floor under a card that is cut out by `map`, in the sun, drawn a few times so that the shadow
+/// maps are reused.
+#[test]
+fn a_cutout_texture_that_comes_back_also_changes_the_shadow() {
+    let Ok(gpu) = GpuContext::headless() else {
+        return;
+    };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let whole = Texture2D::from_rgba8(8, 8, [0, 255, 0, 0].repeat(64));
+    let mut released = whole.clone();
+    released.release_pixels();
+    let stage = |texture: &Texture2D| {
+        let sun = DirectionalLight::new(Vec3::new(0.0, 1.0, 0.2), 2.0).with_cast_shadow(true);
+        let mut scene = Scene::new().with_directional_light(sun);
+        let map = scene.add_texture(texture.clone());
+        let white = StandardMaterial::dielectric_hex(0xffffff, 1.0);
+        let card = white.with_albedo_map(map).with_alpha_cutoff(0.5);
+        scene.add_mesh(Mesh::new(BoxGeometry::new(6.0, 0.1, 6.0), white));
+        let card = Mesh::new(BoxGeometry::new(1.5, 0.05, 1.5), card).with_cast_shadow(true);
+        scene.add_mesh(card.with_position(Vec3::Y * 1.5));
+        let target = OffscreenTarget::new(device, SIZE, SIZE, TargetFormats::single_sample());
+        (scene, map, Renderer::new(device, target.formats()), target)
+    };
+    let camera = PerspectiveCamera::new(0.8, 1.0, 0.1, 20.0)
+        .look_at(Vec3::new(0.0, 3.0, 5.0), Vec3::ZERO)
+        .into_camera();
+    let draw = |renderer: &mut Renderer, scene: &Scene, target: &OffscreenTarget| {
+        for _ in 0..4 {
+            renderer.render(device, queue, scene, &camera, target);
+        }
+        target.read_rgba(device, queue).expect("readback")
+    };
+
+    let (scene, _, mut renderer, target) = stage(&whole);
+    let expected = draw(&mut renderer, &scene, &target);
+    let (mut scene, map, mut renderer, target) = stage(&released);
+    let missing = draw(&mut renderer, &scene, &target);
+    assert_ne!(missing, expected, "a solid checkerboard and its shadow");
+    scene.replace_texture(map, whole);
+    let back = draw(&mut renderer, &scene, &target);
+    let differ = back.iter().zip(&expected).filter(|(a, b)| a != b).count();
+    assert_eq!(differ, 0, "the shadow of the checkerboard stays");
 }
