@@ -295,12 +295,10 @@ fn ff_distance_attenuation(dist2: f32, cutoff_range: f32) -> f32 {
     return inv_sq * window * window;
 }
 
-// 3D spatial-temporal Interleaved Gradient Noise (blue-noise-like low-discrepancy slice jitter).
+// Spatially uniform per-slice temporal golden-ratio Z jitter: supersamples each depth slice over
+// time without injecting 9x9-pixel XY polka-dot/checkerboard aliasing into the 160x90 froxel grid.
 fn ff_ign_jitter(gid: vec3<u32>, frame: u32) -> f32 {
-    let fx = f32(gid.x) + f32(gid.z) * 17.0;
-    let fy = f32(gid.y) + f32(gid.z) * 31.0;
-    let spatial = fract(52.9829189 * fract(0.06711056 * fx + 0.00583715 * fy));
-    return fract(spatial + f32(frame & 63u) * 0.6180339887) - 0.5;
+    return fract(0.5 + f32(gid.z) * 0.3819660113 + f32(frame & 63u) * 0.6180339887) - 0.5;
 }
 
 fn ff_eval_volume_weight(vol: GpuFogVolume, p: vec3<f32>) -> f32 {
@@ -343,8 +341,13 @@ fn cs_froxel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let near_d = u.depth_range.x;
     let ratio = u.depth_ratio.x;
     let inv_z = u.grid_dims.w;
+    // Use un-jittered slice center for smooth analytical density/volumes, and gentle temporal
+    // jitter (±0.25 slice) only for shadow-map sampling so coarse 160x90 froxels never form
+    // polka-dot patterns along sharp mist or spotlight boundaries.
+    let s_center = (f32(gid.z) + 0.5) * inv_z;
     let jitter = ff_ign_jitter(gid, u.counts.w) * u.temporal_params.w;
-    let s_jittered = clamp((f32(gid.z) + 0.5 + jitter) * inv_z, 0.0, 1.0);
+    let s_jittered = clamp(s_center + jitter * inv_z, 0.0, 1.0);
+    var d_center = ff_slice_depth(s_center, near_d, ratio);
     var d_sample = ff_slice_depth(s_jittered, near_d, ratio);
 
     if u.bounds_min.w > 0.5 {
@@ -360,9 +363,11 @@ fn cs_froxel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
             textureStore(raw_out_tex, vec3<i32>(gid), vec4<f32>(0.0));
             return;
         }
+        d_center = clamp(d_center * ray_len_scale, clip_t0, clip_t1) / ray_len_scale;
         d_sample = clamp(d_sample * ray_len_scale, clip_t0, clip_t1) / ray_len_scale;
     }
 
+    let density_pos = ff_world_at_linear_depth(p_near, p_far, d_center);
     let world_pos = ff_world_at_linear_depth(p_near, p_far, d_sample);
 
     let base_density = u.global_fog.x;
@@ -370,7 +375,7 @@ fn cs_froxel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let base_height = u.global_fog.z;
     let g = u.global_fog.w;
 
-    let height_above = max(world_pos.y - base_height, 0.0);
+    let height_above = max(density_pos.y - base_height, 0.0);
     let global_sigma = base_density * exp(-min(height_falloff * height_above, 40.0));
 
     var sigma_t = global_sigma;
@@ -380,7 +385,7 @@ fn cs_froxel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let volume_count = min(u.counts.z, 32u);
     for (var v: u32 = 0u; v < volume_count; v = v + 1u) {
         let vol = u.volumes[v];
-        let w = ff_eval_volume_weight(vol, world_pos);
+        let w = ff_eval_volume_weight(vol, density_pos);
         if w > 0.0 {
             let vol_sigma = vol.albedo_density.w * w;
             sigma_t += vol_sigma;
@@ -493,7 +498,15 @@ fn cs_froxel_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let coord = vec3<i32>(gid);
-    let current = textureLoad(raw_tex, coord, 0);
+    let max_xy = vec2<i32>(dims.xy) - vec2<i32>(1);
+    let c0 = textureLoad(raw_tex, coord, 0);
+    // Gentle 5-tap in-slice spatial pre-filter eliminates IGN froxel checkerboard dots on
+    // sharp spotlight cones, shadow edges, and camera-motion disocclusions.
+    let cx0 = textureLoad(raw_tex, vec3<i32>(max(coord.x - 1, 0), coord.y, coord.z), 0);
+    let cx1 = textureLoad(raw_tex, vec3<i32>(min(coord.x + 1, max_xy.x), coord.y, coord.z), 0);
+    let cy0 = textureLoad(raw_tex, vec3<i32>(coord.x, max(coord.y - 1, 0), coord.z), 0);
+    let cy1 = textureLoad(raw_tex, vec3<i32>(coord.x, min(coord.y + 1, max_xy.y), coord.z), 0);
+    let current = c0 * 0.5 + (cx0 + cx1 + cy0 + cy1) * 0.125;
 
     let blend = u.temporal_params.x;
     let has_history = u.temporal_params.y;

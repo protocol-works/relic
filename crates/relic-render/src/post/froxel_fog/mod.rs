@@ -395,7 +395,7 @@ impl FroxelFogPass {
         let temporal_blend = cfg.temporal_blend.clamp(0.0, 0.95);
         let use_history =
             self.history_valid && !camera_cut && !hook_changed && !cfg_cut && temporal_blend > 0.0;
-        let jitter_scale = if temporal_blend > 0.0 { 0.85 } else { 0.0 };
+        let jitter_scale = if use_history { 0.45 } else { 0.0 };
 
         let lights = &sources.lights;
         let mut light_gobo_slots = [[-1_i32; 4]; MAX_FROXEL_LIGHTS / 4];
