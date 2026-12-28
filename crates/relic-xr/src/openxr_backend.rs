@@ -27,7 +27,7 @@ use crate::config::{
     VisibilityMaskMesh, XrActionProfile, XrActions, XrConfig, XrError, XrFoveationLevel, XrFrame,
     XrQuadLayer, XrQuadLayerId, XrSessionState, sanitize_sub_extent,
 };
-use crate::{XrBackend, XrPerformanceLevel};
+use crate::{XrBackend, XrLayerSharpening, XrPerformanceLevel};
 
 struct BoundActions {
     action_set: openxr::ActionSet,
@@ -126,11 +126,11 @@ impl OpenXrBackend {
         {
             enabled_exts.khr_android_create_instance = available_exts.khr_android_create_instance;
         }
-        let want_layer_sharpening = config.layer_sharpening;
+        let layer_sharpening = config.layer_sharpening;
         let active_exts = extensions::enable_optional(
             &available_exts,
             &mut enabled_exts,
-            want_layer_sharpening,
+            layer_sharpening != XrLayerSharpening::Off,
             &config,
         );
 
@@ -323,11 +323,12 @@ impl OpenXrBackend {
 
         let layer_settings = extensions::layer_sharpening_settings(
             active_exts.composition_layer_settings,
-            want_layer_sharpening,
+            layer_sharpening,
         );
         if layer_settings.is_some() {
             eprintln!(
-                "relic-xr: XR_FB_composition_layer_settings enabled (QUALITY_SHARPENING, space_warp={})",
+                "relic-xr: XR_FB_composition_layer_settings enabled ({}, space_warp={})",
+                extensions::filter_name(layer_sharpening),
                 space_warp.is_some(),
             );
         }

@@ -495,3 +495,15 @@ fn refit_matrices_updates_chunk_aabbs_in_place_without_changing_id_or_order() {
         99,
     ));
 }
+
+#[test]
+fn the_bytes_of_an_index_count_the_buffer_its_keys_are_sorted_in() {
+    let mesh = scatter(1000, 80.0);
+    let mut bvh = InstanceBvh::build(UNIT_BOX.local_aabb().expect("box"), mesh.matrices());
+    let scratch = std::mem::take(&mut bvh.keys_scratch);
+    assert!(scratch.capacity() >= 1000, "the sort used it");
+    let without = bvh.heap_bytes();
+    bvh.keys_scratch = scratch;
+    let bytes = bvh.keys_scratch.capacity() * size_of::<u64>();
+    assert_eq!(bvh.heap_bytes(), without + bytes);
+}

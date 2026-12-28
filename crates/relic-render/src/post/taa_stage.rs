@@ -219,6 +219,8 @@ struct TaaFramePlan {
 #[derive(Debug)]
 pub(super) struct TaaStage {
     ubo: wgpu::Buffer,
+    /// Reads depth. WebGPU allows no filtering sampler there, though native drivers accept one.
+    depth_sampler: wgpu::Sampler,
     pipeline: Option<ResolvePipeline>,
     velocity: TaaVelocityPipeline,
     targets: Option<TaaTargets>,
@@ -263,6 +265,10 @@ impl TaaStage {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         Self {
             ubo: uniform_buffer::<TaaUniforms>(device, "relic-taa-ub"),
+            depth_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("relic-taa-depth-sampler"),
+                ..Default::default()
+            }),
             pipeline: None,
             velocity: TaaVelocityPipeline::new(device),
             targets: None,
@@ -469,6 +475,7 @@ impl TaaStage {
                     view_entry(6, &t.motion_depth.view),
                     view_entry(8, &t.reactive.view),
                     view_entry(9, &t.reactive_prev.view),
+                    sampler_bind(10, &self.depth_sampler),
                 ],
             });
             self.bind_groups[src_hist_slot] = Some((color.clone(), bg));
@@ -663,6 +670,10 @@ impl TaaStage {
                 depth_entry(6, false),
                 sampled_texture_entry(8),
                 sampled_texture_entry(9),
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    ..sampler_entry(10)
+                },
             ],
         });
         let pipeline = fullscreen_pipeline(
@@ -754,11 +765,52 @@ fn matrices_close(a: Mat4, b: Mat4) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::stage::fullscreen_source;
     use super::*;
 
     #[test]
     fn taa_uniforms_are_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<TaaUniforms>(), 160);
         assert_eq!(std::mem::size_of::<TaaUniforms>() % 16, 0);
+    }
+
+    /// A browser refuses a pipeline that reads depth through a filtering sampler, and with it every
+    /// frame. Native validation lets it pass.
+    #[test]
+    fn depth_is_never_read_through_the_filtering_sampler() {
+        use wgpu::naga::front::wgsl;
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+        use wgpu::naga::{ImageClass, TypeInner};
+
+        let bodies = [
+            (false, TAA_RESOLVE_WGSL, TAA_UPSCALE_WGSL),
+            (true, TAA_RESOLVE_F16_WGSL, TAA_UPSCALE_F16_WGSL),
+        ];
+        for (f16, resolve, upscale) in bodies {
+            let source = fullscreen_source(Some(false), f16, &format!("{resolve}\n{upscale}"));
+            let module = wgsl::parse_str(&source).expect("the resolve parses");
+            let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+                .validate(&module)
+                .expect("the resolve validates");
+            let mut depth_reads = 0;
+            for entry in 0..module.entry_points.len() {
+                for pair in &info.get_entry_point(entry).sampling_set {
+                    let image = &module.global_variables[pair.image];
+                    let sampler = module.global_variables[pair.sampler].name.as_deref();
+                    let depth = matches!(
+                        module.types[image.ty].inner,
+                        TypeInner::Image {
+                            class: ImageClass::Depth { .. },
+                            ..
+                        }
+                    );
+                    if depth {
+                        assert_eq!(sampler, Some("depth_sampler"), "{:?}", image.name);
+                        depth_reads += 1;
+                    }
+                }
+            }
+            assert!(depth_reads > 0, "nothing was checked");
+        }
     }
 }

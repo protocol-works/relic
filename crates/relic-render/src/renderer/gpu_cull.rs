@@ -167,6 +167,22 @@ impl Renderer {
         target_size.is_some() && self.offscreen.pass.is_none() && self.gpu_cull.is_enabled()
     }
 
+    /// Whether retained instances of a view are culled and drawn by the GPU.
+    ///
+    /// In stereo the GPU has something to add only with the depth pre-pass: that is what it tests
+    /// occlusion against. Without it all that is left is the frustum of both eyes, which the CPU
+    /// tests as exactly, and what a tile-based headset GPU gets for it are extra compute passes and
+    /// draws whose instance counts are written by another pass of the same frame. On an Adreno 740
+    /// those draws showed nothing, so without the pre-pass stereo draws its instances directly.
+    #[inline]
+    pub(super) fn use_gpu_cull_for_instances(
+        &self,
+        target_size: Option<[u32; 2]>,
+        stereo: bool,
+    ) -> bool {
+        self.use_gpu_cull_for_view(target_size) && (!stereo || self.depth_prepass)
+    }
+
     pub(super) fn begin_gpu_cull_view(&mut self, target_size: Option<[u32; 2]>) {
         #[cfg(feature = "compute")]
         if self.use_gpu_cull_for_view(target_size)

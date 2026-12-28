@@ -912,7 +912,9 @@ impl Renderer {
                 && ctx.meshes_memoable
                 && !ctx.has_lod_casters
                 && !ctx.has_skinned_casters
-                && !ctx.has_vat_casters;
+                && !ctx.has_vat_casters
+                // A cutout may cast the checkerboard's shadow: look again once its texture is back.
+                && self.textures.missing() == 0;
             if memo.valid {
                 memo.scene_id = scene.id();
                 memo.atlas_size = ctx.atlas_size;

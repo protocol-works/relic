@@ -800,7 +800,8 @@ impl Renderer {
         self.collect_scene_lines(scene, worlds, visible_nodes);
         self.collect_scene_points(device, queue, scene, worlds, visible_nodes, frame);
 
-        let use_gpu_cull = gpu_cull_mode.is_some() && self.use_gpu_cull_for_view(target_size);
+        let use_gpu_cull = gpu_cull_mode
+            .is_some_and(|right| self.use_gpu_cull_for_instances(target_size, right.is_some()));
         self.collect_instanced(
             (device, queue),
             (scene, camera, &camera_frustum),
@@ -1151,7 +1152,7 @@ mod wireframe;
 
 pub use opaque::{GpuOcclusionConfig, GpuOcclusionStats};
 pub use stats::{CpuFrameTimings, RenderStats};
-pub use texture_cache::TextureBudget;
+pub use texture_cache::{KeptTextures, TextureBudget};
 pub use viewport::{EmbeddedViewport, ViewportPool};
 pub use warm::{WarmBudget, WarmProgress};
 

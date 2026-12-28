@@ -241,7 +241,7 @@ pub(crate) fn fullscreen_shader_maybe_f16(
     crate::shader_module::create(device, label, &source, None, None)
 }
 
-fn fullscreen_source(depth_msaa: Option<bool>, f16_enabled: bool, body: &str) -> String {
+pub(crate) fn fullscreen_source(depth_msaa: Option<bool>, f16_enabled: bool, body: &str) -> String {
     let prefix = if f16_enabled { "enable f16;\n" } else { "" };
     let depth_decl = match depth_msaa {
         Some(true) => SSAO_DEPTH_MSAA_DECL,

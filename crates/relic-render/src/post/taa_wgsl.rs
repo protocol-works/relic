@@ -89,6 +89,8 @@ struct TaaUniforms {
 @group(0) @binding(7) var backdrop_tex: texture_2d<f32>;
 @group(0) @binding(8) var reactive_tex: texture_2d<f32>;
 @group(0) @binding(9) var reactive_prev_tex: texture_2d<f32>;
+// Depth may not be read through a filtering sampler: browsers refuse the pipeline.
+@group(0) @binding(10) var depth_sampler: sampler;
 
 fn clamp_px(px: vec2<i32>) -> vec2<i32> {
     let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
@@ -203,10 +205,10 @@ fn resolve_motion(
     if !cam_reprojects {
         let uv_tl = vec2<f32>(f32(bx), f32(by)) * u.viewport.zw;
         let uv_br = vec2<f32>(f32(bx + 1), f32(by + 1)) * u.viewport.zw;
-        let g_tl = textureGather(motion_depth_tex, lin_sampler, uv_tl);
-        let g_tr = textureGather(motion_depth_tex, lin_sampler, vec2<f32>(uv_br.x, uv_tl.y));
-        let g_bl = textureGather(motion_depth_tex, lin_sampler, vec2<f32>(uv_tl.x, uv_br.y));
-        let g_br = textureGather(motion_depth_tex, lin_sampler, uv_br);
+        let g_tl = textureGather(motion_depth_tex, depth_sampler, uv_tl);
+        let g_tr = textureGather(motion_depth_tex, depth_sampler, vec2<f32>(uv_br.x, uv_tl.y));
+        let g_bl = textureGather(motion_depth_tex, depth_sampler, vec2<f32>(uv_tl.x, uv_br.y));
+        let g_br = textureGather(motion_depth_tex, depth_sampler, uv_br);
         let min4 = min(min(g_tl, g_tr), min(g_bl, g_br));
         if min(min(min4.x, min4.y), min(min4.z, min4.w)) >= 1.0 {
             return vec2<f32>(0.0);

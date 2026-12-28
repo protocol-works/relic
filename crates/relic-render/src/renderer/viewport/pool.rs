@@ -11,7 +11,9 @@ use crate::blit::BlitPass;
 use crate::color_hook::ColorHook;
 use crate::context::TargetFormats;
 use crate::post::{EffectComposer, PostProcessConfig, sanitize_render_scale, scaled_extent};
-use crate::renderer::{RenderStats, Renderer, TextureBudget, WarmBudget, WarmProgress};
+use crate::renderer::{
+    KeptTextures, RenderStats, Renderer, TextureBudget, WarmBudget, WarmProgress,
+};
 
 #[derive(Debug)]
 struct ViewportSlotEntry {
@@ -35,6 +37,8 @@ pub struct ViewportPool {
     default_post_config: Option<PostProcessConfig>,
     slot_post_overrides: HashMap<u32, Option<PostProcessConfig>>,
     slots: HashMap<u32, ViewportSlotEntry>,
+    /// Textures only a dropped slot's renderer had, for the renderer that takes its place.
+    kept_textures: HashMap<u32, KeptTextures>,
     texture_budget: TextureBudget,
     render_scale: f32,
     color_hook: Option<ColorHook>,
@@ -62,6 +66,7 @@ impl ViewportPool {
             default_post_config: Some(PostProcessConfig::default()),
             slot_post_overrides: HashMap::new(),
             slots: HashMap::new(),
+            kept_textures: HashMap::new(),
             texture_budget: TextureBudget::unlimited(),
             render_scale: 1.0,
             color_hook: None,
@@ -124,7 +129,8 @@ impl ViewportPool {
     /// means none). Returns whether the sample count changed.
     ///
     /// A change drops every slot, so each one compiles its pipelines and uploads its scene
-    /// again on its next encode: call this for a settings change, not per frame. When it returns
+    /// again on its next encode: call this for a settings change, not per frame. Textures a slot
+    /// keeps the only copy of ([`Renderer::keep_textures`]) are handed on. When it returns
     /// `true`, passes of [`EmbeddedViewport::add_render_pass`] are gone too: add them again
     /// through [`Self::viewport_mut`].
     pub fn set_samples(&mut self, samples: u32) -> bool {
@@ -133,7 +139,12 @@ impl ViewportPool {
             return false;
         }
         self.formats.samples = samples;
-        self.slots.clear();
+        for (slot, mut entry) in self.slots.drain() {
+            let kept = entry.viewport.renderer_mut().take_kept_textures();
+            if !kept.is_empty() {
+                self.kept_textures.insert(slot, kept);
+            }
+        }
         true
     }
 
@@ -233,11 +244,15 @@ impl ViewportPool {
         let texture_budget = self.texture_budget;
         let color_hook = &self.color_hook;
         let frame = self.frame;
+        let kept_textures = &mut self.kept_textures;
         let entry = self.slots.entry(slot).or_insert_with(|| {
             let mut viewport =
                 EmbeddedViewport::with_formats_and_post(device, formats, effective_post);
             viewport.set_texture_budget(texture_budget);
             viewport.renderer_mut().set_color_hook(color_hook.clone());
+            if let Some(kept) = kept_textures.remove(&slot) {
+                viewport.renderer_mut().adopt_kept_textures(kept);
+            }
             ViewportSlotEntry {
                 viewport,
                 last_used_frame: frame,
@@ -291,9 +306,14 @@ impl ViewportPool {
     }
 
     /// Advances the pool's frame counter and resets per-frame active markers before encoding slots
-    /// for a new compositor frame.
+    /// for a new compositor frame. Textures held for a slot that is not back yet
+    /// ([`Self::set_samples`]) go here once nothing refers to them any more.
     pub fn begin_frame(&mut self) {
         self.frame = self.frame.wrapping_add(1);
+        self.kept_textures.retain(|_, kept| {
+            kept.drop_unused();
+            !kept.is_empty()
+        });
         for entry in self.slots.values_mut() {
             entry.rendered_in_current_frame = false;
         }
@@ -625,6 +645,7 @@ impl ViewportPool {
                 .compressed_textures
                 .saturating_add(s.compressed_textures);
             total.texture_bytes = total.texture_bytes.saturating_add(s.texture_bytes);
+            total.missing_textures = total.missing_textures.saturating_add(s.missing_textures);
             total.offscreen_views = total.offscreen_views.saturating_add(s.offscreen_views);
             total.cached_reflections = total
                 .cached_reflections
@@ -663,7 +684,51 @@ impl ViewportPool {
     /// post-processing defaults/overrides for future frames. Passes of
     /// [`EmbeddedViewport::add_render_pass`] are dropped with their slot: add them again through
     /// [`Self::viewport_mut`].
+    ///
+    /// Textures a slot kept the only copy of ([`Renderer::keep_textures`]) are lost with it: they
+    /// show as a checkerboard and count in [`RenderStats::missing_textures`] until the host has
+    /// loaded them again.
     pub fn release_gpu(&mut self) {
         self.slots.clear();
+        self.kept_textures.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use relic_core::{BoxGeometry, StandardMaterial, Texture2D};
+
+    use super::*;
+    use crate::GpuContext;
+
+    #[test]
+    fn textures_held_for_a_slot_go_with_the_last_that_refers_to_them() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let scene = || {
+            let mut scene = Scene::new();
+            let map = scene.add_texture(Texture2D::checkerboard(16, 4, 0xffffff, 0x203040));
+            let material = StandardMaterial::default().with_albedo_map(map);
+            scene.upsert_mesh("box", BoxGeometry::cube(1.0), material);
+            scene
+        };
+        let (mut stays, mut goes) = (scene(), scene());
+        let mut pool = ViewportPool::new();
+        for (slot, scene) in [(1, &mut stays), (2, &mut goes)] {
+            let budget = WarmBudget::unlimited();
+            pool.warm_slot(slot, &gpu.device, &gpu.queue, scene, budget);
+            let renderer = pool.viewport_mut(&gpu.device, slot).renderer_mut();
+            assert!(renderer.keep_textures(scene) > 0);
+        }
+        let other = if pool.formats().samples == 4 { 1 } else { 4 };
+        assert!(pool.set_samples(other));
+        pool.begin_frame();
+        assert_eq!(pool.kept_textures.len(), 2);
+        drop(goes);
+        pool.begin_frame();
+        assert_eq!(pool.kept_textures.keys().collect::<Vec<_>>(), [&1]);
+        let _ = pool.viewport_mut(&gpu.device, 1);
+        assert!(pool.kept_textures.is_empty(), "handed on");
     }
 }
