@@ -529,7 +529,9 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
             + albedo * (glow * 1.15);
         let rim_factor = rim_strength * rim_global * studio_fill;
         if rim_factor > 0.0 {
-            lo += pow(1.0 - ndotv, 3.5) * rim_factor
+            let rim_om = max(1.0 - ndotv, 0.0);
+            let rim_om2 = rim_om * rim_om;
+            lo += ((rim_om2 * rim_om) * sqrt(rim_om)) * rim_factor
                 * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75);
         }
 
@@ -606,7 +608,9 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         ) + in.color_metallic.rgb * emissive_sample.rgb * (glow * 1.15);
         let rim_factor = rim_strength * rim_global * studio_fill;
         if rim_factor > 0.0 {
-            lo += pow(1.0 - ndotv, 3.5) * rim_factor
+            let rim_om = max(1.0 - ndotv, 0.0);
+            let rim_om2 = rim_om * rim_om;
+            lo += ((rim_om2 * rim_om) * sqrt(rim_om)) * rim_factor
                 * mix(vec3<f32>(0.55, 0.65, 0.8), albedo, metallic * 0.75) * ao;
         }
 
