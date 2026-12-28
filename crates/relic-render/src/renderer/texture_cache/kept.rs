@@ -477,7 +477,8 @@ mod tests {
     }
 
     /// Warms `texture` read in one way only and keeps it, then compares what the renderer makes
-    /// of it for the other way with an upload from the pixels, level by level.
+    /// of it for the other way with an upload from the pixels, level by level. The levels of a
+    /// chain from the CPU are made again on the GPU, so they must be the ones it makes itself.
     fn assert_read_the_other_way(gpu: &GpuContext, texture: &Texture2D, colour_first: bool) {
         let id = Some(relic_core::TextureId::from_raw(0));
         let resolve = |renderer: &mut Renderer, scene: &Scene, colour: bool| {
@@ -490,11 +491,17 @@ mod tests {
             renderer.textures.submit_pending_mips(device, queue);
             key
         };
+        let mut pixels = Scene::new();
+        pixels.add_texture(if texture.has_cpu_mipmaps() {
+            texture.clone().with_mip_levels(Vec::<Vec<u8>>::new())
+        } else {
+            texture.clone()
+        });
+        let mut fresh = Renderer::new(&gpu.device, TargetFormats::default());
+        let expected = resolve(&mut fresh, &pixels, !colour_first);
+
         let mut scene = Scene::new();
         scene.add_texture(texture.clone());
-        let mut fresh = Renderer::new(&gpu.device, TargetFormats::default());
-        let expected = resolve(&mut fresh, &scene, !colour_first);
-
         let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
         let kept = resolve(&mut renderer, &scene, colour_first);
         assert!(renderer.keep_textures(&mut scene) > 0);
@@ -517,9 +524,7 @@ mod tests {
                 .zip(&expected)
                 .map(|(a, b)| a.abs_diff(*b))
                 .max();
-            // A chain from the CPU is made again on the GPU, which rounds a little differently.
-            let allowed = u8::from(level > 0 && texture.has_cpu_mipmaps());
-            assert!(off <= Some(allowed), "level {level}: {off:?}");
+            assert_eq!(off, Some(0), "level {level}");
         }
 
         // It can go and be made once more, and keeping the scene again keeps it as well.
