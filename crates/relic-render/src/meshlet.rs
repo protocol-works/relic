@@ -21,6 +21,31 @@ mod draw;
 mod types;
 mod wgsl;
 
+#[cfg(test)]
+pub(crate) fn cross_backend_wgsl_sources() -> Vec<(&'static str, String)> {
+    #[cfg_attr(
+        not(feature = "compute"),
+        expect(unused_mut, reason = "compute appends cull/pack")
+    )]
+    let mut out = vec![
+        (
+            "meshlet/lit_solid",
+            wgsl::build_meshlet_lit_wgsl(true, false),
+        ),
+        (
+            "meshlet/lit_cutout",
+            wgsl::build_meshlet_lit_wgsl(false, false),
+        ),
+        ("meshlet/depth", wgsl::MESHLET_DEPTH_WGSL.to_owned()),
+    ];
+    #[cfg(feature = "compute")]
+    {
+        out.push(("meshlet/cull", cull_wgsl::MESHLET_CULL_WGSL.to_owned()));
+        out.push(("meshlet/pack", cull_wgsl::MESHLET_PACK_WGSL.to_owned()));
+    }
+    out
+}
+
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
