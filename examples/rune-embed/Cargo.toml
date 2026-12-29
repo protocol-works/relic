@@ -15,12 +15,12 @@ description = "Zero-copy Relic 3D + Rune Compositor<S> integration example"
 relic = { path = "../../crates/relic", features = ["compute", "wide-lines", "postfx-cinematic", "foliage-wind", "water-caustics", "water-ripples", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps", "grass-blades", "lens-flare", "aerial-perspective", "pbr-dispersion", "pbr-sss", "weather-rain", "dynamic-bounce", "dust-motes", "pbr-strand", "meshlets", "volumetric-fog", "dynamic-gi", "virtual-shadows", "anim", "character"] }
 relic-example-scenes = { path = "../scenes", features = ["wide-lines", "foliage-wind", "water-caustics", "water-ripples", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps", "grass-blades", "lens-flare", "aerial-perspective", "pbr-dispersion", "pbr-sss", "weather-rain", "dynamic-bounce", "dust-motes", "pbr-strand", "meshlets", "volumetric-fog", "dynamic-gi", "virtual-shadows", "anim", "character"] }
 relic-rune = { path = "../../crates/relic-rune", features = ["tooling", "water-ripples", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps", "grass-blades", "lens-flare", "aerial-perspective", "pbr-dispersion", "pbr-sss", "weather-rain", "dynamic-bounce", "dust-motes", "pbr-strand", "meshlets", "volumetric-fog", "dynamic-gi", "virtual-shadows"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "77ea54f3887f632b5294554c99e768e09ef33dd6", features = ["tooling"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "755a4917fd04da24bc1e4a7cd8bfbf02db4e8621", features = ["tooling"] }
 
 # Native Open / Save panels are desktop-only: Rune rejects `native-file-dialog` on wasm32, where the
 # feature scenes' import / export buttons report "no dialog" instead.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "77ea54f3887f632b5294554c99e768e09ef33dd6", features = ["native-file-dialog"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "755a4917fd04da24bc1e4a7cd8bfbf02db4e8621", features = ["native-file-dialog"] }
 
 # The browser has no font files to read: the page hands the lettering font to the app as bytes.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

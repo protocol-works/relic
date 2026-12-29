@@ -154,7 +154,7 @@ overrides are needed):
 [dependencies]
 relic = { git = "https://github.com/protocol-works/relic" }
 relic-rune = { git = "https://github.com/protocol-works/relic" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "77ea54f3887f632b5294554c99e768e09ef33dd6" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "755a4917fd04da24bc1e4a7cd8bfbf02db4e8621" }
 ```
 
 `scripts/check-rune-pins.sh` verifies pin parity across `crates/relic-render/Cargo.toml`,
