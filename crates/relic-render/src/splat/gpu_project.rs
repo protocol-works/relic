@@ -25,14 +25,14 @@ const WORKGROUP_SIZE: u32 = 256;
 /// Byte size of one `ProjectedSplat` instance record (`vec4<f32>` × 2 + `vec4<u32>`).
 pub(super) const PROJECTED_STRIDE: u64 = 48;
 /// Number of front-to-back depth slices.
-const NUM_SLICES: u32 = 8;
+const NUM_SLICES: u32 = 4;
 /// Dynamic uniform stride (256 bytes satisfies `downlevel_defaults()`).
 const SLICE_UNIFORM_STRIDE: u32 = 256;
-/// Fixed Hi-T pyramid base resolution (within `downlevel_defaults()` 2048 limit).
-const HI_T_W: u32 = 2048;
-const HI_T_H: u32 = 1024;
-/// Mip levels allocated (`0..6`: `2048×1024` down to `64×32`).
-const HI_T_MIPS: u32 = 6;
+/// Fixed Hi-T pyramid base resolution (256 KB `R16Float`, fits in Apple Silicon SLC/L2).
+const HI_T_W: u32 = 512;
+const HI_T_H: u32 = 256;
+/// Mip levels allocated (`0..4`: `512×256` down to `64×32`).
+const HI_T_MIPS: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

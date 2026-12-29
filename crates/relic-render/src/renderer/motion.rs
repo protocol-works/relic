@@ -628,6 +628,12 @@ impl Renderer {
         if composer.taa_velocity_pipeline().is_none() {
             return;
         }
+        let w = composer.hdr_target().width() as f32;
+        let h = composer.hdr_target().height() as f32;
+        let curr_vp = camera.view_proj();
+        let prev_vp = composer.taa_prev_view_proj().unwrap_or(curr_vp);
+        let motion_rect = self.compute_taa_motion_rect(curr_vp, prev_vp, w, h);
+        composer.set_taa_motion_rect(motion_rect);
         if let Some((pipeline, mut prev_pass)) = composer.begin_taa_prev_motion_depth(encoder) {
             self.draw_moved_velocity_batches(pipeline, &mut prev_pass, true);
         }
@@ -638,6 +644,99 @@ impl Renderer {
             return;
         };
         self.draw_moved_velocity_batches(pipeline, &mut pass, false);
+    }
+
+    /// Computes a conservative input-pixel bounding rect `[min_x, min_y, max_x, max_y]` covering
+    /// the current- and previous-frame silhouettes of all moved velocity-pass instances, padded
+    /// for 3×3 dilation and Catmull-Rom filtering. Falls back to `[0, 0, w, h]` whenever any mover
+    /// is skinned, unbounded, crosses the near plane, or exceeds a small instance cap.
+    fn compute_taa_motion_rect(&self, curr_vp: Mat4, prev_vp: Mat4, w: f32, h: f32) -> [f32; 4] {
+        let full = [0.0, 0.0, w, h];
+        #[cfg(feature = "skinned")]
+        if !self.motion.skinned.moved_draws().is_empty() {
+            return full;
+        }
+        const MAX_PROJECTED_MOVERS: usize = 256;
+        const PAD_PX: f32 = 6.0;
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut count = 0usize;
+
+        let mut project_aabb = |mvp: Mat4, lo: Vec3, hi: Vec3| -> bool {
+            for corner in 0..8u32 {
+                let p = Vec3::new(
+                    if corner & 1 == 0 { lo.x } else { hi.x },
+                    if corner & 2 == 0 { lo.y } else { hi.y },
+                    if corner & 4 == 0 { lo.z } else { hi.z },
+                );
+                let clip = mvp * p.extend(1.0);
+                if clip.w <= 1e-4 || !clip.w.is_finite() {
+                    return false;
+                }
+                let inv_w = 1.0 / clip.w;
+                let px = (clip.x * inv_w * 0.5 + 0.5) * w;
+                let py = (0.5 - clip.y * inv_w * 0.5) * h;
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px);
+                max_y = max_y.max(py);
+            }
+            true
+        };
+
+        for draw in &self.opaque_draws {
+            let (Some(batch), Some(motion)) = (
+                self.batches.get_id(draw.batch_id),
+                self.motion.batches.get(&draw.key),
+            ) else {
+                continue;
+            };
+            if motion.buffer.is_none() {
+                continue;
+            }
+            let Some(local_aabb) = batch.mesh.local_aabb() else {
+                if runs_within(&motion.moved, draw.range.clone())
+                    .next()
+                    .is_some()
+                {
+                    return full;
+                }
+                continue;
+            };
+            for run in runs_within(&motion.moved, draw.range.clone()) {
+                count += (run.end - run.start) as usize;
+                if count > MAX_PROJECTED_MOVERS {
+                    return full;
+                }
+                for idx in run {
+                    let (Some(curr_inst), Some(prev_inst)) = (
+                        batch.instances.get(idx as usize),
+                        motion.prev.get(idx as usize),
+                    ) else {
+                        return full;
+                    };
+                    let curr_model = TaaPrevInstance::of(curr_inst).model_matrix();
+                    let prev_model = prev_inst.model_matrix();
+                    if !project_aabb(curr_vp * curr_model, local_aabb.min, local_aabb.max)
+                        || !project_aabb(prev_vp * prev_model, local_aabb.min, local_aabb.max)
+                    {
+                        return full;
+                    }
+                }
+            }
+        }
+
+        if count == 0 {
+            return [1e9, 1e9, -1e9, -1e9];
+        }
+        [
+            (min_x - PAD_PX).clamp(0.0, w),
+            (min_y - PAD_PX).clamp(0.0, h),
+            (max_x + PAD_PX).clamp(0.0, w),
+            (max_y + PAD_PX).clamp(0.0, h),
+        ]
     }
 
     fn draw_moved_velocity_batches<'a>(

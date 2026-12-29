@@ -27,6 +27,8 @@ struct TaaUniforms {
     /// `[read the reactive mask, read last frame's reactive mask, something moved or changed
     /// this frame, camera reprojection active]`.
     flags: vec4<f32>,
+    /// Conservative input-pixel rect `[min_x, min_y, max_x, max_y]` covering dynamic movers.
+    motion_rect: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: TaaUniforms;
@@ -161,7 +163,13 @@ fn resolve_motion(
 ) -> ResolvedMotion {
     let cam_reprojects = u.flags.w > 0.5;
     let has_stamped = (u32(u.params.z + 0.5) & 1u) != 0u;
-    if !cam_reprojects && !has_stamped {
+    let px_f = vec2<f32>(f32(x1), f32(y1));
+    let in_motion_rect = has_stamped
+        && px_f.x >= u.motion_rect.x
+        && px_f.x <= u.motion_rect.z
+        && px_f.y >= u.motion_rect.y
+        && px_f.y <= u.motion_rect.w;
+    if !cam_reprojects && !in_motion_rect {
         return ResolvedMotion(vec2<f32>(0.0), -1.0, false);
     }
 
@@ -214,7 +222,7 @@ fn resolve_motion(
     let d12 = load_depth(p12);
     let d22 = load_depth(p22);
 
-    if has_stamped {
+    if in_motion_rect {
         let uv_tl = vec2<f32>(f32(x1), f32(y1)) * u.viewport.zw;
         let uv_br = vec2<f32>(f32(x1 + 1), f32(y1 + 1)) * u.viewport.zw;
         let g_tl = textureGather(motion_depth_tex, depth_sampler, uv_tl);
@@ -274,6 +282,14 @@ fn is_disoccluded_by_prev_object(
     is_dynamic: bool,
 ) -> bool {
     if is_dynamic || (u32(u.params.z + 0.5) & 3u) != 3u {
+        return false;
+    }
+    let hist_px = history_uv * u.viewport.xy;
+    if hist_px.x < u.motion_rect.x
+        || hist_px.x > u.motion_rect.z
+        || hist_px.y < u.motion_rect.y
+        || hist_px.y > u.motion_rect.w
+    {
         return false;
     }
     let half_texel = 0.5 * u.viewport.zw;

@@ -52,6 +52,9 @@ struct TaaUniforms {
     /// `[read the reactive mask, read last frame's reactive mask, something moved or changed
     /// this frame, camera reprojection active]`.
     flags: [f32; 4],
+    /// Conservative input-pixel bounding rect `[min_x, min_y, max_x, max_y]` covering all
+    /// stamped current- and previous-frame dynamic motion silhouettes (padded for 3×3 dilation).
+    motion_rect: [f32; 4],
 }
 
 /// Radius-one bump kernel of the upscaling resolve integrated over the plane (`π / 3` output
@@ -274,6 +277,10 @@ pub(super) struct TaaStage {
     active_stamped: bool,
     /// Whether the velocity prepass ran on the previous resolved frame.
     stamped_last: bool,
+    /// Conservative input-pixel bounding rect of current-frame dynamic movers.
+    motion_rect: [f32; 4],
+    /// Conservative input-pixel bounding rect of previous-frame dynamic movers.
+    prev_motion_rect: [f32; 4],
     /// Whether custom draws marked moving content in the reactive mask this frame.
     reactive: bool,
     /// Whether built-in scene reactive surfaces were stamped into the reactive mask this frame.
@@ -313,6 +320,8 @@ impl TaaStage {
             stamped: false,
             active_stamped: false,
             stamped_last: false,
+            motion_rect: [0.0, 0.0, 1e9, 1e9],
+            prev_motion_rect: [0.0, 0.0, 1e9, 1e9],
             reactive: false,
             builtin_reactive: false,
             reactive_last: false,
@@ -473,6 +482,23 @@ impl TaaStage {
             self.motion_depth_slot = 1 - curr_md_slot;
         }
         let prev_stamped = std::mem::replace(&mut self.stamped_last, stamped) && !blend.reset;
+        let curr_rect = if stamped {
+            self.motion_rect
+        } else {
+            [1e9, 1e9, -1e9, -1e9]
+        };
+        let prev_rect = std::mem::replace(&mut self.prev_motion_rect, curr_rect);
+        let union_rect = match (stamped, prev_stamped) {
+            (true, true) => [
+                curr_rect[0].min(prev_rect[0]),
+                curr_rect[1].min(prev_rect[1]),
+                curr_rect[2].max(prev_rect[2]),
+                curr_rect[3].max(prev_rect[3]),
+            ],
+            (true, false) => curr_rect,
+            (false, true) => prev_rect,
+            (false, false) => [1e9, 1e9, -1e9, -1e9],
+        };
         self.prev_camera = Some(camera);
 
         if blend.hold {
@@ -556,6 +582,7 @@ impl TaaStage {
                 if change == TaaChange::None { 0.0 } else { 1.0 },
                 if camera_reprojects { 1.0 } else { 0.0 },
             ],
+            motion_rect: union_rect,
         };
         self.plan = Some(TaaFramePlan {
             uniforms,

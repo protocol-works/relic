@@ -154,14 +154,15 @@ impl MeshSort {
     }
 }
 
-/// The four compute pipelines, shared by every mesh.
+/// The five compute pipelines, shared by every mesh.
 #[derive(Debug)]
 pub(super) struct SortPipelines {
     sort_layout: wgpu::BindGroupLayout,
     scatter_layout: wgpu::BindGroupLayout,
     count_keys: wgpu::ComputePipeline,
-    sum_blocks: wgpu::ComputePipeline,
-    prefix_sum: wgpu::ComputePipeline,
+    scan_blocks: wgpu::ComputePipeline,
+    scan_block_sums: wgpu::ComputePipeline,
+    add_block_offsets: wgpu::ComputePipeline,
     scatter: wgpu::ComputePipeline,
     max_splats: u32,
 }
@@ -261,8 +262,9 @@ impl SortPipelines {
             .min(u64::from(u32::MAX)) as u32;
         Some(Self {
             count_keys: sort_pipe("count_keys"),
-            sum_blocks: sort_pipe("sum_blocks"),
-            prefix_sum: sort_pipe("prefix_sum"),
+            scan_blocks: sort_pipe("scan_blocks"),
+            scan_block_sums: sort_pipe("scan_block_sums"),
+            add_block_offsets: sort_pipe("add_block_offsets"),
             scatter,
             sort_layout,
             scatter_layout,
@@ -424,10 +426,12 @@ impl SortPipelines {
         encoder.clear_buffer(&mesh.buckets_buf, 0, None);
 
         let groups = dims[1].div_ceil(WORKGROUP_SIZE);
+        let bucket_blocks = BUCKETS / BLOCK;
         for (pipeline, bg, groups) in [
             (&self.count_keys, &mesh.sort_bg, groups),
-            (&self.sum_blocks, &mesh.sort_bg, 1),
-            (&self.prefix_sum, &mesh.sort_bg, 1),
+            (&self.scan_blocks, &mesh.sort_bg, bucket_blocks),
+            (&self.scan_block_sums, &mesh.sort_bg, 1),
+            (&self.add_block_offsets, &mesh.sort_bg, bucket_blocks),
             (&self.scatter, &mesh.scatter_bg, groups),
         ] {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
