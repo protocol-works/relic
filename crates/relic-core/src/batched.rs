@@ -6,8 +6,11 @@
 //! a handful of sizes, is then one node, with one material, picked per instance and culled a
 //! chunk of instances at a time.
 
+use std::sync::OnceLock;
+
 use glam::Mat4;
 
+use crate::cull::transform_aabb;
 use crate::geometry::Geometry;
 use crate::instanced::{InstanceBvh, InstanceDraw, InstancedMesh};
 use crate::material::StandardMaterial;
@@ -109,7 +112,7 @@ impl<'a> BatchPart<'a> {
 ///
 /// Instances are removed from the end, with [`Self::set_instance_count`]. To take one out of
 /// the middle, give it a zero scale.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct BatchedMesh {
     /// Label of the scene node this batch is attached to.
     pub name: String,
@@ -128,6 +131,26 @@ pub struct BatchedMesh {
     pub reflect_in_mirrors: bool,
     parts: Vec<Part>,
     slots: Vec<Slot>,
+    /// Lazy unified spatial index across all parts for O(log N) single-BVH picking when the batch
+    /// holds multiple geometries.
+    pick_index: OnceLock<InstanceBvh>,
+}
+
+impl Clone for BatchedMesh {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            material: self.material,
+            pickable: self.pickable,
+            cast_shadow: self.cast_shadow,
+            receive_shadow: self.receive_shadow,
+            frustum_culled: self.frustum_culled,
+            reflect_in_mirrors: self.reflect_in_mirrors,
+            parts: self.parts.clone(),
+            slots: self.slots.clone(),
+            pick_index: OnceLock::new(),
+        }
+    }
 }
 
 impl BatchedMesh {
@@ -143,6 +166,7 @@ impl BatchedMesh {
             reflect_in_mirrors: true,
             parts: Vec::new(),
             slots: Vec::new(),
+            pick_index: OnceLock::new(),
         }
     }
 
@@ -216,6 +240,7 @@ impl BatchedMesh {
     /// When the list is shorter than before, instances of the geometries it no longer has draw
     /// geometry `0`; an empty list removes every instance.
     pub fn set_geometries(&mut self, geometries: impl IntoIterator<Item = impl Into<Geometry>>) {
+        self.invalidate_pick_index();
         let mut kept = 0;
         for geometry in geometries {
             match self.parts.get_mut(kept) {
@@ -258,6 +283,7 @@ impl BatchedMesh {
             parts,
             // Where each instance lives; moving one edits its parts' matrices.
             slots: _,
+            pick_index: _,
         } = self;
         let flags = [
             *pickable,
@@ -375,8 +401,13 @@ impl BatchedMesh {
     /// Sets the local matrix of instance `index`. Returns `false` when `index` is out of range.
     /// Writing the matrix an instance already has records no change.
     pub fn set_matrix_at(&mut self, index: usize, matrix: Mat4) -> bool {
-        self.locate_mut(index)
-            .is_some_and(|(part, local)| part.instances.set_matrix_at(local, matrix))
+        let changed = self
+            .locate_mut(index)
+            .is_some_and(|(part, local)| part.instances.set_matrix_at(local, matrix));
+        if changed {
+            self.invalidate_pick_index();
+        }
+        changed
     }
 
     /// Sets the local [`Transform`] of instance `index` (see [`Self::set_matrix_at`]).
@@ -407,9 +438,49 @@ impl BatchedMesh {
     /// Discards the spatial index of every geometry so the next reader builds tight ones (see
     /// [`InstancedMesh::rebuild_spatial_index`]).
     pub fn rebuild_spatial_index(&mut self) {
+        self.invalidate_pick_index();
         for part in &mut self.parts {
             part.instances.rebuild_spatial_index();
         }
+    }
+
+    #[inline]
+    fn invalidate_pick_index(&mut self) {
+        if self.pick_index.get().is_some() {
+            self.pick_index = OnceLock::new();
+        }
+    }
+
+    /// Unified spatial index across every geometry part, indexed by batch-wide instance id.
+    pub(crate) fn pick_spatial_index(&self) -> &InstanceBvh {
+        self.pick_index.get_or_init(|| {
+            let part_aabbs: Vec<Aabb> = self
+                .parts
+                .iter()
+                .map(|p| {
+                    p.instances.geometry().local_aabb().unwrap_or(Aabb {
+                        min: glam::Vec3::ZERO,
+                        max: glam::Vec3::ZERO,
+                    })
+                })
+                .collect();
+            InstanceBvh::build_from_bounds(
+                None,
+                self.slots.iter().map(|slot| {
+                    let g = slot.geometry as usize;
+                    let part = &self.parts[g];
+                    let m = part.instances.matrices()[slot.local as usize];
+                    transform_aabb(part_aabbs[g], m)
+                }),
+            )
+        })
+    }
+
+    /// Returns `(geometry_id, local_index)` for a batch-wide instance id.
+    #[inline]
+    pub(crate) fn locate_instance(&self, instance_id: u32) -> Option<(u32, usize)> {
+        let slot = self.slots.get(instance_id as usize)?;
+        Some((slot.geometry, slot.local as usize))
     }
 
     /// Bounds of every instance in the node's local space, or `None` without instances.
@@ -440,6 +511,7 @@ impl BatchedMesh {
     /// last instance of that geometry fills the gap. The slot of `instance` is left stale: the
     /// caller re-attaches or removes it.
     fn detach(&mut self, instance: usize) -> Option<(Mat4, [f32; 3])> {
+        self.invalidate_pick_index();
         let Slot { geometry, local } = *self.slots.get(instance)?;
         let part = self.parts.get_mut(geometry as usize)?;
         let local = local as usize;
@@ -467,6 +539,7 @@ impl BatchedMesh {
 
     /// Appends `instance` to the instances of `geometry` and points its slot there.
     fn attach(&mut self, instance: u32, geometry: u32, matrix: Mat4, color: [f32; 3]) {
+        self.invalidate_pick_index();
         let Some(part) = self.parts.get_mut(geometry as usize) else {
             return;
         };

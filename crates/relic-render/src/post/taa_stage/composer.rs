@@ -146,8 +146,26 @@ impl EffectComposer {
             .upload_camera_with(uploader, camera.view_proj(), unjittered, prev);
         stage.stamped = true;
         stage.active_stamped = true;
+        stage.motion_rect = [0.0, 0.0, input.0 as f32, input.1 as f32];
         stage.active_motion_depth_slot = stage.motion_depth_slot & 1;
         true
+    }
+
+    /// Tightens the current frame's conservative input-pixel bounding rect `[min_x, min_y, max_x,
+    /// max_y]` around all stamped dynamic motion silhouettes so TAA skips `motion_depth` gathers on
+    /// guaranteed-static background pixels.
+    pub(crate) fn set_taa_motion_rect(&mut self, rect: [f32; 4]) {
+        if let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) {
+            stage.motion_rect = rect;
+        }
+    }
+
+    /// Returns the previous resolved TAA camera's unjittered view-projection matrix, if any.
+    pub(crate) fn taa_prev_view_proj(&self) -> Option<glam::Mat4> {
+        self.lazy
+            .taa
+            .as_ref()
+            .and_then(|s| s.prev_camera.map(|c| c.view_proj()))
     }
 
     /// Compares `scene`'s scene-wide state with the last frame (see `SceneWatch`), notes
