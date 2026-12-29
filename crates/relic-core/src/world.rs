@@ -11,6 +11,7 @@ use crate::atmosphere::AtmosphereConfig;
 #[cfg(feature = "audio-reactive")]
 use crate::audio_spectrum::AudioSpectrum;
 use crate::camera::{Camera, Ray};
+use crate::caustics::{CausticConfig, CausticEmitter};
 #[cfg(feature = "volumetric-clouds")]
 use crate::clouds::VolumetricCloudConfig;
 use crate::color::{hex_rgb, srgb_to_linear};
@@ -198,6 +199,10 @@ pub struct Scene {
     /// Optional Spatiotemporal Reservoir Resampling Direct Illumination (`RestirDiPass`,
     /// up to 2,048 dynamic lights in `O(1)` per pixel).
     pub restir_di: Option<RestirDiConfig>,
+    /// Optional real-time spectral dispersion caustics configuration.
+    pub caustics: Option<CausticConfig>,
+    /// Registered refractive glass spheres, biconvex lenses, prisms, and water caustic emitters.
+    pub(crate) caustic_emitters: Vec<CausticEmitter>,
 }
 
 impl Default for Scene {
@@ -280,6 +285,8 @@ impl Scene {
             #[cfg(feature = "virtual-shadows")]
             virtual_shadows: None,
             restir_di: None,
+            caustics: None,
+            caustic_emitters: Vec::new(),
         }
     }
 

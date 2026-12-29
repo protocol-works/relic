@@ -61,6 +61,19 @@ impl EffectComposer {
             || self.outline_msaa.is_some()
     }
 
+    /// View of the active `512 × 512` `R16Float` sun-space volumetric cloud shadow transmittance
+    /// map, if allocated (`--features volumetric-clouds`).
+    #[cfg(feature = "volumetric-clouds")]
+    #[inline]
+    #[must_use]
+    pub fn cloud_shadow_view(&self) -> Option<&wgpu::TextureView> {
+        self.lazy
+            .clouds
+            .as_ref()
+            .and_then(|c| c.shadow_binding())
+            .map(|b| &b.view)
+    }
+
     /// Estimated GPU memory in bytes of currently allocated optional post-processing attachments
     /// (SSAO, Bloom, FXAA, Outline mask/depth, and the lazy contact-shadow, SSR, light-shaft, bokeh, and
     /// SMAA targets, excluding the base [`Self::hdr_target`]).

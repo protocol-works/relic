@@ -56,9 +56,11 @@ use self::pipelines::{
 pub use self::sources::VolumetricFogSources;
 use self::sources::{FroxelFogUniforms, build_slice_cull_masks};
 use super::EffectComposer;
+use super::cloud_shadow::{CloudShadowBinding, CloudShadowFallback};
 use super::froxel_sources::MAX_FROXEL_LIGHTS;
 use super::shafts_config::{VolumetricGoboFallback, pack_volumetric_bounds};
 use super::stage::{StageCx, buffer_entry, sampler_bind, uniform_buffer, view_entry};
+use super::stbn::StbnLut;
 use super::taa::is_camera_cut;
 use crate::color_hook::ColorHookBinding;
 use crate::context::DEPTH_FORMAT;
@@ -116,6 +118,7 @@ struct FroxelVolumes {
 struct ComputeFogBindGroups {
     atlas: Option<wgpu::TextureView>,
     gobo: Option<SpotGoboBinding>,
+    cloud_shadow: Option<wgpu::TextureView>,
     inject: wgpu::BindGroup,
     temporal: [wgpu::BindGroup; 2],
     integrate: [wgpu::BindGroup; 2],
@@ -125,7 +128,10 @@ struct ComputeFogBindGroups {
 #[derive(Debug)]
 enum FogBindGroups {
     Compute(Box<ComputeFogBindGroups>),
-    Fallback { bg: wgpu::BindGroup },
+    Fallback {
+        cloud_shadow: Option<wgpu::TextureView>,
+        bg: wgpu::BindGroup,
+    },
 }
 
 /// `160 × 90 × 64` frustum-aligned 3D froxel volumetric fog pass (`inject` → `temporal` →
@@ -138,6 +144,8 @@ pub struct FroxelFogPass {
     dummy_depth_view: wgpu::TextureView,
     dummy_shadow_sampler: wgpu::Sampler,
     gobo_fallback: VolumetricGoboFallback,
+    cloud_fallback: CloudShadowFallback,
+    stbn: StbnLut,
     force_fallback: bool,
     pipelines: Option<FogPipelines>,
     volumes: Option<FroxelVolumes>,
@@ -192,6 +200,8 @@ impl FroxelFogPass {
             dummy_depth_view,
             dummy_shadow_sampler,
             gobo_fallback: VolumetricGoboFallback::new(device, "relic-froxel-fog"),
+            cloud_fallback: CloudShadowFallback::new(device, "relic-froxel-fog-cloud-fallback"),
+            stbn: StbnLut::new(device, "relic-froxel-fog-stbn"),
             force_fallback: false,
             pipelines: None,
             volumes: None,
@@ -271,9 +281,13 @@ impl FroxelFogPass {
         cx: &StageCx<'_>,
         color: &wgpu::TextureView,
         sources: &VolumetricFogSources,
+        cloud_shadow: Option<&CloudShadowBinding>,
     ) -> wgpu::TextureView {
         self.ensure_pipelines(cx.device, cx.hdr_format, cx.msaa, cx.hook_binding());
+        self.cloud_fallback.ensure_uploaded(cx.queue);
+        self.stbn.ensure_uploaded(cx.queue);
         self.target_color = Some(color.clone());
+        let src_cloud = cloud_shadow.map(|b| &b.view);
 
         match &self.pipelines {
             Some(FogPipelines::Compute { pipes, .. }) => {
@@ -283,7 +297,9 @@ impl FroxelFogPass {
                     || !matches!(
                         &self.bind_groups,
                         Some(FogBindGroups::Compute(bgs))
-                            if bgs.atlas.as_ref() == src_atlas && bgs.gobo.as_ref() == src_gobo
+                            if bgs.atlas.as_ref() == src_atlas
+                                && bgs.gobo.as_ref() == src_gobo
+                                && bgs.cloud_shadow.as_ref() == src_cloud
                     );
                 let volumes = self.volumes.get_or_insert_with(|| {
                     self.history_valid = false;
@@ -308,6 +324,7 @@ impl FroxelFogPass {
                         .as_ref()
                         .unwrap_or(&self.dummy_shadow_sampler);
                     let (gobo_view, gobo_sampler) = self.gobo_fallback.resolve(src_gobo);
+                    let cloud_view = src_cloud.unwrap_or_else(|| self.cloud_fallback.view());
                     let inject_entries = ColorHookBinding::with_entry(
                         cx.hook_binding(),
                         &[
@@ -317,6 +334,9 @@ impl FroxelFogPass {
                             view_entry(3, gobo_view),
                             sampler_bind(4, gobo_sampler),
                             view_entry(5, &volumes.scratch_view),
+                            view_entry(6, cloud_view),
+                            sampler_bind(7, cx.sampler),
+                            view_entry(8, self.stbn.view()),
                         ],
                     );
                     let inject = cx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -363,6 +383,7 @@ impl FroxelFogPass {
                         Some(FogBindGroups::Compute(Box::new(ComputeFogBindGroups {
                             atlas: src_atlas.cloned(),
                             gobo: src_gobo.cloned(),
+                            cloud_shadow: src_cloud.cloned(),
                             inject,
                             temporal,
                             integrate,
@@ -372,17 +393,32 @@ impl FroxelFogPass {
             }
             Some(FogPipelines::Fallback { pipe, .. }) => {
                 self.volumes = None;
-                if cx.rebuild || !matches!(self.bind_groups, Some(FogBindGroups::Fallback { .. })) {
+                let dirty = cx.rebuild
+                    || !matches!(
+                        &self.bind_groups,
+                        Some(FogBindGroups::Fallback { cloud_shadow: c, .. })
+                            if c.as_ref() == src_cloud
+                    );
+                if dirty {
+                    let cloud_view = src_cloud.unwrap_or_else(|| self.cloud_fallback.view());
                     let entries = ColorHookBinding::with_entry(
                         cx.hook_binding(),
-                        &[buffer_entry(0, &self.ubo), view_entry(1, cx.depth)],
+                        &[
+                            buffer_entry(0, &self.ubo),
+                            view_entry(1, cx.depth),
+                            view_entry(2, cloud_view),
+                            sampler_bind(3, cx.sampler),
+                        ],
                     );
                     let bg = cx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("relic-froxel-fog-fallback-bg"),
                         layout: &pipe.bgl,
                         entries: &entries,
                     });
-                    self.bind_groups = Some(FogBindGroups::Fallback { bg });
+                    self.bind_groups = Some(FogBindGroups::Fallback {
+                        cloud_shadow: src_cloud.cloned(),
+                        bg,
+                    });
                 }
             }
             None => {}
@@ -396,6 +432,7 @@ impl FroxelFogPass {
         encoder: &mut wgpu::CommandEncoder,
         belt: Option<&mut crate::upload::StagingBelt>,
         sources: &VolumetricFogSources,
+        cloud_shadow: Option<&CloudShadowBinding>,
     ) {
         let Some(target_view) = &self.target_color else {
             return;
@@ -540,6 +577,9 @@ impl FroxelFogPass {
             ],
             bounds_min,
             bounds_max,
+            cloud_shadow_matrix: cloud_shadow
+                .map_or(Mat4::IDENTITY.to_cols_array_2d(), |b| b.matrix),
+            cloud_shadow_params: cloud_shadow.map_or([0.0; 4], |b| b.params),
             slice_active_bits,
             slice_masks,
             light_gobo_slots,
@@ -626,7 +666,10 @@ impl FroxelFogPass {
                 self.prev_far = fog_far;
                 self.prev_bias = fog_bias;
             }
-            (Some(FogPipelines::Fallback { pipe, .. }), Some(FogBindGroups::Fallback { bg })) => {
+            (
+                Some(FogPipelines::Fallback { pipe, .. }),
+                Some(FogBindGroups::Fallback { bg, .. }),
+            ) => {
                 encode_blend_pass(
                     encoder,
                     "relic-froxel-fog-fallback-pass",

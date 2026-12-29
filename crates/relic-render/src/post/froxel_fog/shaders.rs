@@ -87,6 +87,8 @@ struct FroxelFogUniforms {
     bounds_min: vec4<f32>,
     // [max_x, max_y, max_z, slice_thickness_factor]
     bounds_max: vec4<f32>,
+    cloud_shadow_matrix: mat4x4<f32>,
+    cloud_shadow_params: vec4<f32>,
     slice_active_bits: vec4<u32>,
     slice_masks: array<vec4<u32>, 40>,
     light_gobo_slots: array<vec4<i32>, 8>,
@@ -193,6 +195,9 @@ pub(super) const FROXEL_FOG_INJECT_WGSL: &str = r#"
 @group(0) @binding(3) var gobo_atlas: texture_2d<f32>;
 @group(0) @binding(4) var gobo_sampler: sampler;
 @group(0) @binding(5) var raw_out_tex: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(6) var cloud_shadow_tex: texture_2d<f32>;
+@group(0) @binding(7) var cloud_shadow_sampler: sampler;
+@group(0) @binding(8) var stbn_tex: texture_2d<f32>;
 
 fn ff_gobo_slot(light_idx: u32) -> i32 {
     let v = u.light_gobo_slots[min((light_idx >> 2u), 7u)];
@@ -515,13 +520,18 @@ fn cs_froxel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let inv_cam_span = 1.0 / max(u.depth_range.w - cam_near, 1e-4);
     let ray_len_scale = max(ray_span * inv_cam_span, 1e-5);
 
+    let jitter_scale = u.temporal_params.w;
+    let stbn_frame = select(0u, u.counts.w, jitter_scale > 0.0);
+    let stbn = stbn_sample_3d(stbn_tex, gid, stbn_frame);
+    let z_stbn = (stbn.z - 0.5) * (0.72 * jitter_scale);
+
     let near_d = u.depth_range.x;
     let bias_d = u.camera_pos.w;
     let shifted_0 = (near_d + bias_d) * pow(max(u.depth_ratio.x, 1.0001), f32(gid.z) * u.grid_dims.w);
     let shifted_1 = shifted_0 * u.turbulence_params.w;
     let d_edge0 = shifted_0 - bias_d;
     let d_edge1 = shifted_1 - bias_d;
-    var d_center = 0.5 * (d_edge0 + d_edge1);
+    var d_center = mix(d_edge0, d_edge1, clamp(0.5 + z_stbn, 0.08, 0.92));
     var slice_world_len = (d_edge1 - d_edge0) * ray_len_scale;
 
     if u.bounds_min.w > 0.5 {
@@ -533,7 +543,7 @@ fn cs_froxel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
             textureStore(raw_out_tex, vec3<i32>(gid), vec4<f32>(0.0));
             return;
         }
-        d_center = (0.5 * (clip_t0 + clip_t1)) / ray_len_scale;
+        d_center = mix(clip_t0, clip_t1, clamp(0.5 + z_stbn, 0.08, 0.92)) / ray_len_scale;
         slice_world_len = clip_t1 - clip_t0;
     }
 
@@ -589,8 +599,15 @@ fn cs_froxel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dx_world = u.inv_view_proj[0].xyz * (2.0 * inv_grid_xy.x * w_scale);
     let dy_world = u.inv_view_proj[1].xyz * (-2.0 * inv_grid_xy.y * w_scale);
     let dz_world = ray * slice_world_len;
-    let rgss_jitter = ff_rgss_temporal_offset(gid.z, u.counts.w, u.temporal_params.w);
+    let rgss_jitter = (stbn - vec3<f32>(0.5)) * (0.32 * jitter_scale);
     let shadow_half_texel = 0.5 / vec2<f32>(max(textureDimensions(shadow_atlas), vec2<u32>(1u)));
+    let cloud_vis = eval_cloud_shadow_map(
+        cloud_shadow_tex,
+        cloud_shadow_sampler,
+        world_pos,
+        u.cloud_shadow_matrix,
+        u.cloud_shadow_params,
+    );
 
     var irradiance = u.ambient_color.rgb * u.global_albedo_amb.w;
     let sun_scale = u.scatter_scales.x;
@@ -609,10 +626,10 @@ fn cs_froxel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
             let spot_shadow = u.lights[i].spot_shadow;
             let has_shadow = spot_shadow.z >= -0.25 && shadow_count > 0u;
             let slot = u32(max(spot_shadow.z, 0.0) + 0.5);
-            var vis = 1.0;
-            if has_shadow {
+            var vis = cloud_vis;
+            if vis > 0.0 && has_shadow {
                 let cascades = clamp(u32(spot_shadow.x + 0.5), 1u, 4u);
-                vis = ff_directional_shadow_rgss(
+                vis *= ff_directional_shadow_rgss(
                     slot,
                     cascades,
                     world_pos,

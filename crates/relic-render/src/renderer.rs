@@ -313,6 +313,8 @@ pub struct Renderer {
     #[cfg(feature = "dynamic-gi")]
     dynamic_gi: Option<crate::dynamic_gi::DynamicGiPass>,
     restir_di: Option<crate::restir_di::RestirDiPass>,
+    #[cfg(feature = "water")]
+    spectral_caustics: Option<crate::caustics::SpectralCausticsPass>,
     points_draws: Vec<PrimDraw>,
     line_verts: Vec<LineVertex>,
     sprite_instances: Vec<SpriteInstance>,
@@ -471,6 +473,8 @@ impl Renderer {
             #[cfg(feature = "dynamic-gi")]
             dynamic_gi: None,
             restir_di: None,
+            #[cfg(feature = "water")]
+            spectral_caustics: None,
             points_draws: Vec::new(),
             line_verts: Vec::new(),
             sprite_instances: Vec::new(),
@@ -952,6 +956,8 @@ impl Renderer {
             && let Some(size) = target_size
         {
             self.prepare_restir_di(device, queue, scene, camera, size);
+            #[cfg(feature = "water")]
+            self.prepare_spectral_caustics(device, scene, camera, &lighting, size);
         }
 
         // 5. Finalize exact RenderStats across shadow + main passes.
@@ -1048,6 +1054,13 @@ impl Renderer {
         self.textures.flush_pending_mips(device, encoder);
         self.encode_gpu_cull_syncs(device, queue, encoder);
         self.encode_shadows(encoder);
+        #[cfg(feature = "water")]
+        if self.offscreen.pass.is_none()
+            && let Some(caustics) = &mut self.spectral_caustics
+        {
+            let timer = self.gpu_timer.as_ref().map(crate::timing::GpuTimer::passes);
+            caustics.encode_caustic_map(queue, encoder, &mut self.staging_belt, timer);
+        }
         #[cfg(feature = "dynamic-gi")]
         if self.offscreen.pass.is_none()
             && let Some(dynamic_gi) = &mut self.dynamic_gi
@@ -1103,11 +1116,26 @@ impl Renderer {
                 .restir_di
                 .as_ref()
                 .is_some_and(crate::restir_di::RestirDiPass::has_draws);
+        let has_caustics = {
+            #[cfg(feature = "water")]
+            {
+                self.offscreen.pass.is_none()
+                    && self
+                        .spectral_caustics
+                        .as_ref()
+                        .is_some_and(crate::caustics::SpectralCausticsPass::has_draws)
+            }
+            #[cfg(not(feature = "water"))]
+            {
+                false
+            }
+        };
         if self.scene_capture.any()
             || self.decals.has_draws()
             || has_dust_motes
             || has_dynamic_gi
             || has_restir_di
+            || has_caustics
         {
             {
                 let ts = self.pass_timestamps("scene opaque");
@@ -1127,6 +1155,17 @@ impl Renderer {
                     let ts = self.pass_timestamps("restir resolve");
                     let mut pass = target.begin_load_pass(encoder, true, true, ts);
                     restir_di.draw_resolve(&mut pass);
+                }
+            }
+            #[cfg(feature = "water")]
+            if has_caustics {
+                if let Some(caustics) = &mut self.spectral_caustics {
+                    caustics.capture_scene(device, encoder, target);
+                }
+                let ts = self.pass_timestamps("spectral caustics");
+                if let Some(caustics) = &self.spectral_caustics {
+                    let mut pass = target.begin_load_pass(encoder, true, true, ts);
+                    caustics.draw_composite(&mut pass);
                 }
             }
             if self.scene_capture.any()
@@ -1229,6 +1268,8 @@ mod atmosphere;
 mod batch_arena;
 mod bundles;
 mod cache_ops;
+#[cfg(feature = "water")]
+mod caustics;
 mod color_hook;
 mod cull;
 mod decals;

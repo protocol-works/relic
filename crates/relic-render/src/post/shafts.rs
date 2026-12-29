@@ -12,12 +12,16 @@ use glam::Mat4;
 #[cfg(feature = "postfx-extended")]
 use relic_core::Camera;
 
+#[cfg(feature = "postfx-extended")]
+use super::cloud_shadow::{CloudShadowBinding, CloudShadowFallback};
 pub use super::shafts_config::{
     LightShaftConfig, LightShaftLights, LightShaftSources, MAX_LIGHT_SHAFT_LIGHTS,
     MAX_LIGHT_SHAFT_STEPS,
 };
 #[cfg(feature = "postfx-extended")]
 use super::shafts_config::{VolumetricGoboFallback, pack_volumetric_bounds};
+#[cfg(feature = "postfx-extended")]
+use super::stbn::StbnLut;
 #[cfg(feature = "postfx-extended")]
 mod f16_wgsl;
 
@@ -75,6 +79,10 @@ pub(super) struct ShaftUniforms {
     bounds_min: [f32; 4],
     /// `[max_x, max_y, max_z, 0.0]` world-space AABB maximum.
     bounds_max: [f32; 4],
+    /// World → sun-space orthographic clip matrix for cloud-shadowed god-rays.
+    cloud_shadow_matrix: [[f32; 4]; 4],
+    /// `[enabled, shadow_strength, surface_shadow, shadow_extent]`.
+    cloud_shadow_params: [f32; 4],
     /// Per-light gobo slot index (`-1` when the shaft light has no gobo, `0..7` otherwise).
     light_gobo_slots: [i32; MAX_LIGHT_SHAFT_LIGHTS],
     lights: [GpuLight; MAX_LIGHT_SHAFT_LIGHTS],
@@ -120,6 +128,8 @@ struct ShaftBindGroups {
     atlas: wgpu::TextureView,
     /// The spotlight gobo binding the march bind group was built with.
     gobo: Option<SpotGoboBinding>,
+    /// The cloud shadow view the march bind group was built with.
+    cloud_shadow: Option<wgpu::TextureView>,
     march: wgpu::BindGroup,
     blur_h: wgpu::BindGroup,
     blur_v: wgpu::BindGroup,
@@ -136,6 +146,8 @@ struct ShaftBindGroups {
 pub(super) struct ShaftStage {
     ubo: wgpu::Buffer,
     gobo_fallback: VolumetricGoboFallback,
+    cloud_fallback: CloudShadowFallback,
+    stbn: StbnLut,
     pipelines: Option<ShaftPipelines>,
     targets: Option<ShaftTargets>,
     bind_groups: Option<ShaftBindGroups>,
@@ -153,6 +165,8 @@ impl ShaftStage {
         Self {
             ubo: uniform_buffer::<ShaftUniforms>(device, "relic-shafts-ub"),
             gobo_fallback: VolumetricGoboFallback::new(device, "relic-shafts"),
+            cloud_fallback: CloudShadowFallback::new(device, "relic-shafts-cloud-fallback"),
+            stbn: StbnLut::new(device, "relic-shafts-stbn"),
             pipelines: None,
             targets: None,
             bind_groups: None,
@@ -172,7 +186,11 @@ impl ShaftStage {
         color: &wgpu::TextureView,
         sources: &LightShaftSources,
         temporal: bool,
+        cloud_shadow: Option<&CloudShadowBinding>,
     ) -> wgpu::TextureView {
+        self.cloud_fallback.ensure_uploaded(cx.queue);
+        self.stbn.ensure_uploaded(cx.queue);
+        let src_cloud = cloud_shadow.map(|b| &b.view);
         if self
             .pipelines
             .as_ref()
@@ -213,7 +231,10 @@ impl ShaftStage {
         if cx.rebuild
             || history_changed
             || self.bind_groups.as_ref().is_some_and(|b| {
-                b.dst_color != *color || b.atlas != sources.atlas || b.gobo != sources.gobo
+                b.dst_color != *color
+                    || b.atlas != sources.atlas
+                    || b.gobo != sources.gobo
+                    || b.cloud_shadow.as_ref() != src_cloud
             })
         {
             self.bind_groups = None;
@@ -230,6 +251,7 @@ impl ShaftStage {
             };
             let (ubo, depth) = (buffer_entry(0, &self.ubo), view_entry(1, cx.depth));
             let (gobo_view, gobo_sampler) = self.gobo_fallback.resolve(sources.gobo.as_ref());
+            let cloud_view = src_cloud.unwrap_or_else(|| self.cloud_fallback.view());
             let temporal_bgs = targets.history.as_ref().map(|hist| {
                 std::array::from_fn(|i| {
                     let prev = &hist[1 - i].view;
@@ -257,6 +279,7 @@ impl ShaftStage {
                 dst_color: color.clone(),
                 atlas: sources.atlas.clone(),
                 gobo: sources.gobo.clone(),
+                cloud_shadow: src_cloud.cloned(),
                 march: group(
                     "relic-shafts-march-bg",
                     &pipes.march_bgl,
@@ -267,6 +290,9 @@ impl ShaftStage {
                         sampler_bind(3, &sources.sampler),
                         view_entry(4, gobo_view),
                         sampler_bind(5, gobo_sampler),
+                        view_entry(6, self.stbn.view()),
+                        view_entry(7, cloud_view),
+                        sampler_bind(8, cx.sampler),
                     ],
                 ),
                 blur_h: group(
@@ -299,6 +325,7 @@ impl ShaftStage {
         belt: Option<&mut crate::upload::StagingBelt>,
         cfg: &LightShaftConfig,
         sources: &LightShaftSources,
+        cloud_shadow: Option<&CloudShadowBinding>,
     ) {
         let (Some(pipes), Some(targets), Some(groups)) =
             (&self.pipelines, &self.targets, &self.bind_groups)
@@ -360,6 +387,9 @@ impl ShaftStage {
             depth_lin: [proj.z_axis.z, proj.w_axis.z, proj.z_axis.w, proj.w_axis.w],
             bounds_min,
             bounds_max,
+            cloud_shadow_matrix: cloud_shadow
+                .map_or(Mat4::IDENTITY.to_cols_array_2d(), |b| b.matrix),
+            cloud_shadow_params: cloud_shadow.map_or([0.0; 4], |b| b.params),
             light_gobo_slots,
             lights,
             shadows: sources.lights.slots,
@@ -520,6 +550,9 @@ impl ShaftStage {
                 },
                 sampled_texture_entry(4),
                 sampler_entry(5),
+                sampled_texture_entry(6),
+                sampled_texture_entry(7),
+                sampler_entry(8),
             ],
         );
         let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -628,7 +661,7 @@ mod tests {
     #[cfg(feature = "postfx-extended")]
     #[test]
     fn shaft_uniforms_are_16_byte_aligned_and_within_downlevel_budget() {
-        assert_eq!(std::mem::size_of::<ShaftUniforms>(), 2448);
+        assert_eq!(std::mem::size_of::<ShaftUniforms>(), 2528);
         assert_eq!(std::mem::size_of::<ShaftUniforms>() % 16, 0);
         assert!(std::mem::size_of::<ShaftUniforms>() <= 16_384);
     }

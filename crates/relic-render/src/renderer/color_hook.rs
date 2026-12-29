@@ -142,6 +142,10 @@ impl Renderer {
         if let Some(restir_di) = &mut self.restir_di {
             restir_di.ensure_formats(device, formats);
         }
+        #[cfg(feature = "water")]
+        if let Some(caustics) = &mut self.spectral_caustics {
+            caustics.ensure_formats(device, formats);
+        }
         if self.points.take().is_some() {
             self.points_bgs.clear();
         }
@@ -187,6 +191,10 @@ impl Renderer {
             self.dynamic_gi = None;
         }
         self.restir_di = None;
+        #[cfg(feature = "water")]
+        {
+            self.spectral_caustics = None;
+        }
     }
 }
 

@@ -27,6 +27,8 @@ struct CloudUniforms {
     shell_wind: vec4<f32>,
     temporal: vec4<f32>,
     quarter_viewport: vec4<f32>,
+    cloud_shadow_matrix: mat4x4<f32>,
+    cloud_shadow_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: CloudUniforms;
@@ -459,17 +461,33 @@ pub(super) const CLOUDS_COMPOSITE_WGSL: &str = r#"
 @group(0) @binding(2) var cloud_tex: texture_2d<f32>;
 @group(0) @binding(3) var color_tex: texture_2d<f32>;
 @group(0) @binding(4) var lin_sampler: sampler;
+@group(0) @binding(5) var cloud_shadow_tex: texture_2d<f32>;
 
 @fragment
 fn fs_clouds_composite(in: FsOut) -> @location(0) vec4<f32> {
     let pix = clamp_full_px(vec2<i32>(in.uv * u.viewport.xy));
     let scene_col = textureLoad(color_tex, pix, 0);
     let d = load_depth(pix);
-    // Sky pixels only: zero overdraw on opaque foreground geometry.
+    let uv = (vec2<f32>(pix) + vec2<f32>(0.5)) * u.viewport.zw;
+    // Foreground geometry: optionally modulate sunlit landscape/architecture with scalar cloud
+    // shadow transmittance so drifting clouds sweep pools of light and shade across the ground.
     if d < 0.9999 {
+        if u.cloud_shadow_params.x > 0.5 && u.cloud_shadow_params.z > 1e-4 {
+            let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
+            let wp_h = u.inv_view_proj * ndc;
+            let wp = wp_h.xyz / select(wp_h.w, 1e-6, abs(wp_h.w) < 1e-6);
+            let c_trans = eval_cloud_shadow_map(
+                cloud_shadow_tex,
+                lin_sampler,
+                wp,
+                u.cloud_shadow_matrix,
+                u.cloud_shadow_params,
+            );
+            let surf_mul = mix(1.0, c_trans, u.cloud_shadow_params.z);
+            return vec4<f32>(scene_col.rgb * surf_mul, scene_col.a);
+        }
         return scene_col;
     }
-    let uv = (vec2<f32>(pix) + vec2<f32>(0.5)) * u.viewport.zw;
     // Lightweight 2-tap rotated bilinear post-temporal filter smooths half-res Bayer phase with
     // minimal bandwidth while keeping `clouds` < 1.0 ms at 2560x1440.
     let h_off = vec2<f32>(0.35, -0.35) * u.half_viewport.zw;

@@ -128,6 +128,7 @@ pub(crate) const FROXEL_INJECT_WGSL: &str = r#"
 @group(0) @binding(5) var out_tex: texture_storage_3d<rgba16float, write>;
 @group(0) @binding(6) var gobo_atlas: texture_2d<f32>;
 @group(0) @binding(7) var gobo_sampler: sampler;
+@group(0) @binding(8) var stbn_tex: texture_2d<f32>;
 
 fn froxel_gobo_slot(light_idx: u32) -> i32 {
     let v = u.light_gobo_slots[min((light_idx >> 2u), 7u)];
@@ -282,7 +283,9 @@ fn cs_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let far_d = u.depth_range.y;
     let inv_z = 1.0 / u.grid_dims.z;
     let s_center = (f32(gid.z) + 0.5) * inv_z;
-    let s_jittered = clamp((f32(gid.z) + 0.5 + u.ambient_jitter.w) * inv_z, 0.0, 1.0);
+    let stbn_z = (stbn_sample_3d(stbn_tex, gid, u32(max(u.counts.z, 0.0) + 0.5)).z - 0.5)
+        * u.ambient_jitter.w;
+    let s_jittered = clamp((f32(gid.z) + 0.5 + stbn_z) * inv_z, 0.0, 1.0);
 
     let d_center = froxel_slice_depth(s_center, near_d, far_d);
     var d_sample = froxel_slice_depth(s_jittered, near_d, far_d);

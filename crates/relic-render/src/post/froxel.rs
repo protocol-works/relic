@@ -29,6 +29,7 @@ mod compute_impl {
         Attachment, StageCx, buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline,
         fullscreen_shader, sampler_bind, sampler_entry, uniform_buffer, view_entry,
     };
+    use crate::post::stbn::{STBN_WGSL, StbnLut};
     use crate::shadow::{GpuShadowSlot, MAX_SHADOW_MAPS};
     use crate::texture::sampled_texture_entry;
 
@@ -122,6 +123,7 @@ mod compute_impl {
         dummy_depth_view: wgpu::TextureView,
         dummy_shadow_sampler: wgpu::Sampler,
         gobo_fallback: VolumetricGoboFallback,
+        stbn: StbnLut,
         pipelines: Option<FroxelPipelines>,
         targets: Option<FroxelTargets>,
         bind_groups: Option<FroxelBindGroups>,
@@ -169,6 +171,7 @@ mod compute_impl {
                 dummy_depth_view,
                 dummy_shadow_sampler,
                 gobo_fallback: VolumetricGoboFallback::new(device, "relic-froxel"),
+                stbn: StbnLut::new(device, "relic-froxel-stbn"),
                 pipelines: None,
                 targets: None,
                 bind_groups: None,
@@ -191,6 +194,7 @@ mod compute_impl {
             color: &wgpu::TextureView,
             sources: Option<&FroxelFogSources>,
         ) -> wgpu::TextureView {
+            self.stbn.ensure_uploaded(cx.queue);
             if self
                 .pipelines
                 .as_ref()
@@ -249,6 +253,7 @@ mod compute_impl {
                             view_entry(5, &targets.history_view[write_i]),
                             view_entry(6, gobo_view),
                             sampler_bind(7, gobo_sampler),
+                            view_entry(8, self.stbn.view()),
                         ],
                     })
                 });
@@ -310,10 +315,11 @@ mod compute_impl {
             let bounds_changed = self.prev_bounds != cfg.bounds;
             let use_history = self.history_valid && !bounds_changed && temporal_blend > 0.0;
 
-            // Sub-slice Z jitter only while temporal accumulation is active so frame 0 and
-            // non-temporal single-frame renders stay deterministic and noise-free.
-            let jitter_z = if use_history {
-                (halton_2(self.frame_index) - 0.5) * 0.5
+            // Sub-slice STBN Z jitter scale active only during temporal accumulation so frame 0
+            // and non-temporal single-frame renders stay deterministic and noise-free.
+            let jitter_z = if use_history { 0.72 } else { 0.0 };
+            let stbn_frame = if use_history {
+                (self.frame_index & 63) as f32
             } else {
                 0.0
             };
@@ -368,7 +374,7 @@ mod compute_impl {
                 counts: [
                     lights.light_count as f32,
                     lights.shadow_count as f32,
-                    0.0,
+                    stbn_frame,
                     0.0,
                 ],
                 bounds_min,
@@ -530,12 +536,22 @@ mod compute_impl {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 8,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
             let inject_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("relic-froxel-inject-shader"),
                 source: wgpu::ShaderSource::Wgsl(
-                    format!("{FROXEL_COMMON_WGSL}\n{FROXEL_INJECT_WGSL}").into(),
+                    format!("{FROXEL_COMMON_WGSL}\n{STBN_WGSL}\n{FROXEL_INJECT_WGSL}").into(),
                 ),
             });
             let inject_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -675,19 +691,6 @@ mod compute_impl {
         let n = near.max(1e-4);
         let f = far.max(n + 0.5);
         (n, f)
-    }
-
-    /// Low-discrepancy base-2 Halton sequence in `[0, 1)` for temporal sub-slice Z jitter.
-    fn halton_2(mut index: u32) -> f32 {
-        let mut f = 1.0_f32;
-        let mut r = 0.0_f32;
-        index = index.wrapping_add(1);
-        while index > 0 {
-            f *= 0.5;
-            r += f * (index & 1) as f32;
-            index >>= 1;
-        }
-        r
     }
 }
 

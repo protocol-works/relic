@@ -166,6 +166,8 @@ fn outdoor_surfaces() {
         #[cfg(feature = "dynamic-gi")]
         crate::DynamicGiPass::with_hook(device, formats, hook);
         crate::RestirDiPass::with_hook(device, formats, hook);
+        #[cfg(feature = "water")]
+        crate::SpectralCausticsPass::with_hook(device, formats, hook);
         let _ = (device, formats, hook);
     });
 }

@@ -9,6 +9,9 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use relic_core::{Camera, Scene, VolumetricCloudConfig};
 
+use super::cloud_shadow::{
+    CLOUD_SHADOW_SAMPLE_WGSL, CloudShadowBinding, CloudShadowFallback, CloudShadowMap,
+};
 use super::clouds_wgsl::{
     CLOUDS_COMMON_WGSL, CLOUDS_COMPOSITE_WGSL, CLOUDS_MARCH_WGSL, CLOUDS_REPROJECT_WGSL,
 };
@@ -135,9 +138,13 @@ struct CloudUniforms {
     temporal: [f32; 4],
     /// `[qw, qh, 1/qw, 1/qh]` 1/4-pixel (`hw/2 × hh/2`) march target.
     quarter_viewport: [f32; 4],
+    /// World → sun-space orthographic clip matrix for foreground cloud-shadow modulation.
+    cloud_shadow_matrix: [[f32; 4]; 4],
+    /// `[enabled, shadow_strength, surface_shadow, shadow_extent]`.
+    cloud_shadow_params: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<CloudUniforms>() == 288);
+const _: () = assert!(std::mem::size_of::<CloudUniforms>() == 368);
 const _: () = assert!(std::mem::size_of::<CloudUniforms>().is_multiple_of(16));
 
 #[derive(Debug)]
@@ -164,6 +171,7 @@ struct CloudTargets {
 
 #[derive(Debug)]
 struct CloudBindGroups {
+    shadow_view: Option<wgpu::TextureView>,
     march: wgpu::BindGroup,
     /// Entry `i` reads `history[1 - i]` + `quarter` in `reproject`, writes `history[i]`, and
     /// composites `history[i]` over the upstream HDR color.
@@ -174,6 +182,8 @@ struct CloudBindGroups {
 #[derive(Debug)]
 pub(super) struct CloudStage {
     ubo: wgpu::Buffer,
+    shadow_map: CloudShadowMap,
+    shadow_fallback: CloudShadowFallback,
     pipelines: Option<CloudPipelines>,
     targets: Option<CloudTargets>,
     bind_groups: Option<CloudBindGroups>,
@@ -190,6 +200,8 @@ impl CloudStage {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         Self {
             ubo: uniform_buffer::<CloudUniforms>(device, "relic-clouds-ub"),
+            shadow_map: CloudShadowMap::new(device),
+            shadow_fallback: CloudShadowFallback::new(device, "relic-clouds-shadow-fallback"),
             pipelines: None,
             targets: None,
             bind_groups: None,
@@ -224,14 +236,19 @@ impl CloudStage {
         }
     }
 
-    /// Allocates half-res ping-pong history + full-res composite targets and bind groups,
-    /// returning the stage's output HDR color view.
+    /// Allocates half-res ping-pong history + full-res composite targets + `512 × 512` `R16Float`
+    /// sun-space cloud shadow map and bind groups, returning the stage's output HDR color view.
     pub(super) fn prepare(
         &mut self,
         cx: &StageCx<'_>,
         color: &wgpu::TextureView,
+        sources: Option<&VolumetricCloudSources>,
     ) -> wgpu::TextureView {
         self.ensure_pipelines(cx.device, cx.hdr_format, cx.msaa, cx.hook_binding());
+        self.shadow_fallback.ensure_uploaded(cx.queue);
+        let shadow_binding =
+            sources.and_then(|s| self.shadow_map.prepare(cx.device, cx.camera.eye, s));
+        let shadow_view_opt = shadow_binding.as_ref().map(|b| b.view.clone());
         let (hw, hh) = (cx.width.div_ceil(2), cx.height.div_ceil(2));
         let (qw, qh) = (hw.div_ceil(2), hh.div_ceil(2));
         let hdr_format = cx.hdr_format;
@@ -261,12 +278,20 @@ impl CloudStage {
                 ),
             }
         });
-        if cx.rebuild {
+        if cx.rebuild
+            || self
+                .bind_groups
+                .as_ref()
+                .is_some_and(|bg| bg.shadow_view != shadow_view_opt)
+        {
             self.bind_groups = None;
         }
         if self.bind_groups.is_none()
             && let Some(pipes) = &self.pipelines
         {
+            let shadow_tex_view = shadow_view_opt
+                .as_ref()
+                .unwrap_or_else(|| self.shadow_fallback.view());
             let group = |label, layout, entries: &[wgpu::BindGroupEntry<'_>]| {
                 cx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some(label),
@@ -302,13 +327,23 @@ impl CloudStage {
                         view_entry(2, curr),
                         view_entry(3, color),
                         sampler_bind(4, cx.sampler),
+                        view_entry(5, shadow_tex_view),
                     ],
                 );
                 (reproj_bg, comp_bg)
             });
-            self.bind_groups = Some(CloudBindGroups { march, pair });
+            self.bind_groups = Some(CloudBindGroups {
+                shadow_view: shadow_view_opt,
+                march,
+                pair,
+            });
         }
         targets.out.view.clone()
+    }
+
+    #[inline]
+    pub(super) fn shadow_binding(&self) -> Option<&CloudShadowBinding> {
+        self.shadow_map.latest_binding()
     }
 
     /// Uploads per-frame cloud uniforms and records the half-res temporal march + full-res
@@ -317,9 +352,17 @@ impl CloudStage {
         &mut self,
         cx: &StageCx<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        belt: Option<&mut crate::upload::StagingBelt>,
+        mut belt: Option<&mut crate::upload::StagingBelt>,
         sources: &VolumetricCloudSources,
     ) {
+        self.shadow_map.encode(
+            cx.queue,
+            encoder,
+            belt.as_deref_mut(),
+            cx.camera.eye,
+            sources,
+            cx.timer,
+        );
         let (Some(pipes), Some(targets), Some(bgs)) =
             (&self.pipelines, &self.targets, &self.bind_groups)
         else {
@@ -405,6 +448,14 @@ impl CloudStage {
                 0.0,
             ],
             quarter_viewport: [qw, qh, 1.0 / qw.max(1.0), 1.0 / qh.max(1.0)],
+            cloud_shadow_matrix: self
+                .shadow_map
+                .latest_binding()
+                .map_or(Mat4::IDENTITY.to_cols_array_2d(), |b| b.matrix),
+            cloud_shadow_params: self
+                .shadow_map
+                .latest_binding()
+                .map_or([0.0; 4], |b| b.params),
         };
         crate::upload::write_buffer_maybe_belt(
             cx.queue,
@@ -452,6 +503,7 @@ impl CloudStage {
     }
 
     pub(super) fn release(&mut self) {
+        self.shadow_map.release();
         self.targets = None;
         self.bind_groups = None;
         self.reset_history();
@@ -472,9 +524,10 @@ impl CloudStage {
     }
 
     pub(super) fn bytes(&self) -> u64 {
-        self.targets.as_ref().map_or(0, |t| {
-            t.quarter.bytes() + t.history[0].bytes() + t.history[1].bytes() + t.out.bytes()
-        })
+        self.shadow_map.bytes()
+            + self.targets.as_ref().map_or(0, |t| {
+                t.quarter.bytes() + t.history[0].bytes() + t.history[1].bytes() + t.out.bytes()
+            })
     }
 
     fn build_pipelines(
@@ -506,12 +559,14 @@ impl CloudStage {
                 sampled_texture_entry(2),
                 sampled_texture_entry(3),
                 sampler_entry(4),
+                sampled_texture_entry(5),
             ],
         });
 
         let march_src = format!("{CLOUDS_COMMON_WGSL}\n{CLOUDS_MARCH_WGSL}");
         let reproj_src = format!("{CLOUDS_COMMON_WGSL}\n{CLOUDS_REPROJECT_WGSL}");
-        let comp_src = format!("{CLOUDS_COMMON_WGSL}\n{CLOUDS_COMPOSITE_WGSL}");
+        let comp_src =
+            format!("{CLOUDS_COMMON_WGSL}\n{CLOUD_SHADOW_SAMPLE_WGSL}\n{CLOUDS_COMPOSITE_WGSL}");
         let march_shader = hooked_fullscreen_shader(
             device,
             "relic-clouds-march",

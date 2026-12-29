@@ -252,6 +252,9 @@ fn fs_froxel_fog_composite(in: FsOut) -> @location(0) vec4<f32> {
 /// adapters (`!supports_froxel_fog_compute`), preserving `(src = One, dst = SrcAlpha)` HDR
 /// compositing and [`crate::ColorHook`].
 pub(super) const FROXEL_FOG_FALLBACK_WGSL: &str = r#"
+@group(0) @binding(2) var cloud_shadow_tex: texture_2d<f32>;
+@group(0) @binding(3) var cloud_shadow_sampler: sampler;
+
 @fragment
 fn fs_froxel_fog_fallback(in: FsOut) -> @location(0) vec4<f32> {
     let max_px = max(vec2<i32>(u.scatter_scales.zw) - vec2<i32>(1), vec2<i32>(0));
@@ -295,6 +298,13 @@ fn fs_froxel_fog_fallback(in: FsOut) -> @location(0) vec4<f32> {
     let h_mid = max(p_mid.y - base_h, 0.0);
     let sigma = density * exp(-min(falloff * h_mid, 40.0));
     let transmittance = exp(-min(sigma * span, 40.0));
+    let cloud_vis = eval_cloud_shadow_map(
+        cloud_shadow_tex,
+        cloud_shadow_sampler,
+        p_mid,
+        u.cloud_shadow_matrix,
+        u.cloud_shadow_params,
+    );
 
     var irrad = u.ambient_color.rgb * u.global_albedo_amb.w;
     let light_count = min(u.counts.x, 32u);
@@ -303,7 +313,7 @@ fn fs_froxel_fog_fallback(in: FsOut) -> @location(0) vec4<f32> {
         if light.pos_kind.w < 0.5 && u.scatter_scales.x > 0.0 {
             let l = light.dir_range.xyz;
             let rad = light.color_intensity.rgb * light.color_intensity.w;
-            irrad += rad * (u.scatter_scales.x * ff_phase_hg(dot(ray, l), g));
+            irrad += rad * (u.scatter_scales.x * cloud_vis * ff_phase_hg(dot(ray, l), g));
         }
     }
 
