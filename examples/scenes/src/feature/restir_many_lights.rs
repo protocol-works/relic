@@ -403,11 +403,13 @@ impl RestirManyLights {
             .with_enabled(self.restir_enabled)
             .with_initial_candidates(self.active_candidates())
             .with_temporal_reuse(self.temporal_reuse)
+            .with_temporal_m_cap(14)
             .with_spatial_passes(spatial_passes)
             .with_spatial_taps(5)
+            .with_spatial_radius_px(18.0)
             .with_visibility_reuse(self.visibility_reuse)
             .with_include_emissive_meshes(false)
-            .with_firefly_clamp(12.0)
+            .with_firefly_clamp(6.5)
             .with_intensity(self.intensity)
     }
 

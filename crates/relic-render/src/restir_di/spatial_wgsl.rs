@@ -70,6 +70,31 @@ fn eval_target_pdf_slim(
     return max((diff_term + spec_gain * r8) * (luma * atten * ndotl), 0.0);
 }
 
+fn store_spatial_out_with_sample(res_total: u32, linear_idx: u32, r: Reservoir) {
+    reservoirs_out[linear_idx] = pack_reservoir_u4(r);
+    let spatial_passes = (u.counts_b.z >> 2u) & 3u;
+    if ((u.counts_b.w + 1u) < spatial_passes) {
+        return;
+    }
+    let pack_base = 2u * res_total + 2u * linear_idx;
+    if (r.weight > 0.0 && r.light_idx < u.counts_a.x) {
+        let wl = lights[r.light_idx];
+        let w_tag = select(
+            max(wl.pos_range.w, 0.0),
+            -f32(r.light_idx + 2u),
+            wl.dir_cos_outer.w > -1.5,
+        );
+        reservoirs_out[pack_base] = bitcast<vec4<u32>>(vec4<f32>(wl.pos_range.xyz, w_tag));
+        reservoirs_out[pack_base + 1u] = bitcast<vec4<u32>>(vec4<f32>(
+            wl.color_pdf.rgb * (r.weight * u.params_a.w),
+            max(wl.emitter_radius, 0.05),
+        ));
+    } else {
+        reservoirs_out[pack_base] = empty_packed_light_a();
+        reservoirs_out[pack_base + 1u] = vec4<u32>(0u);
+    }
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_restir_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rw = u.res_dims.x;
@@ -82,13 +107,13 @@ fn cs_restir_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
     let raw_r0 = reservoirs_in[linear_idx];
     let total_taps = clamp(u.counts_b.y, 1u, 9u);
     if (total_taps <= 1u || u.counts_a.x == 0u) {
-        reservoirs_out[linear_idx] = raw_r0;
+        store_spatial_out_with_sample(res_total, linear_idx, unpack_reservoir_u4(raw_r0));
         return;
     }
 
     let cs0 = hist_curr[res_total + linear_idx];
     if (cs0.w == 0u) {
-        reservoirs_out[linear_idx] = vec4<u32>(0u);
+        store_spatial_out_with_sample(res_total, linear_idx, empty_reservoir());
         return;
     }
     let surf0 = unpack_cell_surface_u4(cs0, u.camera_pos_hdr.xyz);
@@ -164,7 +189,7 @@ fn cs_restir_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         let ri = unpack_reservoir_u4(reservoirs_in[nb_idx]);
-        let mi_clamped = min(ri.m, 32u * max(r0.m, 1u));
+        let mi_clamped = min(ri.m, 16u * max(r0.m, 1u));
         if (mi_clamped == 0u) {
             canonical_mis_sum = canonical_mis_sum + 1.0;
             continue;
@@ -239,7 +264,7 @@ fn cs_restir_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
         out_r.w_sum = 0.0;
         out_r.weight = 0.0;
     }
-    reservoirs_out[linear_idx] = pack_reservoir_u4(out_r);
+    store_spatial_out_with_sample(res_total, linear_idx, out_r);
 }
 "#
     )

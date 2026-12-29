@@ -427,17 +427,9 @@ impl RestirDiPass {
             } else {
                 2_u32
             };
-            // 2x2 Bayer subpixel sequence: (0,0), (1,1), (1,0), (0,1).
-            let curr_jitter_bits = if cfg.full_res_reservoirs {
-                0_u32
-            } else {
-                match self.frame_counter & 3 {
-                    0 => 0b00,
-                    1 => 0b11,
-                    2 => 0b01,
-                    _ => 0b10,
-                }
-            };
+            // Stationary canonical cell anchor (`0`) so deterministic 4-tap bilateral upsampling
+            // never oscillates cell centers at 15 Hz across frames.
+            let curr_jitter_bits = 0_u32;
             let jitter_packed = curr_jitter_bits | (self.prev_jitter_bits << 2);
 
             queue.write_buffer(
@@ -458,7 +450,9 @@ impl RestirDiPass {
             let temporal_active = cfg.temporal_reuse && self.history_valid;
             let w = target_size[0].max(1) as f32;
             let h = target_size[1].max(1) as f32;
-            let flags = u32::from(temporal_active) | (u32::from(cfg.visibility_reuse) << 1);
+            let flags = u32::from(temporal_active)
+                | (u32::from(cfg.visibility_reuse) << 1)
+                | (cfg.spatial_passes.min(2) << 2);
 
             let uniforms = RestirUniforms {
                 view_proj: vp.to_cols_array_2d(),
@@ -496,7 +490,16 @@ impl RestirDiPass {
                     cfg.initial_candidates,
                     cfg.temporal_m_cap,
                 ],
-                counts_b: [self.frame_counter, cfg.spatial_taps, flags, 0],
+                counts_b: [
+                    self.frame_counter,
+                    if cfg.spatial_passes >= 2 {
+                        cfg.spatial_taps.min(3)
+                    } else {
+                        cfg.spatial_taps
+                    },
+                    flags,
+                    0,
+                ],
                 res_dims: [res_size.0, res_size.1, res_scale, jitter_packed],
             };
 
@@ -584,7 +587,7 @@ impl RestirDiPass {
         );
         if cfg.spatial_passes >= 2 {
             let mut u1 = self.pending_uniforms;
-            u1.params_b[3] = 0.55;
+            u1.params_b[3] = 0.50;
             u1.counts_b[1] = u1.counts_b[1].min(3);
             u1.counts_b[3] = 1;
             crate::upload::write_buffer_maybe_belt(
@@ -719,10 +722,41 @@ impl RestirDiPass {
             pass.set_bind_group(0, &screen.spatial1_bgs[slot], &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
+
+        // Pass 4a: Deterministic 4-tap bilateral GGX resolve + temporal radiance stabilization
+        // (`-> rad_hist_views[slot]`).
+        {
+            let accum_bg = &screen.accum_bgs[slot][self.final_source as usize];
+            let accum_pipe = if self.stats.temporal_active || self.pending_uniforms.res_dims[2] <= 1
+            {
+                &gpu.accum_pipeline
+            } else {
+                &gpu.accum_cold_pipeline
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("relic-restir-accum-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &screen.rad_hist_views[slot],
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: sub_pass_writes(timer, "restir di", "restir:accum"),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(accum_pipe);
+            pass.set_bind_group(0, accum_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 
-    /// Pass 4: Fullscreen additive Cook-Torrance GGX + Turquin multi-scattering resolve onto the
-    /// active HDR/LDR render pass (zero `STORAGE_BINDING` on render targets).
+    /// Pass 4b: Fullscreen additive direct-lighting composite onto the active HDR/LDR render pass
+    /// (zero `STORAGE_BINDING` on render targets).
     pub(crate) fn draw_resolve(&self, pass: &mut wgpu::RenderPass<'_>) {
         #[cfg(not(feature = "compute"))]
         {
@@ -739,14 +773,8 @@ impl RestirDiPass {
             let Some(screen) = &gpu.screen else {
                 return;
             };
-            let bg = &screen.resolve_bgs[self.active_slot][self.final_source as usize];
-            let pipe = if self.stats.temporal_active || self.pending_uniforms.res_dims[2] <= 1 {
-                &gpu.resolve_pipeline
-            } else {
-                &gpu.resolve_cold_pipeline
-            };
-            pass.set_pipeline(pipe);
-            pass.set_bind_group(0, bg, &[]);
+            pass.set_pipeline(&gpu.composite_pipeline);
+            pass.set_bind_group(0, &screen.composite_bgs[self.active_slot], &[]);
             pass.draw(0..3, 0..1);
         }
     }
@@ -780,12 +808,13 @@ mod tests {
                 compute_wgsl::build_initial_temporal_wgsl(),
             ),
             ("spatial_reuse", compute_wgsl::build_spatial_reuse_wgsl()),
-            ("resolve_plain", resolve_wgsl::build_resolve_wgsl(false)),
-            ("resolve_cold", resolve_wgsl::build_resolve_wgsl(true)),
+            ("accum_steady", resolve_wgsl::build_accum_wgsl(false)),
+            ("accum_cold", resolve_wgsl::build_accum_wgsl(true)),
+            ("composite_plain", resolve_wgsl::build_composite_wgsl()),
             (
-                "resolve_hooked",
+                "composite_hooked",
                 crate::shader_module::source(
-                    &resolve_wgsl::build_resolve_wgsl(false),
+                    &resolve_wgsl::build_composite_wgsl(),
                     Some(
                         // Validate hooked source weaving directly via `ColorHook` check
                         crate::color_hook::HookShader::for_test(&hook, 0),

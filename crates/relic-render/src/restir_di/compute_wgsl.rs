@@ -307,6 +307,10 @@ fn eval_target_pdf(surf: RestirSurface, light: GpuRestirLight) -> f32 {
     let brdf = (1.0 - surf.f0_luma) * surf.diff_luma * (1.0 / PI) + spec_gain * r8;
     return max(brdf * (luminance_rgb(light.color_pdf.rgb) * ld.w * ndotl), 0.0);
 }
+
+fn empty_packed_light_a() -> vec4<u32> {
+    return bitcast<vec4<u32>>(vec4<f32>(0.0, 0.0, 0.0, -1.0));
+}
 "#;
 
 /// Stackless skip-pointer BVH shadow query WGSL chunk.
@@ -465,6 +469,30 @@ var<workgroup> wg_cone_delta: array<f32, 64>;
 var<workgroup> wg_cand_idx_spot: array<u32, 64>;
 "#,
         r#"
+fn store_hist_curr_with_sample(res_total: u32, linear_idx: u32, r: Reservoir) {
+    hist_curr[linear_idx] = pack_reservoir_u4(r);
+    if (((u.counts_b.z >> 2u) & 3u) != 0u) {
+        return;
+    }
+    let pack_base = 2u * res_total + 2u * linear_idx;
+    if (r.weight > 0.0 && r.light_idx < u.counts_a.x) {
+        let wl = lights[r.light_idx];
+        let w_tag = select(
+            max(wl.pos_range.w, 0.0),
+            -f32(r.light_idx + 2u),
+            wl.dir_cos_outer.w > -1.5,
+        );
+        hist_curr[pack_base] = bitcast<vec4<u32>>(vec4<f32>(wl.pos_range.xyz, w_tag));
+        hist_curr[pack_base + 1u] = bitcast<vec4<u32>>(vec4<f32>(
+            wl.color_pdf.rgb * (r.weight * u.params_a.w),
+            max(wl.emitter_radius, 0.05),
+        ));
+    } else {
+        hist_curr[pack_base] = empty_packed_light_a();
+        hist_curr[pack_base + 1u] = vec4<u32>(0u);
+    }
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_restir_initial_temporal(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -512,8 +540,8 @@ fn cs_restir_initial_temporal(
     }
     let linear_idx = gid.y * rw + gid.x;
     if (light_count == 0u) {
-        hist_curr[linear_idx] = vec4<u32>(0u);
         hist_curr[res_total + linear_idx] = vec4<u32>(0u);
+        store_hist_curr_with_sample(res_total, linear_idx, empty_reservoir());
         return;
     }
 
@@ -523,7 +551,7 @@ fn cs_restir_initial_temporal(
     let packed_surf = pack_cell_surface_u4(surf);
     hist_curr[res_total + linear_idx] = packed_surf;
     if (!surf.valid) {
-        hist_curr[linear_idx] = vec4<u32>(0u);
+        store_hist_curr_with_sample(res_total, linear_idx, empty_reservoir());
         return;
     }
 
@@ -598,19 +626,19 @@ fn cs_restir_initial_temporal(
     // 3. Pass 2 (fused in registers!): Reproject into `hist_prev` (`0` extra texture loads!) and
     //    merge with unbiased Balance-Heuristic MIS (`M_prev <= 20 * M_curr`).
     if ((u.counts_b.z & 1u) == 0u) {
-        hist_curr[linear_idx] = pack_reservoir_u4(r_curr);
+        store_hist_curr_with_sample(res_total, linear_idx, r_curr);
         return;
     }
 
     let prev_clip = u.prev_view_proj * vec4<f32>(surf.world_pos, 1.0);
     if (prev_clip.w <= 1e-4) {
-        hist_curr[linear_idx] = pack_reservoir_u4(r_curr);
+        store_hist_curr_with_sample(res_total, linear_idx, r_curr);
         return;
     }
     let prev_ndc = prev_clip.xyz / prev_clip.w;
     let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
     if (prev_uv.x < 0.0 || prev_uv.x >= 1.0 || prev_uv.y < 0.0 || prev_uv.y >= 1.0) {
-        hist_curr[linear_idx] = pack_reservoir_u4(r_curr);
+        store_hist_curr_with_sample(res_total, linear_idx, r_curr);
         return;
     }
 
@@ -623,7 +651,7 @@ fn cs_restir_initial_temporal(
     let prev_idx = u32(prev_rc.y) * rw + u32(prev_rc.x);
     let prev_surf_raw = hist_prev[res_total + prev_idx];
     if (prev_surf_raw.w == 0u) {
-        hist_curr[linear_idx] = pack_reservoir_u4(r_curr);
+        store_hist_curr_with_sample(res_total, linear_idx, r_curr);
         return;
     }
 
@@ -633,20 +661,20 @@ fn cs_restir_initial_temporal(
         bitcast<f32>(prev_surf_raw.z),
     );
     if (abs(dot(surf.n, prev_world - surf.world_pos)) > u.params_a.y * max(surf.cam_dist, 0.35)) {
-        hist_curr[linear_idx] = pack_reservoir_u4(r_curr);
+        store_hist_curr_with_sample(res_total, linear_idx, r_curr);
         return;
     }
 
     let surf_prev = unpack_cell_surface_u4(prev_surf_raw, u.prev_camera_pos.xyz);
     if (dot(surf.n, surf_prev.n) < u.params_a.z || abs(surf.roughness - surf_prev.roughness) > 0.35) {
-        hist_curr[linear_idx] = pack_reservoir_u4(r_curr);
+        store_hist_curr_with_sample(res_total, linear_idx, r_curr);
         return;
     }
 
     let r_prev = unpack_reservoir_u4(hist_prev[prev_idx]);
     let m_t = min(r_prev.m, u.counts_a.w * max(r_curr.m, 1u));
     if (m_t == 0u || r_prev.light_idx >= light_count) {
-        hist_curr[linear_idx] = pack_reservoir_u4(r_curr);
+        store_hist_curr_with_sample(res_total, linear_idx, r_curr);
         return;
     }
 
@@ -691,7 +719,7 @@ fn cs_restir_initial_temporal(
         out_r.w_sum = 0.0;
         out_r.weight = 0.0;
     }
-    hist_curr[linear_idx] = pack_reservoir_u4(out_r);
+    store_hist_curr_with_sample(res_total, linear_idx, out_r);
 }
 "#
     )
