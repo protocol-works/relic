@@ -480,13 +480,14 @@ impl OffscreenTarget {
         encoder: &'e mut wgpu::CommandEncoder,
         store_depth: bool,
     ) -> wgpu::RenderPass<'e> {
-        self.begin_load_pass(encoder, store_depth, None)
+        self.begin_load_pass(encoder, false, store_depth, None)
     }
 
     /// [`Self::begin_load_with_depth_store`] writing `timestamps` (GPU timings).
     pub(crate) fn begin_load_pass<'e>(
         &self,
         encoder: &'e mut wgpu::CommandEncoder,
+        store_color: bool,
         store_depth: bool,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> wgpu::RenderPass<'e> {
@@ -494,7 +495,7 @@ impl OffscreenTarget {
             Some(msaa) => (msaa, Some(&self.resolve_view)),
             None => (&self.resolve_view, None),
         };
-        let color_store = if self.msaa_view.is_some() {
+        let color_store = if self.msaa_view.is_some() && !store_color {
             wgpu::StoreOp::Discard
         } else {
             wgpu::StoreOp::Store

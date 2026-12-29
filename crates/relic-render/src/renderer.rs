@@ -58,7 +58,7 @@ pub(crate) use geo_key::GeoKey;
 use geo_key::{base_mesh, base_scale};
 pub(crate) use material_cache::{MatTexId, MaterialBindCache};
 use pipeline_key::{
-    is_solid_opaque, mesh_pipeline_key, mesh_shading_profile, pipeline_bucket,
+    is_solid_blended, is_solid_opaque, mesh_pipeline_key, mesh_shading_profile, pipeline_bucket,
     quantized_front_to_back_depth,
 };
 #[cfg(feature = "skinned")]
@@ -1074,6 +1074,8 @@ impl Renderer {
                 false
             }
         };
+        let water_first =
+            self.offscreen.water.is_behind_glass() && !self.transmissive_draws.is_empty();
         let has_dynamic_gi = {
             #[cfg(feature = "dynamic-gi")]
             {
@@ -1101,13 +1103,9 @@ impl Renderer {
             if self.scene_capture.any()
                 && let Some(grab) = &mut self.transmission_grab
             {
-                let mips = self.scene_capture.needs_mips();
-                let timer = self
-                    .offscreen
-                    .pass
-                    .is_none()
-                    .then(|| self.gpu_timer.as_ref().map(crate::timing::GpuTimer::passes))
-                    .flatten();
+                // Water reads the sharp copy alone, and what refracts gets another with the water in it.
+                let mips = self.scene_capture.needs_mips() && !water_first;
+                let timer = gpu_timings::grab_timer(&self.offscreen, self.gpu_timer.as_ref());
                 grab.capture_target_levels(device, queue, encoder, target, mips, timer);
             }
             self.offscreen.water.capture_depth(device, encoder, target);
@@ -1122,17 +1120,27 @@ impl Renderer {
             {
                 dynamic_gi.capture_scene(device, encoder, target);
             }
+            if water_first {
+                let ts = self.pass_timestamps("scene water");
+                let mut pass = target.begin_load_pass(encoder, true, true, ts);
+                self.draw_over_opaque(&mut pass);
+                self.offscreen.water.draw(&mut pass);
+                drop(pass);
+                if let Some(grab) = &mut self.transmission_grab {
+                    let mips = self.scene_capture.needs_mips();
+                    let timer = gpu_timings::grab_timer(&self.offscreen, self.gpu_timer.as_ref());
+                    grab.capture_target_levels(device, queue, encoder, target, mips, timer);
+                }
+            }
             {
                 let ts = self.pass_timestamps("scene transparent");
-                let mut pass = target.begin_load_pass(encoder, keep_depth, ts);
-                self.decals.draw(&mut pass);
-                #[cfg(feature = "dynamic-gi")]
-                if self.offscreen.pass.is_none()
-                    && let Some(dynamic_gi) = &self.dynamic_gi
-                {
-                    dynamic_gi.draw_composite(&mut pass);
+                let mut pass = target.begin_load_pass(encoder, false, keep_depth, ts);
+                if water_first {
+                    self.draw_over_water(&mut pass);
+                } else {
+                    self.draw_over_opaque(&mut pass);
+                    self.draw_transmissive_and_transparent_phase(&mut pass);
                 }
-                self.draw_transmissive_and_transparent_phase(&mut pass);
                 #[cfg(feature = "dynamic-gi")]
                 if self.offscreen.pass.is_none()
                     && let Some(dynamic_gi) = &self.dynamic_gi

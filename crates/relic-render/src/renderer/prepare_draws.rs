@@ -61,6 +61,7 @@ impl Renderer {
             }
             let additive = entry.blend_mode == BlendMode::Additive;
             scratch.sorted.push(SortedItem {
+                rank: 0,
                 depth: (pos - eye).dot(forward),
                 order: scratch.sorted.len(),
                 kind: SortedKind::Sprite(
@@ -135,11 +136,13 @@ impl Renderer {
         transmissive_needs_mips
     }
 
-    /// Sorts `scratch.sorted` back-to-front and coalesces adjacent compatible transparent draws.
+    /// Sorts `scratch.sorted` by rank, then back-to-front, and coalesces adjacent compatible transparent draws.
     pub(super) fn sort_and_coalesce_transparent(&mut self, scratch: &mut PrepareScratch) {
-        scratch
-            .sorted
-            .sort_by(|a, b| b.depth.total_cmp(&a.depth).then(a.order.cmp(&b.order)));
+        scratch.sorted.sort_by(|a, b| {
+            (a.rank.cmp(&b.rank))
+                .then(b.depth.total_cmp(&a.depth))
+                .then(a.order.cmp(&b.order))
+        });
 
         for item in scratch.sorted.drain(..) {
             match item.kind {

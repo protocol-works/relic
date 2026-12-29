@@ -305,6 +305,8 @@ impl LineEntry {
             width_world,
             #[cfg(feature = "wide-lines")]
             emissive,
+            #[cfg(feature = "wide-lines")]
+            glow,
         } = self;
         Self {
             node: *node,
@@ -317,6 +319,8 @@ impl LineEntry {
             width_world: *width_world,
             #[cfg(feature = "wide-lines")]
             emissive: *emissive,
+            #[cfg(feature = "wide-lines")]
+            glow: *glow,
         }
     }
 }

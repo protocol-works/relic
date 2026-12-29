@@ -425,6 +425,7 @@ pub(super) fn scene_reflection_signature(
         }
         h.write_mat4(world_of(inst.node));
         h.mix_u64(inst.mesh.version());
+        h.mix_u64(inst.mesh.render_order as u64);
         hash_material(&mut h, scene, &inst.mesh.material);
     }
     h.mix_u64(0x4241_5443);

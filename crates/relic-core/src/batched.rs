@@ -272,6 +272,7 @@ impl BatchedMesh {
                 geometry: part.geometry,
                 material: *material,
                 flags,
+                render_order: part.render_order,
                 version: part.version,
             }
         })

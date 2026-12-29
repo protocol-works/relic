@@ -335,6 +335,7 @@ impl Renderer {
                     |b| (b.min + b.max) * 0.5,
                 );
                 scratch.sorted.push(SortedItem {
+                    rank: 0,
                     depth: view_depth(center),
                     order: scratch.sorted.len(),
                     kind: SortedKind::Skinned(Box::new(item)),

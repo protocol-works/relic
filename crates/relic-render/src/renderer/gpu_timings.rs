@@ -2,8 +2,19 @@
 //! timed frame around each top-level encode, and the timestamp writes its passes take.
 
 use super::Renderer;
+use super::offscreen::OffscreenViews;
 use crate::post::EffectComposer;
-use crate::timing::{GpuTimer, GpuTimingDetail, GpuTimings, pass_writes};
+use crate::timing::{GpuTimer, GpuTimingDetail, GpuTimings, PassTimer, pass_writes};
+
+/// What times the passes that copy the opaque scene, unless they belong to an offscreen view.
+pub(super) fn grab_timer<'a>(
+    offscreen: &OffscreenViews,
+    timer: Option<&'a GpuTimer>,
+) -> Option<&'a PassTimer> {
+    timer
+        .filter(|_| offscreen.pass.is_none())
+        .map(GpuTimer::passes)
+}
 
 impl Renderer {
     /// Turns per-pass GPU timings on or off, returning whether they are on.

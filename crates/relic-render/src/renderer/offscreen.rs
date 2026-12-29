@@ -493,7 +493,10 @@ impl Renderer {
         // mid-frame submit (probes, mirrors, or planar water reflections) could sample them first.
         let targets_can_share = scene.cube_cameras().next().is_none()
             && scene.reflectors().is_empty()
-            && !scene.waters().iter().any(|w| w.surface.planar_reflection);
+            && !scene
+                .waters()
+                .iter()
+                .any(|w| w.surface.planar_reflection && w.course.is_none());
         let target_encoder = if targets_can_share {
             frame_encoder
         } else {

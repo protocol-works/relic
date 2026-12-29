@@ -27,7 +27,7 @@ pub(crate) struct ReactiveCameraUniforms {
     viewport: [f32; 4],
 }
 
-/// Per-water-surface quad instance record for [`ReactiveMaskPass`] (`80` B, 16-byte aligned).
+/// Per-water-surface instance record for [`ReactiveMaskPass`] (`80` B, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(crate) struct WaterReactiveInstance {
@@ -82,6 +82,10 @@ const REACTIVE_MESH_I_ATTRS: [wgpu::VertexAttribute; 6] = [
     },
 ];
 
+#[cfg(feature = "water")]
+const REACTIVE_WATER_VERTEX_ATTRS: [wgpu::VertexAttribute; 1] =
+    wgpu::vertex_attr_array![5 => Float32x3];
+#[cfg(feature = "water")]
 const REACTIVE_WATER_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
     0 => Float32x4,
     1 => Float32x4,
@@ -105,6 +109,7 @@ const REACTIVE_POINT_ATTRS: [wgpu::VertexAttribute; 2] =
 struct ReactiveVariant {
     bgl: wgpu::BindGroupLayout,
     mesh: wgpu::RenderPipeline,
+    #[cfg(feature = "water")]
     water: wgpu::RenderPipeline,
     sprite: wgpu::RenderPipeline,
     point: wgpu::RenderPipeline,
@@ -189,15 +194,23 @@ impl ReactiveVariant {
                 }),
             ],
         );
+        #[cfg(feature = "water")]
         let water = make_pipe(
             "relic-taa-reactive-water-pipe",
             "vs_reactive_water",
             "fs_reactive_mesh",
-            &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<WaterReactiveInstance>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &REACTIVE_WATER_ATTRS,
-            })],
+            &[
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<crate::water::WaterVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &REACTIVE_WATER_VERTEX_ATTRS,
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<WaterReactiveInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &REACTIVE_WATER_ATTRS,
+                }),
+            ],
         );
         let sprite = make_pipe(
             "relic-taa-reactive-sprite-pipe",
@@ -237,6 +250,7 @@ impl ReactiveVariant {
         Self {
             bgl,
             mesh,
+            #[cfg(feature = "water")]
             water,
             sprite,
             point,
@@ -276,7 +290,7 @@ impl ReactiveMaskPass {
             .get_or_init(|| ReactiveVariant::new(device, depth_msaa))
     }
 
-    /// Uploads camera and optional water quads and ensures the scene-depth bind group is ready.
+    /// Uploads camera and optional water instances and ensures the scene-depth bind group is ready.
     pub(crate) fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -376,16 +390,16 @@ impl ReactiveMaskPass {
         pass.draw_indexed(0..mesh_pass.index_count(), 0, start..end);
     }
 
+    /// Stamps the water of each prepared instance with its own vertices, so that one along a course
+    /// is marked where it bends and falls.
+    #[cfg(feature = "water")]
     pub(crate) fn draw_waters<'a>(
         &'a self,
         device: &wgpu::Device,
         depth_msaa: bool,
         pass: &mut wgpu::RenderPass<'a>,
-        count: u32,
+        surfaces: impl Iterator<Item = (u32, Option<(&'a wgpu::Buffer, u32)>)>,
     ) {
-        if count == 0 {
-            return;
-        }
         let (Some((_, bg)), Some(buf)) = (
             self.cached_bg[usize::from(depth_msaa)].as_ref(),
             self.water_buf.as_ref(),
@@ -395,8 +409,13 @@ impl ReactiveMaskPass {
         let variant = self.variant(device, depth_msaa);
         pass.set_pipeline(&variant.water);
         pass.set_bind_group(0, bg, &[]);
-        pass.set_vertex_buffer(0, buf.slice(..));
-        pass.draw(0..6, 0..count);
+        pass.set_vertex_buffer(1, buf.slice(..));
+        for (instance, vertices) in surfaces {
+            if let Some((vertices, count)) = vertices {
+                pass.set_vertex_buffer(0, vertices.slice(..));
+                pass.draw(0..count, instance..instance + 1);
+            }
+        }
     }
 
     pub(crate) fn draw_sprites<'a>(

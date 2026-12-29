@@ -41,6 +41,21 @@ pub(super) fn is_solid_opaque(
         && lod_fade.abs() < 1.0e-4
 }
 
+/// Whether an alpha-blended draw writes depth and never discards fragments, so that shading it without
+/// `discard` keeps early depth tests and nothing it hides is shaded. Refractive draws have a phase of
+/// their own.
+#[inline]
+pub(super) fn is_solid_blended(material: &StandardMaterial, pipeline: MeshPipelineKey) -> bool {
+    #[cfg(feature = "foliage-wind")]
+    if material.wind_sway > 0.0 {
+        return false;
+    }
+    pipeline.blend == GpuBlendMode::Alpha
+        && pipeline.depth_write
+        && !material.is_alpha_masked()
+        && !material.is_transmissive()
+}
+
 pub(super) fn shader_pipeline_key(shader: &ShaderMaterial) -> MeshPipelineKey {
     let blend = match shader.blend_mode {
         BlendMode::Additive => GpuBlendMode::Additive,

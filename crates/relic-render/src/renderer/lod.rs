@@ -235,6 +235,7 @@ impl Renderer {
             });
         } else if material.is_transparent() {
             scratch.sorted.push(SortedItem {
+                rank: 0,
                 depth,
                 order: scratch.sorted.len(),
                 kind: SortedKind::Mesh(item),

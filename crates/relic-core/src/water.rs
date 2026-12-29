@@ -3,14 +3,17 @@
 //!
 //! A [`Water`] is placed like a [`crate::Reflector`]: a rectangle on its local `XZ` plane facing
 //! `+Y`. Its look is a [`WaterSurface`], whose ripples are two scrolling [`WaveLayer`]s of a
-//! normal map. Nothing here reads a clock: the ripples are a function of [`crate::Scene::time`].
+//! normal map. A river follows a [`WaterCourse`] instead of the rectangle. Nothing here reads a
+//! clock: the ripples are a function of [`crate::Scene::time`].
 
 use std::f32::consts::TAU;
+use std::sync::Arc;
 
 use glam::{Vec2, Vec3};
 
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::math::hash;
+use crate::raycast::Aabb;
 use crate::scene::{NodeId, Transform};
 use crate::texture::{Texture2D, TextureId};
 
@@ -72,6 +75,10 @@ impl WaveLayer {
 /// Shortest accepted ripple wavelength in world units.
 const MIN_WAVELENGTH: f32 = 1e-3;
 
+/// Share of its history that temporal anti-aliasing drops on water unless told otherwise (see
+/// [`WaterSurface::taa_reactivity`]).
+pub const DEFAULT_TAA_REACTIVITY: f32 = 0.88;
+
 /// Default per-step energy retention factor for the 2D shallow-water ripple simulation.
 #[cfg(feature = "water-ripples")]
 pub const DEFAULT_RIPPLE_DAMPING: f32 = 0.985;
@@ -128,6 +135,20 @@ pub struct WaterSurface {
     /// Drift of both layers in world units per second on the local `XZ` plane: the current of
     /// a river or a stream (default zero, still water).
     pub flow: Vec2,
+    /// Seconds at which the water stands, instead of [`crate::Scene::time`] (`None`, the default).
+    /// Water that is given the same time in every frame stands still, and runs backwards when that
+    /// time does.
+    pub clock: Option<f32>,
+    /// Whether refractive meshes show this water behind them (default `false`). They refract the
+    /// opaque scene alone otherwise, and a drop over a pool shows its dry bed. It costs a second
+    /// copy of the picture in frames that have both in view; mirrored and stereo views do without.
+    pub behind_glass: bool,
+    /// How much of its history temporal anti-aliasing drops on this water while something moves
+    /// (`0.0..=1.0`, default [`DEFAULT_TAA_REACTIVITY`]). `1.0` shows every frame alone: ripples
+    /// never smear, and thin edges and glitter flicker. `0.0` averages the water like solid ground,
+    /// which keeps a calm sea, its horizon and what is mirrored in it steady, and blurs lively
+    /// ripples.
+    pub taa_reactivity: f32,
     /// How far the ripples bend what the water reflects and what is seen through it: the
     /// distance in world units at which reflected things are taken to stand, and the deepest
     /// water whose bed the ripples still shift (`0.0` = a flat mirror with a rippled highlight).
@@ -207,6 +228,9 @@ impl WaterSurface {
                 WaveLayer::new(Vec2::new(-0.45, 1.0), 2.6, 0.22).with_strength(0.7),
             ],
             flow: Vec2::ZERO,
+            clock: None,
+            behind_glass: false,
+            taa_reactivity: DEFAULT_TAA_REACTIVITY,
             distortion: 1.0,
             normal_map: None,
             shallow_color: srgb_to_linear(hex_rgb(0x7fd6c8)),
@@ -247,6 +271,34 @@ impl WaterSurface {
             roughness: 0.18,
             ..Self::lake().with_flow(flow)
         }
+    }
+
+    /// Sets the seconds at which the water stands, instead of [`crate::Scene::time`] (see [`Self::clock`]).
+    #[must_use]
+    pub fn with_clock(mut self, seconds: f32) -> Self {
+        self.clock = Some(seconds);
+        self
+    }
+
+    /// Sets whether refractive meshes show this water behind them (see [`Self::behind_glass`]).
+    #[must_use]
+    pub fn with_behind_glass(mut self, behind_glass: bool) -> Self {
+        self.behind_glass = behind_glass;
+        self
+    }
+
+    /// Sets how much of its history temporal anti-aliasing drops on this water (`0.0..=1.0`, see
+    /// [`Self::taa_reactivity`]).
+    #[must_use]
+    pub fn with_taa_reactivity(mut self, reactivity: f32) -> Self {
+        self.taa_reactivity = reactivity.clamp(0.0, 1.0);
+        self
+    }
+
+    /// The seconds this water is drawn at in a scene whose clock says `scene_time`; `0.0` if that is no number.
+    pub fn time(&self, scene_time: f32) -> f32 {
+        let time = self.clock.unwrap_or(scene_time);
+        if time.is_finite() { time } else { 0.0 }
     }
 
     /// Replaces ripple layer `index` (`0` or `1`; other indices are ignored).
@@ -417,7 +469,76 @@ impl WaterSurface {
     }
 }
 
-/// A rectangle of water on its local `XZ` plane, seen from its `+Y` side.
+/// One cross-section of a [`WaterCourse`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaterSection {
+    /// Middle of the water here, in the local space of its node.
+    pub middle: Vec3,
+    /// From the middle to the right-hand edge, looking downstream: its length is half the width of the water.
+    pub right: Vec3,
+    /// World units downstream from the start of the course. The ripples are laid out along it, so they neither
+    /// break nor stretch where the water bends or falls.
+    pub along: f32,
+}
+
+/// Water that follows a course instead of lying in a rectangle: a river that bends, falls and climbs in one surface
+/// without joints. See [`Water::along`].
+#[derive(Clone, Debug)]
+pub struct WaterCourse {
+    sections: Vec<WaterSection>,
+    bounds: Aabb,
+}
+
+impl PartialEq for WaterCourse {
+    /// A course shared by two waters, or by two frames, is not compared section by section.
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.sections == other.sections
+    }
+}
+
+impl WaterCourse {
+    /// A course through `sections`, upstream first. Sections that hold a value that is not a number, or have no
+    /// width, are left out.
+    pub fn new(sections: impl IntoIterator<Item = WaterSection>) -> Self {
+        let sections: Vec<_> = sections
+            .into_iter()
+            .filter(|s| {
+                s.middle.is_finite()
+                    && s.right.is_finite()
+                    && s.right.length_squared() > 1e-12
+                    && s.along.is_finite()
+            })
+            .collect();
+        let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for section in &sections {
+            for edge in [
+                section.middle - section.right,
+                section.middle + section.right,
+            ] {
+                low = low.min(edge);
+                high = high.max(edge);
+            }
+        }
+        let bounds = if sections.is_empty() {
+            Aabb::new(Vec3::ZERO, Vec3::ZERO)
+        } else {
+            Aabb::new(low, high)
+        };
+        Self { sections, bounds }
+    }
+
+    /// Its cross-sections, upstream first.
+    pub fn sections(&self) -> &[WaterSection] {
+        &self.sections
+    }
+
+    /// The box round all of it, in the local space of its node.
+    pub fn bounds(&self) -> Aabb {
+        self.bounds
+    }
+}
+
+/// A rectangle of water on its local `XZ` plane, seen from its `+Y` side, or water [`along`](Self::along) a course.
 ///
 /// Add it with [`crate::Scene::add_water`]. The renderer draws it after the opaque scene. In a
 /// frame drawn into a full target (`Renderer::render`, `encode_into`, the viewports) it shows
@@ -431,6 +552,8 @@ pub struct Water {
     pub name: String,
     /// Width (`X`) and depth (`Z`) of the rectangle in local units.
     pub size: Vec2,
+    /// What the water follows instead of lying in the rectangle of [`Self::size`] (`None`, the default).
+    pub course: Option<Arc<WaterCourse>>,
     /// Transform relative to the parent group (or world root).
     pub transform: Transform,
     /// Ripples, reflection and body colour.
@@ -443,8 +566,25 @@ impl Water {
         Self {
             name: String::from("water"),
             size: Vec2::new(width, depth),
+            course: None,
             transform: Transform::IDENTITY,
             surface: WaterSurface::lake(),
+        }
+    }
+
+    /// A river through `course`, in one surface without joints. Its ripple layers and [`WaterSurface::flow`] count
+    /// `Y` downstream along the course and `X` towards the **left** bank, so `WaterSurface::stream(Vec2::Y * 2.0)`
+    /// runs downstream at two world units per second everywhere, round every bend.
+    ///
+    /// It reflects the scene's environment: [`WaterSurface::planar_reflection`] and the ripple simulation need a
+    /// flat surface and are ignored. Fewer than two sections draw nothing.
+    pub fn along(course: impl Into<Arc<WaterCourse>>) -> Self {
+        let course = course.into();
+        let bounds = course.bounds();
+        Self {
+            course: Some(course),
+            surface: WaterSurface::stream(Vec2::Y),
+            ..Self::new(bounds.max.x - bounds.min.x, bounds.max.z - bounds.min.z)
         }
     }
 
@@ -484,6 +624,8 @@ pub struct WaterEntry {
     pub node: NodeId,
     /// Width (`X`) and depth (`Z`) of the rectangle in local units.
     pub size: Vec2,
+    /// What the water follows instead of lying in the rectangle of [`Self::size`].
+    pub course: Option<Arc<WaterCourse>>,
     /// Ripples, reflection and body colour; change it at any time.
     pub surface: WaterSurface,
 }
@@ -541,6 +683,15 @@ pub fn ripple_normal_map(size: u32) -> Texture2D {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taa_reactivity_is_a_share_and_stays_as_it_was_by_default() {
+        for surface in [WaterSurface::lake(), WaterSurface::stream(Vec2::X)] {
+            assert_eq!(surface.taa_reactivity, 0.88);
+            assert_eq!(surface.with_taa_reactivity(-1.0).taa_reactivity, 0.0);
+            assert_eq!(surface.with_taa_reactivity(3.0).taa_reactivity, 1.0);
+        }
+    }
 
     #[test]
     fn wave_offsets_are_a_wrapped_function_of_time() {

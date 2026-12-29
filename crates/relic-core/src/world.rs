@@ -69,6 +69,8 @@ pub use instanced::{BatchedMeshEntry, InstancedMeshEntry};
 use keyed::NodeAttachment;
 pub use keyed::NodeMut;
 pub use mesh::{Mesh, MeshEntry};
+#[cfg(feature = "wide-lines")]
+pub use primitives::LineGlow;
 pub use primitives::{
     LineEntry, LineSegments, LineVertexData, Points, PointsEntry, PointsMaterial, RibbonCurve,
     Sprite, SpriteEntry,
@@ -832,6 +834,8 @@ impl Scene {
             width_world: lines.width_world,
             #[cfg(feature = "wide-lines")]
             emissive: lines.emissive,
+            #[cfg(feature = "wide-lines")]
+            glow: lines.glow,
         });
         self.set_node_attachment(node, Some(NodeAttachment::Lines(idx)));
         node

@@ -131,6 +131,8 @@ pub(super) struct WaterState {
     reflecting: Option<NodeId>,
     /// Whether the view being prepared captures the scene behind its water.
     captures: bool,
+    /// Whether refractive meshes are to show the water of that view (see `WaterSurface::behind_glass`).
+    behind_glass: bool,
     last_used: u64,
 }
 
@@ -174,9 +176,15 @@ fn in_view(scene: &Scene, entry: &WaterEntry, frustum: &Frustum) -> Option<Mat4>
         .get(entry.node.index())
         .copied()
         .unwrap_or(Mat4::IDENTITY);
-    let half = Vec3::new(entry.size.x * 0.5, 0.0, entry.size.y * 0.5);
+    let local = entry.course.as_ref().map_or_else(
+        || {
+            let half = Vec3::new(entry.size.x * 0.5, 0.0, entry.size.y * 0.5);
+            Aabb::new(-half, half)
+        },
+        |course| course.bounds(),
+    );
     frustum
-        .intersects_aabb(&transform_aabb(Aabb::new(-half, half), world))
+        .intersects_aabb(&transform_aabb(local, world))
         .then_some(world)
 }
 
@@ -195,6 +203,14 @@ impl WaterState {
     /// Nodes of the water surfaces drawn in the view last prepared.
     pub(super) fn drawn_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.draws.iter().map(|&(node, _)| node)
+    }
+
+    /// The vertices of each of [`Self::drawn_nodes`], `None` where there are none to draw.
+    pub(super) fn drawn_vertices(&self) -> impl Iterator<Item = Option<(&wgpu::Buffer, u32)>> {
+        self.draws.iter().map(|(node, _)| {
+            let slot = self.surfaces.get(node)?;
+            self.pass.as_ref()?.vertices(&slot.gpu)
+        })
     }
 
     pub(super) fn compiled_pipeline_count(&self) -> usize {
@@ -321,7 +337,7 @@ impl WaterState {
             let Some(entry) = scene.waters().iter().find(|w| w.node == *node) else {
                 continue;
             };
-            if entry.surface.ripples_sim {
+            if entry.surface.ripples_sim && entry.course.is_none() {
                 any_sim = true;
             } else {
                 self.ripple_sims.remove(node);
@@ -335,16 +351,11 @@ impl WaterState {
             .get_or_insert_with(|| WaterRippleSimPass::new(device));
         let pending = scene.water_ripples();
         let latest_seq = scene.water_ripple_seq();
-        let scene_time = if scene.time.is_finite() {
-            scene.time
-        } else {
-            0.0
-        };
         for (node, _) in &self.draws {
             let Some(entry) = scene.waters().iter().find(|w| w.node == *node) else {
                 continue;
             };
-            if !entry.surface.ripples_sim {
+            if !entry.surface.ripples_sim || entry.course.is_some() {
                 continue;
             }
             let sim = self
@@ -359,7 +370,7 @@ impl WaterState {
                 entry,
                 world,
                 scene.id(),
-                scene_time,
+                entry.surface.time(scene.time),
                 latest_seq,
                 pending,
                 frame,
@@ -431,6 +442,7 @@ impl WaterState {
                 last_used: frame.frame,
             });
             slot.last_used = frame.frame;
+            slot.gpu.follow(device, entry.course.as_ref());
             slot.gpu.upload(
                 device,
                 uploader,
@@ -454,6 +466,11 @@ impl WaterState {
         {
             depth.capture(device, encoder, target);
         }
+    }
+
+    /// Whether refractive meshes of the view last prepared are to show its water.
+    pub(super) const fn is_behind_glass(&self) -> bool {
+        self.captures && self.behind_glass
     }
 
     /// Records the waters of the view last prepared into `pass`.
@@ -509,6 +526,10 @@ impl WaterState {
     ) {
     }
 
+    pub(super) const fn is_behind_glass(&self) -> bool {
+        false
+    }
+
     pub(super) fn draw(&self, _pass: &mut wgpu::RenderPass<'_>) {}
 }
 
@@ -532,7 +553,7 @@ impl Renderer {
         let [view_w, view_h] = self.viewport;
         let frustum = Frustum::from_camera(camera);
         for entry in scene.waters() {
-            if !entry.surface.planar_reflection {
+            if !entry.surface.planar_reflection || entry.course.is_some() {
                 continue;
             }
             if self.offscreen.water.reflected.len() >= MAX_WATER_REFLECTIONS {
@@ -646,6 +667,7 @@ impl Renderer {
         let water = &mut self.offscreen.water;
         water.draws.clear();
         water.captures = false;
+        water.behind_glass = false;
         if scene.waters().is_empty() {
             return false;
         }
@@ -658,6 +680,7 @@ impl Renderer {
                 self.textures
                     .resolve(device, queue, scene, entry.surface.normal_map, frame);
             water.draws.push((entry.node, ripple_key));
+            water.behind_glass |= entry.surface.behind_glass;
         }
         if water.draws.is_empty() {
             return false;

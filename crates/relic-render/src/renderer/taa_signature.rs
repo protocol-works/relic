@@ -49,6 +49,7 @@ struct InstancesKey {
     geometry: GeometryIdentity,
     material: StandardMaterial,
     flags: [bool; 5],
+    render_order: i32,
 }
 
 impl InstancesKey {
@@ -57,6 +58,7 @@ impl InstancesKey {
             geometry,
             material,
             flags,
+            render_order,
             version,
         } = draw;
         Self {
@@ -65,6 +67,7 @@ impl InstancesKey {
             geometry: identity(geometry),
             material,
             flags,
+            render_order,
         }
     }
 }
@@ -425,7 +428,7 @@ mod tests {
     use glam::Vec3;
     use relic_core::{
         BoxGeometry, InstancedMesh, LineSegments, Mesh, Points, PointsMaterial, Sprite,
-        StandardMaterial, Texture2D,
+        StandardMaterial, Texture2D, Water, WaterCourse, WaterSection,
     };
 
     use super::*;
@@ -443,6 +446,12 @@ mod tests {
         let cloud = scene.add_points(Points::new(vec![Vec3::Y], PointsMaterial::default()));
         let tex = scene.add_texture(Texture2D::checkerboard(8, 2, 0xffffff, 0x000000));
         let probe = scene.add_cube_camera(relic_core::CubeCamera::new(Vec3::Y));
+        let pool = scene.add_water(Water::new(1.0, 1.0));
+        let crowd = scene.add_instanced_mesh(InstancedMesh::new(
+            BoxGeometry::new(1.0, 1.0, 1.0),
+            StandardMaterial::default(),
+            2,
+        ));
         let mut watch = ContentWatch::default();
         assert!(!watch.observe(&scene), "first frame");
         assert!(!watch.observe(&scene), "nothing changed");
@@ -508,6 +517,43 @@ mod tests {
                     ));
                 }),
             ),
+            (
+                "render order",
+                Box::new(move |s| {
+                    if let Some(m) = s.instanced_mesh_mut(crowd) {
+                        m.render_order = -1;
+                    }
+                }),
+            ),
+            (
+                "water's own clock",
+                Box::new(move |s| {
+                    if let Some(w) = s.water_mut(pool) {
+                        w.surface.clock = Some(3.0);
+                    }
+                }),
+            ),
+            (
+                "how much history water drops",
+                Box::new(move |s| {
+                    if let Some(w) = s.water_mut(pool) {
+                        w.surface.taa_reactivity = 0.0;
+                    }
+                }),
+            ),
+            (
+                "water's course",
+                Box::new(move |s| {
+                    if let Some(w) = s.water_mut(pool) {
+                        let course = WaterCourse::new([0.0, 1.0].map(|along| WaterSection {
+                            middle: Vec3::Z * along,
+                            right: Vec3::NEG_X,
+                            along,
+                        }));
+                        w.course = Some(Arc::new(course));
+                    }
+                }),
+            ),
             ("outline", Box::new(move |s| s.set_outlined_nodes([cube]))),
             (
                 "environment probe",
@@ -532,6 +578,18 @@ mod tests {
                 }),
             ),
         ];
+        #[cfg(feature = "wide-lines")]
+        edits.insert(
+            0,
+            (
+                "line glow",
+                Box::new(move |s| {
+                    if let Some(l) = s.lines_mut(wire) {
+                        l.glow = Some(relic_core::LineGlow::default());
+                    }
+                }),
+            ),
+        );
         for (name, edit) in edits.drain(..) {
             edit(&mut scene);
             assert!(watch.observe(&scene), "{name}");

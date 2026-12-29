@@ -25,6 +25,10 @@ pub(crate) enum OpaqueColorMode {
     /// Purely solid opaque draw shaded after the vertex-only depth pre-pass
     /// (`CompareFunction::Equal`, `depth_write: false`, zero `discard`).
     SolidAfterPrepass,
+    /// Alpha-blended draw that writes depth and never drops a fragment (`alpha_cutoff == 0`,
+    /// `lod_fade == 0`), so that what it hides is not shaded (`CompareFunction::LessEqual`,
+    /// `depth_write: true`, zero `discard`).
+    Blended,
 }
 
 /// Combined color-pass depth mode and internal PBR shader profile for [`InstancedMeshPass`] draws.
@@ -32,6 +36,17 @@ pub(crate) enum OpaqueColorMode {
 pub(crate) struct MeshColorMode {
     pub(crate) opaque: OpaqueColorMode,
     pub(crate) profile: MeshShadingProfile,
+}
+
+impl OpaqueColorMode {
+    /// Which of the pipelines without `discard` it is; [`Self::Standard`] is none of them.
+    pub(crate) const fn solid_index(self) -> usize {
+        match self {
+            Self::Standard | Self::Solid => 0,
+            Self::SolidAfterPrepass => 1,
+            Self::Blended => 2,
+        }
+    }
 }
 
 impl MeshColorMode {

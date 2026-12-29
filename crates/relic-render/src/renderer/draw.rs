@@ -699,6 +699,22 @@ impl Renderer {
     pub(super) fn draw_transmissive_and_transparent_phase(&self, pass: &mut wgpu::RenderPass<'_>) {
         // Water covers the opaque scene it shows, and what is transparent blends over it.
         self.offscreen.water.draw(pass);
+        self.draw_over_water(pass);
+    }
+
+    /// What lies on the opaque scene and reads the copies taken of it: decals and indirect light.
+    pub(super) fn draw_over_opaque(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.decals.draw(pass);
+        #[cfg(feature = "dynamic-gi")]
+        if self.offscreen.pass.is_none()
+            && let Some(dynamic_gi) = &self.dynamic_gi
+        {
+            dynamic_gi.draw_composite(pass);
+        }
+    }
+
+    /// What [`Self::draw_transmissive_and_transparent_phase`] draws after the water.
+    pub(super) fn draw_over_water(&self, pass: &mut wgpu::RenderPass<'_>) {
         let mut mesh_state = ActiveMeshDrawState::default();
         let mut tracked = TrackedMeshEncoder::new(pass);
         for draw in &self.transmissive_draws {
@@ -731,13 +747,13 @@ impl Renderer {
         for draw in &self.sorted_draws {
             match draw {
                 SortedDraw::Mesh(mesh) => {
+                    let mode = if mesh.solid {
+                        OpaqueColorMode::Blended
+                    } else {
+                        OpaqueColorMode::Standard
+                    };
                     tracked.notify_layout(lit_layout_kind(mesh.pipeline, mesh.profile));
-                    self.draw_mesh_with_state(
-                        &mut tracked,
-                        mesh,
-                        OpaqueColorMode::Standard,
-                        &mut mesh_state,
-                    );
+                    self.draw_mesh_with_state(&mut tracked, mesh, mode, &mut mesh_state);
                 }
                 #[cfg(feature = "vat")]
                 SortedDraw::Vat(vat) => {
