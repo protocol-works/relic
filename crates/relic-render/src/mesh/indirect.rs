@@ -222,4 +222,81 @@ impl InstancedMeshPass {
         }
         state.batch_ptr = 0;
     }
+
+    /// Draws GPU-compacted early (+ optional late) instances into an auxiliary `@group(0) + @group(1)`
+    /// material G-buffer pass (`RestirDiPass`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "binds material bind group, compacted early/late buffers, indirect args, and deduplication trackers explicitly"
+    )]
+    pub(crate) fn draw_material_indirect_tracked(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        material_bg: Option<&wgpu::BindGroup>,
+        early_instances: &wgpu::Buffer,
+        late_instances: Option<&wgpu::Buffer>,
+        indirect_args: &wgpu::Buffer,
+        early_offset: wgpu::BufferAddress,
+        late_offset: wgpu::BufferAddress,
+        active_batch_ptr: &mut usize,
+        active_mat_ptr: &mut usize,
+    ) {
+        if self.count == 0 || self.index_count == 0 {
+            return;
+        }
+        let mat_bg = material_bg.unwrap_or_else(|| self.shared.resources().defaults.bind_group());
+        let mat_ptr = std::ptr::from_ref(mat_bg) as usize;
+        if *active_mat_ptr != mat_ptr {
+            pass.set_bind_group(1, mat_bg, &[]);
+            *active_mat_ptr = mat_ptr;
+        }
+        pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+        pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+        pass.set_vertex_buffer(1, early_instances.slice(..));
+        pass.draw_indexed_indirect(indirect_args, early_offset);
+        if let Some(late_buf) = late_instances {
+            pass.set_vertex_buffer(1, late_buf.slice(..));
+            pass.draw_indexed_indirect(indirect_args, late_offset);
+        }
+        *active_batch_ptr = 0;
+    }
+
+    /// Draws a whole-draw GPU-culled instance slice into an auxiliary `@group(0) + @group(1)`
+    /// material G-buffer pass (`RestirDiPass`).
+    pub(crate) fn draw_material_indirect_slice_tracked(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        material_bg: Option<&wgpu::BindGroup>,
+        instance_range: std::ops::Range<u32>,
+        indirect_args: &wgpu::Buffer,
+        early_offset: wgpu::BufferAddress,
+        late_offset: Option<wgpu::BufferAddress>,
+        active_batch_ptr: &mut usize,
+        active_mat_ptr: &mut usize,
+    ) {
+        let start = instance_range.start.min(self.count);
+        let end = instance_range.end.min(self.count);
+        if start >= end || self.index_count == 0 {
+            return;
+        }
+        let mat_bg = material_bg.unwrap_or_else(|| self.shared.resources().defaults.bind_group());
+        let mat_ptr = std::ptr::from_ref(mat_bg) as usize;
+        if *active_mat_ptr != mat_ptr {
+            pass.set_bind_group(1, mat_bg, &[]);
+            *active_mat_ptr = mat_ptr;
+        }
+        let stride = std::mem::size_of::<super::InstanceData>() as u64;
+        pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+        pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+        pass.set_vertex_buffer(
+            1,
+            self.instance_buf
+                .slice(u64::from(start) * stride..u64::from(end) * stride),
+        );
+        pass.draw_indexed_indirect(indirect_args, early_offset);
+        if let Some(late_off) = late_offset {
+            pass.draw_indexed_indirect(indirect_args, late_off);
+        }
+        *active_batch_ptr = 0;
+    }
 }

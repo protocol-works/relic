@@ -292,12 +292,17 @@ pub(crate) struct HookShader<'a> {
     group: u32,
 }
 
-impl HookShader<'_> {
+impl<'a> HookShader<'a> {
     /// Appends everything the woven lines of a module may call.
     pub(crate) fn append_to(self, module: &mut String) {
         self.hook.push_engine_wgsl(self.group, module);
         module.push_str(&self.hook.source);
         module.push('\n');
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn for_test(hook: &'a ColorHook, group: u32) -> Self {
+        Self { hook, group }
     }
 }
 

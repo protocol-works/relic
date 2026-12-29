@@ -73,6 +73,9 @@ impl Renderer {
         if let Some(dynamic_gi) = &mut self.dynamic_gi {
             dynamic_gi.clear_frame();
         }
+        if let Some(restir_di) = &mut self.restir_di {
+            restir_di.clear_frame();
+        }
         self.points_draws.clear();
         self.line_verts.clear();
         self.sprite_instances.clear();

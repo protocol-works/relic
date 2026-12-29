@@ -94,10 +94,15 @@ fn aniso_reflection(surf: BrdfSurface, roughness: f32) -> vec3<f32> {
     return reflect(-surf.v, bent);
 }
 
-// ---- Thin-film iridescence (Belcour & Barla 2017, as specified by KHR_materials_iridescence)
+// ---- Thin-film iridescence (Belcour & Barla, SIGGRAPH 2017) ------------------------------
+//
+// Analytic Fourier-domain CIE 1931 XYZ Airy multi-bounce summation (`eval_iridescence_airy`)
+// with s- and p-polarized Fresnel reflection, physical Brewster-angle phase inversion, and
+// dielectric / complex-conductor substrate phase shift across arbitrary film thicknesses.
 
-// Spectral integration of a phase shift against Gaussian fits of the CIE colour matching
-// functions, returned as linear Rec.709.
+// Spectral integration of an optical path difference `opd` (in nm) and phase `shift` (in rad)
+// against 4-Gaussian analytic Fourier fits of the CIE 1931 XYZ colour-matching functions,
+// transformed to linear Rec.709 RGB.
 fn irid_sensitivity(opd: f32, shift: vec3<f32>) -> vec3<f32> {
     let phase = 2.0 * PI * opd * 1.0e-9;
     let val = vec3<f32>(5.4856e-13, 4.4201e-13, 5.2481e-13);
@@ -114,62 +119,115 @@ fn irid_sensitivity(opd: f32, shift: vec3<f32>) -> vec3<f32> {
     ) * xyz;
 }
 
-// Reflectance of a base with Fresnel `base_f0` under a film of index `film_ior_in` and
-// `thickness_nm`, seen from air at `cos1`.
-fn irid_fresnel(film_ior_in: f32, cos1: f32, thickness_nm: f32, base_f0: vec3<f32>) -> vec3<f32> {
-    // A vanishing film must vanish optically too.
-    let film_ior = mix(1.0, film_ior_in, smoothstep(0.0, 0.03, thickness_nm));
-    let sin2_sq = (1.0 - cos1 * cos1) / (film_ior * film_ior);
-    let cos2_sq = 1.0 - sin2_sq;
-    if cos2_sq < 0.0 {
-        return vec3<f32>(1.0);
-    }
-    let cos2 = sqrt(cos2_sq);
-
-    // Air -> film interface.
-    let r0_root = (film_ior - 1.0) / (film_ior + 1.0);
-    let r0 = r0_root * r0_root;
-    let r12 = r0 + (1.0 - r0) * pow5(clamp(1.0 - cos1, 0.0, 1.0));
+// 3-order (`m = 1..=3`) Fourier-domain Airy series for a single polarization (`s` or `p`).
+fn irid_airy_polarized(
+    r12: f32,
+    phi21: f32,
+    r23: vec3<f32>,
+    phi23: vec3<f32>,
+    opd: f32,
+) -> vec3<f32> {
     let t121 = 1.0 - r12;
-    let phi21 = select(PI, 0.0, film_ior < 1.0);
-
-    // Film -> base interface.
-    let root_f0 = sqrt(clamp(base_f0, vec3<f32>(0.0), vec3<f32>(0.9999)));
-    let base_ior = (vec3<f32>(1.0) + root_f0) / (vec3<f32>(1.0) - root_f0);
-    let r1_root = (base_ior - vec3<f32>(film_ior)) / (base_ior + vec3<f32>(film_ior));
-    let r1 = r1_root * r1_root;
-    let r23 = r1 + (vec3<f32>(1.0) - r1) * pow5(clamp(1.0 - cos2, 0.0, 1.0));
-    let phi23 = select(vec3<f32>(0.0), vec3<f32>(PI), base_ior < vec3<f32>(film_ior));
-
-    let opd = 2.0 * film_ior * thickness_nm * cos2;
-    let phi = vec3<f32>(phi21) + phi23;
-
-    let r123 = clamp(r12 * r23, vec3<f32>(1e-5), vec3<f32>(0.9999));
+    let r123 = clamp(vec3<f32>(r12) * r23, vec3<f32>(1e-7), vec3<f32>(0.9999));
     let root_r123 = sqrt(r123);
     let rs = (t121 * t121) * r23 / (vec3<f32>(1.0) - r123);
+    let phi = vec3<f32>(phi21) + phi23;
 
-    var reflectance = vec3<f32>(r12) + rs;
+    var refl = vec3<f32>(r12) + rs;
     var cm = rs - vec3<f32>(t121);
-    for (var m: i32 = 1; m <= 2; m = m + 1) {
+    for (var m: i32 = 1; m <= 3; m = m + 1) {
         cm = cm * root_r123;
-        reflectance += cm * (2.0 * irid_sensitivity(f32(m) * opd, f32(m) * phi));
+        refl += cm * (2.0 * irid_sensitivity(f32(m) * opd, f32(m) * phi));
     }
-    return max(reflectance, vec3<f32>(0.0));
+    return refl;
 }
 
-// Specular F0 with a thin film of strength `factor` laid over a base of `base_f0`: the film's
-// reflectance at the view angle, converted back to the normal-incidence value Schlick expects.
-fn iridescent_f0(
-    base_f0: vec3<f32>,
-    ndotv: f32,
-    factor: f32,
-    film_ior: f32,
+// Belcour & Barla (SIGGRAPH 2017) unpolarized spectral Airy thin-film reflectance over a
+// dielectric or metallic substrate `(base_f0, metallic)` under a film of `film_ior_in` and
+// `thickness_nm` nanometres seen from air (`eta_1 = 1.0`) at cosine `cos_theta1`.
+fn eval_iridescence_airy(
+    cos_theta1: f32,
+    film_ior_in: f32,
     thickness_nm: f32,
+    base_f0: vec3<f32>,
+    metallic: f32,
 ) -> vec3<f32> {
-    let fresnel = irid_fresnel(film_ior, ndotv, thickness_nm, base_f0);
-    let x5 = pow5(clamp(1.0 - ndotv, 0.0, 1.0));
-    let film_f0 = clamp((fresnel - vec3<f32>(x5)) / max(1.0 - x5, 1e-3), vec3<f32>(0.0), vec3<f32>(1.0));
-    return mix(base_f0, film_f0, factor);
+    let cos1 = clamp(cos_theta1, 0.0, 1.0);
+    // Smoothly fade the film IOR to air (`1.0`) as thickness vanishes (`d -> 0 nm`).
+    let eta2 = max(mix(1.0, film_ior_in, smoothstep(0.0, 0.03, thickness_nm)), 1.0);
+    let sin2_sq = (1.0 - cos1 * cos1) / (eta2 * eta2);
+    if sin2_sq >= 1.0 {
+        return vec3<f32>(1.0);
+    }
+    let cos2 = sqrt(max(1.0 - sin2_sq, 0.0));
+
+    // Air (`eta_1 = 1.0`) <-> Film (`eta_2`): exact s- and p-polarized Fresnel + Brewster flip.
+    let num21_s = eta2 * cos2 - cos1;
+    let den21_s = max(eta2 * cos2 + cos1, 1e-6);
+    let r21_s = num21_s / den21_s;
+    let r12_s = clamp(r21_s * r21_s, 0.0, 1.0);
+    let phi21_s = select(0.0, PI, r21_s < 0.0);
+
+    let num21_p = eta2 * cos1 - cos2;
+    let den21_p = max(eta2 * cos1 + cos2, 1e-6);
+    let r21_p = num21_p / den21_p;
+    let r12_p = clamp(r21_p * r21_p, 0.0, 1.0);
+    let phi21_p = select(0.0, PI, r21_p < 0.0);
+
+    // Film (`eta_2`) -> Base (`eta_3 + i * kappa_3`): exact dielectric + complex-conductor IOR
+    // preserving normal-incidence bare reflectance `base_f0` across all `metallic in [0, 1]`.
+    let f0_c = clamp(base_f0, vec3<f32>(0.0), vec3<f32>(0.9995));
+    let root_f0 = sqrt(f0_c);
+    let eta_d = (vec3<f32>(1.0) + root_f0) / max(vec3<f32>(1.0) - root_f0, vec3<f32>(1e-4));
+    let eta_m = min(eta_d, vec3<f32>(1.0) + 0.85 * root_f0);
+    let eta3 = mix(eta_d, eta_m, clamp(metallic, 0.0, 1.0));
+    let e3_p1 = eta3 + vec3<f32>(1.0);
+    let e3_m1 = eta3 - vec3<f32>(1.0);
+    let kappa3_sq = max(
+        (f0_c * (e3_p1 * e3_p1) - (e3_m1 * e3_m1)) / max(vec3<f32>(1.0) - f0_c, vec3<f32>(1e-4)),
+        vec3<f32>(0.0),
+    );
+    let kappa3 = sqrt(kappa3_sq);
+
+    // Complex refracted cosine `n_hat_3 * cos_theta_3 = a + i * b` (`a >= 0, b >= 0`).
+    let eta2_sin2_sq = (eta2 * eta2) * sin2_sq;
+    let e3_sq = eta3 * eta3;
+    let t0 = e3_sq - kappa3_sq - vec3<f32>(eta2_sin2_sq);
+    let two_e3_k3 = 2.0 * eta3 * kappa3;
+    let ab2 = sqrt(max(t0 * t0 + two_e3_k3 * two_e3_k3, vec3<f32>(0.0)));
+    let a = sqrt(max(0.5 * (ab2 + t0), vec3<f32>(0.0)));
+    let b = sqrt(max(0.5 * (ab2 - t0), vec3<f32>(0.0)));
+
+    // s-polarized 2 -> 3 reflection amplitude & continuous phase shift.
+    let e2_c2 = vec3<f32>(eta2 * cos2);
+    let e2_c2_sq = e2_c2 * e2_c2;
+    let ds_m = e2_c2 - a;
+    let ds_p = e2_c2 + a;
+    let r23_s = clamp((ds_m * ds_m + b * b) / max(ds_p * ds_p + b * b, vec3<f32>(1e-12)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let phi23_s = atan2(-2.0 * b * e2_c2, e2_c2_sq - ab2);
+
+    // p-polarized 2 -> 3 reflection amplitude & Brewster / conductor phase shift.
+    let pr = eta2 * a;
+    let pi_v = eta2 * b;
+    let qr = (e3_sq - kappa3_sq) * cos2;
+    let qi = two_e3_k3 * cos2;
+    let dp_mr = pr - qr;
+    let dp_mi = pi_v - qi;
+    let dp_pr = pr + qr;
+    let dp_pi = pi_v + qi;
+    let r23_p = clamp(
+        (dp_mr * dp_mr + dp_mi * dp_mi) / max(dp_pr * dp_pr + dp_pi * dp_pi, vec3<f32>(1e-12)),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    let re_p = (pr * pr + pi_v * pi_v) - (qr * qr + qi * qi);
+    let im_p = 2.0 * (pi_v * qr - pr * qi);
+    let phi23_p = atan2(im_p, re_p);
+
+    let opd = 2.0 * eta2 * thickness_nm * cos2;
+    let refl_s = irid_airy_polarized(r12_s, phi21_s, r23_s, phi23_s, opd);
+    let refl_p = irid_airy_polarized(r12_p, phi21_p, r23_p, phi23_p, opd);
+    return clamp(0.5 * (refl_s + refl_p), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 "#,
 );

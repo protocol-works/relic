@@ -33,7 +33,9 @@ mod pbr_papers;
 mod primitives;
 mod rain_storm;
 mod reflections;
+mod restir_many_lights;
 mod sky_clouds;
+mod spectral_materials;
 mod splats;
 mod stage;
 mod stereo_xr;
@@ -81,7 +83,9 @@ pub use pbr_papers::PbrPapers;
 pub use primitives::Primitives;
 pub use rain_storm::RainStorm;
 pub use reflections::Reflections;
+pub use restir_many_lights::RestirManyLights;
 pub use sky_clouds::SkyClouds;
+pub use spectral_materials::SpectralMaterials;
 pub use splats::GaussianSplats;
 pub use stereo_xr::StereoXr;
 pub use subsurface_sss::SubsurfaceSss;
@@ -275,6 +279,14 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: SurfaceWeatheringShowcase::INFO,
         build: || Box::new(SurfaceWeatheringShowcase::new()),
+    },
+    FeatureEntry {
+        info: RestirManyLights::INFO,
+        build: || Box::new(RestirManyLights::new()),
+    },
+    FeatureEntry {
+        info: SpectralMaterials::INFO,
+        build: || Box::new(SpectralMaterials::new()),
     },
 ];
 

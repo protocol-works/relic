@@ -250,6 +250,9 @@ impl Renderer {
         if let Some(dynamic_gi) = &mut self.dynamic_gi {
             dynamic_gi.release_transient_targets();
         }
+        if let Some(restir_di) = &mut self.restir_di {
+            restir_di.release_transient_targets();
+        }
     }
 
     /// Number of shadow-atlas slots rendered for the most recently prepared frame.
@@ -615,6 +618,9 @@ impl Renderer {
         #[cfg(feature = "dynamic-gi")]
         if let Some(dynamic_gi) = &self.dynamic_gi {
             tally.add_uniform_pass(dynamic_gi.draw_count(), dynamic_gi.triangle_count());
+        }
+        if let Some(restir_di) = &self.restir_di {
+            tally.add_uniform_pass(restir_di.draw_count(), restir_di.triangle_count());
         }
         if self.backdrop.is_active() {
             tally.add_draw(1);

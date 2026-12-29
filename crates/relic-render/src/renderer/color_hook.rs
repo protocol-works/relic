@@ -139,6 +139,9 @@ impl Renderer {
         if let Some(dynamic_gi) = &mut self.dynamic_gi {
             dynamic_gi.ensure_formats(device, formats);
         }
+        if let Some(restir_di) = &mut self.restir_di {
+            restir_di.ensure_formats(device, formats);
+        }
         if self.points.take().is_some() {
             self.points_bgs.clear();
         }
@@ -183,6 +186,7 @@ impl Renderer {
         {
             self.dynamic_gi = None;
         }
+        self.restir_di = None;
     }
 }
 

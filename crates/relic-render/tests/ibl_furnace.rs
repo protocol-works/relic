@@ -234,22 +234,64 @@ fn a_clearcoat_adds_and_loses_no_light_on_every_shading_path() {
 
 #[test]
 fn a_white_metal_keeps_its_energy_and_a_mixed_surface_gains_none() {
+    const METAL_ROUGHNESS: [f32; 5] = [0.0, 0.3, 0.6, 0.9, 1.0];
+    let mut failures = Vec::new();
     for (precision, gpu) in contexts() {
-        for path in [Path::Lean, Path::Physical, Path::SkinnedLean] {
-            for roughness in ROUGHNESS {
-                let (min, max) = furnace_range(&gpu, &furnace_scene(path, roughness, 1.0, true));
-                assert!(
-                    min > 0.97 && max < 1.03,
-                    "{precision} {path:?} metal roughness={roughness}: {min:.4}..{max:.4}"
-                );
+        for path in [
+            Path::Lean,
+            Path::LeanTextured,
+            Path::Physical,
+            Path::SkinnedLean,
+            Path::SkinnedPhysical,
+        ] {
+            for roughness in METAL_ROUGHNESS {
+                let pixels = furnace_pixels(&gpu, &furnace_scene(path, roughness, 1.0, true));
+                assert!(!pixels.is_empty());
+                let (mut min_all, mut max_all) = (f32::INFINITY, f32::NEG_INFINITY);
+                let (mut rim_sum, mut rim_n) = (0.0_f32, 0_u32);
+                let (mut center_sum, mut center_n) = (0.0_f32, 0_u32);
+                for &(cos, rgb) in &pixels {
+                    for c in rgb {
+                        min_all = min_all.min(c);
+                        max_all = max_all.max(c);
+                    }
+                    let luma = (rgb[0] + rgb[1] + rgb[2]) / 3.0;
+                    if cos > 0.75 {
+                        center_sum += luma;
+                        center_n += 1;
+                    } else if (0.15..0.38).contains(&cos) {
+                        rim_sum += luma;
+                        rim_n += 1;
+                    }
+                }
+                let center_mean = center_sum / center_n.max(1) as f32;
+                let rim_mean = rim_sum / rim_n.max(1) as f32;
+                if min_all < 0.985 || max_all > 1.015 || (center_mean - rim_mean).abs() > 0.008 {
+                    failures.push(format!(
+                        "{precision} {path:?} metal roughness={roughness}: \
+                         {min_all:.4}..{max_all:.4} (center={center_mean:.4}, rim={rim_mean:.4})"
+                    ));
+                }
+
                 let (_, max) = furnace_range(&gpu, &furnace_scene(path, roughness, 0.5, true));
                 assert!(
-                    max < 1.03,
+                    max < 1.02,
                     "{precision} {path:?} half metal roughness={roughness}: {max:.4}"
                 );
             }
         }
+        // Without Turquin multi-scattering compensation, rough white metal loses ~55% energy.
+        let (min_off, _) = furnace_range(&gpu, &furnace_scene(Path::Lean, 1.0, 1.0, false));
+        assert!(
+            min_off < 0.60,
+            "{precision} single-scatter rough white metal should exhibit expected energy loss ({min_off:.4})"
+        );
     }
+    assert!(
+        failures.is_empty(),
+        "Turquin multi-scattering white-metal furnace failed tight tolerance (no dark rim/halo):\n{}",
+        failures.join("\n")
+    );
 }
 
 /// White surfaces add up whatever share the reflection takes, so its size needs a black one.
