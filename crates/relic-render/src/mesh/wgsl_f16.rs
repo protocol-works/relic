@@ -405,8 +405,8 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
     var shadow_mask = 1.0;
 
     if (glow >= 0.0) {
-        let metallic = clamp(in.color_metallic.w, 0.0, 1.0);
-        let base_raw_roughness = clamp(in.mat_params.x * roughness_sample.g, 0.045, 1.0);
+        var metallic = clamp(in.color_metallic.w, 0.0, 1.0);
+        var base_raw_roughness = clamp(in.mat_params.x * roughness_sample.g, 0.045, 1.0);
         let rim_strength = max(in.mat_params.y, 0.0);
         let normal_scale = in.mat_params.w;
         let receive_shadow = (shadow_mode >= 0.5) && (u.counts.y > 0.0);

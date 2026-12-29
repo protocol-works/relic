@@ -47,6 +47,7 @@ struct DynamicGiUniforms {
     rot_row1: vec4<f32>,
     rot_row2: vec4<f32>,
     atlas_inv_sizes: vec4<f32>,
+    lumen_params: vec4<f32>,
     grid_dims: vec4<u32>,
     counts: vec4<u32>,
     lights: array<GpuGiLight, 32>,

@@ -94,11 +94,10 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
                 SceneCategory::Lighting
             }
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
-            | "grass-meadow" | "dispersion-decals" | "subsurface-sss" | "velvet-strand" => {
-                SceneCategory::Materials
-            }
+            | "grass-meadow" | "dispersion-decals" | "subsurface-sss" | "velvet-strand"
+            | "surface-weathering" => SceneCategory::Materials,
             "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod"
-            | "meshlet-lod" => SceneCategory::Geometry,
+            | "meshlet-lod" | "meshlet-instanced" => SceneCategory::Geometry,
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
             | "stereo-xr" | "character-rig" | "character-lab" => SceneCategory::Systems,
             _ => SceneCategory::Systems,
@@ -137,6 +136,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "dispersion-decals" => "Spectral glass dispersion & weathering decals",
             "subsurface-sss" => "Separable screen-space subsurface scattering",
             "velvet-strand" => "Dual-lobe anisotropic strand & velvet fuzz",
+            "surface-weathering" => "Procedural snow, moss, dust & bronze patina",
             "neon-crt" => "Emissive ribbons & CRT phosphor pass",
             "primitives" => "Parametric solids & smooth normals",
             "geometry" => "Extrusions, lathes & spline sweeps",
@@ -145,6 +145,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "batching" => "Multi-mesh draw-call batching",
             "terrain-cdlod" => "GPU CDLOD clipmap heightfield terrain",
             "meshlet-lod" => "Nanite-lite meshlet DAG LOD & GPU Hi-Z culling",
+            "meshlet-instanced" => "128 instanced meshlets in 1 GPU indirect draw",
             "camera-rigs" => "Orbit, map, fly & spring camera rigs",
             "reflections" => "Planar mirror & live portal views",
             "splats" => "3D Gaussian splatting renderer",
@@ -189,6 +190,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "dispersion-decals",
             "subsurface-sss",
             "velvet-strand",
+            "surface-weathering",
             "neon-crt",
         ],
         SceneCategory::Geometry => &[
@@ -199,6 +201,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "batching",
             "terrain-cdlod",
             "meshlet-lod",
+            "meshlet-instanced",
         ],
         SceneCategory::Systems => &[
             "camera-rigs",
@@ -690,8 +693,8 @@ mod tests {
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 13);
-        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 9);
-        assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 7);
+        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 10);
+        assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 8);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 8);
     }
 

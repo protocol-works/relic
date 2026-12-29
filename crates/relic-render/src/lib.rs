@@ -231,9 +231,9 @@ pub use relic_core::{
 #[cfg(feature = "meshlets")]
 pub use relic_core::{
     DEFAULT_LOD_ERROR_THRESHOLD_PX, DagCutResult, MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES,
-    MeshletCluster, MeshletCullParams, MeshletDag, MeshletGroup, MeshletMesh, MeshletMeshEntry,
-    MeshletStats, build_meshlet_dag, build_meshlet_dag_indexed, is_cluster_backfacing,
-    projected_sphere_error_px, select_dag_cut,
+    MeshletCluster, MeshletCullParams, MeshletDag, MeshletGroup, MeshletInstance, MeshletMesh,
+    MeshletMeshEntry, MeshletStats, build_meshlet_dag, build_meshlet_dag_indexed,
+    is_cluster_backfacing, projected_sphere_error_px, select_dag_cut,
 };
 #[cfg(feature = "virtual-shadows")]
 pub use relic_core::{

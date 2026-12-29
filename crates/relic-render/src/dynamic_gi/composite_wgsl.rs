@@ -35,6 +35,7 @@ struct DynamicGiUniforms {
     rot_row1: vec4<f32>,
     rot_row2: vec4<f32>,
     atlas_inv_sizes: vec4<f32>,
+    lumen_params: vec4<f32>,
     grid_dims: vec4<u32>,
     counts: vec4<u32>,
     lights: array<GpuGiLight, 32>,
@@ -178,7 +179,13 @@ fn estimate_receiver_albedo(opaque_rgb: vec3<f32>, normal: vec3<f32>) -> vec3<f3
     return mix(zero_amb, deconv, smoothstep(0.00002, 0.00015, min_amb));
 }
 
-fn sample_ddgi_irradiance(world_pos: vec3<f32>, normal: vec3<f32>, view_dir: vec3<f32>) -> vec3<f32> {
+fn sample_ddgi_radiance(
+    world_pos: vec3<f32>,
+    surface_normal: vec3<f32>,
+    query_dir: vec3<f32>,
+    view_dir: vec3<f32>,
+) -> vec3<f32> {
+    let normal = surface_normal;
     let dims = u.grid_dims.xyz;
     let grid_min = u.grid_min_hysteresis.xyz;
     let spacing = u.probe_spacing_max_dist.xyz;
@@ -246,7 +253,7 @@ fn sample_ddgi_irradiance(world_pos: vec3<f32>, normal: vec3<f32>, view_dir: vec
         }
         let backface_w = smoothstep(-0.02, 0.24, raw_nd);
 
-        let irr_uv = irradiance_atlas_uv(pidx, normal, ppr, inv_irr);
+        let irr_uv = irradiance_atlas_uv(pidx, query_dir, ppr, inv_irr);
         let irr_sample = textureSampleLevel(irr_atlas, lin_sampler, irr_uv, 0.0);
         if (irr_sample.a < 0.5) {
             continue;
@@ -306,10 +313,82 @@ fn sample_ddgi_irradiance(world_pos: vec3<f32>, normal: vec3<f32>, view_dir: vec
     return mix(fb, primary, valid_t) * volume_fade;
 }
 
+// Near-field screen-space contact GI & crevice occlusion (`8 directions × 3 steps`).
+// Evaluates short-range 1-bounce color bleeding from nearby visible surfaces (`0.06 m..radius`)
+// and returns `vec4(contact_bounce_rgb, contact_visibility)`.
+fn eval_contact_gi(
+    px: vec2<i32>,
+    world_pos: vec3<f32>,
+    normal: vec3<f32>,
+    radius: f32,
+    phase: f32,
+) -> vec4<f32> {
+    let p = vec2<f32>(px);
+    let ign = fract(52.9829189 * fract(0.06711056 * p.x + 0.00583715 * p.y) + phase * 0.61803399);
+    let base_angle = ign * 6.2831853;
+    let min_dim = min(u.viewport.x, u.viewport.y);
+    let max_px_r = clamp(min_dim * 0.055, 8.0, 48.0);
+    let inv_r = 1.0 / max(radius, 0.15);
+
+    var bounce_sum = vec3<f32>(0.0);
+    var occ_sum = 0.0;
+    let dirs: u32 = 8u;
+    let steps: u32 = 3u;
+
+    for (var d: u32 = 0u; d < dirs; d = d + 1u) {
+        let ang = base_angle + f32(d) * 0.78539816;
+        let dir2 = vec2<f32>(cos(ang), sin(ang));
+        var max_occ = 0.0;
+        var dir_bounce = vec3<f32>(0.0);
+
+        for (var s: u32 = 1u; s <= steps; s = s + 1u) {
+            let frac = (f32(s) - 0.35 + 0.35 * ign) / f32(steps);
+            let step_px = dir2 * (frac * frac * max_px_r + 2.0);
+            let tap_px = clamp_px(px + vec2<i32>(round(step_px)));
+            if (tap_px.x == px.x && tap_px.y == px.y) {
+                continue;
+            }
+            let tap_d = textureLoad(scene_depth, tap_px, 0);
+            if (tap_d >= 0.99999) {
+                continue;
+            }
+            let tap_pos = reconstruct_world_pos(px_to_uv(tap_px), tap_d);
+            let delta = tap_pos - world_pos;
+            let dist = length(delta);
+            if (dist < 0.04 || dist > radius) {
+                continue;
+            }
+            let l_dir = delta / dist;
+            let ndotl = dot(normal, l_dir);
+            if (ndotl <= 0.05) {
+                continue;
+            }
+            let atten = 1.0 - dist * inv_r;
+            let falloff = atten * atten;
+            let occ = clamp((ndotl - 0.08) * 1.15, 0.0, 1.0) * falloff;
+            max_occ = max(max_occ, occ);
+
+            // Firefly-clamped near-field radiance contribution weighted by solid angle & falloff.
+            let tap_rgb = clamp(textureLoad(opaque_color_tex, tap_px, 0).rgb, vec3<f32>(0.0), vec3<f32>(8.0));
+            dir_bounce += tap_rgb * (ndotl * falloff * (1.0 / f32(steps)));
+        }
+
+        occ_sum += max_occ;
+        bounce_sum += dir_bounce;
+    }
+
+    let inv_dirs = 1.0 / f32(dirs);
+    let contact_vis = clamp(1.0 - occ_sum * inv_dirs * 0.72, 0.28, 1.0);
+    return vec4<f32>(bounce_sum * inv_dirs * 0.9, contact_vis);
+}
+
 @fragment
 fn fs_ddgi_composite(in: FsOut) -> @location(0) vec4<f32> {
     let intensity = u.inv_probe_spacing_intensity.w;
-    if (intensity <= 1e-5) {
+    let spec_intensity = u.lumen_params.x;
+    let contact_intensity = u.lumen_params.y;
+    let contact_radius = u.lumen_params.z;
+    if (intensity <= 1e-5 && spec_intensity <= 1e-5 && contact_intensity <= 1e-5) {
         return vec4<f32>(0.0);
     }
 
@@ -412,14 +491,35 @@ fn fs_ddgi_composite(in: FsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let irr = sample_ddgi_irradiance(world_pos, normal, view_dir);
-    if (dot(irr, vec3<f32>(1.0)) <= 1e-6) {
-        return vec4<f32>(0.0);
-    }
-
+    let irr = sample_ddgi_radiance(world_pos, normal, normal, view_dir);
     let opaque_rgb = textureLoad(opaque_color_tex, px, 0).rgb;
     let albedo = estimate_receiver_albedo(opaque_rgb, normal);
-    let gi_bounce = albedo * irr * intensity;
+
+    var contact_vis = 1.0;
+    var contact_bounce = vec3<f32>(0.0);
+    if (contact_intensity > 1e-4) {
+        let contact = eval_contact_gi(px, world_pos, normal, contact_radius, u.lumen_params.w);
+        contact_bounce = contact.rgb;
+        contact_vis = contact.a;
+    }
+
+    var spec_bounce = vec3<f32>(0.0);
+    if (spec_intensity > 1e-4) {
+        let refl_dir = normalize(reflect(-view_dir, normal));
+        let spec_rad = sample_ddgi_radiance(world_pos, normal, refl_dir, view_dir);
+        let ndotv = clamp(dot(normal, view_dir), 0.0, 1.0);
+        let om = 1.0 - ndotv;
+        let om2 = om * om;
+        let fresnel = 0.04 + 0.96 * (om2 * om2 * om);
+        // Energy-conserving specular grazing lobe attenuated by contact visibility so crevices stay grounded.
+        spec_bounce = spec_rad * (fresnel * spec_intensity * contact_vis);
+    }
+
+    let gi_bounce = albedo * (irr * (intensity * contact_vis) + contact_bounce * contact_intensity)
+        + spec_bounce;
+    if (dot(gi_bounce, vec3<f32>(1.0)) <= 1e-6) {
+        return vec4<f32>(0.0);
+    }
 
     //@hook:    var out_rgb = _relic_hook(gi_bounce, world_pos);
     var out_rgb = gi_bounce; //@nohook

@@ -4,7 +4,7 @@
 //! every other pipeline keeps the `@group(1)` material layout and its texture count.
 
 use bytemuck::{Pod, Zeroable};
-use relic_core::{DetailMap, Parallax};
+use relic_core::{DetailMap, Parallax, SurfaceWeathering};
 use wgpu::util::DeviceExt;
 
 use super::GpuTexture2D;
@@ -31,9 +31,15 @@ pub(crate) struct SurfaceDetailUniform {
     pub(crate) parallax: [f32; 4],
     /// `x` distance where parallax starts to fade, `y` where it is gone.
     pub(crate) parallax_fade: [f32; 4],
+    /// Procedural weathering linear RGB deposit color (`xyz`) and coverage amount (`w`).
+    pub(crate) weather_color_amount: [f32; 4],
+    /// `[slope_min, slope_sharpness, height_min, height_fade]`.
+    pub(crate) weather_slope_height: [f32; 4],
+    /// `[noise_scale, noise_strength, roughness, cavity_bias]`.
+    pub(crate) weather_noise_rough_cavity: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<SurfaceDetailUniform>() == 64);
+const _: () = assert!(std::mem::size_of::<SurfaceDetailUniform>() == 112);
 const _: () = assert!(std::mem::size_of::<SurfaceDetailUniform>().is_multiple_of(16));
 const _: () = assert!(std::mem::align_of::<SurfaceDetailUniform>() == 4);
 
@@ -87,8 +93,35 @@ impl SurfaceDetailUniform {
         self
     }
 
+    /// Packs an optional procedural world-space [`SurfaceWeathering`] layer.
+    #[inline]
+    pub(crate) fn with_weathering(mut self, weathering: Option<SurfaceWeathering>) -> Self {
+        if let Some(w) = weathering.filter(SurfaceWeathering::is_active) {
+            let fin = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+            self.weather_color_amount = [
+                fin(w.color[0], 0.5).max(0.0),
+                fin(w.color[1], 0.5).max(0.0),
+                fin(w.color[2], 0.5).max(0.0),
+                fin(w.amount, 0.0).clamp(0.0, 1.0),
+            ];
+            self.weather_slope_height = [
+                fin(w.slope_min, 0.25).clamp(-1.0, 1.0),
+                fin(w.slope_sharpness, 0.25).clamp(0.02, 1.0),
+                fin(w.height_min, 0.0),
+                fin(w.height_fade, 0.0),
+            ];
+            self.weather_noise_rough_cavity = [
+                fin(w.noise_scale, 2.5).clamp(0.05, 64.0),
+                fin(w.noise_strength, 0.45).clamp(0.0, 1.0),
+                fin(w.roughness, 0.85).clamp(0.04, 1.0),
+                fin(w.cavity_bias, 0.35).clamp(0.0, 1.0),
+            ];
+        }
+        self
+    }
+
     /// The uniform's bits, which key the bind group holding it.
-    pub(crate) fn bits(&self) -> [u32; 16] {
+    pub(crate) fn bits(&self) -> [u32; 28] {
         bytemuck::cast(*self)
     }
 }

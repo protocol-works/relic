@@ -544,3 +544,75 @@ fn meshlet_color_hook_recolors_lit_and_debug_clusters() {
         "ColorHook should also apply on debug_cluster_colors mode, got {dpx:?}"
     );
 }
+
+#[test]
+fn instanced_meshlet_dag_renders_many_instances_with_per_instance_lod() {
+    let Some(ctx) = gpu() else { return };
+    let dag = sculpted_sphere_dag();
+    let formats = TargetFormats::default();
+    let mut renderer = Renderer::new(&ctx.device, formats);
+    let target = OffscreenTarget::new(&ctx.device, 192, 192, formats);
+    let cam = Camera::perspective(
+        Vec3::new(0.0, 2.5, 8.0),
+        Vec3::new(0.0, 0.0, -8.0),
+        Vec3::Y,
+        0.72,
+        1.0,
+        0.2,
+        120.0,
+    );
+
+    // 64 instanced meshlet sculptures spanning near (z = 2) to far (z = -38), plus off-frustum.
+    let mut instances = Vec::new();
+    for iz in 0..8 {
+        for ix in 0..8 {
+            let x = (ix as f32 - 3.5) * 3.0;
+            let z = 2.0 - (iz as f32) * 5.5;
+            instances.push(
+                relic_core::MeshletInstance::from_xyz(x, 0.0, z)
+                    .with_uniform_scale(0.85)
+                    .with_color_hex(if (ix + iz) % 2 == 0 {
+                        0xd8b482
+                    } else {
+                        0x82b4d8
+                    }),
+            );
+        }
+    }
+
+    let mut scene = lit_studio_scene();
+    scene.add_meshlet_mesh(
+        MeshletMesh::new(
+            Arc::clone(&dag),
+            StandardMaterial::dielectric_hex(0xffffff, 0.42),
+        )
+        .with_instances(instances)
+        .with_lod_error_threshold_px(2.0),
+    );
+
+    renderer.render(&ctx.device, &ctx.queue, &scene, &cam, &target);
+    let rgba = target.read_rgba(&ctx.device, &ctx.queue).expect("rgba");
+    let lit_pixels = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| is_non_bg(*px, 26))
+        .count();
+    assert!(
+        lit_pixels > 2_000,
+        "instanced meshlet DAG batch must render visible lit pixels (got {lit_pixels})"
+    );
+
+    let stats = renderer
+        .read_meshlet_stats(&ctx.device, &ctx.queue)
+        .expect("instanced stats");
+    assert_eq!(
+        stats.total_clusters,
+        (dag.clusters.len() as u32) * 64,
+        "every instance-cluster pair must be evaluated: {stats:?}"
+    );
+    assert!(
+        stats.drawn_clusters > 0 && stats.culled_lod > 0 && stats.culled_frustum > 0,
+        "instanced meshlet culling must actively cull LOD + frustum while drawing visible clusters: {stats:?}"
+    );
+}
