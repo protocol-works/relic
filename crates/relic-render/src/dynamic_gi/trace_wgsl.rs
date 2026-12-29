@@ -6,6 +6,7 @@
 //! irradiance, writing `(radiance_rgb, hit_distance)`.
 
 use super::compute_wgsl::DDGI_COMPUTE_COMMON_WGSL;
+use super::gdf_wgsl::GDF_QUERY_WGSL;
 
 /// Builds the WGSL source for Compute Pass 0 (`cs_ddgi_classify_relocate`), which analytically
 /// relocates probes out of / away from solid geometry proxies within `±0.44 * probe_spacing` and
@@ -234,7 +235,7 @@ fn cs_ddgi_classify_relocate(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// Builds the WGSL source for Compute Pass 1 (`cs_ddgi_trace`).
 pub(super) fn build_trace_wgsl() -> String {
     format!(
-        "{DDGI_COMPUTE_COMMON_WGSL}\n{}",
+        "{DDGI_COMPUTE_COMMON_WGSL}\n{GDF_QUERY_WGSL}\n{}",
         r#"
 @group(0) @binding(0) var<uniform> u: DynamicGiUniforms;
 @group(0) @binding(1) var<storage, read> proxies: array<GpuGiProxy>;
@@ -244,6 +245,10 @@ pub(super) fn build_trace_wgsl() -> String {
 @group(0) @binding(5) var lin_sampler: sampler;
 @group(0) @binding(6) var cur_state_tex: texture_2d<f32>;
 @group(0) @binding(7) var prev_state_tex: texture_2d<f32>;
+@group(0) @binding(8) var gdf_tex: texture_3d<f32>;
+@group(0) @binding(9) var<storage, read> gdf_owner: array<u32>;
+@group(0) @binding(10) var<storage, read> surface_cache: array<vec4<f32>>;
+@group(0) @binding(11) var<storage, read> quad_indices: array<u32>;
 
 fn world_normal_from_inv(W: mat4x4<f32>, local_n: vec3<f32>) -> vec3<f32> {
     let wn = vec3<f32>(
@@ -420,6 +425,46 @@ fn intersect_proxy(
     }
 }
 
+fn soft_shadow_gdf(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> f32 {
+    if (u.gdf_dims_quads.x <= 1u) {
+        return select(1.0, 0.0, any_shadow_hit(ro, rd, max_t));
+    }
+    // Check analytic zero-thickness quads first (usually 0..4 entries).
+    let qn = u.gdf_dims_quads.w;
+    for (var qi = 0u; qi < qn; qi = qi + 1u) {
+        let p = proxies[quad_indices[qi]];
+        if (intersect_proxy(p, ro, rd, max_t, true).w > 0.0) {
+            return 0.0;
+        }
+    }
+    let gdf_min = u.gdf_min_voxel.xyz;
+    let gdf_inv_size = u.gdf_inv_size_band.xyz;
+    let voxel_m = max(u.gdf_min_voxel.w, 0.08);
+    var t = max(voxel_m * 0.85, 0.14);
+    var vis = 1.0;
+    var exited_gdf = false;
+    for (var s = 0u; s < 32u; s = s + 1u) {
+        if (t >= max_t) {
+            exited_gdf = true;
+            break;
+        }
+        let uvw = gdf_world_to_uvw(ro + rd * t, gdf_min, gdf_inv_size);
+        if (!gdf_in_bounds(uvw)) {
+            break;
+        }
+        let d = textureSampleLevel(gdf_tex, lin_sampler, uvw, 0.0).r;
+        if (d < 0.008) {
+            return 0.0;
+        }
+        vis = min(vis, clamp((10.0 * d) / max(t, 0.04), 0.0, 1.0));
+        t += max(d * 0.90, voxel_m * 0.24);
+    }
+    if (!exited_gdf && t < max_t && any_shadow_hit(ro, rd, max_t)) {
+        return 0.0;
+    }
+    return smoothstep(0.0, 1.0, vis);
+}
+
 fn any_shadow_hit(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> bool {
     let n = u.counts.y;
     for (var i = 0u; i < n; i = i + 1u) {
@@ -559,16 +604,162 @@ fn cs_ddgi_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     var buried = false;
 
     let proxy_count = u.counts.y;
-    for (var i = 0u; i < proxy_count; i = i + 1u) {
-        let res = intersect_proxy(proxies[i], ro, rd, best_t, false);
-        if (res.w > 0.0 && res.w < best_t) {
-            best_t = res.w;
-            best_local_n = res.xyz;
-            best_idx = i;
-            hit_any = true;
-            buried = res.w <= 0.006;
-            if (buried) {
-                break;
+    let use_gdf = u.gdf_dims_quads.x > 1u && proxy_count > 0u;
+    var gdf_resolved = false;
+
+    if (use_gdf) {
+        let gdf_min = u.gdf_min_voxel.xyz;
+        let gdf_inv_size = u.gdf_inv_size_band.xyz;
+        let gdf_dims = u.gdf_dims_quads.xyz;
+        let voxel_m = max(u.gdf_min_voxel.w, 0.08);
+        let hit_eps = max(voxel_m * 0.08, 0.015);
+        var t = 0.02;
+        var prev_t = 0.0;
+        var marched_inside = false;
+        let start_uvw = gdf_world_to_uvw(ro, gdf_min, gdf_inv_size);
+        if (gdf_in_bounds(start_uvw)) {
+            let d0 = textureSampleLevel(gdf_tex, lin_sampler, start_uvw, 0.0).r;
+            if (d0 < -0.02) {
+                // Probe slightly inside solid voxel: confirm via owning proxy exact hit.
+                let o0 = gdf_owner[gdf_owner_index(start_uvw, gdf_dims)];
+                if (o0 < proxy_count) {
+                    let exact0 = intersect_proxy(proxies[o0], ro, rd, max_dist, false);
+                    if (exact0.w > 0.0 && exact0.w <= 0.006) {
+                        best_t = exact0.w;
+                        best_local_n = exact0.xyz;
+                        best_idx = o0;
+                        hit_any = true;
+                        buried = true;
+                        gdf_resolved = true;
+                    }
+                }
+            }
+        }
+        if (!gdf_resolved) {
+            var hit_uvw = start_uvw;
+            for (var step = 0u; step < 40u; step = step + 1u) {
+                if (t >= max_dist) {
+                    break;
+                }
+                let p = ro + rd * t;
+                let uvw = gdf_world_to_uvw(p, gdf_min, gdf_inv_size);
+                if (!gdf_in_bounds(uvw)) {
+                    break;
+                }
+                let samp = textureSampleLevel(gdf_tex, lin_sampler, uvw, 0.0);
+                if (samp.r < hit_eps) {
+                    marched_inside = true;
+                    hit_uvw = uvw;
+                    break;
+                }
+                prev_t = t;
+                t += max(samp.r * 0.90, voxel_m * 0.18);
+            }
+            if (marched_inside) {
+                // 4-step bisection tightens the sphere-traced crossing onto the surface.
+                var lo = prev_t;
+                var hi = t;
+                for (var bi = 0u; bi < 4u; bi = bi + 1u) {
+                    let mid = 0.5 * (lo + hi);
+                    let m_uvw = gdf_world_to_uvw(ro + rd * mid, gdf_min, gdf_inv_size);
+                    let md = textureSampleLevel(gdf_tex, lin_sampler, m_uvw, 0.0).r;
+                    if (md < hit_eps) {
+                        hi = mid;
+                        hit_uvw = m_uvw;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                let max_accept = hi + voxel_m * 0.6;
+                let owner = gdf_owner[gdf_owner_index(hit_uvw, gdf_dims)];
+                if (owner < proxy_count) {
+                    let er = intersect_proxy(proxies[owner], ro, rd, best_t, false);
+                    if (er.w > 0.0 && er.w <= max_accept && er.w < best_t) {
+                        best_t = er.w;
+                        best_local_n = er.xyz;
+                        best_idx = owner;
+                        hit_any = true;
+                        buried = er.w <= 0.006;
+                        gdf_resolved = true;
+                    }
+                }
+                // Check immediate 6-neighbor voxel owners within `[0, max_accept]` and keep the
+                // closest exact intersection so corner/thin-wall intersections never tunnel.
+                let base_c = vec3<i32>(clamp(
+                    hit_uvw * vec3<f32>(gdf_dims),
+                    vec3<f32>(0.0),
+                    vec3<f32>(gdf_dims) - vec3<f32>(1.0),
+                ));
+                for (var ni = 0u; ni < 6u; ni = ni + 1u) {
+                    var delta = vec3<i32>(0);
+                    if (ni == 0u) { delta.x = 1; }
+                    else if (ni == 1u) { delta.x = -1; }
+                    else if (ni == 2u) { delta.y = 1; }
+                    else if (ni == 3u) { delta.y = -1; }
+                    else if (ni == 4u) { delta.z = 1; }
+                    else { delta.z = -1; }
+                    let nc = clamp(base_c + delta, vec3<i32>(0), vec3<i32>(gdf_dims) - vec3<i32>(1));
+                    let nf = (u32(nc.z) * gdf_dims.y + u32(nc.y)) * gdf_dims.x + u32(nc.x);
+                    let nb_owner = gdf_owner[nf];
+                    if (nb_owner < proxy_count && nb_owner != owner) {
+                        let er = intersect_proxy(proxies[nb_owner], ro, rd, best_t, false);
+                        if (er.w > 0.0 && er.w <= max_accept && er.w < best_t) {
+                            best_t = er.w;
+                            best_local_n = er.xyz;
+                            best_idx = nb_owner;
+                            hit_any = true;
+                            buried = er.w <= 0.006;
+                            gdf_resolved = true;
+                        }
+                    }
+                }
+                // If 1+6 neighbor O(1) owner lookup misses on a grazing corner ray, fall through
+                // to the exact proxy scan below rather than approximating `hit_pos` / `hit_n` inside
+                // a solid voxel (prevents grazing thin-wall leaks).
+            }
+            // Check exact analytic quads (zero-thickness single-sided cutaway walls).
+            let qn = u.gdf_dims_quads.w;
+            for (var qi = 0u; qi < qn; qi = qi + 1u) {
+                let qidx = quad_indices[qi];
+                let res = intersect_proxy(proxies[qidx], ro, rd, best_t, false);
+                if (res.w > 0.0 && res.w < best_t) {
+                    best_t = res.w;
+                    best_local_n = res.xyz;
+                    best_idx = qidx;
+                    hit_any = true;
+                    buried = res.w <= 0.006;
+                    gdf_resolved = true;
+                }
+            }
+        }
+        // Only fall back to exact linear scan when the ray escaped GDF without hitting a quad.
+        if (!gdf_resolved && !hit_any) {
+            for (var i = 0u; i < proxy_count; i = i + 1u) {
+                let res = intersect_proxy(proxies[i], ro, rd, best_t, false);
+                if (res.w > 0.0 && res.w < best_t) {
+                    best_t = res.w;
+                    best_local_n = res.xyz;
+                    best_idx = i;
+                    hit_any = true;
+                    buried = res.w <= 0.006;
+                    if (buried) {
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        for (var i = 0u; i < proxy_count; i = i + 1u) {
+            let res = intersect_proxy(proxies[i], ro, rd, best_t, false);
+            if (res.w > 0.0 && res.w < best_t) {
+                best_t = res.w;
+                best_local_n = res.xyz;
+                best_idx = i;
+                hit_any = true;
+                buried = res.w <= 0.006;
+                if (buried) {
+                    break;
+                }
             }
         }
     }
@@ -604,12 +795,12 @@ fn cs_ddgi_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let l_dir = normalize(light.pos_kind.xyz);
                 let ndl = dot(hit_n, l_dir);
                 if (ndl > 1e-4) {
-                    var vis = true;
+                    var vis = 1.0;
                     if (casts_shadow) {
-                        vis = !any_shadow_hit(shadow_ro, l_dir, max_dist);
+                        vis = soft_shadow_gdf(shadow_ro, l_dir, max_dist);
                     }
-                    if (vis) {
-                        radiance += (albedo * (1.0 / PI)) * l_col * ndl;
+                    if (vis > 1e-4) {
+                        radiance += (albedo * (1.0 / PI)) * l_col * (ndl * vis);
                     }
                 }
             } else if (l_kind < 2.5) {
@@ -640,12 +831,12 @@ fn cs_ddgi_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         att *= cone;
                     }
                     if (att * ndl > 1e-5) {
-                        var vis = true;
+                        var vis = 1.0;
                         if (casts_shadow && dist > 0.06) {
-                            vis = !any_shadow_hit(shadow_ro, l_dir, dist - 0.04);
+                            vis = soft_shadow_gdf(shadow_ro, l_dir, dist - 0.04);
                         }
-                        if (vis) {
-                            radiance += (albedo * (1.0 / PI)) * l_col * (att * ndl);
+                        if (vis > 1e-4) {
+                            radiance += (albedo * (1.0 / PI)) * l_col * (att * ndl * vis);
                         }
                     }
                 }
@@ -663,8 +854,9 @@ fn cs_ddgi_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                 );
                 if (ndl > 1e-4 && emit_cos > 1e-4) {
                     let solid_angle = (light.cone_params.x * emit_cos) / max(dist2 + light.cone_params.x * 0.25, 0.05);
-                    if (!any_shadow_hit(shadow_ro, l_dir, max(dist - 0.05, 0.02))) {
-                        radiance += (albedo * (1.0 / PI)) * l_col * (solid_angle * ndl);
+                    let vis = soft_shadow_gdf(shadow_ro, l_dir, max(dist - 0.05, 0.02));
+                    if (vis > 1e-4) {
+                        radiance += (albedo * (1.0 / PI)) * l_col * (solid_angle * ndl * vis);
                     }
                 }
             }
@@ -672,8 +864,37 @@ fn cs_ddgi_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         let bounce_k = u.biases_bounce_sky.z;
         if (bounce_k > 1e-4) {
+            let safe_alb = min(albedo, vec3<f32>(0.85));
+            let kind = hit_proxy.shape_params.w;
+            var card_idx = gdf_local_face_index(best_local_n) * SC_TILES_PER_FACE;
+            if (kind < 0.5 || (kind >= 1.5 && kind < 2.5)) {
+                let lhp = (hit_proxy.inv_world * vec4<f32>(hit_pos, 1.0)).xyz;
+                let half_ext = select(
+                    hit_proxy.shape_params.xyz,
+                    vec3<f32>(hit_proxy.shape_params.x, 0.01, hit_proxy.shape_params.z),
+                    kind >= 1.5,
+                );
+                card_idx = gdf_face_tile_index(lhp, best_local_n, half_ext);
+            }
+            let sc_card = surface_cache[best_idx * SC_CARDS_PER_PROXY + card_idx];
             let prev_irr = sample_prev_grid_irradiance(hit_pos, hit_n);
-            radiance += albedo * prev_irr * bounce_k;
+            // Combine spatially-tiled surface-cache feedback with Chebyshev-guarded probe lookup
+            // (zero `max(...)` override so sealed thin-wall rooms never leak).
+            let probe_bounce = safe_alb * prev_irr * bounce_k;
+            let cache_bounce = select(vec3<f32>(0.0), max(sc_card.rgb, vec3<f32>(0.0)), sc_card.w > 0.5);
+            var dfao_hit = 1.0;
+            if (u.gdf_dims_quads.x > 1u) {
+                dfao_hit = eval_dfao_gdf(
+                    gdf_tex,
+                    lin_sampler,
+                    hit_pos,
+                    hit_n,
+                    u.gdf_min_voxel.xyz,
+                    u.gdf_inv_size_band.xyz,
+                    u.gdf_min_voxel.w,
+                );
+            }
+            radiance += mix(probe_bounce, cache_bounce, 0.55) * (0.60 + 0.40 * dfao_hit);
         }
     }
 

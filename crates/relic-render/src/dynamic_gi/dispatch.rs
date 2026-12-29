@@ -28,6 +28,7 @@ impl DynamicGiPass {
         };
 
         let proxies = self.extractor.proxies();
+        let mut gdf_rebuilt = false;
         if proxies.len() > comp.proxy_capacity {
             let new_cap = proxies.len().next_power_of_two().max(64);
             comp.proxy_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -37,6 +38,19 @@ impl DynamicGiPass {
                 mapped_at_creation: false,
             });
             comp.proxy_capacity = new_cap;
+            comp.gdf.invalidate_build_bg();
+            comp.bind_groups = None;
+            gdf_rebuilt = true;
+        }
+        let quad_count = proxies
+            .iter()
+            .filter(|p| (1.5..2.5).contains(&p.shape_params[3]))
+            .count();
+        if comp
+            .gdf
+            .ensure_caps(device, comp.proxy_capacity, quad_count)
+            || gdf_rebuilt
+        {
             comp.bind_groups = None;
         }
         if !proxies.is_empty() {
@@ -82,6 +96,51 @@ impl DynamicGiPass {
                     ],
                 })
             });
+            let sc_bgs = std::array::from_fn(|dst| {
+                let prev = 1 - dst;
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("relic-ddgi-sc-bg"),
+                    layout: &comp.gdf.sc_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: comp.proxy_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&atlases.irr_view[prev]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&atlases.mom_view[prev]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(&atlases.state_view[prev]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::TextureView(&comp.gdf.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: comp.gdf.surface_cache_buf[prev].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: comp.gdf.surface_cache_buf[dst].as_entire_binding(),
+                        },
+                    ],
+                })
+            });
             let trace_bgs = std::array::from_fn(|dst| {
                 let prev = 1 - dst;
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -119,6 +178,22 @@ impl DynamicGiPass {
                         wgpu::BindGroupEntry {
                             binding: 7,
                             resource: wgpu::BindingResource::TextureView(&atlases.state_view[prev]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: wgpu::BindingResource::TextureView(&comp.gdf.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: comp.gdf.owner_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: comp.gdf.surface_cache_buf[dst].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 11,
+                            resource: comp.gdf.quad_buf.as_entire_binding(),
                         },
                     ],
                 })
@@ -164,7 +239,7 @@ impl DynamicGiPass {
                     ],
                 })
             });
-            comp.bind_groups = Some((relocate_bgs, trace_bgs, update_bgs));
+            comp.bind_groups = Some((relocate_bgs, sc_bgs, trace_bgs, update_bgs));
         }
         true
     }
@@ -189,15 +264,21 @@ impl DynamicGiPass {
             let Some(cfg) = self.pending_config else {
                 return;
             };
-            let (Some(comp), Some(atlases)) = (&self.compute, &mut self.atlases) else {
+            let (Some(comp), Some(atlases)) = (&mut self.compute, &mut self.atlases) else {
                 return;
             };
-            let Some((relocate_bgs, trace_bgs, update_bgs)) = &comp.bind_groups else {
+            // Always apply pending incremental GDF dirty-region updates before tracing.
+            comp.gdf
+                .encode_build_if_dirty(device, encoder, &comp.proxy_buf, timer);
+            let Some((relocate_bgs, sc_bgs, trace_bgs, update_bgs)) = &comp.bind_groups else {
                 return;
             };
 
             let total_rays = atlases.probe_count * cfg.rays_per_probe;
             let relocate_groups = atlases.probe_count.div_ceil(64);
+            let sc_groups = (self.pending_uniforms.counts[1]
+                * super::gdf::SC_CARDS_PER_PROXY as u32)
+                .div_ceil(64);
             let trace_groups = total_rays.div_ceil(64);
             let probe_groups = atlases.probe_count;
 
@@ -240,8 +321,10 @@ impl DynamicGiPass {
                 Self::dispatch_one_iteration(
                     encoder,
                     comp,
+                    &sc_bgs[dst0],
                     &trace_bgs[dst0],
                     &update_bgs[dst0],
+                    sc_groups,
                     trace_groups,
                     probe_groups,
                     timer,
@@ -266,8 +349,10 @@ impl DynamicGiPass {
                 Self::dispatch_one_iteration(
                     encoder,
                     comp,
+                    &sc_bgs[dst1],
                     &trace_bgs[dst1],
                     &update_bgs[dst1],
+                    sc_groups,
                     trace_groups,
                     probe_groups,
                     timer,
@@ -286,8 +371,10 @@ impl DynamicGiPass {
                 Self::dispatch_one_iteration(
                     encoder,
                     comp,
+                    &sc_bgs[dst0],
                     &trace_bgs[dst0],
                     &update_bgs[dst0],
+                    sc_groups,
                     trace_groups,
                     probe_groups,
                     timer,
@@ -324,8 +411,10 @@ impl DynamicGiPass {
                 Self::dispatch_one_iteration(
                     encoder,
                     comp,
+                    &sc_bgs[dst],
                     &trace_bgs[dst],
                     &update_bgs[dst],
+                    sc_groups,
                     trace_groups,
                     probe_groups,
                     timer,
@@ -372,12 +461,27 @@ impl DynamicGiPass {
     fn dispatch_one_iteration(
         encoder: &mut wgpu::CommandEncoder,
         comp: &ComputeResources,
+        sc_bg: &wgpu::BindGroup,
         trace_bg: &wgpu::BindGroup,
         update_bg: &wgpu::BindGroup,
+        sc_groups: u32,
         trace_groups: u32,
         probe_groups: u32,
         timer: Option<&PassTimer>,
     ) {
+        if sc_groups > 0 {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("relic-ddgi-surface-cache-pass"),
+                timestamp_writes: sub_compute_pass_writes(
+                    timer,
+                    "dynamic gi",
+                    "ddgi:surface_cache",
+                ),
+            });
+            pass.set_pipeline(&comp.gdf.sc_pipeline);
+            pass.set_bind_group(0, sc_bg, &[]);
+            pass.dispatch_workgroups(sc_groups, 1, 1);
+        }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("relic-ddgi-trace-pass"),
@@ -437,16 +541,99 @@ impl DynamicGiPass {
         }
     }
 
+    /// Runs the 2-stage screen-space radiance probe gather (bent-normal contact GI + 3D GDF DFAO)
+    /// and depth/normal-aware spatial-temporal bilateral à-trous filter into `ss_targets`.
+    pub(crate) fn encode_gather_and_filter(
+        &mut self,
+        _device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if !self.active_composite {
+            return;
+        }
+        let (Some(gather_bgs), Some(filter_bgs), Some(atlases), Some(ss)) = (
+            &self.gather_bgs,
+            &self.filter_bgs,
+            &self.atlases,
+            &mut self.ss_targets,
+        ) else {
+            return;
+        };
+        let dst_hist = ss.hist_slot;
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("relic-ddgi-ss-gather"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &ss.raw_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &ss.gbuf_view[dst_hist],
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.0,
+                                g: 0.0,
+                                b: 0.0,
+                                a: -1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.gather_pipeline);
+            pass.set_bind_group(0, &gather_bgs[atlases.active_slot], &[]);
+            pass.draw(0..3, 0..1);
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("relic-ddgi-ss-filter"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &ss.hist_view[dst_hist],
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.filter_pipeline);
+            pass.set_bind_group(0, &filter_bgs[dst_hist], &[]);
+            pass.draw(0..3, 0..1);
+        }
+        ss.hist_valid = true;
+    }
+
     /// Draws the fullscreen trilinear Chebyshev-weighted indirect diffuse composite into `pass`.
     pub(crate) fn draw_composite(&self, pass: &mut wgpu::RenderPass<'_>) {
         if !self.active_composite {
             return;
         }
-        let (Some(bgs), Some(atlases)) = (&self.render_bgs, &self.atlases) else {
+        let (Some(bgs), Some(atlases), Some(ss)) =
+            (&self.render_bgs, &self.atlases, &self.ss_targets)
+        else {
             return;
         };
+        let bg_idx = atlases.active_slot * 2 + ss.hist_slot;
         pass.set_pipeline(&self.composite_pipeline);
-        pass.set_bind_group(0, &bgs[atlases.active_slot], &[]);
+        pass.set_bind_group(0, &bgs[bg_idx], &[]);
         pass.draw(0..3, 0..1);
     }
 
@@ -455,11 +642,14 @@ impl DynamicGiPass {
         if self.active_debug_probes == 0 {
             return;
         }
-        let (Some(bgs), Some(atlases)) = (&self.render_bgs, &self.atlases) else {
+        let (Some(bgs), Some(atlases), Some(ss)) =
+            (&self.render_bgs, &self.atlases, &self.ss_targets)
+        else {
             return;
         };
+        let bg_idx = atlases.active_slot * 2 + ss.hist_slot;
         pass.set_pipeline(&self.debug_pipeline);
-        pass.set_bind_group(0, &bgs[atlases.active_slot], &[]);
+        pass.set_bind_group(0, &bgs[bg_idx], &[]);
         pass.set_vertex_buffer(0, self.debug_sphere.vertex_buf.slice(..));
         pass.set_index_buffer(
             self.debug_sphere.index_buf.slice(..),

@@ -36,6 +36,7 @@ impl Scene {
             cast_shadow: mesh.cast_shadow,
             receive_shadow: mesh.receive_shadow,
             frustum_culled: mesh.frustum_culled,
+            visibility_mode: mesh.visibility_mode,
         });
         self.set_node_attachment(node, Some(NodeAttachment::MeshletMesh(idx)));
         node

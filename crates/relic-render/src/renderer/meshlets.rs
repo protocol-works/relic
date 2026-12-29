@@ -45,6 +45,35 @@ impl Renderer {
             .map_or_else(MeshletStats::default, MeshletPass::last_stats)
     }
 
+    /// Sets the default [`relic_core::MeshletVisibilityMode`] for solid opaque meshlet draws.
+    pub fn set_meshlet_visibility_mode(&mut self, mode: relic_core::MeshletVisibilityMode) {
+        self.meshlet_pass
+            .get_or_insert_with(|| {
+                MeshletPass::with_shared_resources(
+                    &self.device,
+                    self.formats,
+                    Arc::clone(self.mesh_shared.resources()),
+                )
+            })
+            .set_visibility_mode(mode);
+    }
+
+    /// Returns whether the active adapter supports the packed `R32Uint` visibility-buffer
+    /// deferred PBR resolve path (`max_storage_buffers_per_shader_stage >= 5`).
+    #[inline]
+    pub fn supports_meshlet_visibility_buffer(&self) -> bool {
+        self.device.limits().max_storage_buffers_per_shader_stage >= 5
+    }
+
+    /// Returns the renderer's active default [`relic_core::MeshletVisibilityMode`].
+    #[inline]
+    pub fn meshlet_visibility_mode(&self) -> relic_core::MeshletVisibilityMode {
+        self.meshlet_pass.as_ref().map_or(
+            relic_core::MeshletVisibilityMode::Forward,
+            MeshletPass::visibility_mode,
+        )
+    }
+
     /// Reads back exact [`MeshletStats`] (`total_clusters`, `drawn_clusters`, `drawn_triangles`,
     /// `culled_frustum`, `culled_cone`, `culled_lod`, `culled_hiz`) from the most recently
     /// submitted frame.
@@ -217,6 +246,7 @@ impl Renderer {
                     receive_shadow: e.receive_shadow,
                     cast_shadow: e.cast_shadow,
                     frustum_culled: e.frustum_culled,
+                    visibility_mode: e.visibility_mode,
                     pipeline_key: c.pipeline_key,
                     solid_opaque: c.solid_opaque,
                     mat_tex_slot: c.tex.map(|t| t.raw() as usize),
@@ -299,6 +329,16 @@ impl Renderer {
                 prepass_ran = true;
             }
         }
+        if let Some(mp) = self.meshlet_pass.as_mut()
+            && mp.has_visbuf_draws()
+        {
+            let seed = if target.samples() == 1 && prepass_ran {
+                target.depth_view()
+            } else {
+                None
+            };
+            mp.encode_visbuf_pass(queue, encoder, target.width(), target.height(), seed);
+        }
         prepass_ran
     }
 
@@ -316,6 +356,9 @@ impl Renderer {
             let _ = self.encode_cull_and_depth_prepass(device, queue, encoder, camera, target);
             if let Some(mp) = self.meshlet_pass.as_mut() {
                 mp.encode_gpu_cull(queue, encoder, ClusterCullPhase::SinglePhase, false);
+                if mp.has_visbuf_draws() {
+                    mp.encode_visbuf_pass(queue, encoder, w, h, None);
+                }
             }
             return false;
         }
@@ -331,7 +374,18 @@ impl Renderer {
             if let Some(mp) = self.meshlet_pass.as_mut() {
                 mp.encode_gpu_cull(queue, encoder, ClusterCullPhase::SinglePhase, true);
             }
-            return self.stamp_meshlets_into_depth(encoder, target, prepass_ran);
+            let out = self.stamp_meshlets_into_depth(encoder, target, prepass_ran);
+            if let Some(mp) = self.meshlet_pass.as_mut()
+                && mp.has_visbuf_draws()
+            {
+                let seed = if samples == 1 && out {
+                    target.depth_view()
+                } else {
+                    None
+                };
+                mp.encode_visbuf_pass(queue, encoder, w, h, seed);
+            }
+            return out;
         }
 
         if two_phase {
@@ -350,6 +404,14 @@ impl Renderer {
                 mp.build_hiz_from_depth(queue, encoder, depth_view, w, h, samples, camera);
                 // 4. Phase 2 (Late Disocclusion): test Phase-1 occluded candidates against `cur_hiz`.
                 mp.encode_gpu_cull(queue, encoder, ClusterCullPhase::TwoPhaseLate, true);
+                if mp.has_visbuf_draws() {
+                    let seed = if samples == 1 && prepass_ran {
+                        target.depth_view()
+                    } else {
+                        None
+                    };
+                    mp.encode_visbuf_pass(queue, encoder, w, h, seed);
+                }
             }
             return prepass_ran;
         }
@@ -366,6 +428,16 @@ impl Renderer {
                 mp.encode_gpu_cull(queue, encoder, ClusterCullPhase::SinglePhase, true);
             }
             let prepass_ran = self.stamp_meshlets_into_depth(encoder, target, true);
+            if let Some(mp) = self.meshlet_pass.as_mut()
+                && mp.has_visbuf_draws()
+            {
+                let seed = if samples == 1 && prepass_ran {
+                    target.depth_view()
+                } else {
+                    None
+                };
+                mp.encode_visbuf_pass(queue, encoder, w, h, seed);
+            }
             if let (Some(depth_view), Some(mp)) = (target.depth_view(), self.meshlet_pass.as_mut())
             {
                 mp.build_hiz_from_depth(queue, encoder, depth_view, w, h, samples, camera);
@@ -376,6 +448,16 @@ impl Renderer {
                 mp.encode_gpu_cull(queue, encoder, ClusterCullPhase::SinglePhase, false);
             }
             let prepass_ran = self.stamp_meshlets_into_depth(encoder, target, false);
+            if let Some(mp) = self.meshlet_pass.as_mut()
+                && mp.has_visbuf_draws()
+            {
+                let seed = if samples == 1 && prepass_ran {
+                    target.depth_view()
+                } else {
+                    None
+                };
+                mp.encode_visbuf_pass(queue, encoder, w, h, seed);
+            }
             if prepass_ran
                 && let (Some(depth_view), Some(mp)) =
                     (target.depth_view(), self.meshlet_pass.as_mut())

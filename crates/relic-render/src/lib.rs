@@ -176,7 +176,9 @@ pub use mesh::{
     decode_f16, decode_oct_snorm16, encode_f16, encode_oct_snorm16,
 };
 #[cfg(feature = "meshlets")]
-pub use meshlet::{GpuMeshletCluster, GpuMeshletVertex, MeshletDrawUniforms, MeshletPass};
+pub use meshlet::{
+    GpuMeshletCluster, GpuMeshletVertex, MeshletConfig, MeshletDrawUniforms, MeshletPass,
+};
 pub use points::{PointInstance, PointsPass, PointsUniforms};
 #[cfg(feature = "weather-rain")]
 pub use post::RainConfig;
@@ -234,8 +236,8 @@ pub use relic_core::{
 pub use relic_core::{
     DEFAULT_LOD_ERROR_THRESHOLD_PX, DagCutResult, MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES,
     MeshletCluster, MeshletCullParams, MeshletDag, MeshletGroup, MeshletInstance, MeshletMesh,
-    MeshletMeshEntry, MeshletStats, build_meshlet_dag, build_meshlet_dag_indexed,
-    is_cluster_backfacing, projected_sphere_error_px, select_dag_cut,
+    MeshletMeshEntry, MeshletStats, MeshletVisibilityMode, build_meshlet_dag,
+    build_meshlet_dag_indexed, is_cluster_backfacing, projected_sphere_error_px, select_dag_cut,
 };
 #[cfg(feature = "virtual-shadows")]
 pub use relic_core::{

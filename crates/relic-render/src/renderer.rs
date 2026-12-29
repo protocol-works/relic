@@ -1119,6 +1119,7 @@ impl Renderer {
                 && let Some(dynamic_gi) = &mut self.dynamic_gi
             {
                 dynamic_gi.capture_scene(device, encoder, target);
+                dynamic_gi.encode_gather_and_filter(device, encoder);
             }
             if water_first {
                 let ts = self.pass_timestamps("scene water");

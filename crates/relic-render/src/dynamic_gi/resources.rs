@@ -221,8 +221,52 @@ pub(super) fn compute_gi_content_hash(
     h
 }
 
+#[derive(Debug)]
+pub(super) struct ScreenRadianceTargets {
+    pub size: (u32, u32),
+    pub raw_view: wgpu::TextureView,
+    pub hist_view: [wgpu::TextureView; 2],
+    pub gbuf_view: [wgpu::TextureView; 2],
+    pub hist_slot: usize,
+    pub hist_valid: bool,
+    pub prev_view_proj: glam::Mat4,
+}
+
+impl ScreenRadianceTargets {
+    pub(super) fn allocate(device: &wgpu::Device, size: (u32, u32)) -> Self {
+        let mk = |label: &str| {
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: PROBE_ATLAS_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            t.create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        Self {
+            size,
+            raw_view: mk("relic-ddgi-ss-raw"),
+            hist_view: [mk("relic-ddgi-ss-hist0"), mk("relic-ddgi-ss-hist1")],
+            gbuf_view: [mk("relic-ddgi-ss-gbuf0"), mk("relic-ddgi-ss-gbuf1")],
+            hist_slot: 0,
+            hist_valid: false,
+            prev_view_proj: glam::Mat4::IDENTITY,
+        }
+    }
+}
+
 #[cfg(feature = "compute")]
-pub(super) type ComputeBindGroupTriplet = (
+pub(super) type ComputeBindGroupQuad = (
+    [wgpu::BindGroup; 2],
     [wgpu::BindGroup; 2],
     [wgpu::BindGroup; 2],
     [wgpu::BindGroup; 2],
@@ -241,7 +285,204 @@ pub(super) struct ComputeResources {
     pub proxy_buf: wgpu::Buffer,
     pub proxy_capacity: usize,
     pub ray_buf: Option<(u32, wgpu::Buffer)>,
-    pub bind_groups: Option<ComputeBindGroupTriplet>,
+    pub gdf: super::gdf::GdfVolume,
+    pub bind_groups: Option<ComputeBindGroupQuad>,
+}
+
+pub(super) fn create_gather_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let tex_2d = |binding: u32| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("relic-ddgi-gather-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(
+                        std::mem::size_of::<DynamicGiUniforms>() as u64,
+                    ),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            tex_2d(2),
+            tex_2d(3),
+            tex_2d(4),
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            tex_2d(6),
+            wgpu::BindGroupLayoutEntry {
+                binding: 7,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ],
+    })
+}
+
+pub(super) fn create_filter_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let tex_2d = |binding: u32| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("relic-ddgi-filter-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(
+                        std::mem::size_of::<DynamicGiUniforms>() as u64,
+                    ),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            tex_2d(2),
+            tex_2d(3),
+            tex_2d(4),
+            tex_2d(5),
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    })
+}
+
+pub(super) fn create_ss_pipelines(
+    device: &wgpu::Device,
+    gather_bgl: &wgpu::BindGroupLayout,
+    filter_bgl: &wgpu::BindGroupLayout,
+) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+    let g_src = composite_wgsl::build_gather_wgsl();
+    let g_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("relic-ddgi-gather-shader"),
+        source: wgpu::ShaderSource::Wgsl(g_src.into()),
+    });
+    let g_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("relic-ddgi-gather-pl"),
+        bind_group_layouts: &[Some(gather_bgl)],
+        immediate_size: 0,
+    });
+    let gather_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("relic-ddgi-gather-pipe"),
+        layout: Some(&g_pl),
+        vertex: wgpu::VertexState {
+            module: &g_mod,
+            entry_point: Some("vs_ddgi_gather"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &g_mod,
+            entry_point: Some("fs_ddgi_gather"),
+            compilation_options: Default::default(),
+            targets: &[
+                Some(wgpu::ColorTargetState {
+                    format: PROBE_ATLAS_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+                Some(wgpu::ColorTargetState {
+                    format: PROBE_ATLAS_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                }),
+            ],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let f_src = composite_wgsl::build_filter_wgsl();
+    let f_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("relic-ddgi-filter-shader"),
+        source: wgpu::ShaderSource::Wgsl(f_src.into()),
+    });
+    let f_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("relic-ddgi-filter-pl"),
+        bind_group_layouts: &[Some(filter_bgl)],
+        immediate_size: 0,
+    });
+    let filter_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("relic-ddgi-filter-pipe"),
+        layout: Some(&f_pl),
+        vertex: wgpu::VertexState {
+            module: &f_mod,
+            entry_point: Some("vs_ddgi_filter"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &f_mod,
+            entry_point: Some("fs_ddgi_filter"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: PROBE_ATLAS_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    (gather_pipe, filter_pipe)
 }
 
 pub(super) fn create_render_bgl(
@@ -295,6 +536,8 @@ pub(super) fn create_render_bgl(
                     count: None,
                 },
                 tex_float(6, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                tex_float(7, wgpu::ShaderStages::FRAGMENT),
+                tex_float(8, wgpu::ShaderStages::FRAGMENT),
             ],
         ),
     })
@@ -438,6 +681,52 @@ pub(super) fn create_render_pipelines(
     (composite_pipeline, debug_pipeline)
 }
 
+/// Allocates a `1 × 1 × 1` `Rgba16Float` far-distance dummy GDF texture (`d = 100.0`) used when
+/// compute shaders are disabled or unavailable so `dfao` evaluates cleanly to `1.0`.
+pub(super) fn create_dummy_gdf_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("relic-ddgi-gdf-dummy"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: PROBE_ATLAS_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let far_f16: [u16; 4] = [
+        crate::ibl::f32_to_f16_clamped(100.0),
+        0,
+        crate::ibl::f32_to_f16_clamped(1.0),
+        0,
+    ];
+    queue.write_texture(
+        tex.as_image_copy(),
+        bytemuck::cast_slice(&far_f16),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(8),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    tex.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D3),
+        ..Default::default()
+    })
+}
+
 #[cfg(feature = "compute")]
 pub(super) fn build_compute_resources(device: &wgpu::Device) -> Option<ComputeResources> {
     if !supports_dynamic_gi_compute(device) {
@@ -516,6 +805,19 @@ pub(super) fn build_compute_resources(device: &wgpu::Device) -> Option<ComputeRe
             },
             sampled_tex(6),
             sampled_tex(7),
+            wgpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            storage_buf(9, true),
+            storage_buf(10, true),
+            storage_buf(11, true),
         ],
     });
     let trace_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -588,6 +890,7 @@ pub(super) fn build_compute_resources(device: &wgpu::Device) -> Option<ComputeRe
         mapped_at_creation: false,
     });
 
+    let gdf = super::gdf::GdfVolume::new(device, initial_cap);
     Some(ComputeResources {
         relocate_bgl,
         relocate_pipeline,
@@ -599,6 +902,7 @@ pub(super) fn build_compute_resources(device: &wgpu::Device) -> Option<ComputeRe
         proxy_buf,
         proxy_capacity: initial_cap,
         ray_buf: None,
+        gdf,
         bind_groups: None,
     })
 }
