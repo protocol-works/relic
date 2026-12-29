@@ -555,7 +555,13 @@ fn prepare_lighting_stages(
         && let Some(sources) = &lazy.shaft_sources
     {
         lazy.shafts
-            .get_or_insert_with(|| Box::new(ShaftStage::new(cx.device)))
+            .get_or_insert_with(|| {
+                let _trace = crate::perf_trace::scope(
+                    crate::perf_trace::TraceCategory::PipelineCompile,
+                    "post-shafts",
+                );
+                Box::new(ShaftStage::new(cx.device))
+            })
             .prepare(
                 cx,
                 &color,
@@ -596,7 +602,13 @@ fn prepare_lighting_stages(
     #[cfg(feature = "postfx-extended")]
     let color = if plan.bokeh {
         lazy.bokeh
-            .get_or_insert_with(|| Box::new(BokehStage::new(cx.device)))
+            .get_or_insert_with(|| {
+                let _trace = crate::perf_trace::scope(
+                    crate::perf_trace::TraceCategory::PipelineCompile,
+                    "post-bokeh",
+                );
+                Box::new(BokehStage::new(cx.device))
+            })
             .prepare(cx, &color)
     } else {
         color
@@ -618,7 +630,13 @@ fn prepare_taa_and_passes(
         // accumulated and bloom and tone mapping see the active ping-pong output slot.
         color = lazy
             .taa
-            .get_or_insert_with(|| Box::new(TaaStage::new(cx.device)))
+            .get_or_insert_with(|| {
+                let _trace = crate::perf_trace::scope(
+                    crate::perf_trace::TraceCategory::PipelineCompile,
+                    "post-taa",
+                );
+                Box::new(TaaStage::new(cx.device))
+            })
             .prepare(cx, &color, cfg, taa_area);
     }
     lazy.passes.prepare(RenderPassStage::BeforeBloom, cx, color)

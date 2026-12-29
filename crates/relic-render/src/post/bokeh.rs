@@ -210,6 +210,26 @@ impl BokehStage {
         }
     }
 
+    /// Whether the stage's GPU pipelines are already compiled for `(msaa, hdr_format)`.
+    pub(super) fn has_pipelines_for(&self, msaa: bool, hdr_format: wgpu::TextureFormat) -> bool {
+        self.pipelines
+            .as_ref()
+            .is_some_and(|p| p.msaa == msaa && p.hdr_format == hdr_format)
+    }
+
+    /// Pre-compiles the stage's GPU bokeh pipelines for `(msaa, hdr_format)`.
+    pub(super) fn warm_pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        msaa: bool,
+        hdr_format: wgpu::TextureFormat,
+    ) {
+        if !self.has_pipelines_for(msaa, hdr_format) {
+            self.pipelines = Some(Self::build_pipelines(device, msaa, hdr_format));
+            self.bind_groups = None;
+        }
+    }
+
     /// Allocates targets and bind groups, returning the stage's output color view.
     pub(super) fn prepare(
         &mut self,

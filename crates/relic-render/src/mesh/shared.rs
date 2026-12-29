@@ -768,6 +768,14 @@ impl SharedMeshPipelines {
     /// `CompareFunction::Less`.
     pub(crate) fn depth_pipeline(&self, double_sided: bool) -> &wgpu::RenderPipeline {
         self.depth_pipelines[usize::from(double_sided)].get_or_init(|| {
+            let _trace = crate::perf_trace::scope(
+                crate::perf_trace::TraceCategory::PipelineCompile,
+                if double_sided {
+                    "mesh-depth-double"
+                } else {
+                    "mesh-depth-single"
+                },
+            );
             let shader = self.resources.depth_shader();
             let buffers = [
                 Some(wgpu::VertexBufferLayout {
@@ -1089,6 +1097,10 @@ impl SharedMeshPipelines {
         depth_write: bool,
         compare: wgpu::CompareFunction,
     ) -> wgpu::RenderPipeline {
+        let _trace = crate::perf_trace::scope(
+            crate::perf_trace::TraceCategory::PipelineCompile,
+            label.to_owned(),
+        );
         let profile = mode.profile;
         let solid = mode.opaque != OpaqueColorMode::Standard;
         let untextured_buffers = [

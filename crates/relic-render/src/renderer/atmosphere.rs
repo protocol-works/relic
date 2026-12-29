@@ -495,6 +495,10 @@ impl AtmosphereState {
             self.cached_ibls[idx].last_used_frame = frame;
             return &self.cached_ibls[idx].env;
         }
+        let _trace = crate::perf_trace::scope(
+            crate::perf_trace::TraceCategory::IblBake,
+            "atmosphere-ibl-bake",
+        );
 
         if let Some(enc) = encoder.as_deref_mut() {
             ibl_cache.encode_init(device, enc);

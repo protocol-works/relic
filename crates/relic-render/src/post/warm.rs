@@ -11,6 +11,8 @@
 
 #[cfg(feature = "postfx-extended")]
 use super::bokeh::BokehStage;
+#[cfg(feature = "postfx-cinematic")]
+use super::cinematic::CinematicStage;
 use super::composite::CompositePipelines;
 use super::contact::OcclusionStage;
 #[cfg(feature = "compute")]
@@ -81,19 +83,37 @@ enum LazyWarmTask {
         hdr_format: wgpu::TextureFormat,
     },
     #[cfg(feature = "postfx-extended")]
-    Ssr,
+    Ssr {
+        existing: Option<Box<SsrStage>>,
+        multisampled: bool,
+        hdr_format: wgpu::TextureFormat,
+    },
     #[cfg(feature = "postfx-extended")]
-    Shafts,
+    Shafts {
+        existing: Option<Box<ShaftStage>>,
+        multisampled: bool,
+        hdr_format: wgpu::TextureFormat,
+    },
     #[cfg(feature = "compute")]
     Froxel,
     #[cfg(feature = "postfx-extended")]
-    Bokeh,
+    Bokeh {
+        existing: Option<Box<BokehStage>>,
+        multisampled: bool,
+        hdr_format: wgpu::TextureFormat,
+    },
     Taa,
     SpatialUpscale {
         color_format: wgpu::TextureFormat,
     },
     #[cfg(feature = "postfx-extended")]
     Smaa,
+    #[cfg(feature = "postfx-cinematic")]
+    Cinematic {
+        existing: Option<Box<CinematicStage>>,
+        color_format: wgpu::TextureFormat,
+        multisampled: bool,
+    },
 }
 
 enum PostWarmTask {
@@ -146,6 +166,8 @@ enum LazyWarmResult {
     SpatialUpscale(Box<SpatialUpscaleStage>),
     #[cfg(feature = "postfx-extended")]
     Smaa(Box<SmaaStage>),
+    #[cfg(feature = "postfx-cinematic")]
+    Cinematic(Box<CinematicStage>),
 }
 
 enum PostWarmResult {
@@ -330,15 +352,38 @@ impl WarmCompileCx<'_> {
                 LazyWarmResult::RadianceCascades(stage)
             }
             #[cfg(feature = "postfx-extended")]
-            LazyWarmTask::Ssr => {
-                LazyWarmResult::Ssr(Box::new(SsrStage::new(device, self.color_hook)))
+            LazyWarmTask::Ssr {
+                existing,
+                multisampled,
+                hdr_format,
+            } => {
+                let mut stage =
+                    existing.unwrap_or_else(|| Box::new(SsrStage::new(device, self.color_hook)));
+                stage.warm_pipelines(device, multisampled, hdr_format);
+                LazyWarmResult::Ssr(stage)
             }
             #[cfg(feature = "postfx-extended")]
-            LazyWarmTask::Shafts => LazyWarmResult::Shafts(Box::new(ShaftStage::new(device))),
+            LazyWarmTask::Shafts {
+                existing,
+                multisampled,
+                hdr_format,
+            } => {
+                let mut stage = existing.unwrap_or_else(|| Box::new(ShaftStage::new(device)));
+                stage.warm_pipelines(device, multisampled, hdr_format);
+                LazyWarmResult::Shafts(stage)
+            }
             #[cfg(feature = "compute")]
             LazyWarmTask::Froxel => LazyWarmResult::Froxel(Box::new(FroxelStage::new(device))),
             #[cfg(feature = "postfx-extended")]
-            LazyWarmTask::Bokeh => LazyWarmResult::Bokeh(Box::new(BokehStage::new(device))),
+            LazyWarmTask::Bokeh {
+                existing,
+                multisampled,
+                hdr_format,
+            } => {
+                let mut stage = existing.unwrap_or_else(|| Box::new(BokehStage::new(device)));
+                stage.warm_pipelines(device, multisampled, hdr_format);
+                LazyWarmResult::Bokeh(stage)
+            }
             LazyWarmTask::Taa => LazyWarmResult::Taa(Box::new(TaaStage::new(device))),
             LazyWarmTask::SpatialUpscale { color_format } => {
                 let mut stage = Box::new(SpatialUpscaleStage::new(device));
@@ -347,6 +392,16 @@ impl WarmCompileCx<'_> {
             }
             #[cfg(feature = "postfx-extended")]
             LazyWarmTask::Smaa => LazyWarmResult::Smaa(Box::new(SmaaStage::new(device))),
+            #[cfg(feature = "postfx-cinematic")]
+            LazyWarmTask::Cinematic {
+                existing,
+                color_format,
+                multisampled,
+            } => {
+                let mut stage = existing.unwrap_or_else(|| Box::new(CinematicStage::new(device)));
+                stage.warm_pipeline(device, color_format, multisampled);
+                LazyWarmResult::Cinematic(stage)
+            }
         }
     }
 }
@@ -706,13 +761,33 @@ impl EffectComposer {
 
         #[cfg(feature = "postfx-extended")]
         {
-            plan.push_if(cfg.ssr.active() && self.lazy.ssr.is_none(), || {
-                PostWarmTask::Lazy(LazyWarmTask::Ssr)
+            let hdr_format = self.hdr_format();
+            let need_ssr = cfg.ssr.active()
+                && !self
+                    .lazy
+                    .ssr
+                    .as_ref()
+                    .is_some_and(|s| s.has_pipelines_for(multisampled, hdr_format));
+            plan.push_if(need_ssr, || {
+                PostWarmTask::Lazy(LazyWarmTask::Ssr {
+                    existing: self.lazy.ssr.take(),
+                    multisampled,
+                    hdr_format,
+                })
             });
-            plan.push_if(
-                cfg.light_shafts.active() && self.lazy.shafts.is_none(),
-                || PostWarmTask::Lazy(LazyWarmTask::Shafts),
-            );
+            let need_shafts = cfg.light_shafts.active()
+                && !self
+                    .lazy
+                    .shafts
+                    .as_ref()
+                    .is_some_and(|s| s.has_pipelines_for(multisampled, hdr_format));
+            plan.push_if(need_shafts, || {
+                PostWarmTask::Lazy(LazyWarmTask::Shafts {
+                    existing: self.lazy.shafts.take(),
+                    multisampled,
+                    hdr_format,
+                })
+            });
         }
 
         #[cfg(feature = "compute")]
@@ -722,9 +797,22 @@ impl EffectComposer {
         );
 
         #[cfg(feature = "postfx-extended")]
-        plan.push_if(cfg.bokeh.active() && self.lazy.bokeh.is_none(), || {
-            PostWarmTask::Lazy(LazyWarmTask::Bokeh)
-        });
+        {
+            let hdr_format = self.hdr_format();
+            let need_bokeh = cfg.bokeh.active()
+                && !self
+                    .lazy
+                    .bokeh
+                    .as_ref()
+                    .is_some_and(|s| s.has_pipelines_for(multisampled, hdr_format));
+            plan.push_if(need_bokeh, || {
+                PostWarmTask::Lazy(LazyWarmTask::Bokeh {
+                    existing: self.lazy.bokeh.take(),
+                    multisampled,
+                    hdr_format,
+                })
+            });
+        }
 
         plan.push_if(cfg.taa.enabled && self.lazy.taa.is_none(), || {
             PostWarmTask::Lazy(LazyWarmTask::Taa)
@@ -737,6 +825,23 @@ impl EffectComposer {
         plan.push_if(cfg.smaa.enabled && self.lazy.smaa.is_none(), || {
             PostWarmTask::Lazy(LazyWarmTask::Smaa)
         });
+
+        #[cfg(feature = "postfx-cinematic")]
+        {
+            let need_cinematic = cfg.cinematic_active()
+                && !self
+                    .lazy
+                    .cinematic
+                    .as_ref()
+                    .is_some_and(|s| s.has_pipeline_for(color_format, multisampled));
+            plan.push_if(need_cinematic, || {
+                PostWarmTask::Lazy(LazyWarmTask::Cinematic {
+                    existing: self.lazy.cinematic.take(),
+                    color_format,
+                    multisampled,
+                })
+            });
+        }
     }
 
     fn install_warm_result(
@@ -839,6 +944,8 @@ impl EffectComposer {
             LazyWarmResult::SpatialUpscale(stage) => self.lazy.upscale = Some(stage),
             #[cfg(feature = "postfx-extended")]
             LazyWarmResult::Smaa(stage) => self.lazy.smaa = Some(stage),
+            #[cfg(feature = "postfx-cinematic")]
+            LazyWarmResult::Cinematic(stage) => self.lazy.cinematic = Some(stage),
         }
     }
 }

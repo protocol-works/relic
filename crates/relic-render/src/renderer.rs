@@ -338,6 +338,7 @@ pub struct Renderer {
     #[cfg(feature = "xr")]
     space_warp: crate::xr::SpaceWarpMotionState,
     stats: RenderStats,
+    frame_trace: crate::perf_trace::FrameTrace,
 }
 
 impl Renderer {
@@ -501,7 +502,16 @@ impl Renderer {
             #[cfg(feature = "xr")]
             space_warp: crate::xr::SpaceWarpMotionState::default(),
             stats: RenderStats::default(),
+            frame_trace: crate::perf_trace::FrameTrace::default(),
         }
+    }
+
+    /// Most recent per-frame CPU stall and GPU resource-creation trace
+    /// ([`crate::FrameTrace`]). Always empty with zero runtime overhead in default `--release`
+    /// builds without `--features perf-trace`.
+    #[inline]
+    pub fn frame_trace(&self) -> &crate::perf_trace::FrameTrace {
+        &self.frame_trace
     }
 
     /// Current [`crate::upload::StagingBelt`] chunk size in bytes used for batched per-frame dynamic

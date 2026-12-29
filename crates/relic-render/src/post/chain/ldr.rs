@@ -35,7 +35,13 @@ impl EffectComposer {
             };
             self.lazy
                 .smaa
-                .get_or_insert_with(|| Box::new(SmaaStage::new(device)))
+                .get_or_insert_with(|| {
+                    let _trace = crate::perf_trace::scope(
+                        crate::perf_trace::TraceCategory::PipelineCompile,
+                        "post-smaa",
+                    );
+                    Box::new(SmaaStage::new(device))
+                })
                 .prepare(
                     device,
                     &self.linear_sampler,
@@ -93,7 +99,13 @@ impl EffectComposer {
         let (w, h) = self.scene_color_size();
         self.lazy
             .cinematic
-            .get_or_insert_with(|| Box::new(CinematicStage::new(device)))
+            .get_or_insert_with(|| {
+                let _trace = crate::perf_trace::scope(
+                    crate::perf_trace::TraceCategory::PipelineCompile,
+                    "post-cinematic",
+                );
+                Box::new(CinematicStage::new(device))
+            })
             .prepare_aa_intermediate(device, aa_active, w, h);
     }
 

@@ -92,6 +92,9 @@ volumetric-fog = ["relic-core/volumetric-fog", "relic-render/volumetric-fog"]
 dynamic-gi = ["relic-core/dynamic-gi", "relic-render/dynamic-gi"]
 # Opt-in demand-paged toroidal clipmap Virtual Shadow Maps (`VirtualShadowConfig`, `VirtualShadowPass`, `VirtualShadowStats`).
 virtual-shadows = ["relic-core/virtual-shadows", "relic-render/virtual-shadows"]
+# Opt-in per-frame CPU stall and GPU resource-creation tracer (`FrameTrace`, `TraceEvent`, `TraceCategory`).
+# Always active in debug builds; compiled out to a zero-sized no-op in default `--release` builds.
+perf-trace = ["relic-render/perf-trace"]
 # Opt-in character animation, spring inertialization, blend spaces, IK, spring bones, and motion
 # matching (`relic::anim` / `relic-anim`).
 anim = ["dep:relic-anim"]

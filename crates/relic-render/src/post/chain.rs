@@ -417,7 +417,13 @@ impl EffectComposer {
             let hook = self.lazy.hook_binding().cloned();
             self.lazy
                 .ssr
-                .get_or_insert_with(|| Box::new(SsrStage::new(device, hook.as_ref())))
+                .get_or_insert_with(|| {
+                    let _trace = crate::perf_trace::scope(
+                        crate::perf_trace::TraceCategory::PipelineCompile,
+                        "post-ssr",
+                    );
+                    Box::new(SsrStage::new(device, hook.as_ref()))
+                })
                 .prepare_surface(device, w, h);
             self.lazy.ssr_surface_stamped = true;
             true

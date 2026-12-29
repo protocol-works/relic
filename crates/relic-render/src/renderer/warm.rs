@@ -158,6 +158,7 @@ struct WarmTracker {
     pending_pipelines: HashSet<usize>,
     pending_extra_pipelines: usize,
     multiview_gpu_cull: bool,
+    has_planar_reflections: bool,
 }
 
 impl WarmTracker {
@@ -184,6 +185,7 @@ impl WarmTracker {
             pending_pipelines: HashSet::new(),
             pending_extra_pipelines: 0,
             multiview_gpu_cull: false,
+            has_planar_reflections: false,
         }
     }
 
@@ -260,6 +262,15 @@ impl Renderer {
         let frame = self.frame;
         let scene_id = scene.id();
         let mut tracker = WarmTracker::new(budget);
+        #[cfg(feature = "reflector")]
+        let has_reflectors = !scene.reflectors().is_empty();
+        #[cfg(not(feature = "reflector"))]
+        let has_reflectors = false;
+        #[cfg(feature = "water")]
+        let has_water_refl = scene.waters().iter().any(|w| w.surface.planar_reflection);
+        #[cfg(not(feature = "water"))]
+        let has_water_refl = false;
+        tracker.has_planar_reflections = has_reflectors || has_water_refl;
         let mut observed = WarmMaterialFlags::default();
 
         #[cfg(all(feature = "compute", feature = "xr"))]
@@ -1243,6 +1254,13 @@ impl Renderer {
                     MeshColorMode::new(OpaqueColorMode::SolidAfterPrepass, profile),
                     tracker,
                 );
+                if tracker.has_planar_reflections {
+                    self.warm_mesh_pipeline_mode(
+                        key,
+                        MeshColorMode::new(OpaqueColorMode::Solid, profile),
+                        tracker,
+                    );
+                }
             } else {
                 self.warm_mesh_pipeline_mode(
                     key,
@@ -1256,6 +1274,13 @@ impl Renderer {
                         tracker,
                     );
                 }
+            }
+            if tracker.budget == WarmBudget::unlimited() {
+                self.warm_mesh_pipeline_mode(
+                    key,
+                    MeshColorMode::new(OpaqueColorMode::Standard, profile),
+                    tracker,
+                );
             }
         } else {
             // Only instances are drawn without `discard` as they blend.
