@@ -1,34 +1,16 @@
 //! Hardware Fixed Foveated Rendering (`XR_FB_foveation` + `XR_FB_foveation_configuration` +
-//! `XR_FB_foveation_vulkan` + `XR_FB_swapchain_update_state` + `VK_EXT_fragment_density_map` /
-//! `VK_EXT_fragment_density_map2`).
-//!
-//! The `wgpu-hal` Fragment Density Map attachment hook (`texture_from_raw_foveated` +
-//! `set_foveated_multiview_formats`) is gated behind `#[cfg(feature = "openxr-foveation")]` so
-//! default `--features openxr` builds compile cleanly against stock crates.io `wgpu-hal`.
+//! `XR_FB_foveation_vulkan` + `XR_FB_swapchain_update_state` + `VK_EXT_fragment_density_map`).
 
-#[cfg(feature = "openxr-foveation")]
-use std::{ffi::CStr, ptr};
+use std::ptr;
 
-#[cfg(feature = "openxr-foveation")]
-use ash::vk::{self, Handle};
-#[cfg(feature = "openxr-foveation")]
 use openxr::sys;
+use relic_render::FoveationMap;
+use wgpu::vk;
 
-use super::vulkan::StereoSwapchain;
+use super::vulkan::{ImageKind, StereoSwapchain};
 use crate::config::{XrConfig, XrError, XrFoveationLevel};
 
-/// Queried `VK_EXT_fragment_density_map` / `VK_EXT_fragment_density_map2` capabilities on the
-/// OpenXR `VkPhysicalDevice`.
-#[cfg(feature = "openxr-foveation")]
-#[derive(Clone, Copy, Debug)]
-pub(super) struct VulkanFdmSupport {
-    pub(super) dynamic: bool,
-    pub(super) fdm2_ext: bool,
-    pub(super) deferred: bool,
-}
-
 /// Maps [`XrFoveationLevel`] to OpenXR `(XrFoveationLevelFB, vertical_offset_degrees)`.
-#[cfg(any(feature = "openxr-foveation", test))]
 #[inline]
 pub(super) const fn map_foveation_level(
     level: XrFoveationLevel,
@@ -50,28 +32,16 @@ pub(super) fn should_enable_openxr_exts(
     if config.foveation_level == XrFoveationLevel::Off {
         return false;
     }
-    #[cfg(not(feature = "openxr-foveation"))]
-    {
-        let _ = available;
+    let supported = available.fb_foveation
+        && available.fb_foveation_configuration
+        && available.fb_foveation_vulkan
+        && available.fb_swapchain_update_state;
+    if !supported {
         eprintln!(
-            "relic-xr: XrConfig::foveation_level={:?} requested without `openxr-foveation` feature; falling back to Off",
-            config.foveation_level
+            "relic-xr: runtime lacks XR_FB_foveation[_vulkan] / XR_FB_swapchain_update_state; falling back to Off"
         );
-        false
     }
-    #[cfg(feature = "openxr-foveation")]
-    {
-        let supported = available.fb_foveation
-            && available.fb_foveation_configuration
-            && available.fb_foveation_vulkan
-            && available.fb_swapchain_update_state;
-        if !supported {
-            eprintln!(
-                "relic-xr: runtime lacks XR_FB_foveation[_vulkan] / XR_FB_swapchain_update_state; falling back to Off"
-            );
-        }
-        supported
-    }
+    supported
 }
 
 /// Populates the OpenXR foveation extension flags on `enabled` when `active` is `true`.
@@ -90,86 +60,12 @@ pub(super) fn set_openxr_exts(
     }
 }
 
-/// Queries whether `vk_phys` supports `VK_EXT_fragment_density_map` (`fragmentDensityMap == 1`)
-/// and optional `VK_EXT_fragment_density_map2` (`fragmentDensityMapDeferred`).
-#[cfg(feature = "openxr-foveation")]
-pub(super) fn query_vulkan_fdm_support(
-    vk_instance: &ash::Instance,
-    vk_phys: vk::PhysicalDevice,
-) -> Option<VulkanFdmSupport> {
-    // SAFETY: `vk_phys` is a valid `VkPhysicalDevice` belonging to `vk_instance`.
-    let exts = unsafe { vk_instance.enumerate_device_extension_properties(vk_phys) }.ok()?;
-    let has_ext = |wanted: &CStr| {
-        exts.iter().any(|prop| {
-            // SAFETY: Vulkan guarantees `extension_name` is a NUL-terminated C string.
-            unsafe { CStr::from_ptr(prop.extension_name.as_ptr()) == wanted }
-        })
-    };
-    if !has_ext(ash::ext::fragment_density_map::NAME) {
-        return None;
-    }
-    let fdm2_ext = has_ext(ash::ext::fragment_density_map2::NAME);
-    let mut fdm = vk::PhysicalDeviceFragmentDensityMapFeaturesEXT::default();
-    let mut fdm2 = vk::PhysicalDeviceFragmentDensityMap2FeaturesEXT::default();
-    let mut features2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut fdm);
-    if fdm2_ext {
-        features2 = features2.push_next(&mut fdm2);
-    }
-    // SAFETY: `vk_phys` belongs to Vulkan 1.1+ `vk_instance` and `fdm`/`fdm2` live for the call.
-    unsafe { vk_instance.get_physical_device_features2(vk_phys, &mut features2) };
-    (fdm.fragment_density_map != 0).then_some(VulkanFdmSupport {
-        dynamic: fdm.fragment_density_map_dynamic != 0,
-        fdm2_ext,
-        deferred: fdm2_ext && fdm2.fragment_density_map_deferred != 0,
-    })
-}
-
-/// Walks `VkDeviceCreateInfo::pNext` in-place to enable `fragment_density_map` (and
-/// `fragment_density_map_deferred` if already chained). Returns `(patched_fdm, patched_fdm2)`.
-#[cfg(feature = "openxr-foveation")]
-pub(super) unsafe fn patch_fdm_in_pnext(
-    p_next: *const std::ffi::c_void,
-    support: VulkanFdmSupport,
-) -> (bool, bool) {
-    let (mut patched_fdm, mut patched_fdm2) = (false, false);
-    let mut cur = p_next as *mut vk::BaseOutStructure<'_>;
-    while !cur.is_null() {
-        // SAFETY: Every node in `vk_dev_info.p_next` is a valid mutable Vulkan feature struct.
-        let s_type = unsafe { (*cur).s_type };
-        if s_type == vk::StructureType::PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT {
-            // SAFETY: `s_type` uniquely identifies `VkPhysicalDeviceFragmentDensityMapFeaturesEXT`.
-            unsafe {
-                let node = &mut *cur.cast::<vk::PhysicalDeviceFragmentDensityMapFeaturesEXT<'_>>();
-                node.fragment_density_map = vk::TRUE;
-                if support.dynamic {
-                    node.fragment_density_map_dynamic = vk::TRUE;
-                }
-            }
-            patched_fdm = true;
-        } else if s_type == vk::StructureType::PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_2_FEATURES_EXT {
-            // SAFETY: `s_type` uniquely identifies `VkPhysicalDeviceFragmentDensityMap2FeaturesEXT`.
-            unsafe {
-                let node = &mut *cur.cast::<vk::PhysicalDeviceFragmentDensityMap2FeaturesEXT<'_>>();
-                if support.deferred {
-                    node.fragment_density_map_deferred = vk::TRUE;
-                }
-            }
-            patched_fdm2 = true;
-        }
-        // SAFETY: `cur` is a valid `BaseOutStructure` pointer in the `pNext` chain.
-        cur = unsafe { (*cur).p_next };
-    }
-    (patched_fdm, patched_fdm2)
-}
-
 /// Allocates a 2-layer `D2Array` OpenXR color swapchain with
 /// `XR_SWAPCHAIN_CREATE_FOVEATION_FRAGMENT_DENSITY_MAP_BIT_FB` and
 /// `XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT` (required by Meta
 /// Horizon OS so TimeWarp can sample `VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT` swapchain images via a
 /// subsampled sampler), enumerates each image's `XrSwapchainImageFoveationVulkanFB` density-map
-/// `VkImage`, applies `level`, creates a matching 2-layer `VK_FORMAT_R8G8_UNORM` `VkImageView`,
-/// and binds it onto the `wgpu-hal` texture via `texture_from_raw_foveated`.
-#[cfg(feature = "openxr-foveation")]
+/// `VkImage`, applies `level`, and wraps both.
 pub(super) fn create_foveated_array_swapchain(
     instance: &openxr::Instance,
     session: &openxr::Session<openxr::Vulkan>,
@@ -180,7 +76,6 @@ pub(super) fn create_foveated_array_swapchain(
     height: u32,
     level: XrFoveationLevel,
 ) -> Result<StereoSwapchain, XrError> {
-    let label = "relic-openxr-foveated-stereo-swapchain";
     let mut fov_create = sys::SwapchainCreateInfoFoveationFB {
         ty: sys::SwapchainCreateInfoFoveationFB::TYPE,
         next: ptr::null_mut(),
@@ -291,120 +186,32 @@ pub(super) fn create_foveated_array_swapchain(
         }
     }
 
-    let size = wgpu::Extent3d {
-        width,
-        height,
-        depth_or_array_layers: 2,
-    };
-    let hal_desc = wgpu_hal::TextureDescriptor {
-        label: Some(label),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu_format,
-        usage: wgpu::TextureUses::COLOR_TARGET,
-        memory_flags: wgpu_hal::MemoryFlags::empty(),
-        view_formats: Vec::new(),
-    };
-    let wgpu_desc = wgpu::TextureDescriptor {
-        label: Some(label),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    };
-    let fdm_vk_format = vk::Format::R8G8_UNORM;
-
-    let mut textures = Vec::with_capacity(count);
-    let mut left_views = Vec::with_capacity(count);
-    let mut right_views = Vec::with_capacity(count);
-    let mut array_views = Vec::with_capacity(count);
-
+    let kind = ImageKind::color("relic-openxr-foveated-stereo-swapchain", wgpu_format);
+    let mut images = Vec::with_capacity(count);
+    let mut foveation = Vec::with_capacity(count);
     for (vk_img, fdm_img) in vk_images[..count].iter().zip(&fdm_images[..count]) {
-        let color_vk_image = vk::Image::from_raw(vk_img.image);
-        let fdm_vk_image = vk::Image::from_raw(fdm_img.image);
-        let view_info = vk::ImageViewCreateInfo::default()
-            .image(fdm_vk_image)
-            .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
-            .format(fdm_vk_format)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 2,
-            });
-        // SAFETY: `device` is our Vulkan `wgpu::Device`, `fdm_vk_image` is a 2-layer
-        // `VK_FORMAT_R8G8_UNORM` image owned by `handle`, and `drop_callback` destroys `fdm_view`
-        // before `DeviceShared` destroys the `VkDevice`, without touching OpenXR's `VkImage`s.
-        let hal_tex = unsafe {
-            let hal_dev = device
-                .as_hal::<wgpu_hal::api::Vulkan>()
-                .ok_or_else(|| XrError::Vulkan(String::from("expected Vulkan wgpu::Device")))?;
-            let fdm_view = hal_dev
-                .raw_device()
-                .create_image_view(&view_info, None)
-                .map_err(|e| XrError::Vulkan(format!("create FDM VkImageView failed: {e}")))?;
-            let raw_dev = hal_dev.raw_device().clone();
-            hal_dev.texture_from_raw_foveated(
-                color_vk_image,
-                &hal_desc,
-                Some(Box::new(move || {
-                    raw_dev.destroy_image_view(fdm_view, None);
-                })),
-                wgpu_hal::vulkan::TextureMemory::External,
-                fdm_view,
-                fdm_vk_format,
+        // SAFETY: the density map is a 2-layer `VK_FORMAT_R8G8_UNORM` image that the runtime
+        // created on `device` for this swapchain. The runtime keeps it in
+        // `VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT`, and `handle`, which owns it, is
+        // dropped after the maps.
+        let map = unsafe {
+            device.create_vk_fragment_density_map(
+                vk::Image::from_raw(fdm_img.image),
+                &wgpu::VkFragmentDensityMapDesc {
+                    format: vk::Format::R8G8_UNORM,
+                    width: fdm_img.width,
+                    height: fdm_img.height,
+                    array_layers: 2,
+                    view_flags: vk::ImageViewCreateFlags::default(),
+                },
+                None,
             )
-        };
-        // SAFETY: `hal_tex` matches `wgpu_desc` and acquired swapchain images arrive in
-        // `COLOR_ATTACHMENT_OPTIMAL` (`COLOR_TARGET`).
-        let tex = unsafe {
-            device.create_texture_from_hal::<wgpu_hal::api::Vulkan>(
-                hal_tex,
-                &wgpu_desc,
-                wgpu::TextureUses::COLOR_TARGET,
-            )
-        };
-        let left_view = tex.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("relic-openxr-left-eye-view"),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            base_array_layer: 0,
-            array_layer_count: Some(1),
-            ..Default::default()
-        });
-        let right_view = tex.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("relic-openxr-right-eye-view"),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            base_array_layer: 1,
-            array_layer_count: Some(1),
-            ..Default::default()
-        });
-        let array_view = tex.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("relic-openxr-foveated-stereo-array-view"),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            base_array_layer: 0,
-            array_layer_count: Some(2),
-            ..Default::default()
-        });
-        textures.push(tex);
-        left_views.push(left_view);
-        right_views.push(right_view);
-        array_views.push(array_view);
-    }
-
-    // SAFETY: `device` is our Vulkan `wgpu::Device`. Setting `(vk_format, R8G8_UNORM)` before any
-    // multiview depth textures or render pipelines are built ensures `wgpu-hal` marks the 2-layer
-    // multiview depth buffer `SUBSAMPLED_EXT` and compiles multiview color pipelines against a
-    // matching `VkRenderPassFragmentDensityMapCreateInfoEXT` render pass.
-    unsafe {
-        if let Some(hal_dev) = device.as_hal::<wgpu_hal::api::Vulkan>() {
-            hal_dev.set_foveated_multiview_formats(Some((vk_format, fdm_vk_format)));
         }
+        .map_err(XrError::Vulkan)?;
+        foveation.push(FoveationMap::from_vk(map).ok_or_else(|| {
+            XrError::Vulkan(String::from("unexpected kind of fragment density map"))
+        })?);
+        images.push(kind.wrap_array(device, vk_img.image, [width, height]));
     }
 
     let (fdm_w, fdm_h) = (fdm_images[0].width, fdm_images[0].height);
@@ -413,11 +220,9 @@ pub(super) fn create_foveated_array_swapchain(
     );
 
     Ok(StereoSwapchain::Array {
+        images,
+        foveation,
         handle,
-        _textures: textures,
-        left_views,
-        right_views,
-        array_views,
         width,
         height,
     })
@@ -432,25 +237,16 @@ pub(super) fn apply_foveation_level(
     is_foveated: bool,
     level: XrFoveationLevel,
 ) -> Result<bool, XrError> {
-    #[cfg(not(feature = "openxr-foveation"))]
-    {
-        let _ = (instance, session, swapchain, is_foveated, level);
-        Ok(false)
+    if !is_foveated {
+        return Ok(false);
     }
-    #[cfg(feature = "openxr-foveation")]
-    {
-        if !is_foveated {
-            return Ok(false);
-        }
-        let StereoSwapchain::Array { handle, .. } = swapchain else {
-            return Ok(false);
-        };
-        apply_foveation_profile(instance, session, handle, level)?;
-        Ok(true)
-    }
+    let StereoSwapchain::Array { handle, .. } = swapchain else {
+        return Ok(false);
+    };
+    apply_foveation_profile(instance, session, handle, level)?;
+    Ok(true)
 }
 
-#[cfg(feature = "openxr-foveation")]
 fn apply_foveation_profile(
     instance: &openxr::Instance,
     session: &openxr::Session<openxr::Vulkan>,

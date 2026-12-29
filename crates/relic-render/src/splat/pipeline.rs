@@ -115,7 +115,7 @@ pub(super) fn create_pipeline(
     wgpu::ShaderModule,
     wgpu::PipelineLayout,
 ) {
-    let source = splat_wgsl(crate::context::supports_shader_f16(device), cutoff);
+    let source = splat_wgsl(crate::context::supports_shader_f16_varyings(device), cutoff);
     let shader = crate::shader_module::create(
         device,
         "relic-splat-shader",

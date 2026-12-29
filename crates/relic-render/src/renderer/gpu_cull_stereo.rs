@@ -172,27 +172,30 @@ fn build_depth_pipeline_pair(
         }),
     ];
     let make = |double_sided: bool| {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some(entry_point),
-                compilation_options: Default::default(),
-                buffers: &buffers,
+        formats.create_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(entry_point),
+                    compilation_options: Default::default(),
+                    buffers: &buffers,
+                },
+                fragment: None,
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: (!double_sided).then_some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: formats.depth_state(true, wgpu::CompareFunction::Less),
+                multisample: formats.multisample(),
+                multiview_mask,
+                cache: None,
             },
-            fragment: None,
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: (!double_sided).then_some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: formats.depth_state(true, wgpu::CompareFunction::Less),
-            multisample: formats.multisample(),
-            multiview_mask,
-            cache: None,
-        })
+        )
     };
     [make(false), make(true)]
 }
@@ -204,7 +207,9 @@ impl StereoDepthPrepass {
         formats: TargetFormats,
     ) -> &MultiviewDepthPipelines {
         let needs_rebuild = self.multiview.as_ref().is_none_or(|p| {
-            p.formats.depth != formats.depth || p.formats.samples != formats.samples
+            p.formats.depth != formats.depth
+                || p.formats.samples != formats.samples
+                || p.formats.foveated != formats.foveated
         });
         if needs_rebuild {
             let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -358,7 +363,7 @@ impl<'a> StereoDepthBackend<'a> {
     #[inline]
     fn formats(self) -> TargetFormats {
         match self {
-            Self::Multiview(t) => t.formats,
+            Self::Multiview(t) => t.pass_formats(),
             Self::DualEye { left, .. } => left.formats(),
         }
     }

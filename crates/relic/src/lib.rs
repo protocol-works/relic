@@ -534,9 +534,9 @@ pub mod prelude {
     pub use relic_render::{DecalGpu, DecalPass, DecalUniforms};
     #[cfg(feature = "xr")]
     pub use relic_render::{
-        EyeTarget, MultiviewTarget, SpaceWarpMotionTarget, StereoComposer, StereoCompositePass,
-        StereoDisplayMode, StereoMultiviewAttachments, StereoOffscreenTargets,
-        StereoSwapchainAttachments, StereoTarget,
+        EyeTarget, FoveationMap, MultiviewColor, MultiviewTarget, SpaceWarpMotionTarget,
+        StereoComposer, StereoCompositePass, StereoDisplayMode, StereoMultiviewAttachments,
+        StereoOffscreenTargets, StereoSwapchainAttachments, StereoTarget, supports_foveation,
     };
     #[cfg(feature = "volumetric-fog")]
     pub use relic_render::{

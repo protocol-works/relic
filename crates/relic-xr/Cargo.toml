@@ -18,13 +18,11 @@ categories = ["graphics", "rendering", "game-development"]
 
 [features]
 default = []
-# Real OpenXR 1.x headset runtime via dynamic loader (`Entry::load`) + `XR_KHR_vulkan_enable2` +
-# `wgpu-hal` Vulkan swapchain interop. Compiles on Linux, Windows, Android, and macOS without
-# requiring a link-time `libopenxr_loader` binary.
-openxr = ["dep:openxr", "dep:ash", "dep:wgpu-hal", "wgpu/vulkan"]
-# Hardware Fixed Foveated Rendering (`XR_FB_foveation` + `XR_FB_foveation_vulkan` +
-# `XR_FB_swapchain_update_state` + `VK_EXT_fragment_density_map`) via the patched `wgpu-hal`
-# `texture_from_raw_foveated` hook used by Quest builds.
+# Real OpenXR 1.x headset runtime via dynamic loader (`Entry::load`) + `XR_KHR_vulkan_enable2` and
+# `rune-gpu`'s Vulkan backend, without a link-time `libopenxr_loader`. Linux and Android only: on
+# other systems `rune-gpu` has no Vulkan backend, and the feature adds nothing.
+openxr = ["dep:openxr"]
+# Fixed Foveated Rendering is part of `openxr`; kept for manifests that name it.
 openxr-foveation = ["openxr"]
 # Forwards baseline WebGPU compute support (`GpuParticleSystem`, `GpuSpringCloth`, `FroxelFogConfig`).
 compute = ["relic-render/compute"]
@@ -32,20 +30,11 @@ compute = ["relic-render/compute"]
 [dependencies]
 relic-core = { path = "../relic-core", version = "0.1.0-dev", features = ["xr"] }
 relic-render = { path = "../relic-render", version = "0.1.0-dev", features = ["xr"] }
-wgpu = { version = "~30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl"] }
+# The same revision as `relic-render` (see `scripts/check-rune-pins.sh`).
+wgpu = { package = "rune-gpu", git = "https://github.com/anomalyco/rune", rev = "7bc69618bff491f039cac3c5cf192943996d7526", default-features = false, features = ["dx12-backend", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 openxr = { version = "0.19", default-features = false, features = ["loaded"], optional = true }
-ash = { version = "0.38", optional = true }
-wgpu-hal = { version = "~30.0.1", default-features = false, features = ["vulkan"], optional = true }
-
-[target.'cfg(target_vendor = "apple")'.dependencies]
-wgpu = { version = "~30.0.1", default-features = false, features = ["metal"] }
-
-[target.'cfg(windows)'.dependencies]
-wgpu = { version = "~30.0.1", default-features = false, features = ["dx12"] }
-
-[target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
-wgpu = { version = "~30.0.1", default-features = false, features = ["vulkan"] }
 
 [lints.rust]
 unused_must_use = "deny"

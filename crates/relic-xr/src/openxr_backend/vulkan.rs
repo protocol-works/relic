@@ -1,19 +1,54 @@
-//! Shared `XR_KHR_vulkan_enable2` + `wgpu-hal` Vulkan device setup and zero-copy `XrSwapchain`
-//! `VkImage` wrapping into [`wgpu::Texture`] / [`wgpu::TextureView`] handles.
+//! Shared `XR_KHR_vulkan_enable2` Vulkan device setup and zero-copy `XrSwapchain` `VkImage`
+//! wrapping into [`wgpu::Texture`] / [`wgpu::TextureView`] handles.
 
-use std::ffi::{CStr, CString};
-
-use ash::vk::{self, Handle};
-use relic_render::{StereoSwapchainAttachments, StereoTarget, TargetFormats};
+use relic_render::{
+    FoveationMap, MultiviewColor, StereoSwapchainAttachments, StereoTarget, TargetFormats,
+};
+use wgpu::vk;
 
 use crate::config::{XrBlendMode, XrConfig, XrError, XrReferenceSpace, sanitize_sub_extent};
 
+/// Runs an OpenXR call that uses the session's `VkQueue` while nothing else submits to it, which
+/// `XR_KHR_vulkan_enable2` asks for in `xrBeginFrame`, `xrEndFrame`, `xrAcquireSwapchainImage` and
+/// `xrReleaseSwapchainImage`.
+///
+/// `call` must not use `queue` itself.
+pub(super) fn with_queue<T>(
+    queue: &wgpu::Queue,
+    call: impl FnOnce() -> openxr::Result<T>,
+) -> openxr::Result<T> {
+    // SAFETY: `call` is one of the OpenXR calls above, which uses the queue as Vulkan allows, and
+    // does not submit through `queue`.
+    unsafe { queue.with_vk_queue_locked(|_| call()) }
+        .unwrap_or(Err(openxr::sys::Result::ERROR_RUNTIME_FAILURE))
+}
+
+/// Acquires the next image of `swapchain` and waits until it can be drawn into.
+pub(super) fn acquire(
+    queue: &wgpu::Queue,
+    swapchain: &mut openxr::Swapchain<openxr::Vulkan>,
+) -> Result<usize, XrError> {
+    let idx = with_queue(queue, || swapchain.acquire_image()).map_err(runtime_err)?;
+    if let Err(err) = swapchain.wait_image(openxr::Duration::INFINITE) {
+        if let Err(_release_err) = with_queue(queue, || swapchain.release_image()) {}
+        return Err(runtime_err(err));
+    }
+    Ok(idx as usize)
+}
+
 pub(super) struct EyeSwapchain {
-    pub(super) handle: openxr::Swapchain<openxr::Vulkan>,
-    pub(super) _textures: Vec<wgpu::Texture>,
-    pub(super) views: Vec<wgpu::TextureView>,
+    // Declared, and so dropped, before the swapchain that owns the images.
+    views: Vec<wgpu::TextureView>,
+    handle: openxr::Swapchain<openxr::Vulkan>,
     pub(super) width: u32,
     pub(super) height: u32,
+}
+
+/// One wrapped image of a 2-layer swapchain: each eye's layer, and both together.
+pub(super) struct ArrayImage {
+    pub(super) left: wgpu::TextureView,
+    pub(super) right: wgpu::TextureView,
+    pub(super) both: wgpu::TextureView,
 }
 
 /// Stereo swapchain backing an [`crate::OpenXrBackend`]: prefers a single 2-layer `D2Array`
@@ -22,11 +57,10 @@ pub(super) struct EyeSwapchain {
 /// `array_size = 2`.
 pub(super) enum StereoSwapchain {
     Array {
+        images: Vec<ArrayImage>,
+        /// One for each image on a foveated swapchain, otherwise empty.
+        foveation: Vec<FoveationMap>,
         handle: openxr::Swapchain<openxr::Vulkan>,
-        _textures: Vec<wgpu::Texture>,
-        left_views: Vec<wgpu::TextureView>,
-        right_views: Vec<wgpu::TextureView>,
-        array_views: Vec<wgpu::TextureView>,
         width: u32,
         height: u32,
     },
@@ -61,25 +95,14 @@ impl StereoSwapchain {
         ),
     ) -> Result<(), XrError> {
         match self {
-            Self::Array {
-                handle,
-                left_views,
-                right_views,
-                ..
-            } => {
-                let idx = handle.acquire_image().map_err(runtime_err)? as usize;
-                handle
-                    .wait_image(openxr::Duration::INFINITE)
-                    .map_err(runtime_err)?;
+            Self::Array { handle, images, .. } => {
+                let idx = acquire(queue, handle)?;
                 let mut submitted = false;
                 let render_res = (|| -> Result<(), XrError> {
-                    let left_view = left_views.get(idx).ok_or_else(|| {
+                    let image = images.get(idx).ok_or_else(|| {
                         XrError::Runtime(String::from("stereo swapchain index out of bounds"))
                     })?;
-                    let right_view = right_views.get(idx).ok_or_else(|| {
-                        XrError::Runtime(String::from("stereo swapchain index out of bounds"))
-                    })?;
-                    let stereo_target = attachments.targets(left_view, right_view);
+                    let stereo_target = attachments.targets(&image.left, &image.right);
                     let mut encoder =
                         device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                             label: Some("relic-openxr-stereo-frame"),
@@ -90,7 +113,7 @@ impl StereoSwapchain {
                     submitted = true;
                     Ok(())
                 })();
-                let release = handle.release_image();
+                let release = with_queue(queue, || handle.release_image());
                 let quad_release = if submitted {
                     super::quad::release_pending_images(quads)
                 } else {
@@ -102,15 +125,8 @@ impl StereoSwapchain {
                 Ok(())
             }
             Self::Pair([left, right]) => {
-                let left_idx = left.handle.acquire_image().map_err(runtime_err)? as usize;
-                left.handle
-                    .wait_image(openxr::Duration::INFINITE)
-                    .map_err(runtime_err)?;
-                let right_idx = right.handle.acquire_image().map_err(runtime_err)? as usize;
-                right
-                    .handle
-                    .wait_image(openxr::Duration::INFINITE)
-                    .map_err(runtime_err)?;
+                let left_idx = acquire(queue, &mut left.handle)?;
+                let right_idx = acquire(queue, &mut right.handle)?;
                 let mut submitted = false;
                 let render_res = (|| -> Result<(), XrError> {
                     let left_view = left.views.get(left_idx).ok_or_else(|| {
@@ -130,8 +146,8 @@ impl StereoSwapchain {
                     submitted = true;
                     Ok(())
                 })();
-                let release_left = left.handle.release_image();
-                let release_right = right.handle.release_image();
+                let release_left = with_queue(queue, || left.handle.release_image());
+                let release_right = with_queue(queue, || right.handle.release_image());
                 let quad_release = if submitted {
                     super::quad::release_pending_images(quads)
                 } else {
@@ -155,12 +171,13 @@ impl StereoSwapchain {
             &wgpu::Device,
             &wgpu::Queue,
             &mut wgpu::CommandEncoder,
-            &wgpu::TextureView,
+            MultiviewColor<'_>,
         ),
     ) -> Result<(), XrError> {
         let Self::Array {
             handle,
-            array_views,
+            images,
+            foveation,
             ..
         } = self
         else {
@@ -169,25 +186,26 @@ impl StereoSwapchain {
                 "multiview rendering requires a 2-layer array swapchain",
             )));
         };
-        let idx = handle.acquire_image().map_err(runtime_err)? as usize;
-        handle
-            .wait_image(openxr::Duration::INFINITE)
-            .map_err(runtime_err)?;
+        let idx = acquire(queue, handle)?;
         let mut submitted = false;
         let render_res = (|| -> Result<(), XrError> {
-            let array_view = array_views.get(idx).ok_or_else(|| {
+            let image = images.get(idx).ok_or_else(|| {
                 XrError::Runtime(String::from("stereo array swapchain index out of bounds"))
             })?;
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("relic-openxr-multiview-frame"),
             });
-            record(device, queue, &mut encoder, array_view);
+            let color = MultiviewColor {
+                view: &image.both,
+                foveation: foveation.get(idx),
+            };
+            record(device, queue, &mut encoder, color);
             super::quad::encode_pending_layout_syncs(quads, &mut encoder);
             queue.submit([encoder.finish()]);
             submitted = true;
             Ok(())
         })();
-        let release = handle.release_image();
+        let release = with_queue(queue, || handle.release_image());
         let quad_release = if submitted {
             super::quad::release_pending_images(quads)
         } else {
@@ -279,11 +297,49 @@ pub(super) struct SharedVulkanDevice {
     pub(super) wgpu_adapter: wgpu::Adapter,
     pub(super) device: wgpu::Device,
     pub(super) queue: wgpu::Queue,
-    pub(super) vk_instance_raw: u64,
-    pub(super) vk_phys_raw: u64,
-    pub(super) vk_device_raw: u64,
-    pub(super) queue_family_index: u32,
-    pub(super) vulkan_fdm_enabled: bool,
+    pub(super) vk_instance: vk::InstanceHandle,
+    pub(super) vk_physical_device: vk::PhysicalDevice,
+}
+
+/// Rune's `vkGetInstanceProcAddr` as OpenXR takes it.
+fn openxr_proc_addr(
+    get_proc: vk::PFN_vkGetInstanceProcAddr,
+) -> openxr::sys::platform::VkGetInstanceProcAddr {
+    // SAFETY: both are the C function `vkGetInstanceProcAddr`, declared by two crates. The only
+    // difference is `VkInstance`, a pointer here and a transparent `usize` there.
+    unsafe {
+        std::mem::transmute::<
+            vk::PFN_vkGetInstanceProcAddr,
+            openxr::sys::platform::VkGetInstanceProcAddr,
+        >(get_proc)
+    }
+}
+
+/// Turns the answer of `xrCreateVulkan*KHR` into Rune's, keeping an OpenXR error in `xr_error`,
+/// which Rune's error type has no room for.
+fn vulkan_answer<T>(
+    answer: openxr::Result<Result<T, i32>>,
+    xr_error: &mut Option<openxr::sys::Result>,
+) -> Result<T, vk::Result> {
+    match answer {
+        Ok(answer) => answer.map_err(vk::Result::from_raw),
+        Err(err) => {
+            *xr_error = Some(err);
+            Err(vk::Result::ERROR_INITIALIZATION_FAILED)
+        }
+    }
+}
+
+/// The error of a failed `call`: the runtime's own if it gave one, otherwise Vulkan's.
+fn creation_error(
+    call: &str,
+    xr_error: Option<openxr::sys::Result>,
+    err: &dyn std::fmt::Display,
+) -> XrError {
+    match xr_error {
+        Some(xr_error) => XrError::Runtime(format!("{call} failed: {xr_error}")),
+        None => XrError::Vulkan(format!("{call} failed: {err}")),
+    }
 }
 
 pub(super) fn init_shared_vulkan_wgpu(
@@ -293,284 +349,91 @@ pub(super) fn init_shared_vulkan_wgpu(
     target_vk_version: u32,
     want_vulkan_fdm: bool,
 ) -> Result<SharedVulkanDevice, XrError> {
-    // SAFETY: Dynamically loads the system Vulkan loader (`libvulkan` / `vulkan-1.dll`).
-    let vk_entry = unsafe { ash::Entry::load() }.map_err(|e| XrError::Vulkan(e.to_string()))?;
-    let app_name_c =
-        CString::new(config.app_name.as_bytes()).unwrap_or_else(|_| CString::default());
-    let engine_name_c = CString::new("Relic").unwrap_or_else(|_| CString::default());
-    let instance_flags = wgpu::InstanceFlags::empty();
-
-    let desired_instance_exts = wgpu_hal::vulkan::Instance::desired_extensions(
-        &vk_entry,
-        target_vk_version,
-        instance_flags,
-    )
-    .map_err(|e| XrError::Vulkan(e.to_string()))?;
-    let instance_ext_ptrs: Vec<*const std::ffi::c_char> =
-        desired_instance_exts.iter().map(|s| s.as_ptr()).collect();
-
-    let vk_app_info = vk::ApplicationInfo::default()
-        .application_name(&app_name_c)
-        .application_version(config.app_version)
-        .engine_name(&engine_name_c)
-        .engine_version(1)
-        .api_version(target_vk_version);
-    let vk_instance_info = vk::InstanceCreateInfo::default()
-        .application_info(&vk_app_info)
-        .enabled_extension_names(&instance_ext_ptrs);
-
-    // SAFETY: Forwards `vkGetInstanceProcAddr` and valid `VkInstanceCreateInfo` to
-    // `xrCreateVulkanInstanceKHR`, which merges OpenXR's required instance extensions.
-    let vk_instance_handle = unsafe {
-        #[expect(
-            clippy::missing_transmute_annotations,
-            reason = "ash PFN_vkGetInstanceProcAddr and openxr VkGetInstanceProcAddr have identical C ABI"
-        )]
-        let get_proc = std::mem::transmute(vk_entry.static_fn().get_instance_proc_addr);
-        xr_instance
-            .create_vulkan_instance(system, get_proc, (&raw const vk_instance_info).cast())
-            .map_err(|e| XrError::Runtime(e.to_string()))?
-            .map_err(|vk_res| {
-                XrError::Vulkan(format!(
-                    "xrCreateVulkanInstanceKHR failed: {:?}",
-                    vk::Result::from_raw(vk_res)
-                ))
-            })?
-    };
-    let vk_instance_raw = vk_instance_handle as u64;
-    // SAFETY: `vk_instance_raw` is a live `VkInstance` created from `vk_entry`.
-    let vk_instance = unsafe {
-        ash::Instance::load(
-            vk_entry.static_fn(),
-            vk::Instance::from_raw(vk_instance_raw),
-        )
-    };
-
-    // SAFETY: `vk_instance` was created with `target_vk_version` and `desired_instance_exts`;
-    // `None` drop callback transfers teardown ownership cleanly to `wgpu-hal`.
-    let hal_instance = unsafe {
-        wgpu_hal::vulkan::Instance::from_raw(
-            vk_entry.clone(),
-            vk_instance.clone(),
+    let mut xr_error = None;
+    // SAFETY: `xrCreateVulkanInstanceKHR` creates the `VkInstance` from the create info it is
+    // given, adding only the extensions the runtime needs, and with the default allocator.
+    // `xr_instance` is kept alive until after the `VkInstance` is gone.
+    let instance = unsafe {
+        wgpu::Instance::new_with_vk_create(
+            wgpu::InstanceDescriptor::new_without_display_handle(),
             target_vk_version,
-            0,
-            None,
-            desired_instance_exts,
-            instance_flags,
-            wgpu::MemoryBudgetThresholds::default(),
-            false,
-            None,
+            Some(Box::new(xr_instance.clone())),
+            |get_proc, info| {
+                let created = xr_instance.create_vulkan_instance(
+                    system,
+                    openxr_proc_addr(get_proc),
+                    (&raw const *info).cast(),
+                );
+                vulkan_answer(created, &mut xr_error)
+                    .map(|raw| vk::InstanceHandle::from_raw(raw as u64))
+            },
         )
     }
-    .map_err(|e| XrError::Vulkan(e.to_string()))?;
+    .map_err(|err| creation_error("xrCreateVulkanInstanceKHR", xr_error, &err))?;
+    let vk_instance = instance
+        .try_raw_vk_instance()
+        .ok_or_else(|| XrError::Vulkan(String::from("expected a Vulkan instance")))?
+        .handle();
 
     // SAFETY: `vk_instance` was created via `xrCreateVulkanInstanceKHR` for `system`.
-    let vk_phys_ptr = unsafe {
-        xr_instance.vulkan_graphics_device(system, vk_instance.handle().as_raw() as *const _)
-    }
-    .map_err(|e| XrError::Runtime(e.to_string()))?;
-    let vk_phys_raw = vk_phys_ptr as u64;
-    let vk_phys = vk::PhysicalDevice::from_raw(vk_phys_raw);
+    let vk_physical_device =
+        unsafe { xr_instance.vulkan_graphics_device(system, vk_instance.as_raw() as *const _) }
+            .map_err(runtime_err)?;
+    let vk_physical_device = vk::PhysicalDevice::from_raw(vk_physical_device as u64);
+    // SAFETY: the runtime chose `vk_physical_device` from `vk_instance`.
+    let adapter = unsafe { instance.adapter_from_vk_physical_device(vk_physical_device) }
+        .ok_or_else(|| XrError::Vulkan(String::from("the headset's GPU cannot be used")))?;
 
-    let mut hal_exposed = hal_instance
-        .expose_adapter(vk_phys)
-        .ok_or_else(|| XrError::Vulkan(String::from("wgpu-hal refused OpenXR VkPhysicalDevice")))?;
-
-    // SAFETY: `vk_phys` is a valid physical device belonging to `vk_instance`.
-    let queue_families =
-        unsafe { vk_instance.get_physical_device_queue_family_properties(vk_phys) };
-    let queue_family_index = queue_families
-        .iter()
-        .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-        .ok_or_else(|| XrError::Vulkan(String::from("no Vulkan GRAPHICS queue family found")))?
-        as u32;
-
-    let wanted_features = config.optional_features
-        | if config.optional_features.contains(wgpu::Features::MULTIVIEW) || config.samples > 1 {
-            wgpu::Features::MULTISAMPLE_ARRAY
-                | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
-        } else {
-            wgpu::Features::empty()
-        };
-    let base_features = wanted_features & hal_exposed.features;
-    let unlock_alu_f16 = config
-        .optional_features
-        .contains(wgpu::Features::SHADER_F16)
-        && !base_features.contains(wgpu::Features::SHADER_F16)
-        && supports_alu_f16(&vk_instance, vk_phys);
-    let mut enabled_dev_exts = hal_exposed
-        .adapter
-        .required_device_extensions(base_features);
-    if unlock_alu_f16 {
-        for ext in [
-            ash::khr::shader_float16_int8::NAME,
-            ash::khr::_16bit_storage::NAME,
-        ] {
-            if !enabled_dev_exts.contains(&ext) {
-                enabled_dev_exts.push(ext);
-            }
-        }
+    let mut wanted = config.optional_features;
+    if wanted.intersects(relic_render::SHADER_F16_FEATURES) {
+        wanted |= relic_render::SHADER_F16_FEATURES;
     }
-    #[cfg(feature = "openxr-foveation")]
-    let fdm_support = if want_vulkan_fdm {
-        super::foveation::query_vulkan_fdm_support(&vk_instance, vk_phys)
-    } else {
-        None
-    };
-    #[cfg(feature = "openxr-foveation")]
-    if let Some(sup) = fdm_support {
-        if !enabled_dev_exts.contains(&ash::ext::fragment_density_map::NAME) {
-            enabled_dev_exts.push(ash::ext::fragment_density_map::NAME);
-        }
-        if sup.fdm2_ext && !enabled_dev_exts.contains(&ash::ext::fragment_density_map2::NAME) {
-            enabled_dev_exts.push(ash::ext::fragment_density_map2::NAME);
-        }
+    if want_vulkan_fdm {
+        wanted |= wgpu::Features::VULKAN_FRAGMENT_DENSITY_MAP;
     }
-    #[cfg(not(feature = "openxr-foveation"))]
-    let _ = want_vulkan_fdm;
-    let dev_ext_ptrs: Vec<*const std::ffi::c_char> =
-        enabled_dev_exts.iter().map(|s| s.as_ptr()).collect();
-    let mut phd_features = hal_exposed
-        .adapter
-        .physical_device_features(&enabled_dev_exts, base_features);
-
-    let queue_priorities = [1.0_f32];
-    let queue_infos = [vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(queue_family_index)
-        .queue_priorities(&queue_priorities)];
-    let base_dev_info = vk::DeviceCreateInfo::default()
-        .queue_create_infos(&queue_infos)
-        .enabled_extension_names(&dev_ext_ptrs);
-    let mut vk_dev_info = phd_features.add_to_device_create(base_dev_info);
-    let mut extra_f16_i8 =
-        vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
-    let mut extra_16bit =
-        vk::PhysicalDevice16BitStorageFeatures::default().storage_buffer16_bit_access(true);
-    if unlock_alu_f16 {
-        // SAFETY: `vk_dev_info.p_next` points to `phd_features`'s mutable Vulkan feature structs;
-        // updating existing nodes in-place avoids duplicate `pNext` structure types.
-        let (patched_f16, patched_16bit) = unsafe { patch_f16_in_pnext(vk_dev_info.p_next) };
-        if !patched_f16 {
-            vk_dev_info = vk_dev_info.push_next(&mut extra_f16_i8);
-        }
-        if !patched_16bit {
-            vk_dev_info = vk_dev_info.push_next(&mut extra_16bit);
-        }
+    let mut features = wanted & adapter.features();
+    if wanted.contains(wgpu::Features::MULTIVIEW) || config.samples > 1 {
+        features |= relic_render::supported_multisample_array_features(&adapter);
     }
-    #[cfg(feature = "openxr-foveation")]
-    let mut extra_fdm = vk::PhysicalDeviceFragmentDensityMapFeaturesEXT::default();
-    #[cfg(feature = "openxr-foveation")]
-    let mut extra_fdm2 = vk::PhysicalDeviceFragmentDensityMap2FeaturesEXT::default();
-    #[cfg(feature = "openxr-foveation")]
-    if let Some(sup) = fdm_support {
-        // SAFETY: `vk_dev_info.p_next` points to mutable Vulkan feature structs in scope.
-        let (patched_fdm, patched_fdm2) =
-            unsafe { super::foveation::patch_fdm_in_pnext(vk_dev_info.p_next, sup) };
-        if !patched_fdm {
-            extra_fdm = extra_fdm
-                .fragment_density_map(true)
-                .fragment_density_map_dynamic(sup.dynamic);
-            vk_dev_info = vk_dev_info.push_next(&mut extra_fdm);
-        }
-        if sup.fdm2_ext && !patched_fdm2 {
-            extra_fdm2.fragment_density_map_deferred = vk::Bool32::from(sup.deferred);
-            vk_dev_info = vk_dev_info.push_next(&mut extra_fdm2);
-        }
-    }
-
-    // SAFETY: Forwards `vkGetInstanceProcAddr`, `vk_phys`, and `vk_dev_info` to
-    // `xrCreateVulkanDeviceKHR`, which merges OpenXR's required device extensions.
-    let vk_device_ptr = unsafe {
-        #[expect(
-            clippy::missing_transmute_annotations,
-            reason = "ash PFN_vkGetInstanceProcAddr and openxr VkGetInstanceProcAddr have identical C ABI"
-        )]
-        let get_proc = std::mem::transmute(vk_entry.static_fn().get_instance_proc_addr);
-        xr_instance
-            .create_vulkan_device(
-                system,
-                get_proc,
-                vk_phys.as_raw() as *const _,
-                (&raw const vk_dev_info).cast(),
-            )
-            .map_err(|e| XrError::Runtime(e.to_string()))?
-            .map_err(|vk_res| {
-                XrError::Vulkan(format!(
-                    "xrCreateVulkanDeviceKHR failed: {:?}",
-                    vk::Result::from_raw(vk_res)
-                ))
-            })?
-    };
-    let mut features = base_features;
-    if unlock_alu_f16 {
-        hal_exposed.features |= wgpu::Features::SHADER_F16;
-        features |= wgpu::Features::SHADER_F16;
-        eprintln!(
-            "relic-xr: unlocked SHADER_F16 (shaderFloat16 + storageBuffer16BitAccess without uniform16)"
-        );
-    }
-    let vk_device_raw = vk_device_ptr as u64;
-    // SAFETY: `vk_device_raw` is a live `VkDevice` created from `vk_instance` and `vk_phys`.
-    let vk_device =
-        unsafe { ash::Device::load(vk_instance.fp_v1_0(), vk::Device::from_raw(vk_device_raw)) };
-
-    let mut limits = wgpu::Limits::downlevel_defaults()
-        .using_resolution(hal_exposed.capabilities.limits.clone());
+    let adapter_limits = adapter.limits();
+    let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
     if features.contains(wgpu::Features::MULTIVIEW) {
-        limits.max_multiview_view_count = hal_exposed.capabilities.limits.max_multiview_view_count;
+        limits.max_multiview_view_count = adapter_limits.max_multiview_view_count;
     }
-    let mem_hints = wgpu::MemoryHints::Performance;
-    // SAFETY: `vk_device` was created from `hal_exposed.adapter` with `enabled_dev_exts`,
-    // `phd_features`, and `queue_family_index`.
-    let hal_open_device = unsafe {
-        hal_exposed.adapter.device_from_raw(
-            vk_device,
-            None,
-            &enabled_dev_exts,
-            features,
-            &limits,
-            &mem_hints,
-            queue_family_index,
-            0,
+
+    let mut xr_error = None;
+    // SAFETY: `xrCreateVulkanDeviceKHR` creates the `VkDevice` from the create info it is given,
+    // adding only the extensions the runtime needs, and with the default allocator.
+    let (device, queue) = unsafe {
+        adapter.request_device_with_vk_create(
+            &wgpu::DeviceDescriptor {
+                label: Some("relic-openxr-vulkan-device"),
+                required_features: features,
+                required_limits: limits,
+                memory_hints: wgpu::MemoryHints::Performance,
+                ..Default::default()
+            },
+            |get_proc, physical_device, info| {
+                let created = xr_instance.create_vulkan_device(
+                    system,
+                    openxr_proc_addr(get_proc),
+                    physical_device.as_raw() as *const _,
+                    (&raw const *info).cast(),
+                );
+                vulkan_answer(created, &mut xr_error)
+                    .map(|raw| vk::DeviceHandle::from_raw(raw as u64))
+            },
         )
     }
-    .map_err(|e| XrError::Vulkan(e.to_string()))?;
-
-    // SAFETY: `hal_instance`, `hal_exposed`, and `hal_open_device` form a matched `wgpu-hal`
-    // Vulkan hierarchy.
-    let (wgpu_instance, wgpu_adapter, device, queue) = unsafe {
-        let inst = wgpu::Instance::from_hal::<wgpu_hal::api::Vulkan>(hal_instance);
-        let adapter = inst.create_adapter_from_hal(hal_exposed);
-        let (dev, q) = adapter
-            .create_device_from_hal(
-                hal_open_device,
-                &wgpu::DeviceDescriptor {
-                    label: Some("relic-openxr-vulkan-device"),
-                    required_features: features,
-                    required_limits: limits,
-                    memory_hints: mem_hints,
-                    ..Default::default()
-                },
-            )
-            .map_err(|e| XrError::Vulkan(e.to_string()))?;
-        (inst, adapter, dev, q)
-    };
-
-    #[cfg(feature = "openxr-foveation")]
-    let vulkan_fdm_enabled = fdm_support.is_some();
-    #[cfg(not(feature = "openxr-foveation"))]
-    let vulkan_fdm_enabled = false;
+    .map_err(|err| creation_error("xrCreateVulkanDeviceKHR", xr_error, &err))?;
 
     Ok(SharedVulkanDevice {
-        wgpu_instance,
-        wgpu_adapter,
+        wgpu_instance: instance,
+        wgpu_adapter: adapter,
         device,
         queue,
-        vk_instance_raw,
-        vk_phys_raw,
-        vk_device_raw,
-        queue_family_index,
-        vulkan_fdm_enabled,
+        vk_instance,
+        vk_physical_device,
     })
 }
 
@@ -682,48 +545,86 @@ pub(super) fn create_stereo_swapchain(
     Ok(StereoSwapchain::Pair([left_swap, right_swap]))
 }
 
-pub(super) fn wrap_swapchain_image_with_use(
-    device: &wgpu::Device,
-    raw_img: u64,
-    hal_desc: &wgpu_hal::TextureDescriptor<'_>,
-    wgpu_desc: &wgpu::TextureDescriptor<'_>,
-    initial_use: wgpu::TextureUses,
-) -> Result<wgpu::Texture, XrError> {
-    let vk_image = vk::Image::from_raw(raw_img);
-    // SAFETY: `device` is our Vulkan `wgpu::Device`, and `vk_image` is owned by the OpenXR
-    // `XrSwapchain`, which outlives the returned `wgpu::Texture`. Passing `Some(Box::new(|| {}))`
-    // + `TextureMemory::External` ensures `wgpu-hal` never destroys OpenXR's `VkImage`.
-    let hal_tex = unsafe {
-        let hal_dev = device
-            .as_hal::<wgpu_hal::api::Vulkan>()
-            .ok_or_else(|| XrError::Vulkan(String::from("expected Vulkan wgpu::Device")))?;
-        hal_dev.texture_from_raw(
-            vk_image,
-            hal_desc,
-            Some(Box::new(|| {})),
-            wgpu_hal::vulkan::TextureMemory::External,
-        )
-    };
-    // SAFETY: `hal_tex` matches `wgpu_desc` and OpenXR delivers acquired swapchain images in
-    // the layout corresponding to `initial_use` (`COLOR_TARGET` or `DEPTH_STENCIL_WRITE`).
-    Ok(unsafe {
-        device.create_texture_from_hal::<wgpu_hal::api::Vulkan>(hal_tex, wgpu_desc, initial_use)
-    })
+/// What the images of a swapchain are, besides their size.
+#[derive(Clone, Copy)]
+pub(super) struct ImageKind {
+    pub(super) label: &'static str,
+    pub(super) format: wgpu::TextureFormat,
+    pub(super) usage: wgpu::TextureUsages,
+    /// The layout the runtime hands out acquired images in and takes them back in.
+    pub(super) layout: vk::ImageLayout,
 }
 
-fn wrap_swapchain_image(
-    device: &wgpu::Device,
-    raw_img: u64,
-    hal_desc: &wgpu_hal::TextureDescriptor<'_>,
-    wgpu_desc: &wgpu::TextureDescriptor<'_>,
-) -> Result<wgpu::Texture, XrError> {
-    wrap_swapchain_image_with_use(
-        device,
-        raw_img,
-        hal_desc,
-        wgpu_desc,
-        wgpu::TextureUses::COLOR_TARGET,
-    )
+impl ImageKind {
+    pub(super) const fn color(label: &'static str, format: wgpu::TextureFormat) -> Self {
+        Self {
+            label,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        }
+    }
+
+    /// Wraps `raw_img`, an image of `[width, height]` and `layers` that belongs to an
+    /// `XrSwapchain`.
+    pub(super) fn wrap(
+        self,
+        device: &wgpu::Device,
+        raw_img: u64,
+        [width, height]: [u32; 2],
+        layers: u32,
+    ) -> wgpu::Texture {
+        let desc = wgpu::TextureDescriptor {
+            label: Some(self.label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: self.usage,
+            view_formats: &[],
+        };
+        // SAFETY: `raw_img` is an image of the `XrSwapchain` that was created on `device` with this
+        // size and format, and that is dropped after every view of it. The runtime delivers
+        // acquired images in `self.layout`. An image wrapped this way is never destroyed by Rune.
+        unsafe {
+            device.texture_from_vk_image_with_components(
+                vk::Image::from_raw(raw_img),
+                &desc,
+                None,
+                vk::ComponentMapping::default(),
+                self.layout,
+            )
+        }
+    }
+
+    /// [`Self::wrap`] for an image with a layer for each eye.
+    pub(super) fn wrap_array(
+        self,
+        device: &wgpu::Device,
+        raw_img: u64,
+        extent: [u32; 2],
+    ) -> ArrayImage {
+        let texture = self.wrap(device, raw_img, extent, 2);
+        let view = |dimension, first, count| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some(self.label),
+                dimension: Some(dimension),
+                base_array_layer: first,
+                array_layer_count: Some(count),
+                ..Default::default()
+            })
+        };
+        ArrayImage {
+            left: view(wgpu::TextureViewDimension::D2, 0, 1),
+            right: view(wgpu::TextureViewDimension::D2, 1, 1),
+            both: view(wgpu::TextureViewDimension::D2Array, 0, 2),
+        }
+    }
 }
 
 fn create_array_swapchain(
@@ -734,7 +635,6 @@ fn create_array_swapchain(
     width: u32,
     height: u32,
 ) -> Result<StereoSwapchain, XrError> {
-    let label = "relic-openxr-stereo-swapchain";
     let handle = session
         .create_swapchain(&openxr::SwapchainCreateInfo {
             create_flags: openxr::SwapchainCreateFlags::EMPTY,
@@ -752,72 +652,14 @@ fn create_array_swapchain(
         .enumerate_images()
         .map_err(|e| XrError::Runtime(e.to_string()))?;
 
-    let size = wgpu::Extent3d {
-        width,
-        height,
-        depth_or_array_layers: 2,
-    };
-    let hal_desc = wgpu_hal::TextureDescriptor {
-        label: Some(label),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu_format,
-        usage: wgpu::TextureUses::COLOR_TARGET,
-        memory_flags: wgpu_hal::MemoryFlags::empty(),
-        view_formats: Vec::new(),
-    };
-    let wgpu_desc = wgpu::TextureDescriptor {
-        label: Some(label),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    };
-
-    let mut textures = Vec::with_capacity(raw_images.len());
-    let mut left_views = Vec::with_capacity(raw_images.len());
-    let mut right_views = Vec::with_capacity(raw_images.len());
-    let mut array_views = Vec::with_capacity(raw_images.len());
-    for raw_img in raw_images {
-        let tex = wrap_swapchain_image(device, raw_img, &hal_desc, &wgpu_desc)?;
-        let left_view = tex.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("relic-openxr-left-eye-view"),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            base_array_layer: 0,
-            array_layer_count: Some(1),
-            ..Default::default()
-        });
-        let right_view = tex.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("relic-openxr-right-eye-view"),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            base_array_layer: 1,
-            array_layer_count: Some(1),
-            ..Default::default()
-        });
-        let array_view = tex.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("relic-openxr-stereo-array-view"),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            base_array_layer: 0,
-            array_layer_count: Some(2),
-            ..Default::default()
-        });
-        textures.push(tex);
-        left_views.push(left_view);
-        right_views.push(right_view);
-        array_views.push(array_view);
-    }
-
+    let kind = ImageKind::color("relic-openxr-stereo-swapchain", wgpu_format);
     Ok(StereoSwapchain::Array {
+        images: raw_images
+            .into_iter()
+            .map(|raw| kind.wrap_array(device, raw, [width, height]))
+            .collect(),
+        foveation: Vec::new(),
         handle,
-        _textures: textures,
-        left_views,
-        right_views,
-        array_views,
         width,
         height,
     })
@@ -849,115 +691,31 @@ fn create_eye_swapchain(
         .enumerate_images()
         .map_err(|e| XrError::Runtime(e.to_string()))?;
 
-    let size = wgpu::Extent3d {
-        width,
-        height,
-        depth_or_array_layers: 1,
-    };
-    let hal_desc = wgpu_hal::TextureDescriptor {
-        label: Some(label),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu_format,
-        usage: wgpu::TextureUses::COLOR_TARGET,
-        memory_flags: wgpu_hal::MemoryFlags::empty(),
-        view_formats: Vec::new(),
-    };
-    let wgpu_desc = wgpu::TextureDescriptor {
-        label: Some(label),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    };
-
-    let mut textures = Vec::with_capacity(raw_images.len());
-    let mut views = Vec::with_capacity(raw_images.len());
-    for raw_img in raw_images {
-        let tex = wrap_swapchain_image(device, raw_img, &hal_desc, &wgpu_desc)?;
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        textures.push(tex);
-        views.push(view);
-    }
-
+    let kind = ImageKind::color(label, wgpu_format);
     Ok(EyeSwapchain {
+        views: raw_images
+            .into_iter()
+            .map(|raw| {
+                kind.wrap(device, raw, [width, height], 1)
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            })
+            .collect(),
         handle,
-        _textures: textures,
-        views,
         width,
         height,
     })
 }
 
 #[inline]
-pub(super) fn swapchain_target_formats(color: wgpu::TextureFormat, samples: u32) -> TargetFormats {
+pub(super) fn swapchain_target_formats(
+    color: wgpu::TextureFormat,
+    samples: u32,
+    foveated: bool,
+) -> TargetFormats {
     TargetFormats {
         color,
         samples: samples.max(1),
+        foveated,
         ..TargetFormats::default()
     }
 }
-
-/// Returns `true` when `vk_phys` supports native `shaderFloat16` ALU + `storageBuffer16BitAccess`
-/// (even when `uniformAndStorageBuffer16BitAccess` is unsupported, as on Qualcomm Adreno 740).
-fn supports_alu_f16(vk_instance: &ash::Instance, vk_phys: vk::PhysicalDevice) -> bool {
-    // SAFETY: `vk_phys` is a valid `VkPhysicalDevice` belonging to `vk_instance`.
-    let Ok(exts) = (unsafe { vk_instance.enumerate_device_extension_properties(vk_phys) }) else {
-        return false;
-    };
-    let has_ext = |wanted: &CStr| {
-        exts.iter().any(|prop| {
-            // SAFETY: Vulkan guarantees `extension_name` is a NUL-terminated C string.
-            unsafe { CStr::from_ptr(prop.extension_name.as_ptr()) == wanted }
-        })
-    };
-    if !has_ext(ash::khr::shader_float16_int8::NAME) || !has_ext(ash::khr::_16bit_storage::NAME) {
-        return false;
-    }
-    let mut f16_i8 = vk::PhysicalDeviceShaderFloat16Int8Features::default();
-    let mut bit16 = vk::PhysicalDevice16BitStorageFeatures::default();
-    let mut features2 = vk::PhysicalDeviceFeatures2::default()
-        .push_next(&mut f16_i8)
-        .push_next(&mut bit16);
-    // SAFETY: `vk_phys` belongs to Vulkan 1.1+ `vk_instance` and `f16_i8`/`bit16` live for the call.
-    unsafe { vk_instance.get_physical_device_features2(vk_phys, &mut features2) };
-    f16_i8.shader_float16 != 0 && bit16.storage_buffer16_bit_access != 0
-}
-
-/// Walks a mutable `pNext` chain on `VkDeviceCreateInfo`, enabling `shader_float16` and
-/// `storage_buffer16_bit_access` in-place if those feature structs were already chained by
-/// `wgpu-hal`. Returns `(patched_f16_i8, patched_16bit)`.
-unsafe fn patch_f16_in_pnext(p_next: *const std::ffi::c_void) -> (bool, bool) {
-    let (mut patched_f16, mut patched_16bit) = (false, false);
-    let mut cur = p_next as *mut vk::BaseOutStructure<'_>;
-    while !cur.is_null() {
-        // SAFETY: Every node in `phd_features`'s `pNext` chain is a valid mutable Vulkan struct.
-        let s_type = unsafe { (*cur).s_type };
-        if s_type == vk::StructureType::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES {
-            // SAFETY: `s_type` uniquely identifies `VkPhysicalDeviceShaderFloat16Int8Features`.
-            unsafe {
-                (*cur.cast::<vk::PhysicalDeviceShaderFloat16Int8Features<'_>>()).shader_float16 =
-                    vk::TRUE;
-            }
-            patched_f16 = true;
-        } else if s_type == vk::StructureType::PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES {
-            // SAFETY: `s_type` uniquely identifies `VkPhysicalDevice16BitStorageFeatures`.
-            unsafe {
-                (*cur.cast::<vk::PhysicalDevice16BitStorageFeatures<'_>>())
-                    .storage_buffer16_bit_access = vk::TRUE;
-            }
-            patched_16bit = true;
-        }
-        // SAFETY: `cur` is a valid `BaseOutStructure` pointer in the chain.
-        cur = unsafe { (*cur).p_next };
-    }
-    (patched_f16, patched_16bit)
-}
-
-/// Keeps `CStr` imported cleanly when target-specific debug extensions are added.
-const _: &CStr = c"Relic";

@@ -125,10 +125,9 @@ mod tests {
                 }
                 if !caps.subgroups {
                     // `rune-wgsl` validates core WebGPU `@builtin`s (no native `@builtin(view_index)`).
-                    let wgsl_check = mv.replace("@builtin(view_index)", "@location(15)");
                     rune_wgsl::parse_and_validate_with_caps(
-                        &wgsl_check,
-                        rune_wgsl::WgslCapabilities::empty(),
+                        &mv,
+                        rune_wgsl::WgslCapabilities::MULTIVIEW,
                     )
                     .unwrap_or_else(|e| {
                         panic!("{name} (caps={caps:?}): failed to validate multiview WGSL: {e}")

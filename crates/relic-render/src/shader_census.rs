@@ -20,6 +20,7 @@ const FORMATS: TargetFormats = TargetFormats {
     color: crate::DEFAULT_COLOR_FORMAT,
     depth: crate::DEPTH_FORMAT,
     samples: 4,
+    foveated: false,
 };
 
 /// Uses everything that a hook may: both functions, its values, the eye and the matrices.

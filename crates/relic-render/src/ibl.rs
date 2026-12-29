@@ -1160,31 +1160,34 @@ impl SkyboxPass {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("relic-skybox-pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_skybox"),
-                compilation_options: Default::default(),
-                buffers: &[],
+        let pipeline = formats.create_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("relic-skybox-pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_skybox"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_skybox"),
+                    compilation_options: Default::default(),
+                    targets: &color_target(formats.color, None),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: formats.depth_state(false, wgpu::CompareFunction::LessEqual),
+                multisample: formats.multisample(),
+                multiview_mask,
+                cache: None,
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_skybox"),
-                compilation_options: Default::default(),
-                targets: &color_target(formats.color, None),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: formats.depth_state(false, wgpu::CompareFunction::LessEqual),
-            multisample: formats.multisample(),
-            multiview_mask,
-            cache: None,
-        });
+        );
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-skybox-ub"),
             contents: bytemuck::bytes_of(&SkyboxUniforms::zeroed()),

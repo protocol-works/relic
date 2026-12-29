@@ -776,6 +776,7 @@ fn fs_main(@builtin(position) at: vec4<f32>) -> Painted {
             color: wgpu::TextureFormat::Rgba8UnormSrgb,
             depth: wgpu::TextureFormat::Depth32Float,
             samples: 1,
+            foveated: false,
         };
         let (w, h) = (64_u32, 32_u32);
         let color_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -1031,8 +1032,9 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
                 e0[1] > 180 && e0[0] < 80,
                 "Renderer multiview eye 0 must render green for left eye camera_pos.x < 0, got {e0:?}"
             );
+            // Direct AgX desaturates: yellow at exposure `1.0` comes out as `[208, 208, 95]`.
             assert!(
-                e1[0] > 180 && e1[1] > 180 && e1[2] < 80,
+                e1[0] > 180 && e1[1] > 180 && e1[2] < 110,
                 "Renderer multiview eye 1 must render yellow for right eye camera_pos.x > 0, got {e1:?}"
             );
         }

@@ -358,6 +358,7 @@ impl EffectComposer {
             color: hdr_format,
             depth: DEPTH_FORMAT,
             samples,
+            foveated: false,
         };
         let hdr_target = OffscreenTarget::new(device, width, height, hdr_formats);
 

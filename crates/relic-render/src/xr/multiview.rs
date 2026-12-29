@@ -3,6 +3,7 @@
 
 use std::num::NonZeroU32;
 
+use super::foveation::{self, FoveationMap, MultiviewColor};
 use crate::context::TargetFormats;
 
 /// Multiview bitmask enabling layers `0` (left eye) and `1` (right eye) simultaneously.
@@ -27,6 +28,9 @@ pub struct MultiviewTarget<'a> {
     /// Optional sub-viewport `[width, height]` in pixels (`(0, 0, vw, vh)`) for Dynamic
     /// Resolution Scaling (`None` renders to the full `(width, height)` target extent).
     pub viewport: Option<[u32; 2]>,
+    /// Density map of the destination image, on a foveated swapchain. The attachments must then
+    /// come from [`TargetFormats::create_stereo_attachment`].
+    pub foveation: Option<&'a FoveationMap>,
 }
 
 impl<'a> MultiviewTarget<'a> {
@@ -66,6 +70,23 @@ impl<'a> MultiviewTarget<'a> {
             .unwrap_or([self.width.max(1), self.height.max(1)])
     }
 
+    /// [`Self::formats`] as the passes of this target are: foveated exactly when there is a map.
+    #[inline]
+    pub(crate) fn pass_formats(self) -> TargetFormats {
+        TargetFormats {
+            foveated: self.foveation.is_some(),
+            ..self.formats
+        }
+    }
+
+    fn begin<'e>(
+        self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        desc: &wgpu::RenderPassDescriptor<'_>,
+    ) -> wgpu::RenderPass<'e> {
+        foveation::begin_render_pass(encoder, desc, self.foveation)
+    }
+
     /// Begins a fragment-free (`color_attachments: &[]`) single-pass stereoscopic
     /// (`multiview_mask = 0b11`) depth pre-pass clearing both layers to `1.0` and storing depth
     /// for `HiZPyramid` reduction and [`Self::begin_after_depth_prepass`].
@@ -75,21 +96,24 @@ impl<'a> MultiviewTarget<'a> {
         encoder: &'e mut wgpu::CommandEncoder,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> wgpu::RenderPass<'e> {
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("relic-xr-multiview-depth-prepass"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: self.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
+        self.begin(
+            encoder,
+            &wgpu::RenderPassDescriptor {
+                label: Some("relic-xr-multiview-depth-prepass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
                 }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: timestamps,
-            occlusion_query_set: None,
-            multiview_mask: STEREO_MULTIVIEW_MASK,
-        })
+                timestamp_writes: timestamps,
+                occlusion_query_set: None,
+                multiview_mask: STEREO_MULTIVIEW_MASK,
+            },
+        )
     }
 
     /// Begins a continuation fragment-free single-pass stereoscopic (`multiview_mask = 0b11`)
@@ -100,21 +124,24 @@ impl<'a> MultiviewTarget<'a> {
         self,
         encoder: &'e mut wgpu::CommandEncoder,
     ) -> wgpu::RenderPass<'e> {
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("relic-xr-multiview-depth-prepass-late"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: self.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
+        self.begin(
+            encoder,
+            &wgpu::RenderPassDescriptor {
+                label: Some("relic-xr-multiview-depth-prepass-late"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
                 }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: STEREO_MULTIVIEW_MASK,
-        })
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: STEREO_MULTIVIEW_MASK,
+            },
+        )
     }
 
     /// Begins the single-pass stereoscopic (`multiview_mask = 0b11`) main color pass after
@@ -132,29 +159,32 @@ impl<'a> MultiviewTarget<'a> {
             Some(msaa) => (msaa, Some(self.color_view), wgpu::StoreOp::Discard),
             None => (self.color_view, None, wgpu::StoreOp::Store),
         };
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("relic-xr-multiview-after-prepass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear),
-                    store: color_store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: self.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Discard,
+        self.begin(
+            encoder,
+            &wgpu::RenderPassDescriptor {
+                label: Some("relic-xr-multiview-after-prepass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear),
+                        store: color_store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
                 }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: timestamps,
-            occlusion_query_set: None,
-            multiview_mask: STEREO_MULTIVIEW_MASK,
-        })
+                timestamp_writes: timestamps,
+                occlusion_query_set: None,
+                multiview_mask: STEREO_MULTIVIEW_MASK,
+            },
+        )
     }
 
     /// Begins a single-pass stereoscopic (`multiview_mask = 0b11`) render pass clearing color and
@@ -170,29 +200,32 @@ impl<'a> MultiviewTarget<'a> {
             Some(msaa) => (msaa, Some(self.color_view), wgpu::StoreOp::Discard),
             None => (self.color_view, None, wgpu::StoreOp::Store),
         };
-        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("relic-xr-multiview-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear),
-                    store: color_store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: self.depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Discard,
+        self.begin(
+            encoder,
+            &wgpu::RenderPassDescriptor {
+                label: Some("relic-xr-multiview-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear),
+                        store: color_store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
                 }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: timestamps,
-            occlusion_query_set: None,
-            multiview_mask: STEREO_MULTIVIEW_MASK,
-        })
+                timestamp_writes: timestamps,
+                occlusion_query_set: None,
+                multiview_mask: STEREO_MULTIVIEW_MASK,
+            },
+        )
     }
 }
 
@@ -233,31 +266,38 @@ impl StereoMultiviewAttachments {
             ..Default::default()
         };
         let msaa_view = (samples > 1).then(|| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("relic-xr-multiview-msaa"),
+            formats
+                .create_stereo_attachment(
+                    device,
+                    &wgpu::TextureDescriptor {
+                        label: Some("relic-xr-multiview-msaa"),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: samples,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: formats.color,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TRANSIENT_ATTACHMENT,
+                        view_formats: &[],
+                    },
+                )
+                .create_view(&array_view_desc)
+        });
+        let depth_view = formats
+            .create_stereo_attachment(
+                device,
+                &wgpu::TextureDescriptor {
+                    label: Some("relic-xr-multiview-depth"),
                     size,
                     mip_level_count: 1,
                     sample_count: samples,
                     dimension: wgpu::TextureDimension::D2,
-                    format: formats.color,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    format: formats.depth,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
-                })
-                .create_view(&array_view_desc)
-        });
-        let depth_view = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("relic-xr-multiview-depth"),
-                size,
-                mip_level_count: 1,
-                sample_count: samples,
-                dimension: wgpu::TextureDimension::D2,
-                format: formats.depth,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
+                },
+            )
             .create_view(&array_view_desc);
         Self {
             width,
@@ -306,16 +346,20 @@ impl StereoMultiviewAttachments {
     }
 
     /// Pairs an acquired `2`-layer `D2Array` swapchain color view with these attachments.
+    ///
+    /// Attachments for a foveated swapchain are made with [`TargetFormats::foveated`].
     #[inline]
-    pub fn target<'a>(&'a self, color_array_view: &'a wgpu::TextureView) -> MultiviewTarget<'a> {
+    pub fn target<'a>(&'a self, color: impl Into<MultiviewColor<'a>>) -> MultiviewTarget<'a> {
+        let color = color.into();
         MultiviewTarget {
-            color_view: color_array_view,
+            color_view: color.view,
             msaa_view: self.msaa_view.as_ref(),
             depth_view: &self.depth_view,
             width: self.width,
             height: self.height,
             formats: self.formats,
             viewport: None,
+            foveation: color.foveation,
         }
     }
 }

@@ -38,7 +38,8 @@ impl SplatCutoff {
 }
 
 /// Builds the instanced elliptical splat WGSL shader, optionally enabling `enable f16;`
-/// half-precision fragment varyings and math when the device supports `SHADER_F16`.
+/// half-precision fragment varyings and math when the device can pass `f16` values between the
+/// shader stages.
 pub(super) fn splat_wgsl(shader_f16: bool, cutoff: SplatCutoff) -> String {
     let source = SPLAT_WGSL_TEMPLATE.replace("__CUTOFF__", cutoff.wgsl());
     if shader_f16 {

@@ -330,9 +330,9 @@ pub use wide_lines::{
 };
 #[cfg(feature = "xr")]
 pub use xr::{
-    EyeTarget, MultiviewTarget, SpaceWarpMotionTarget, StereoComposer, StereoCompositePass,
-    StereoDisplayMode, StereoMultiviewAttachments, StereoOffscreenTargets,
-    StereoSwapchainAttachments, StereoTarget,
+    EyeTarget, FoveationMap, MultiviewColor, MultiviewTarget, SpaceWarpMotionTarget,
+    StereoComposer, StereoCompositePass, StereoDisplayMode, StereoMultiviewAttachments,
+    StereoOffscreenTargets, StereoSwapchainAttachments, StereoTarget, supports_foveation,
 };
 
 /// Re-export of the GPU backend (`rune-gpu`) Relic is built against, with `util::StagingBelt`.
