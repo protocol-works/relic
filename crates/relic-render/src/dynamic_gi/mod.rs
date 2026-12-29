@@ -27,6 +27,31 @@ mod resources;
 #[cfg(feature = "compute")]
 mod trace_wgsl;
 
+#[cfg(test)]
+pub(crate) fn cross_backend_wgsl_sources() -> Vec<(&'static str, String)> {
+    #[cfg_attr(
+        not(feature = "compute"),
+        expect(unused_mut, reason = "compute appends trace/update")
+    )]
+    let mut out = vec![
+        (
+            "dynamic_gi/composite",
+            composite_wgsl::build_composite_wgsl(),
+        ),
+        (
+            "dynamic_gi/debug_probe",
+            composite_wgsl::build_debug_probe_wgsl(),
+        ),
+    ];
+    #[cfg(feature = "compute")]
+    {
+        out.push(("dynamic_gi/relocate", trace_wgsl::build_relocate_wgsl()));
+        out.push(("dynamic_gi/trace", trace_wgsl::build_trace_wgsl()));
+        out.push(("dynamic_gi/update", compute_wgsl::build_update_wgsl()));
+    }
+    out
+}
+
 use bytemuck::{Pod, Zeroable};
 use relic_core::{Camera, DynamicGiConfig, Scene};
 use wgpu::util::DeviceExt;

@@ -115,6 +115,8 @@ pub mod vat;
 pub mod virtual_shadows;
 #[cfg(feature = "water")]
 mod water;
+#[cfg(test)]
+mod wgsl_cross_backend_tests;
 mod wgsl_tokens;
 #[cfg(feature = "wide-lines")]
 pub mod wide_lines;

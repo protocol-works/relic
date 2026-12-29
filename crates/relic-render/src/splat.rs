@@ -64,6 +64,55 @@ mod pipeline;
 mod tests;
 mod wgsl;
 
+#[cfg(test)]
+pub(crate) fn cross_backend_wgsl_sources() -> Vec<(&'static str, String)> {
+    #[cfg_attr(
+        not(feature = "compute"),
+        expect(unused_mut, reason = "compute appends sort/project")
+    )]
+    let mut out = vec![
+        (
+            "splat/render_f32_discard",
+            wgsl::splat_wgsl(false, wgsl::SplatCutoff::Discard),
+        ),
+        (
+            "splat/render_f16_blend",
+            wgsl::splat_wgsl(true, wgsl::SplatCutoff::BlendZero),
+        ),
+        ("splat/oit_resolve", wgsl::SPLAT_OIT_RESOLVE_WGSL.to_owned()),
+    ];
+    #[cfg(feature = "compute")]
+    {
+        out.push(("splat/sort", wgsl::SPLAT_SORT_WGSL.to_owned()));
+        out.push(("splat/scatter", wgsl::SPLAT_SCATTER_WGSL.to_owned()));
+        out.push((
+            "splat/hi_t_accum",
+            gpu_project_wgsl::HI_T_ACCUM_WGSL.to_owned(),
+        ));
+        out.push((
+            "splat/hi_t_down2",
+            gpu_project_wgsl::HI_T_DOWN2_WGSL.to_owned(),
+        ));
+        out.push((
+            "splat/hi_t_cull",
+            gpu_project_wgsl::HI_T_CULL_WGSL.to_owned(),
+        ));
+        out.push((
+            "splat/compact_count",
+            gpu_project_wgsl::COMPACT_COUNT_WGSL.to_owned(),
+        ));
+        out.push((
+            "splat/compact_prefix",
+            gpu_project_wgsl::COMPACT_PREFIX_WGSL.to_owned(),
+        ));
+        out.push((
+            "splat/compact_scatter",
+            gpu_project_wgsl::COMPACT_SCATTER_WGSL.to_owned(),
+        ));
+    }
+    out
+}
+
 pub use footprint::SplatFootprint;
 pub use oit::SplatOitTargets;
 pub use pipeline::SplatUniforms;

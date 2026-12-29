@@ -208,6 +208,26 @@ use latlong::{EquirectMips, PROJECTION_TAPS, projected_levels};
 pub(crate) use probe::{CubeProbe, ProbeBaker};
 use shaders::{CUBE_FACE_WGSL, EQUIRECT_TO_CUBE_WGSL, GRAB_CHAIN_WGSL, IBL_BAKE_WGSL, SKYBOX_WGSL};
 
+#[cfg(test)]
+pub(crate) fn cross_backend_wgsl_sources() -> Vec<(&'static str, String)> {
+    vec![
+        ("ibl/bake", IBL_BAKE_WGSL.to_owned()),
+        (
+            "ibl/equirect_to_cube",
+            format!(
+                "const SOURCE_SIZE: f32 = {IBL_SPECULAR_SIZE}.0;\n\
+                 const TAPS: u32 = {PROJECTION_TAPS}u;\n\
+                 {CUBE_FACE_WGSL}{EQUIRECT_TO_CUBE_WGSL}"
+            ),
+        ),
+        (
+            "ibl/skybox",
+            format!("{}\n{SKYBOX_WGSL}", crate::post::TONEMAP_AGX_WGSL),
+        ),
+        ("ibl/grab_chain", GRAB_CHAIN_WGSL.to_owned()),
+    ]
+}
+
 fn create_fullscreen_ibl_pipeline(
     device: &wgpu::Device,
     label: &str,
