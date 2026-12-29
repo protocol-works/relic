@@ -143,6 +143,7 @@ wgpu = { package = "rune-gpu", git = "https://github.com/anomalyco/rune", rev = 
 [dev-dependencies]
 png.workspace = true
 relic-anim.workspace = true
+rune-wgsl = { git = "https://github.com/anomalyco/rune", rev = "655bc81815c098acc08d41abcd5fd0a6e81ec307", default-features = false, features = ["hlsl", "msl", "spv"] }
 relic-character.workspace = true
 relic-image = { workspace = true, features = ["ktx2"] }
 relic-physics.workspace = true

@@ -29,6 +29,34 @@ mod particles;
 mod taa_mask;
 mod trimesh_stamp;
 
+#[cfg(test)]
+pub(crate) fn cross_backend_wgsl_sources() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "compute/particles_render",
+            particles::PARTICLE_RENDER_WGSL.to_owned(),
+        ),
+        (
+            "compute/particles_render_f16",
+            particles::PARTICLE_RENDER_F16_WGSL.to_owned(),
+        ),
+        (
+            "compute/cloth_render_f32",
+            cloth_wgsl::cloth_render_wgsl(false),
+        ),
+        (
+            "compute/cloth_render_f16",
+            cloth_wgsl::cloth_render_wgsl(true),
+        ),
+        ("compute/cull_sync", cull_wgsl::CULL_SYNC_WGSL.to_owned()),
+        ("compute/cull_pass", cull_wgsl::CULL_PASS_WGSL.to_owned()),
+        (
+            "compute/cull_compact",
+            cull_wgsl::CULL_COMPACT_WGSL.to_owned(),
+        ),
+    ]
+}
+
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;

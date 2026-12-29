@@ -47,6 +47,10 @@ mod film;
 mod froxel;
 #[cfg(feature = "volumetric-fog")]
 mod froxel_fog;
+#[cfg(all(test, feature = "volumetric-fog"))]
+pub(crate) fn froxel_fog_wgsl_sources() -> Vec<(&'static str, String)> {
+    froxel_fog::cross_backend_wgsl_sources()
+}
 mod froxel_sources;
 mod fused_wgsl;
 mod introspect;
