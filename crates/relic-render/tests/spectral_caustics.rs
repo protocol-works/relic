@@ -485,11 +485,15 @@ fn spectral_caustics_1600x900_gpu_pass_latency_benchmark() {
         eprintln!(
             "[spectral_caustics 1600x900] 256x256 photons -> 512x512 Rgba16Float: median={median_ms:.3} ms, p90={p90_ms:.3} ms ({last_breakdown})"
         );
-        // Relaxed CI assertion in debug builds; target in `--release` on Metal is < 0.85 ms.
-        let budget_ms = if cfg!(debug_assertions) { 4.0 } else { 0.85 };
-        assert!(
-            median_ms < budget_ms,
-            "spectral caustics 1600x900 median GPU latency {median_ms:.3} ms exceeded {budget_ms:.2} ms budget"
-        );
+        // Enforce tight hardware-GPU latency budget only on real GPUs (software adapters like
+        // Linux CI Lavapipe rasterize 1600×900 on CPU in ~60 ms).
+        let is_cpu_adapter = gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+        if !is_cpu_adapter {
+            let budget_ms = if cfg!(debug_assertions) { 4.0 } else { 0.85 };
+            assert!(
+                median_ms < budget_ms,
+                "spectral caustics 1600x900 median GPU latency {median_ms:.3} ms exceeded {budget_ms:.2} ms budget"
+            );
+        }
     }
 }

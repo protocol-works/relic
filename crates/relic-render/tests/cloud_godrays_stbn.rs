@@ -338,10 +338,13 @@ fn cloud_shadow_map_and_froxel_godrays_1600x900_gpu_latency_benchmark() {
         eprintln!(
             "[cloud_godrays_stbn 1600x900] 512x512 R16Float cloud_shadow: median={med_shadow:.3} ms, p90={p90_shadow:.3} ms | froxel_fog+STBN: median={med_fog:.3} ms"
         );
-        let budget_ms = if cfg!(debug_assertions) { 1.0 } else { 0.15 };
-        assert!(
-            med_shadow < budget_ms,
-            "512x512 R16Float cloud shadow map median latency {med_shadow:.3} ms exceeded {budget_ms:.2} ms budget"
-        );
+        let is_cpu_adapter = gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+        if !is_cpu_adapter {
+            let budget_ms = if cfg!(debug_assertions) { 1.0 } else { 0.15 };
+            assert!(
+                med_shadow < budget_ms,
+                "512x512 R16Float cloud shadow map median latency {med_shadow:.3} ms exceeded {budget_ms:.2} ms budget"
+            );
+        }
     }
 }
