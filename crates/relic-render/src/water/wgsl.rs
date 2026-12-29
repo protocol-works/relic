@@ -49,24 +49,35 @@ struct Uniforms {
 @group(0) @binding(6) var ripple_sampler: sampler;
 @group(0) @binding(7) var environment: texture_cube<f32>;
 
+struct VertIn {
+    // Corner of the unit rectangle on the local XZ plane, or a point of a course.
+    @location(0) position: vec3<f32>,
+    // Local axes of the surface there: +X (towards the left bank) and +Z (downstream).
+    @location(1) across: vec3<f32>,
+    @location(2) along: vec3<f32>,
+    // Where the ripples count it, in multiples of the size.
+    @location(3) plane: vec2<f32>,
+};
+
 struct VertOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     // Position on the surface in world units along its local X and Z axes.
     @location(1) plane_pos: vec2<f32>,
+    // World axes of the surface here; read for a course alone.
+    @location(4) across: vec3<f32>,
+    @location(5) along: vec3<f32>,
 };
 
 @vertex
-fn vs_main(@builtin(vertex_index) vi: u32) -> VertOut {
-    // Two counter-clockwise triangles on the local XZ plane, facing +Y.
-    var corners = array<vec2<f32>, 6>(
-        vec2<f32>(-0.5, 0.5), vec2<f32>(0.5, 0.5), vec2<f32>(0.5, -0.5),
-        vec2<f32>(-0.5, 0.5), vec2<f32>(0.5, -0.5), vec2<f32>(-0.5, -0.5),
-    );
-    let corner = corners[vi] * u.size_fog.xy;
-    let world = u.world * vec4<f32>(corner.x, 0.0, corner.y, 1.0);
+fn vs_main(vertex: VertIn) -> VertOut {
+    let corner = vertex.plane * u.size_fog.xy;
+    let size = vec3<f32>(u.size_fog.x, 1.0, u.size_fog.y);
+    let world = u.world * vec4<f32>(vertex.position * size, 1.0);
     var out: VertOut;
     out.world_pos = world.xyz;
+    out.across = (u.world * vec4<f32>(vertex.across, 0.0)).xyz;
+    out.along = (u.world * vec4<f32>(vertex.along, 0.0)).xyz;
     out.plane_pos = corner * vec2<f32>(u.axis_x.w, u.axis_z.w);
     out.clip_pos = u.view_proj * world;
     return out;
@@ -194,7 +205,14 @@ fn rotate_env_y(v: vec3<f32>, cos_yaw: f32, sin_yaw: f32) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-    let up = u.axis_y.xyz;
+    var axis_x = u.axis_x.xyz;
+    var axis_z = u.axis_z.xyz;
+    var up = u.axis_y.xyz;
+    if has_flag(16u) {
+        axis_x = normalize(in.across);
+        axis_z = normalize(in.along);
+        up = normalize(cross(axis_z, axis_x));
+    }
     let to_eye = u.camera_distortion.xyz - in.world_pos;
     let dist = length(to_eye);
     let view = to_eye / max(dist, 1e-6);
@@ -221,7 +239,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
     // Ripples flatten out towards the shore, where the water is a film.
     let slope = slope_full * shore;
-    let normal = normalize(u.axis_x.xyz * slope.x + u.axis_z.xyz * slope.y + up);
+    let normal = normalize(axis_x * slope.x + axis_z * slope.y + up);
 
     // Body light from sun, ambient, and environment map.
     var body_light = u.body_light.rgb;

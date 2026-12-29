@@ -15,6 +15,8 @@ pub struct InstanceDraw<'a> {
     pub material: StandardMaterial,
     /// `[pickable, cast_shadow, receive_shadow, frustum_culled, reflect_in_mirrors]`.
     pub flags: [bool; 5],
+    /// [`InstancedMesh::render_order`].
+    pub render_order: i32,
     /// Changes with every edit to the instance matrices or tints.
     pub version: u64,
 }
@@ -33,6 +35,7 @@ impl InstancedMesh {
             receive_shadow,
             frustum_culled,
             reflect_in_mirrors,
+            render_order,
             geometry,
             // Derived from `geometry`.
             geometry_aabb: _,
@@ -57,6 +60,7 @@ impl InstancedMesh {
                 *frustum_culled,
                 *reflect_in_mirrors,
             ],
+            render_order: *render_order,
             version: *version,
         }
     }

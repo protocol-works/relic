@@ -35,8 +35,8 @@
 //!    against one `Mesh` node per prop.
 //! 10. **Skinned and VAT meshes**: a frame filled by skinned spheres, and one filled by bicubic
 //!     VAT sheets, each under one shadowed sun. `--skinned-vat-only` runs just these.
-//!     `--scenes-only [--scene=<text>]` runs the heavy scenes of 2, 8, 9 and 10 with the GPU time
-//!     of every pass, and `--splats-only` runs 7 alone.
+//!     `--scenes-only [--scene=<text>]` runs the heavy scenes of 2, 8, 9 and 10, and a field of
+//!     fading instances, with the GPU time of every pass, and `--splats-only` runs 7 alone.
 //! 11. **Surface detail**: a close-up of a stone floor and a brick wall filling the frame, with
 //!     plain materials and with detail maps and parallax occlusion.
 

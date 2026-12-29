@@ -423,11 +423,9 @@ impl Renderer {
         if scene.decals().iter().any(|d| vis_of(d.node)) {
             return false;
         }
-        if scene
-            .waters()
-            .iter()
-            .any(|w| vis_of(w.node) && (self.water_scene_capture || w.surface.planar_reflection))
-        {
+        if scene.waters().iter().filter(|w| vis_of(w.node)).any(|w| {
+            self.water_scene_capture || (w.surface.planar_reflection && w.course.is_none())
+        }) {
             return false;
         }
         if scene.has_transmissive_materials() {

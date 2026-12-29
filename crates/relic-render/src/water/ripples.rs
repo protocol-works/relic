@@ -496,7 +496,7 @@ pub(crate) fn inject_ripples_wgsl(base_wgsl: &str) -> String {
 
     let vs_assign_anchor = "out.plane_pos = corner * vec2<f32>(u.axis_x.w, u.axis_z.w);";
     let vs_assign_replacement = "out.plane_pos = corner * vec2<f32>(u.axis_x.w, u.axis_z.w);\n    \
-        out.surface_uv = corners[vi] + vec2<f32>(0.5, 0.5);";
+        out.surface_uv = vertex.plane + vec2<f32>(0.5, 0.5);";
 
     let fs_slope_anchor = "let slope_full = ripple_slope(in.plane_pos);";
     let fs_slope_replacement = "var slope_full = ripple_slope(in.plane_pos);\n    \
@@ -569,7 +569,7 @@ mod tests {
         let patched = inject_ripples_wgsl(super::super::WATER_WGSL);
         assert!(patched.contains("@binding(8) var sim_ripples"));
         assert!(patched.contains("@location(2) surface_uv"));
-        assert!(patched.contains("out.surface_uv = corners[vi]"));
+        assert!(patched.contains("out.surface_uv = vertex.plane"));
         assert!(patched.contains("if has_flag(8u)"));
     }
 

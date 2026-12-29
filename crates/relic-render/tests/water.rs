@@ -9,10 +9,12 @@
 use relic_core::glam::{Quat, Vec2, Vec3};
 use relic_core::{
     AmbientLight, BoxGeometry, Camera, DirectionalLight, EnvPreset, Mesh, OrthographicCamera,
-    PerspectiveCamera, PlaneGeometry, RenderTarget, Scene, StandardMaterial, Water, WaterSurface,
-    WaveLayer,
+    PerspectiveCamera, PhysicalMaterial, PlaneGeometry, RenderTarget, Scene, StandardMaterial,
+    Water, WaterCourse, WaterSection, WaterSurface, WaveLayer,
 };
-use relic_render::{GpuContext, MAX_WATER_REFLECTIONS, OffscreenTarget, Renderer, TargetFormats};
+use relic_render::{
+    GpuContext, GpuContextOptions, MAX_WATER_REFLECTIONS, OffscreenTarget, Renderer, TargetFormats,
+};
 
 const SIZE: u32 = 96;
 
@@ -691,5 +693,207 @@ fn shallow_water_ripple_impulse_visibly_perturbs_rendered_water() {
     assert!(
         diff_pixels > 40 && max_delta > 25.0,
         "expanding ripple ring must visibly perturb rendered water (diff_pixels={diff_pixels}, max_delta={max_delta:.1})"
+    );
+}
+
+#[test]
+fn water_with_a_clock_of_its_own_stands_still_and_runs_backwards() {
+    let Some(gpu) = gpu() else { return };
+    let camera = low_camera();
+    let lake = WaterSurface::lake();
+    let at = |surface, time| Frame::render(&gpu, &post_scene(surface, time), &camera);
+    let early = at(lake, 0.5);
+    let late = at(lake, 2.0);
+    assert!(early.water_difference(&late) > 1.0);
+    assert_eq!(early.0, at(lake.with_clock(0.5), 9.0).0, "it stands still");
+    assert_eq!(late.0, at(lake.with_clock(2.0), 9.0).0);
+    assert_eq!(lake.with_clock(f32::NAN).time(3.0), 0.0);
+}
+
+#[test]
+fn glass_shows_the_water_behind_it_only_where_asked() {
+    let Some(gpu) = gpu() else { return };
+    let water = still()
+        .with_reflectivity(0.0)
+        .with_colors_hex(0x0000ff, 0x0000ff)
+        .with_clarity(0.05)
+        .with_shore_softness(0.0);
+    let scene = |surface, roughness| {
+        let mut scene = sloping_bed(Some(surface));
+        scene.add(
+            Mesh::new(
+                BoxGeometry::new(0.6, 0.1, 0.6),
+                PhysicalMaterial::refractive_glass(0xffffff, 1.0, roughness)
+                    .with_thickness(0.1)
+                    .with_clearcoat(0.0, 0.08)
+                    .with_rim(0.0),
+            )
+            .with_xyz(-0.6, 2.0, 0.0),
+        );
+        scene
+    };
+    // Clear glass reads the sharp copy of the picture and frosted glass the blurred ones.
+    for (samples, roughness) in [(1, 0.04), (4, 0.04), (1, 0.2), (4, 0.2)] {
+        let formats = TargetFormats {
+            samples,
+            ..TargetFormats::default()
+        };
+        let render = |s: &Scene| Frame::draw(&gpu, s, &top_down(), formats, false);
+        let dry = render(&scene(water, roughness)).at(-0.6, 0.0);
+        let wet = render(&scene(water.with_behind_glass(true), roughness));
+        let (through, beside) = (wet.at(-0.6, 0.0), wet.at(-0.6, 0.7));
+        let blue = |c: [f32; 3]| c[2] > c[0] * 1.5;
+        assert!(
+            dry[0] > 60.0 && !blue(dry),
+            "the bed without its water: {dry:?}"
+        );
+        assert!(blue(beside), "the water itself: {beside:?}");
+        assert!(
+            blue(through),
+            "{samples}x, roughness {roughness}: blue water through the glass: {through:?}, was {dry:?}"
+        );
+    }
+}
+
+#[test]
+fn glass_does_not_smear_the_last_row_of_the_picture() {
+    let Some(gpu) = gpu() else { return };
+    let options = GpuContextOptions::default().with_shader_f16(true);
+    let half =
+        GpuContext::headless_with(options).expect("a device with half floats if it has them");
+    let camera = PerspectiveCamera::new(0.6, 1.0, 0.1, 60.0)
+        .look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO)
+        .into_camera();
+    // Plain glass has a shader of its own; a clear coat takes the full one.
+    let every = [-0.6_f32, 0.6].map(|tilt| [0.0, 0.01].map(|coat| (tilt, coat)));
+    for ((tilt, coat), gpu) in
+        (every.as_flattened().iter()).flat_map(|&glass| [(glass, &gpu), (glass, &half)])
+    {
+        let mut scene = dark_scene();
+        for i in -12..=12 {
+            let hex = if i % 2 == 0 { 0xff0000 } else { 0x0000ff };
+            scene.add(
+                Mesh::new(
+                    BoxGeometry::new(6.0, 0.2, 0.1),
+                    StandardMaterial::emissive_hex(hex, 1.0),
+                )
+                .with_xyz(0.0, i as f32 * 0.2, -2.0),
+            );
+        }
+        scene.add(
+            Mesh::new(
+                PlaneGeometry::new(6.0, 6.0),
+                PhysicalMaterial::refractive_glass(0xffffff, 1.8, 0.04)
+                    .with_thickness(1.5)
+                    .with_clearcoat(coat, 0.08)
+                    .with_rim(0.0),
+            )
+            .with_xyz(0.0, 0.0, 1.0)
+            .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2 + tilt)),
+        );
+        let frame = Frame::render(gpu, &scene, &camera);
+        let red: Vec<bool> = (0..SIZE)
+            .map(|y| frame.pixel(SIZE / 2, y))
+            .map(|c| c[0] > c[2])
+            .collect();
+        let stripes = red.chunk_by(|a, b| a == b).map(<[bool]>::len);
+        let (count, longest) = stripes.fold((0, 0), |(n, l), run| (n + 1, l.max(run)));
+        assert!(
+            count > 8 && longest < 12,
+            "tilt {tilt}, coat {coat}: {count} stripes, the longest {longest} px"
+        );
+    }
+}
+
+/// Sections of a river of half width `half` through `points`, which are its middle.
+fn course(half: f32, points: &[Vec3]) -> WaterCourse {
+    let mut along = 0.0;
+    WaterCourse::new(points.iter().enumerate().map(|(i, &middle)| {
+        let on = points[(i + 1).min(points.len() - 1)] - points[i.saturating_sub(1)];
+        along += middle.distance(points[i.saturating_sub(1)]);
+        WaterSection {
+            middle,
+            right: on.cross(Vec3::Y).normalize_or(Vec3::X) * half,
+            along,
+        }
+    }))
+}
+
+#[test]
+fn a_straight_course_looks_like_the_rectangle_it_covers() {
+    let Some(gpu) = gpu() else { return };
+    // A low sun ahead glitters on every ripple, so that a pattern in the wrong place shows.
+    let build = |water: Water| {
+        let mut scene = dark_scene().with_directional_light(DirectionalLight::new(
+            Vec3::new(0.2, 0.5, -1.0).normalize(),
+            3.0,
+        ));
+        scene.time = 0.7;
+        scene.add_water(water.with_surface(WaterSurface::stream(Vec2::new(0.0, 1.5))));
+        Frame::render(&gpu, &scene, &low_camera())
+    };
+    let size = Vec2::new(12.0, 16.0);
+    // Downstream is +Z and the left bank +X, as in the rectangle.
+    let river = WaterCourse::new((0..=8).map(|k| {
+        let z = size.y * (k as f32 / 8.0 - 0.5);
+        WaterSection {
+            middle: Vec3::new(0.0, 0.0, z),
+            right: Vec3::NEG_X * size.x * 0.5,
+            along: z,
+        }
+    }));
+    let flat = build(Water::new(size.x, size.y));
+    let along = build(Water::along(river));
+    let still = build(Water::new(size.x, size.y).with_position(Vec3::X * 0.4));
+    assert!(flat.water_difference(&still) > 2.0, "nothing to compare");
+    let off = flat.water_difference(&along);
+    assert!(off < 0.2, "{off} of 255 apart");
+}
+
+#[test]
+fn a_river_keeps_to_its_course_and_its_upper_side_is_up() {
+    let Some(gpu) = gpu() else { return };
+    // Down from the left, round a bend, and out at the bottom of the picture.
+    let points: Vec<Vec3> = (0..=24)
+        .map(|k| {
+            let turn = std::f32::consts::FRAC_PI_2 * k as f32 / 24.0;
+            Vec3::new(-1.0 + turn.sin(), 0.1 - 0.004 * k as f32, 1.0 - turn.cos())
+        })
+        .collect();
+    let mut scene = dark_scene()
+        .with_background(0xff0000)
+        .with_ambient_light(AmbientLight::new(0xffffff, 1.0));
+    let water = Water::along(course(0.2, &points)).with_surface(
+        still()
+            .with_colors_hex(0x00ff00, 0x00ff00)
+            .with_reflectivity(0.0),
+    );
+    let node = scene.add_water(water);
+    let picture = Frame::render(&gpu, &scene, &top_down());
+    let at = |x: f32, z: f32| picture.at(x, z);
+    let is_water = |c: [f32; 3]| c[1] > 60.0 && c[1] > 2.0 * c[0];
+    let on_it = points[12];
+    assert!(is_water(at(on_it.x, on_it.z)), "{:?}", at(on_it.x, on_it.z));
+    assert!(is_water(at(-0.9, 0.0)) && is_water(at(0.0, 0.9)));
+    // Inside the bend and outside it there is none, though both lie in its box.
+    assert!(!is_water(at(-0.8, 0.8)) && !is_water(at(0.4, -0.4)));
+
+    // Too short to be a river, and with nonsense in it: nothing is drawn and nothing breaks.
+    if let Some(entry) = scene.water_mut(node) {
+        let one = course(0.2, &points[..1]).sections().to_vec();
+        let broken = WaterSection {
+            along: f32::NAN,
+            ..one[0]
+        };
+        entry.course = Some(WaterCourse::new([one[0], broken]).into());
+    }
+    let empty = Frame::render(&gpu, &scene, &top_down());
+    assert!(
+        empty
+            .0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|c| c[0] > 200 && c[1] < 60)
     );
 }

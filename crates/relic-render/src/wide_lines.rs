@@ -11,16 +11,19 @@
 //! * Per-segment **HDR emissive intensity** so bloom catches neon wireframes and energy rails
 //!   cleanly without extra geometry.
 
+mod wgsl;
+
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use relic_core::{Camera, Fog};
+use relic_core::{Camera, Fog, LineGlow, Projection};
 use wgpu::util::DeviceExt;
 
 use crate::color_hook::ColorHookBinding;
 use crate::context::{TargetFormats, color_target, uniform_entry};
 use crate::line::LineBlend;
+use wgsl::WIDE_LINE_WGSL;
 
 const ADDITIVE_BLENDING: wgpu::BlendState = wgpu::BlendState {
     color: wgpu::BlendComponent {
@@ -35,7 +38,7 @@ const ADDITIVE_BLENDING: wgpu::BlendState = wgpu::BlendState {
     },
 };
 
-/// One hardware-instanced 3D wide line segment (64 bytes, 16-byte aligned).
+/// One hardware-instanced 3D wide line segment (80 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct WideLineSegment {
@@ -49,6 +52,8 @@ pub struct WideLineSegment {
     pub color_start: [f32; 4],
     /// **Linear** RGBA color at the end endpoint.
     pub color_end: [f32; 4],
+    /// `[reach, strength, heat, 0.0]` of a [`LineGlow`]; a `reach` of `0.0` draws a plain line.
+    pub glow: [f32; 4],
 }
 
 impl WideLineSegment {
@@ -62,6 +67,7 @@ impl WideLineSegment {
             end_emissive: [end.x, end.y, end.z, 1.0],
             color_start: color,
             color_end: color,
+            glow: [0.0; 4],
         }
     }
 
@@ -75,6 +81,7 @@ impl WideLineSegment {
             end_emissive: [end.x, end.y, end.z, 1.0],
             color_start: color,
             color_end: color,
+            glow: [0.0; 4],
         }
     }
 
@@ -92,6 +99,21 @@ impl WideLineSegment {
     #[must_use]
     pub fn with_emissive(mut self, emissive: f32) -> Self {
         self.end_emissive[3] = emissive.max(0.0);
+        self
+    }
+}
+
+impl WideLineSegment {
+    /// Draws the segment as a glowing tube, for [`LineBlend::Additive`].
+    #[inline]
+    #[must_use]
+    pub fn with_glow(mut self, glow: LineGlow) -> Self {
+        self.glow = [
+            glow.reach.max(1.0),
+            glow.strength.max(0.0),
+            glow.heat.clamp(0.0, 1.0),
+            0.0,
+        ];
         self
     }
 }
@@ -139,7 +161,9 @@ pub struct WideLineUniforms {
     pub viewport: [f32; 4],
     /// **Linear** RGB fog color (`w = 1.0`).
     pub fog_color: [f32; 4],
-    /// `[fog_near, fog_range, proj_y_scale, 0.0]`, where `proj_y_scale = proj[1][1] * 0.5 * height`.
+    /// `[fog_near, fog_range, proj_y_scale, near]`, where `proj_y_scale = proj[1][1] * 0.5 * height`
+    /// and `near` is the distance at which lines that run past the eye are cut: the near plane of a
+    /// perspective camera, `0.0` for an orthographic one.
     pub fog_params: [f32; 4],
 }
 
@@ -153,6 +177,11 @@ impl WideLineUniforms {
         let view = camera.view_matrix();
         let view_proj = proj * view;
         let proj_y_scale = proj.y_axis.y.abs() * 0.5 * h;
+        let near = match camera.projection {
+            Projection::Orthographic { .. } => 0.0,
+            Projection::Perspective { near, .. }
+            | Projection::AsymmetricPerspective { near, .. } => near,
+        };
         let (fog_rgb, fog_near, fog_range) = match fog {
             Some(f) => (f.color, f.near, (f.far - f.near).max(0.0)),
             None => ([0.0, 0.0, 0.0], 0.0, 0.0),
@@ -162,170 +191,18 @@ impl WideLineUniforms {
             camera_pos: [camera.eye.x, camera.eye.y, camera.eye.z, 1.0],
             viewport: [w, h, 1.0 / w, 1.0 / h],
             fog_color: [fog_rgb[0], fog_rgb[1], fog_rgb[2], 1.0],
-            fog_params: [fog_near, fog_range, proj_y_scale, 0.0],
+            fog_params: [fog_near, fog_range, proj_y_scale, near],
         }
     }
 }
 
-const WIDE_LINE_ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+const WIDE_LINE_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
     0 => Float32x4,
     1 => Float32x4,
     2 => Float32x4,
     3 => Float32x4,
+    4 => Float32x4,
 ];
-
-const WIDE_LINE_WGSL: &str = r#"
-struct WideLineUniforms {
-    view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
-    viewport: vec4<f32>,
-    fog_color: vec4<f32>,
-    fog_params: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> u: WideLineUniforms;
-
-struct SegIn {
-    @location(0) start_width: vec4<f32>,
-    @location(1) end_emissive: vec4<f32>,
-    @location(2) color_start: vec4<f32>,
-    @location(3) color_end: vec4<f32>,
-};
-
-struct VertOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) local_px: vec2<f32>,
-    @location(1) radius_a_b: vec2<f32>,
-    @location(2) seg_len_emissive: vec2<f32>,
-    @location(3) color: vec4<f32>,
-    @location(4) world_pos: vec3<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32, seg: SegIn) -> VertOut {
-    var out: VertOut;
-    var a_world = seg.start_width.xyz;
-    var b_world = seg.end_emissive.xyz;
-    var col_a = seg.color_start;
-    var col_b = seg.color_end;
-    var clip_a = u.view_proj * vec4<f32>(a_world, 1.0);
-    var clip_b = u.view_proj * vec4<f32>(b_world, 1.0);
-
-    // Clip segments against the near camera plane so lines extending behind the eye do not invert.
-    let eps = 0.001;
-    if (clip_a.w < eps) && (clip_b.w < eps) {
-        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
-        out.local_px = vec2<f32>(0.0, 0.0);
-        out.radius_a_b = vec2<f32>(0.5, 0.5);
-        out.seg_len_emissive = vec2<f32>(0.0, 0.0);
-        out.color = vec4<f32>(0.0);
-        out.world_pos = vec3<f32>(0.0);
-        return out;
-    }
-    if clip_a.w < eps {
-        let t = (eps - clip_a.w) / max(clip_b.w - clip_a.w, 1e-6);
-        clip_a = mix(clip_a, clip_b, t);
-        a_world = mix(a_world, b_world, t);
-        col_a = mix(col_a, col_b, t);
-    } else if clip_b.w < eps {
-        let t = (eps - clip_b.w) / max(clip_a.w - clip_b.w, 1e-6);
-        clip_b = mix(clip_b, clip_a, t);
-        b_world = mix(b_world, a_world, t);
-        col_b = mix(col_b, col_a, t);
-    }
-
-    let ndc_a = clip_a.xyz / clip_a.w;
-    let ndc_b = clip_b.xyz / clip_b.w;
-    let px_a = vec2<f32>(
-        (ndc_a.x * 0.5 + 0.5) * u.viewport.x,
-        (0.5 - ndc_a.y * 0.5) * u.viewport.y,
-    );
-    let px_b = vec2<f32>(
-        (ndc_b.x * 0.5 + 0.5) * u.viewport.x,
-        (0.5 - ndc_b.y * 0.5) * u.viewport.y,
-    );
-    let delta = px_b - px_a;
-    let seg_len = length(delta);
-    let dir = select(vec2<f32>(1.0, 0.0), delta / seg_len, seg_len > 1e-4);
-    let perp = vec2<f32>(-dir.y, dir.x);
-
-    let raw_w = seg.start_width.w;
-    var r_a: f32;
-    var r_b: f32;
-    if raw_w >= 0.0 {
-        r_a = max(0.5 * raw_w, 0.25);
-        r_b = r_a;
-    } else {
-        let ww = -raw_w;
-        r_a = max(0.5 * ww * u.fog_params.z / max(clip_a.w, 1e-4), 0.25);
-        r_b = max(0.5 * ww * u.fog_params.z / max(clip_b.w, 1e-4), 0.25);
-    }
-
-    let aa = 1.5;
-    let pad = max(r_a, r_b) + aa;
-
-    // 2 triangles (6 vertices): (0, 1, 2), (2, 1, 3) across (start/end, -/+ perp).
-    var is_end = false;
-    var v_sign = -1.0;
-    if vid == 1u {
-        is_end = false;
-        v_sign = 1.0;
-    } else if vid == 2u {
-        is_end = true;
-        v_sign = -1.0;
-    } else if vid == 3u {
-        is_end = true;
-        v_sign = -1.0;
-    } else if vid == 4u {
-        is_end = false;
-        v_sign = 1.0;
-    } else if vid == 5u {
-        is_end = true;
-        v_sign = 1.0;
-    }
-
-    let along = select(-pad, seg_len + pad, is_end);
-    let side = v_sign * pad;
-    let pos_px = px_a + dir * along + perp * side;
-
-    let out_ndc_x = (pos_px.x * u.viewport.z) * 2.0 - 1.0;
-    let out_ndc_y = 1.0 - (pos_px.y * u.viewport.w) * 2.0;
-
-    let t = clamp(select(0.0, along / seg_len, seg_len > 1e-4), 0.0, 1.0);
-    let ndc_z = mix(ndc_a.z, ndc_b.z, t) * 0.99998;
-    let clip_w = mix(clip_a.w, clip_b.w, t);
-
-    out.clip_pos = vec4<f32>(out_ndc_x * clip_w, out_ndc_y * clip_w, ndc_z * clip_w, clip_w);
-    out.local_px = vec2<f32>(along, side);
-    out.radius_a_b = vec2<f32>(r_a, r_b);
-    out.seg_len_emissive = vec2<f32>(seg_len, max(seg.end_emissive.w, 0.0));
-    out.color = mix(col_a, col_b, t);
-    out.world_pos = mix(a_world, b_world, t);
-    return out;
-}
-
-@fragment
-fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
-    let seg_len = in.seg_len_emissive.x;
-    let cx = clamp(in.local_px.x, 0.0, seg_len);
-    let t = select(0.0, cx / seg_len, seg_len > 1e-4);
-    let radius = mix(in.radius_a_b.x, in.radius_a_b.y, t);
-    let dist_px = length(in.local_px - vec2<f32>(cx, 0.0));
-    let coverage = 1.0 - smoothstep(max(radius - 0.75, 0.0), radius + 0.75, dist_px);
-    if coverage <= 0.001 {
-        discard;
-    }
-
-    var rgb = in.color.rgb * in.seg_len_emissive.y;
-    if u.fog_params.y > 0.0001 {
-        let dist = length(in.world_pos - u.camera_pos.xyz);
-        let fog = clamp((dist - u.fog_params.x) / u.fog_params.y, 0.0, 1.0);
-        rgb = mix(rgb, u.fog_color.rgb, fog);
-    }
-    //@hook:    return vec4<f32>(_relic_hook(rgb, in.world_pos), in.color.a * coverage);
-    return vec4<f32>(rgb, in.color.a * coverage); //@nohook
-}
-"#;
 
 const fn blend_index(blend: LineBlend) -> usize {
     match blend {
@@ -545,6 +422,7 @@ pub(crate) fn push_transformed_wide_entry(
     width: f32,
     width_world: bool,
     emissive: f32,
+    glow: Option<LineGlow>,
 ) {
     let scale = if width_world {
         world.to_scale_rotation_translation().0.abs().max_element()
@@ -561,10 +439,10 @@ pub(crate) fn push_transformed_wide_entry(
         } else {
             WideLineSegment::px(a, b, effective_w, pair[0].color)
         };
-        out.push(
-            seg.with_colors(pair[0].color, pair[1].color)
-                .with_emissive(emissive),
-        );
+        let seg = seg
+            .with_colors(pair[0].color, pair[1].color)
+            .with_emissive(emissive);
+        out.push(glow.map_or(seg, |glow| seg.with_glow(glow)));
     }
 }
 
@@ -617,6 +495,10 @@ impl WideLinesState {
         entry: &relic_core::LineEntry,
         blend: LineBlend,
     ) {
+        let (blend, depth_write) = match entry.glow {
+            Some(_) => (LineBlend::Additive, false),
+            None => (blend, entry.depth_write),
+        };
         let start = self.segments.len() as u32;
         push_transformed_wide_entry(
             &mut self.segments,
@@ -625,12 +507,13 @@ impl WideLinesState {
             entry.width,
             entry.width_world,
             entry.emissive,
+            entry.glow,
         );
         let end = self.segments.len() as u32;
         if start == end {
             return;
         }
-        let target = if blend == LineBlend::Opaque && entry.depth_write {
+        let target = if blend == LineBlend::Opaque && depth_write {
             &mut self.opaque_draws
         } else {
             &mut self.transparent_draws
@@ -638,14 +521,14 @@ impl WideLinesState {
         if let Some(last) = target.last_mut()
             && last.range.end == start
             && last.blend == blend
-            && last.depth_write == entry.depth_write
+            && last.depth_write == depth_write
         {
             last.range.end = end;
         } else {
             target.push(WideLineDraw {
                 range: start..end,
                 blend,
-                depth_write: entry.depth_write,
+                depth_write,
             });
         }
     }
@@ -718,7 +601,7 @@ mod tests {
 
     #[test]
     fn wide_line_layouts_are_16_byte_aligned_and_polyline_builders_work() {
-        assert_eq!(std::mem::size_of::<WideLineSegment>(), 64);
+        assert_eq!(std::mem::size_of::<WideLineSegment>(), 80);
         assert_eq!(std::mem::size_of::<WideLineSegment>() % 16, 0);
         assert_eq!(std::mem::size_of::<WideLineUniforms>(), 128);
         assert_eq!(std::mem::size_of::<WideLineUniforms>() % 16, 0);
@@ -806,6 +689,140 @@ mod tests {
         };
         let hdr_pass = WideLinePass::new(&gpu.device, hdr_formats, 4);
         assert_eq!(hdr_pass.segment_count(), 0);
+    }
+
+    #[test]
+    fn a_tube_that_runs_past_the_eye_keeps_its_thickness() {
+        use relic_core::PerspectiveCamera;
+
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let formats = TargetFormats {
+            samples: 1,
+            ..TargetFormats::default()
+        };
+        let (w, h) = (64_u32, 64_u32);
+        let target = OffscreenTarget::new(&gpu.device, w, h, formats);
+        let mut wide = WideLinePass::new(&gpu.device, formats, 8);
+        // A right angle from the top of the picture to the bottom, so a meter at a meter is 32 pixels.
+        let camera = PerspectiveCamera::new(std::f32::consts::FRAC_PI_2, 1.0, 0.05, 50.0)
+            .look_at(Vec3::ZERO, Vec3::NEG_Z);
+        let uniforms = WideLineUniforms::new(&camera, w, h, None);
+        // One meter to the right of the eye, from far ahead to far behind.
+        let tube = WideLineSegment::world(
+            Vec3::new(1.0, 0.0, -20.0),
+            Vec3::new(1.0, 0.0, 20.0),
+            0.4,
+            [0.0, 1.0, 1.0, 1.0],
+        );
+        wide.prepare(&gpu.device, &gpu.queue, &uniforms, &[tube]);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = target.begin(&mut encoder, wgpu::Color::BLACK);
+            wide.draw(&mut pass, LineBlend::Alpha, true);
+        }
+        gpu.queue.submit([encoder.finish()]);
+        let rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+        // Half covered, which is 188 in sRGB.
+        let lit = |x: u32, y: u32| rgba[((y * w + x) * 4 + 1) as usize] > 188;
+        // Two meters ahead it stands half way to the right edge and is 6.4 pixels thick; nearer, thicker.
+        for (x, half) in [(40, 1.6), (48, 3.2), (56, 4.8), (62, 6.0)] {
+            let thick = (0..h).filter(|y| lit(x, *y)).count() as f32;
+            assert!((thick - 2.0 * half).abs() <= 1.5, "{thick} pixels at {x}");
+        }
+        assert!(
+            (0..h).all(|y| (0..31).all(|x| !lit(x, y))),
+            "nothing to the left"
+        );
+    }
+
+    #[test]
+    fn a_glowing_tube_has_a_halo_and_no_bead_where_its_pieces_meet() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let formats = TargetFormats {
+            samples: 1,
+            ..TargetFormats::default()
+        };
+        let (w, h) = (128_u32, 64_u32);
+        let camera = OrthographicCamera::new(2.0, 1.0, 0.1, 20.0)
+            .look_at(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO);
+        let uniforms = WideLineUniforms::new(&camera, w, h, None);
+        let glow = LineGlow {
+            reach: 5.0,
+            strength: 0.3,
+            heat: 0.5,
+        };
+        let picture = |ends: &[f32]| {
+            let target = OffscreenTarget::new(&gpu.device, w, h, formats);
+            let mut wide = WideLinePass::new(&gpu.device, formats, 8);
+            let pieces: Vec<_> = (ends.windows(2))
+                .map(|x| {
+                    let (a, b) = (Vec3::new(x[0], 0.0, 0.0), Vec3::new(x[1], 0.0, 0.0));
+                    WideLineSegment::px(a, b, 4.0, [0.0, 0.5, 0.5, 1.0]).with_glow(glow)
+                })
+                .collect();
+            wide.prepare(&gpu.device, &gpu.queue, &uniforms, &pieces);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = target.begin(&mut encoder, wgpu::Color::BLACK);
+                wide.draw(&mut pass, LineBlend::Additive, false);
+            }
+            gpu.queue.submit([encoder.finish()]);
+            target.read_rgba(&gpu.device, &gpu.queue).expect("readback")
+        };
+        let whole = picture(&[-1.5, 1.5]);
+        let pieces = picture(&[-1.5, -0.4, 0.0, 0.13, 1.5]);
+        let green = |x: u32, y: u32| whole[((y * w + x) * 4 + 1) as usize];
+        assert!(green(64, 32) > 160, "the core: {}", green(64, 32));
+        assert!(
+            (20..120).contains(&green(64, 40)),
+            "the halo: {}",
+            green(64, 40)
+        );
+        assert!(green(64, 36) > green(64, 40) && green(64, 40) > green(64, 46));
+        assert_eq!(green(64, 60), 0, "beyond its reach");
+        let core_red = whole[((32 * w + 64) * 4) as usize];
+        assert!(core_red > 60, "the core is hot: {core_red}");
+        for (i, (a, b)) in whole.iter().zip(&pieces).enumerate() {
+            assert!(a.abs_diff(*b) <= 6, "a seam at byte {i}: {a} and {b}");
+        }
+    }
+
+    /// What a camera with a near plane this close sees is not cut off, in a scene built in small units.
+    #[test]
+    fn a_line_is_cut_at_the_near_plane_and_no_further_away() {
+        use relic_core::PerspectiveCamera;
+
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let formats = TargetFormats {
+            samples: 1,
+            ..TargetFormats::default()
+        };
+        let target = OffscreenTarget::new(&gpu.device, 32, 32, formats);
+        let mut wide = WideLinePass::new(&gpu.device, formats, 8);
+        let lit = |wide: &mut WideLinePass, near: f32| {
+            let camera = PerspectiveCamera::new(std::f32::consts::FRAC_PI_2, 1.0, near, 1.0)
+                .look_at(Vec3::ZERO, Vec3::NEG_Z);
+            let uniforms = WideLineUniforms::new(&camera, 32, 32, None);
+            let (a, b) = (Vec3::new(-0.01, 0.0, -0.005), Vec3::new(0.01, 0.0, -0.005));
+            let line = WideLineSegment::px(a, b, 6.0, [1.0; 4]);
+            wide.prepare(&gpu.device, &gpu.queue, &uniforms, &[line]);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = target.begin(&mut encoder, wgpu::Color::BLACK);
+                wide.draw(&mut pass, LineBlend::Alpha, true);
+            }
+            gpu.queue.submit([encoder.finish()]);
+            let rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+            rgba[(16 * 32 + 16) * 4] > 200
+        };
+        assert!(lit(&mut wide, 0.002), "5 mm away, beyond the near plane");
+        assert!(!lit(&mut wide, 0.02), "before the near plane");
     }
 
     #[test]

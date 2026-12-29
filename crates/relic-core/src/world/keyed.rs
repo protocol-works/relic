@@ -821,6 +821,8 @@ impl Scene {
             width_world: lines.width_world,
             #[cfg(feature = "wide-lines")]
             emissive: lines.emissive,
+            #[cfg(feature = "wide-lines")]
+            glow: lines.glow,
         };
         if !is_new {
             let _ = self.graph.set_transform_if_changed(id, transform);

@@ -21,7 +21,7 @@ use super::instanced::{InstancedCaster, Part};
 use super::opaque::{GpuIndirectKind, classify_opaque_tbdr_tier, coarse_opaque_depth_bucket};
 use super::{
     Bounds, GeoBatch, GeoKey, MeshDraw, Renderer, SortedItem, SortedKind, TransmissiveItem,
-    TransmissiveKind, base_mesh, base_scale, is_solid_opaque, mesh_pipeline_key,
+    TransmissiveKind, base_mesh, base_scale, is_solid_blended, is_solid_opaque, mesh_pipeline_key,
     mesh_shading_profile, pipeline_key::quantized_front_to_back_depth,
 };
 use crate::mesh::instance_ext::volume_scale;
@@ -144,6 +144,14 @@ impl Renderer {
         let part_key = part.key;
         let part_node = part.node;
         let motion = &mut self.motion;
+        // One sees through these, so it matters which of them is drawn first.
+        let translucent = material.is_transparent();
+        let mut lod_depths = std::mem::take(&mut self.instanced.lod_depths);
+        if translucent {
+            lod_depths.resize_with(tier_count.max(lod_depths.len()), Vec::new);
+            lod_depths.iter_mut().for_each(Vec::clear);
+        }
+
         let mut push_visible =
             |i: usize, m: Mat4, world_center: Vec3, world_radius: f32, dist: f32| {
                 let (scale, rotation, position) = m.to_scale_rotation_translation();
@@ -173,6 +181,10 @@ impl Renderer {
                 }
                 instance.set_volume_thickness(material.thickness * volume_scale(scale));
                 let tier_slot = lod_buckets[tier].len() as u32;
+                if translucent {
+                    let far = (world_center - camera.eye).length_squared();
+                    lod_depths[tier].push((far, tier_slot));
+                }
                 lod_buckets[tier].push(instance);
                 if track_motion {
                     motion.record_instanced_lod_slot(
@@ -318,14 +330,42 @@ impl Renderer {
         let depth_bucket = quantized_front_to_back_depth(depth);
         let coarse_depth_bucket = coarse_opaque_depth_bucket(depth_bucket);
 
-        let solid = is_solid_opaque(material, pipeline, 0.0);
+        if translucent {
+            let nearest_first = material.depth_write;
+            let mut sorted = std::mem::take(&mut self.instanced.lod_sorted);
+            for (bucket, depths) in lod_buckets.iter_mut().zip(&mut lod_depths) {
+                depths.sort_unstable_by(|a, b| {
+                    let nearer = a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+                    if nearest_first {
+                        nearer
+                    } else {
+                        nearer.reverse()
+                    }
+                });
+                sorted.clear();
+                sorted.extend(depths.iter().map(|&(_, i)| bucket[i as usize]));
+                std::mem::swap(bucket, &mut sorted);
+            }
+            self.instanced.lod_sorted = sorted;
+        }
+        self.instanced.lod_depths = lod_depths;
+
+        let solid =
+            is_solid_opaque(material, pipeline, 0.0) || is_solid_blended(material, pipeline);
         let tbdr_tier = classify_opaque_tbdr_tier(solid, pipeline, self.formats.samples);
         let draw_bounds = if part.frustum_culled {
             world_aabb
         } else {
             None
         };
-        for (tier, bucket) in lod_buckets.iter().enumerate().take(tier_count) {
+        for step in 0..tier_count {
+            // The levels are for what is near first and for what is far away last.
+            let tier = if translucent && !material.depth_write {
+                tier_count - 1 - step
+            } else {
+                step
+            };
+            let bucket = &lod_buckets[tier];
             if bucket.is_empty() {
                 continue;
             }
@@ -361,6 +401,7 @@ impl Renderer {
                 });
             } else if material.is_transparent() {
                 sorted.push(SortedItem {
+                    rank: part.render_order,
                     depth,
                     order: sorted.len(),
                     kind: SortedKind::Batch(draw),
@@ -431,12 +472,116 @@ impl Renderer {
 mod tests {
     use glam::{Mat4, Vec3};
     use relic_core::{
-        BoxGeometry, DirectionalLight, InstancedMesh, PerspectiveCamera, Scene, SphereGeometry,
-        StandardMaterial,
+        BlendMode, BoxGeometry, DirectionalLight, InstancedMesh, PerspectiveCamera, Scene,
+        SphereGeometry, StandardMaterial,
     };
 
+    use super::super::SortedDraw;
     use super::GeoKey;
-    use crate::{GpuContext, OffscreenTarget, Renderer, TargetFormats};
+    use crate::{GpuContext, OffscreenTarget, Renderer, TargetFormats, WarmBudget};
+
+    /// Translucent instances are drawn nearest first if they write depth and farthest first if not, and
+    /// meshes by their render order before their depth.
+    #[test]
+    fn translucent_instances_are_sorted_and_meshes_by_their_render_order() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let camera = PerspectiveCamera::new(0.9, 1.0, 0.1, 150.0)
+            .look_at(Vec3::ZERO, Vec3::NEG_Z)
+            .into_camera();
+        for depth_write in [true, false] {
+            let mut scene = Scene::new();
+            let mut nodes = Vec::new();
+            for (order, away) in [(0, 0.0), (-2, 0.0), (0, 30.0), (-7, 0.0)] {
+                let mut stuff = StandardMaterial::gold();
+                stuff.opacity = 0.5;
+                stuff.blend_mode = BlendMode::Alpha;
+                stuff.depth_write = depth_write;
+                let at = [7.0_f32, 3.0, 40.0, 5.0, 60.0, 25.0, 4.0]
+                    .map(|z| Mat4::from_translation(Vec3::NEG_Z * (z + away)));
+                let mesh = InstancedMesh::from_matrices(SphereGeometry::new(0.4, 24), stuff, at)
+                    .with_lod_level(12.0, SphereGeometry::new(0.4, 10))
+                    .with_render_order(order);
+                nodes.push(scene.add_instanced_mesh(mesh));
+            }
+            let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+            renderer.prepare(&gpu.device, &gpu.queue, &scene, &camera);
+
+            let mut drawn = Vec::new();
+            let mut tiers = Vec::new();
+            for draw in &renderer.sorted_draws {
+                if let SortedDraw::Mesh(draw) = draw
+                    && let GeoKey::InstancedLod(_, node, tier) = draw.key
+                {
+                    if drawn.last() != Some(&node) {
+                        drawn.push(node);
+                    }
+                    tiers.push((node, tier));
+                }
+            }
+            // The one that is farther away comes first among those with the same order.
+            assert_eq!(drawn, [nodes[3], nodes[1], nodes[2], nodes[0]]);
+            let first = tiers.iter().filter(|(node, _)| *node == nodes[0]);
+            let first: Vec<u32> = first.map(|(_, tier)| *tier).collect();
+            assert_eq!(first, if depth_write { [0, 1] } else { [1, 0] });
+
+            // The buckets still hold the instances of the last mesh.
+            for bucket in renderer.instanced.lod_buckets.iter().take(2) {
+                let far: Vec<f32> = bucket.iter().map(|i| -i.pos_emissive[2]).collect();
+                assert!(far.len() >= 3);
+                assert!(far.is_sorted_by(|a, b| if depth_write { a <= b } else { a >= b }));
+            }
+        }
+    }
+
+    /// Instances that blend and write depth hide one another: however many stand behind the first, one sees the first
+    /// alone, drawn once over what is behind all of them.
+    #[test]
+    fn what_blends_and_writes_depth_hides_the_rest_of_its_mesh() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let camera = PerspectiveCamera::new(0.6, 1.0, 0.1, 150.0)
+            .look_at(Vec3::ZERO, Vec3::NEG_Z)
+            .into_camera();
+        let middle = |away: &[f32], depth_write: bool| -> [u8; 4] {
+            let mut stuff = StandardMaterial::gold();
+            stuff.opacity = 0.5;
+            stuff.blend_mode = BlendMode::Alpha;
+            stuff.depth_write = depth_write;
+            let at = away
+                .iter()
+                .map(|z| Mat4::from_translation(Vec3::NEG_Z * *z));
+            let mut scene = Scene::new();
+            scene.add_instanced_mesh(
+                InstancedMesh::from_matrices(BoxGeometry::cube(8.0), stuff, at)
+                    .with_lod_level(30.0, BoxGeometry::cube(8.0)),
+            );
+            let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+            renderer.warm_scene(&gpu.device, &gpu.queue, &scene, WarmBudget::unlimited());
+            let warm = renderer.mesh_shared.compiled_pipeline_count();
+            let target = OffscreenTarget::new(&gpu.device, 32, 32, TargetFormats::default());
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            renderer.encode_into(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                &scene,
+                &camera,
+                &target,
+            );
+            gpu.queue.submit([encoder.finish()]);
+            assert_eq!(renderer.mesh_shared.compiled_pipeline_count(), warm);
+            let rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+            let i = (16 * 32 + 16) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        let one = middle(&[10.0], true);
+        assert_eq!(middle(&[40.0, 10.0, 25.0], true), one);
+        assert_eq!(middle(&[10.0], false), one);
+        assert_ne!(middle(&[40.0, 10.0, 25.0], false), one);
+    }
 
     #[test]
     fn instanced_mesh_multi_tier_lod_buckets_visible_instances_and_preserves_shadows() {

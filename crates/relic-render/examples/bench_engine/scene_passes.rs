@@ -5,6 +5,7 @@
 
 use super::deforming::{Deforming, deforming_scene};
 use super::report::{BenchReport, BenchRow, PassSamples, TimingFlags};
+use super::scatter::fading_scene;
 use super::*;
 use relic_render::RenderStats;
 
@@ -48,7 +49,7 @@ impl Case {
 /// Builds a [`Case`] only when its row runs, since the scenes are large.
 type BuildCase = (&'static str, fn() -> Case);
 
-const CASES: [BuildCase; 13] = [
+const CASES: [BuildCase; 15] = [
     ("128 lights", || {
         let (scene, camera, _) = build_synthetic_128_light_pbr_scene(125);
         Case::still((scene, camera))
@@ -88,6 +89,10 @@ const CASES: [BuildCase; 13] = [
     ("50k batched, every prop", || {
         Case::scatter(Scatter::Batched, ScatterMotion::EveryProp)
     }),
+    ("20k fading instances, depth write", || {
+        Case::still(fading_scene(true))
+    }),
+    ("20k fading instances", || Case::still(fading_scene(false))),
     ("24 skinned spheres", || {
         Case::still(deforming_scene(Deforming::Skinned))
     }),

@@ -397,6 +397,7 @@ impl Renderer {
             self.stats.instances += 1;
             if shader.is_transparent() {
                 scratch.sorted.push(SortedItem {
+                    rank: 0,
                     depth: (center - eye).dot(forward),
                     order: scratch.sorted.len(),
                     kind: SortedKind::Shader(item),
@@ -586,6 +587,7 @@ impl Renderer {
             });
         } else if transparent {
             scratch.sorted.push(SortedItem {
+                rank: 0,
                 depth,
                 order: scratch.sorted.len(),
                 kind: SortedKind::Mesh(item),

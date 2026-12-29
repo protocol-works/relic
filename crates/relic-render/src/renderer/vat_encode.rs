@@ -724,6 +724,7 @@ impl Renderer {
                 });
             } else if entry.material.is_transparent() {
                 sorted.push(SortedItem {
+                    rank: 0,
                     depth: view_depth(center),
                     order: sorted.len(),
                     kind: SortedKind::Vat(item),

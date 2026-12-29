@@ -1016,8 +1016,11 @@ const MESH_FRAGMENT_MID_WGSL: &str = r#"
             let exit_pos = in.world_pos + refr_dir * thickness;
             let refr_clip = u.view_proj * vec4<f32>(exit_pos, 1.0);
             let refr_ndc = refr_clip.xy / max(refr_clip.w, 1e-5);
+            // What lies past the edge of the picture was never drawn: the picture is mirrored there, for a clamp would
+            // draw its last row out into streaks.
+            let past_uv = abs(vec2<f32>(refr_ndc.x * 0.5 + 0.5, 0.5 - refr_ndc.y * 0.5));
             let refracted_uv = clamp(
-                vec2<f32>(refr_ndc.x * 0.5 + 0.5, 0.5 - refr_ndc.y * 0.5),
+                vec2<f32>(1.0) - abs(vec2<f32>(1.0) - past_uv),
                 vec2<f32>(0.001),
                 vec2<f32>(0.999),
             );

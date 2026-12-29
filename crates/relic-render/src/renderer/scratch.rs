@@ -275,6 +275,8 @@ pub(super) enum SortedKind {
 /// A transparent draw awaiting back-to-front sorting.
 #[derive(Clone, Debug)]
 pub(super) struct SortedItem {
+    /// What is drawn first whatever its depth: [`relic_core::InstancedMesh::render_order`].
+    pub(super) rank: i32,
     pub(super) depth: f32,
     pub(super) order: usize,
     pub(super) kind: SortedKind,
