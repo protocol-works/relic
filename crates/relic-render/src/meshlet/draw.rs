@@ -20,6 +20,7 @@ pub(crate) struct MeshletPrepareItem<'a> {
     pub dag: &'a MeshletDag,
     pub material: &'a relic_core::StandardMaterial,
     pub world: Mat4,
+    pub instances: &'a [relic_core::MeshletInstance],
     pub world_aabb: Option<relic_core::Aabb>,
     pub in_camera: bool,
     pub lod_error_threshold_px: f32,
@@ -135,19 +136,180 @@ impl MeshletPass {
         );
 
         let shadow_slots = shadow_frustums.len().min(MAX_SHADOW_MAPS);
-        self.ensure_draw_uniform_capacity(items.len());
-        self.ensure_depth_uniform_capacity(items.len() * (1 + shadow_slots));
-
         let can_gpu_cull = use_gpu_cull && self.supports_gpu_cull();
+        #[cfg(feature = "compute")]
+        let can_inst_gpu = can_gpu_cull && self.instanced_culler.is_some();
+        #[cfg(not(feature = "compute"))]
+        let can_inst_gpu = false;
+
+        let total_draws: usize = items
+            .iter()
+            .map(|it| {
+                if it.instances.is_empty() || can_inst_gpu {
+                    1
+                } else {
+                    it.instances.len()
+                }
+            })
+            .sum();
+        self.ensure_draw_uniform_capacity(total_draws);
+        self.ensure_depth_uniform_capacity(total_draws * (1 + shadow_slots));
+
         self.used_gpu_cull_last_frame = can_gpu_cull;
 
         let cam_vp = camera.view_proj().to_cols_array_2d();
+        let mut draw_cursor = 0_usize;
         let mut depth_cursor = 0_usize;
         #[cfg(feature = "compute")]
         let mut gpu_slot_cursor = 0_usize;
+        #[cfg(feature = "compute")]
+        let mut inst_slot_cursor = 0_usize;
         let mut cpu_slot_cursor = 0_usize;
 
-        for (draw_idx, item) in items.iter().enumerate() {
+        for item in items {
+            if !item.instances.is_empty() {
+                let draw_off = (draw_cursor as u64) * self.draw_uniform_stride;
+                let cull_cam = item.cull_camera.unwrap_or(*camera);
+                let cone_culled = !item.pipeline_key.double_sided;
+
+                #[cfg(feature = "compute")]
+                if can_inst_gpu
+                    && item.in_camera
+                    && let Some(ic) = self.instanced_culler.as_mut()
+                {
+                    let draw_u = MeshletDrawUniforms {
+                        instance: InstanceData::for_material(
+                            item.material,
+                            item.receive_shadow,
+                            Vec3::ZERO,
+                            (Vec3::ONE, Vec3::ONE),
+                            Quat::IDENTITY,
+                        ),
+                        debug_flags: [
+                            if item.debug_cluster_colors { 1.0 } else { 0.0 },
+                            0.0,
+                            0.0,
+                            0.0,
+                        ],
+                        pad: [[0.0; 4]; 3],
+                    };
+                    uploader.write_buffer(
+                        &self.draw_uniform_buf,
+                        draw_off,
+                        bytemuck::bytes_of(&draw_u),
+                    );
+                    draw_cursor += 1;
+
+                    let sidx = inst_slot_cursor;
+                    inst_slot_cursor += 1;
+                    ic.prepare_slot(
+                        &self.device,
+                        queue,
+                        sidx,
+                        item.dag.id(),
+                        item.dag.clusters.len() as u32,
+                        item.world,
+                        item.instances,
+                        camera,
+                        &cull_cam,
+                        viewport_height,
+                        item.lod_error_threshold_px,
+                        item.frustum_culled,
+                        cone_culled,
+                        draw_off as u32,
+                        item.pipeline_key,
+                        item.solid_opaque,
+                        item.debug_cluster_colors,
+                        item.mat_tex_slot,
+                    );
+                    ic.active_slot_count = inst_slot_cursor;
+                    continue;
+                }
+
+                // Deterministic CPU fallback for instanced meshlets on downlevel / non-compute.
+                if item.in_camera {
+                    for inst in item.instances {
+                        let inst_world = item.world * inst.transform.local_matrix();
+                        let (scale, rot, pos) = decompose_trs(inst_world);
+                        let mut mat = *item.material;
+                        mat.color = [
+                            mat.color[0] * inst.color[0],
+                            mat.color[1] * inst.color[1],
+                            mat.color[2] * inst.color[2],
+                        ];
+                        let inst_draw_off = (draw_cursor as u64) * self.draw_uniform_stride;
+                        let draw_u = MeshletDrawUniforms {
+                            instance: InstanceData::for_material(
+                                &mat,
+                                item.receive_shadow,
+                                pos,
+                                (scale, Vec3::ONE),
+                                rot,
+                            ),
+                            debug_flags: [
+                                if item.debug_cluster_colors { 1.0 } else { 0.0 },
+                                0.0,
+                                0.0,
+                                0.0,
+                            ],
+                            pad: [[0.0; 4]; 3],
+                        };
+                        uploader.write_buffer(
+                            &self.draw_uniform_buf,
+                            inst_draw_off,
+                            bytemuck::bytes_of(&draw_u),
+                        );
+                        draw_cursor += 1;
+
+                        let cam_depth_u = MeshletDepthUniforms {
+                            view_proj: cam_vp,
+                            pos_scale_x: [pos.x, pos.y, pos.z, scale.x],
+                            scale_yz_pad: [scale.y, scale.z, 0.0, 0.0],
+                            rotation: rot.to_array(),
+                        };
+                        let cam_depth_off = (depth_cursor as u64) * self.depth_uniform_stride;
+                        uploader.write_buffer(
+                            &self.depth_uniform_buf,
+                            cam_depth_off,
+                            bytemuck::bytes_of(&cam_depth_u),
+                        );
+                        depth_cursor += 1;
+
+                        let cpu_params = MeshletCullParams::new(
+                            inst_world,
+                            cull_cam,
+                            viewport_height,
+                            item.lod_error_threshold_px,
+                        )
+                        .with_frustum_cull(item.frustum_culled)
+                        .with_backface_cone_cull(cone_culled);
+                        let cpu_cut = select_dag_cut(item.dag, &cpu_params);
+                        self.last_stats.accumulate(cpu_cut.stats);
+                        if cpu_cut.visible_clusters.is_empty() {
+                            continue;
+                        }
+                        let cidx = cpu_slot_cursor;
+                        cpu_slot_cursor += 1;
+                        self.upload_cpu_cut(queue, cidx, item.dag, &cpu_cut.visible_clusters);
+                        self.opaque_draws.push(PreparedMeshletDraw {
+                            dag_id: item.dag.id(),
+                            draw_uniform_offset: inst_draw_off as u32,
+                            depth_uniform_offset: cam_depth_off as u32,
+                            pipeline_key: item.pipeline_key,
+                            solid_opaque: item.solid_opaque,
+                            debug_cluster_colors: item.debug_cluster_colors,
+                            mat_tex_slot: item.mat_tex_slot,
+                            #[cfg(feature = "compute")]
+                            gpu_slot: None,
+                            cpu_slot: Some(cidx),
+                        });
+                    }
+                }
+                continue;
+            }
+
+            let draw_idx = draw_cursor;
+            draw_cursor += 1;
             let (scale, rot, pos) = decompose_trs(item.world);
             let draw_u = MeshletDrawUniforms {
                 instance: InstanceData::for_material(
@@ -311,6 +473,13 @@ impl MeshletPass {
         if let Some(culler) = self.gpu_culler.as_mut() {
             culler.encode_cull_phase(&self.device, queue, encoder, &self.dags, phase, use_hiz);
         }
+        if matches!(
+            phase,
+            ClusterCullPhase::SinglePhase | ClusterCullPhase::TwoPhaseEarly
+        ) && let Some(inst) = self.instanced_culler.as_mut()
+        {
+            inst.encode_cull(&self.device, encoder, &self.dags, &self.draw_uniform_buf);
+        }
     }
 
     #[cfg(feature = "compute")]
@@ -403,6 +572,10 @@ impl MeshletPass {
                 pass.draw_indexed(0..cbuf.index_count, 0, 0..1);
             }
         }
+        #[cfg(feature = "compute")]
+        if let Some(inst) = self.instanced_culler.as_ref() {
+            inst.draw_depth_prepass(&self.device, pass);
+        }
     }
 
     /// Draws all prepared lit meshlet surfaces in the main color render pass.
@@ -411,7 +584,7 @@ impl MeshletPass {
         pass: &mut wgpu::RenderPass<'_>,
         resolve_mat_bg: impl Fn(usize) -> Option<&'a wgpu::BindGroup>,
     ) {
-        if self.opaque_draws.is_empty() {
+        if !self.has_draws() {
             return;
         }
         let Some((_, scene_bg)) = self.cached_lit_scene_bg.as_ref() else {
@@ -464,6 +637,16 @@ impl MeshletPass {
                 pass.set_index_buffer(cbuf.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..cbuf.index_count, 0, 0..1);
             }
+        }
+        #[cfg(feature = "compute")]
+        if let Some(inst) = self.instanced_culler.as_ref() {
+            inst.draw_lit(
+                &self.device,
+                pass,
+                scene_bg,
+                default_mat_bg,
+                &resolve_mat_bg,
+            );
         }
     }
 }

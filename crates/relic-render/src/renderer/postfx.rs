@@ -193,7 +193,7 @@ impl Renderer {
         if composer.prepare_taa_reactive_mask(device) {
             let hdr_msaa = composer.hdr_target().formats().samples > 1;
             let water_count = if composer.taa_wants_builtin_reactive(&jittered)
-                && self.has_builtin_reactive_draws()
+                && self.has_builtin_reactive_draws(scene)
             {
                 self.prepare_builtin_reactive_mask(
                     composer, device, queue, encoder, scene, &jittered,
@@ -206,7 +206,7 @@ impl Renderer {
                     if let Some(mut pass) = composer.begin_taa_reactive_mask(encoder) {
                         let custom = reactive_draws.is_some_and(|f| f(self, &mut pass));
                         let builtin = water_count.is_some_and(|wc| {
-                            self.draw_builtin_reactive_mask(device, hdr_msaa, wc, &mut pass)
+                            self.draw_builtin_reactive_mask(scene, device, hdr_msaa, wc, &mut pass)
                         });
                         (custom, builtin)
                     } else {
@@ -215,7 +215,9 @@ impl Renderer {
                 } else {
                     (false, false)
                 };
-            composer.note_taa_reactive_masks(custom_marked, builtin_marked);
+            let left =
+                water_count.is_some() && self.mark_films_left(composer, encoder, device, hdr_msaa);
+            composer.note_taa_reactive_masks(custom_marked, builtin_marked | left);
         }
         self.encode_ssr_surface_if_needed(composer, device, queue, encoder, &jittered);
 

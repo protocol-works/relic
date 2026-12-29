@@ -9,14 +9,14 @@ use relic_core::Camera;
 use wgpu::util::DeviceExt;
 
 use crate::context::uniform_entry;
-use crate::mesh::{GpuVertex, InstancedMeshPass};
+use crate::mesh::{GpuVertex, InstanceData, InstancedMeshPass};
 use crate::motion_wgsl::build_reactive_mask_wgsl;
 use crate::points::PointInstance;
 use crate::post::TAA_REACTIVE_MASK_FORMAT;
 use crate::sprite::SpriteInstance;
 use crate::upload::BufferUploader;
 
-/// Camera and billboard basis uniform block for the built-in scene reactive mask pass (`128` B).
+/// Camera, billboard basis and reprojection uniform block for the built-in scene reactive mask pass.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(crate) struct ReactiveCameraUniforms {
@@ -25,6 +25,31 @@ pub(crate) struct ReactiveCameraUniforms {
     camera_right: [f32; 4],
     camera_up: [f32; 4],
     viewport: [f32; 4],
+    reproject: [[f32; 4]; 4],
+    motion: [f32; 4],
+    #[cfg(feature = "foliage-wind")]
+    wind: [[f32; 4]; 2],
+}
+
+/// What the resolve reprojects its history by: the clip-space matrix, and the depth of the meshes
+/// that moved, with the slot of the pair it alternates in and whether any did this frame.
+pub(crate) struct ReactiveMotion<'a> {
+    pub(crate) reproject: glam::Mat4,
+    pub(crate) depth: &'a wgpu::TextureView,
+    pub(crate) slot: usize,
+    pub(crate) stamped: bool,
+}
+
+/// Which part of a batch's instances is marked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReactiveMesh {
+    /// All of them.
+    Marked,
+    /// Films that stand still: only where what shows through them does not.
+    Film,
+    /// Those that sway in the wind.
+    #[cfg(feature = "foliage-wind")]
+    Swaying,
 }
 
 /// Per-water-surface instance record for [`ReactiveMaskPass`] (`80` B, 16-byte aligned).
@@ -48,7 +73,18 @@ const MASK_MAX_BLEND: wgpu::BlendState = wgpu::BlendState {
     },
 };
 
-const REACTIVE_MESH_V_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];
+const REACTIVE_MESH_V_ATTRS: [wgpu::VertexAttribute; 2] = [
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x3,
+        offset: 0,
+        shader_location: 0,
+    },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float16x2,
+        offset: 16,
+        shader_location: 2,
+    },
+];
 const REACTIVE_MESH_I_ATTRS: [wgpu::VertexAttribute; 6] = [
     wgpu::VertexAttribute {
         format: wgpu::VertexFormat::Float32x4,
@@ -109,6 +145,9 @@ const REACTIVE_POINT_ATTRS: [wgpu::VertexAttribute; 2] =
 struct ReactiveVariant {
     bgl: wgpu::BindGroupLayout,
     mesh: wgpu::RenderPipeline,
+    film: wgpu::RenderPipeline,
+    #[cfg(feature = "foliage-wind")]
+    swaying: wgpu::RenderPipeline,
     #[cfg(feature = "water")]
     water: wgpu::RenderPipeline,
     sprite: wgpu::RenderPipeline,
@@ -133,6 +172,16 @@ impl ReactiveVariant {
                         sample_type: wgpu::TextureSampleType::Depth,
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: depth_msaa,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -177,22 +226,36 @@ impl ReactiveVariant {
                 })
             };
 
+        let mesh_buffers = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<GpuVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &REACTIVE_MESH_V_ATTRS,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<InstanceData>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &REACTIVE_MESH_I_ATTRS,
+            }),
+        ];
         let mesh = make_pipe(
             "relic-taa-reactive-mesh-pipe",
             "vs_reactive_mesh",
             "fs_reactive_mesh",
-            &[
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<GpuVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &REACTIVE_MESH_V_ATTRS,
-                }),
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<crate::InstanceData>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &REACTIVE_MESH_I_ATTRS,
-                }),
-            ],
+            &mesh_buffers,
+        );
+        let film = make_pipe(
+            "relic-taa-reactive-film-pipe",
+            "vs_reactive_mesh",
+            "fs_reactive_film",
+            &mesh_buffers,
+        );
+        #[cfg(feature = "foliage-wind")]
+        let swaying = make_pipe(
+            "relic-taa-reactive-swaying-pipe",
+            "vs_reactive_swaying",
+            "fs_reactive_mesh",
+            &mesh_buffers,
         );
         #[cfg(feature = "water")]
         let water = make_pipe(
@@ -250,6 +313,9 @@ impl ReactiveVariant {
         Self {
             bgl,
             mesh,
+            film,
+            #[cfg(feature = "foliage-wind")]
+            swaying,
             #[cfg(feature = "water")]
             water,
             sprite,
@@ -258,21 +324,50 @@ impl ReactiveVariant {
     }
 }
 
+/// Writes `bytes`, if there are any, to the vertex buffer in `buffer`, which grows to hold them.
+fn upload_instances(
+    device: &wgpu::Device,
+    uploader: &mut BufferUploader<'_>,
+    buffer: &mut Option<wgpu::Buffer>,
+    label: &str,
+    bytes: &[u8],
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    let size = bytes.len() as u64;
+    if buffer.as_ref().is_none_or(|b| b.size() < size) {
+        *buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: size.next_power_of_two().max(256),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+    }
+    if let Some(buffer) = buffer {
+        uploader.write_buffer(buffer, 0, bytes);
+    }
+}
+
 /// Lazily compiled built-in reactive mask pass stamping water, transmissive glass, alpha-blended
-/// meshes/sprites/particles, and moving thin cutouts into TAA's `1× R8Unorm` reactive target.
+/// meshes/sprites/particles, and thin cutouts that move or sway into TAA's `1× R8Unorm` reactive target.
 #[derive(Debug, Default)]
 pub(crate) struct ReactiveMaskPass {
     ubo: OnceLock<wgpu::Buffer>,
     variants: [OnceLock<ReactiveVariant>; 2],
-    cached_bg: [Option<(wgpu::TextureView, wgpu::BindGroup)>; 2],
+    /// By whether the scene depth is multisampled and by the slot of the motion depth.
+    cached_bg: [[Option<(wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>; 2]; 2],
+    motion_slot: usize,
     water_buf: Option<wgpu::Buffer>,
+    left_buf: Option<wgpu::Buffer>,
     water_scratch: Vec<WaterReactiveInstance>,
 }
 
 impl ReactiveMaskPass {
     pub(crate) fn release_attachments(&mut self) {
-        self.cached_bg = [None, None];
+        self.cached_bg = Default::default();
         self.water_buf = None;
+        self.left_buf = None;
     }
 
     fn ubo(&self, device: &wgpu::Device) -> &wgpu::Buffer {
@@ -297,8 +392,9 @@ impl ReactiveMaskPass {
         uploader: &mut BufferUploader<'_>,
         camera: &Camera,
         viewport: (u32, u32),
-        depth_view: &wgpu::TextureView,
-        depth_msaa: bool,
+        (depth_view, depth_msaa): (&wgpu::TextureView, bool),
+        motion: &ReactiveMotion<'_>,
+        #[cfg(feature = "foliage-wind")] wind: [[f32; 4]; 2],
         waters: &[WaterReactiveInstance],
     ) {
         let view = camera.view_matrix();
@@ -311,34 +407,24 @@ impl ReactiveMaskPass {
             camera_right: [right.x, right.y, right.z, 0.0],
             camera_up: [up.x, up.y, up.z, 0.0],
             viewport: [vw, vh, 1.0 / vw, 1.0 / vh],
+            reproject: motion.reproject.to_cols_array_2d(),
+            motion: [f32::from(u8::from(motion.stamped)), 0.0, 0.0, 0.0],
+            #[cfg(feature = "foliage-wind")]
+            wind,
         };
         let ubo = self.ubo(device).clone();
         uploader.write_buffer(&ubo, 0, bytemuck::bytes_of(&uniforms));
 
-        if !waters.is_empty() {
-            let bytes = bytemuck::cast_slice(waters);
-            let fits = self
-                .water_buf
-                .as_ref()
-                .is_some_and(|b| b.size() >= bytes.len() as u64);
-            if !fits {
-                self.water_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("relic-taa-reactive-water-vb"),
-                    size: (bytes.len() as u64).next_power_of_two().max(256),
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-            }
-            if let Some(buf) = &self.water_buf {
-                uploader.write_buffer(buf, 0, bytes);
-            }
-        }
+        let waters = bytemuck::cast_slice(waters);
+        let label = "relic-taa-reactive-water-vb";
+        upload_instances(device, uploader, &mut self.water_buf, label, waters);
 
         let slot = usize::from(depth_msaa);
         let bgl = self.variant(device, depth_msaa).bgl.clone();
-        let needs_bg = self.cached_bg[slot]
+        self.motion_slot = motion.slot & 1;
+        let needs_bg = self.cached_bg[slot][self.motion_slot]
             .as_ref()
-            .is_none_or(|(v, _)| v != depth_view);
+            .is_none_or(|(v, m, _)| v != depth_view || m != motion.depth);
         if needs_bg {
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-taa-reactive-scene-bg"),
@@ -352,42 +438,100 @@ impl ReactiveMaskPass {
                         binding: 1,
                         resource: wgpu::BindingResource::TextureView(depth_view),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(motion.depth),
+                    },
                 ],
             });
-            self.cached_bg[slot] = Some((depth_view.clone(), bg));
+            self.cached_bg[slot][self.motion_slot] =
+                Some((depth_view.clone(), motion.depth.clone(), bg));
         }
+    }
+
+    /// Uploads how the films that `left` were drawn, for [`Self::draw_left`].
+    pub(crate) fn prepare_left(
+        &mut self,
+        device: &wgpu::Device,
+        uploader: &mut BufferUploader<'_>,
+        left: &[InstanceData],
+    ) {
+        let left = bytemuck::cast_slice(left);
+        let label = "relic-taa-reactive-left-vb";
+        upload_instances(device, uploader, &mut self.left_buf, label, left);
     }
 
     pub(crate) fn water_scratch_mut(&mut self) -> &mut Vec<WaterReactiveInstance> {
         &mut self.water_scratch
     }
 
+    fn bind_group(&self, depth_msaa: bool) -> Option<&wgpu::BindGroup> {
+        self.cached_bg[usize::from(depth_msaa)][self.motion_slot]
+            .as_ref()
+            .map(|(_, _, bg)| bg)
+    }
+
     pub(crate) fn draw_meshes<'a>(
         &'a self,
         device: &wgpu::Device,
         depth_msaa: bool,
+        which: ReactiveMesh,
         pass: &mut wgpu::RenderPass<'a>,
         mesh_pass: &'a InstancedMeshPass,
         range: Range<u32>,
     ) {
         let end = range.end.min(mesh_pass.count());
-        let start = range.start.min(end);
-        if start >= end || mesh_pass.index_count() == 0 {
+        let range = range.start.min(end)..end;
+        let instances = mesh_pass.instance_buffer();
+        self.draw_instances(device, depth_msaa, which, pass, mesh_pass, instances, range);
+    }
+
+    /// Marks where film `index` of the prepared ones that left was, with its mesh in `mesh_pass`.
+    pub(crate) fn draw_left<'a>(
+        &'a self,
+        device: &wgpu::Device,
+        depth_msaa: bool,
+        pass: &mut wgpu::RenderPass<'a>,
+        mesh_pass: &'a InstancedMeshPass,
+        index: u32,
+    ) {
+        if let Some(left) = &self.left_buf {
+            let (which, range) = (ReactiveMesh::Marked, index..index + 1);
+            self.draw_instances(device, depth_msaa, which, pass, mesh_pass, left, range);
+        }
+    }
+
+    fn draw_instances<'a>(
+        &'a self,
+        device: &wgpu::Device,
+        depth_msaa: bool,
+        which: ReactiveMesh,
+        pass: &mut wgpu::RenderPass<'a>,
+        mesh_pass: &'a InstancedMeshPass,
+        instances: &'a wgpu::Buffer,
+        range: Range<u32>,
+    ) {
+        if range.is_empty() || mesh_pass.index_count() == 0 {
             return;
         }
-        let Some((_, bg)) = self.cached_bg[usize::from(depth_msaa)].as_ref() else {
+        let Some(bg) = self.bind_group(depth_msaa) else {
             return;
         };
         let variant = self.variant(device, depth_msaa);
-        pass.set_pipeline(&variant.mesh);
+        pass.set_pipeline(match which {
+            ReactiveMesh::Marked => &variant.mesh,
+            ReactiveMesh::Film => &variant.film,
+            #[cfg(feature = "foliage-wind")]
+            ReactiveMesh::Swaying => &variant.swaying,
+        });
         pass.set_bind_group(0, bg, &[]);
         pass.set_vertex_buffer(0, mesh_pass.vertex_buffer().slice(..));
-        pass.set_vertex_buffer(1, mesh_pass.instance_buffer().slice(..));
+        pass.set_vertex_buffer(1, instances.slice(..));
         pass.set_index_buffer(
             mesh_pass.index_buffer().slice(..),
             wgpu::IndexFormat::Uint16,
         );
-        pass.draw_indexed(0..mesh_pass.index_count(), 0, start..end);
+        pass.draw_indexed(0..mesh_pass.index_count(), 0, range);
     }
 
     /// Stamps the water of each prepared instance with its own vertices, so that one along a course
@@ -400,10 +544,7 @@ impl ReactiveMaskPass {
         pass: &mut wgpu::RenderPass<'a>,
         surfaces: impl Iterator<Item = (u32, Option<(&'a wgpu::Buffer, u32)>)>,
     ) {
-        let (Some((_, bg)), Some(buf)) = (
-            self.cached_bg[usize::from(depth_msaa)].as_ref(),
-            self.water_buf.as_ref(),
-        ) else {
+        let (Some(bg), Some(buf)) = (self.bind_group(depth_msaa), self.water_buf.as_ref()) else {
             return;
         };
         let variant = self.variant(device, depth_msaa);
@@ -431,7 +572,7 @@ impl ReactiveMaskPass {
         if range.start >= range.end {
             return;
         }
-        let Some((_, bg)) = self.cached_bg[usize::from(depth_msaa)].as_ref() else {
+        let Some(bg) = self.bind_group(depth_msaa) else {
             return;
         };
         let variant = self.variant(device, depth_msaa);
@@ -455,7 +596,7 @@ impl ReactiveMaskPass {
         if range.start >= range.end {
             return;
         }
-        let Some((_, bg)) = self.cached_bg[usize::from(depth_msaa)].as_ref() else {
+        let Some(bg) = self.bind_group(depth_msaa) else {
             return;
         };
         let variant = self.variant(device, depth_msaa);
@@ -473,7 +614,12 @@ mod tests {
 
     #[test]
     fn reactive_layouts_are_16_byte_aligned() {
-        assert_eq!(std::mem::size_of::<ReactiveCameraUniforms>(), 128);
+        let wind = if cfg!(feature = "foliage-wind") {
+            32
+        } else {
+            0
+        };
+        assert_eq!(std::mem::size_of::<ReactiveCameraUniforms>(), 208 + wind);
         assert_eq!(std::mem::size_of::<ReactiveCameraUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<WaterReactiveInstance>(), 80);
         assert_eq!(std::mem::size_of::<WaterReactiveInstance>() % 16, 0);

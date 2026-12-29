@@ -617,3 +617,29 @@ fn parallax_marches_and_refines_like_the_cpu_reference() {
         "the shader's hits stray from the reference by a median {median} and up to {worst} in u"
     );
 }
+
+#[test]
+fn procedural_surface_weathering_accumulates_snow_on_upward_faces() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    let mut scene = scene();
+    let camera = top_camera();
+
+    let dark_stone = StandardMaterial::new([0.08, 0.07, 0.06], 0.0, 0.85).with_rim(0.0);
+    let bare = floor(&gpu, &mut renderer, &mut scene, dark_stone, &camera);
+
+    let snowy = floor(
+        &gpu,
+        &mut renderer,
+        &mut scene,
+        dark_stone.with_weathering(relic_core::SurfaceWeathering::snow(0.95)),
+        &camera,
+    );
+
+    let bare_b = brightness(&bare, W / 2, H / 2);
+    let snowy_b = brightness(&snowy, W / 2, H / 2);
+    assert!(
+        snowy_b > bare_b + 60,
+        "snow weathering must brighten upward-facing stone floor: bare={bare_b}, snowy={snowy_b}"
+    );
+}

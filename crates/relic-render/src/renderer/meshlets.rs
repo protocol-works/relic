@@ -208,6 +208,7 @@ impl Renderer {
                     dag: &e.dag,
                     material: &e.material,
                     world: c.world,
+                    instances: &e.instances,
                     world_aabb: c.world_aabb,
                     in_camera: c.in_camera,
                     lod_error_threshold_px: e.lod_error_threshold_px,

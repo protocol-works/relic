@@ -18,6 +18,10 @@ mod cull_gpu;
 #[cfg(feature = "compute")]
 mod cull_wgsl;
 mod draw;
+#[cfg(feature = "compute")]
+mod instanced_gpu;
+#[cfg(feature = "compute")]
+mod instanced_wgsl;
 mod types;
 mod wgsl;
 
@@ -102,6 +106,8 @@ pub struct MeshletPass {
     pub(in crate::meshlet) cpu_buffers: Vec<CpuFallbackDrawBuffer>,
     #[cfg(feature = "compute")]
     pub(in crate::meshlet) gpu_culler: Option<cull_gpu::GpuMeshletCuller>,
+    #[cfg(feature = "compute")]
+    pub(in crate::meshlet) instanced_culler: Option<instanced_gpu::GpuInstancedMeshletCuller>,
     pub(in crate::meshlet) opaque_draws: Vec<PreparedMeshletDraw>,
     pub(in crate::meshlet) shadow_draws: [Vec<PreparedMeshletShadowDraw>; MAX_SHADOW_MAPS],
     pub(in crate::meshlet) last_stats: MeshletStats,
@@ -222,6 +228,9 @@ impl MeshletPass {
 
         #[cfg(feature = "compute")]
         let gpu_culler = cull_gpu::GpuMeshletCuller::try_new(device);
+        #[cfg(feature = "compute")]
+        let instanced_culler =
+            instanced_gpu::GpuInstancedMeshletCuller::try_new(device, formats, &shared);
 
         Self {
             device: device.clone(),
@@ -251,6 +260,8 @@ impl MeshletPass {
             cpu_buffers: Vec::new(),
             #[cfg(feature = "compute")]
             gpu_culler,
+            #[cfg(feature = "compute")]
+            instanced_culler,
             opaque_draws: Vec::new(),
             shadow_draws: std::array::from_fn(|_| Vec::new()),
             last_stats: MeshletStats::default(),
@@ -287,6 +298,10 @@ impl MeshletPass {
             }
             for slot in &mut self.prepass_pipelines {
                 slot.take();
+            }
+            #[cfg(feature = "compute")]
+            if let Some(inst) = self.instanced_culler.as_mut() {
+                inst.ensure_formats(formats);
             }
         }
     }
@@ -514,12 +529,26 @@ impl MeshletPass {
                 ));
             }
         }
+        let vert_usage = {
+            #[cfg(feature = "compute")]
+            {
+                if self.instanced_culler.is_some() {
+                    wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE
+                } else {
+                    wgpu::BufferUsages::VERTEX
+                }
+            }
+            #[cfg(not(feature = "compute"))]
+            {
+                wgpu::BufferUsages::VERTEX
+            }
+        };
         let vertex_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("relic-meshlet-vertices"),
                 contents: bytemuck::cast_slice(&gpu_verts),
-                usage: wgpu::BufferUsages::VERTEX,
+                usage: vert_usage,
             });
 
         let mut shadow_indices = Vec::new();
@@ -598,6 +627,10 @@ impl MeshletPass {
         if let Some(culler) = self.gpu_culler.as_mut() {
             culler.active_slot_count = 0;
         }
+        #[cfg(feature = "compute")]
+        if let Some(inst) = self.instanced_culler.as_mut() {
+            inst.clear_frame();
+        }
     }
 
     pub(crate) fn evict_stale(&mut self, frame: u64) {
@@ -628,13 +661,21 @@ impl MeshletPass {
     /// Whether any prepared meshlet draw is queued for the current frame.
     #[inline]
     pub fn has_draws(&self) -> bool {
+        #[cfg(feature = "compute")]
+        if self
+            .instanced_culler
+            .as_ref()
+            .is_some_and(|c| c.active_slot_count > 0)
+        {
+            return true;
+        }
         !self.opaque_draws.is_empty()
     }
 
     #[cfg(feature = "compute")]
     #[inline]
     pub(crate) fn has_gpu_culled_draws(&self) -> bool {
-        self.used_gpu_cull_last_frame && !self.opaque_draws.is_empty()
+        self.used_gpu_cull_last_frame && self.has_draws()
     }
 
     /// Synchronous [`MeshletStats`] from the CPU DAG cut.
@@ -650,10 +691,19 @@ impl MeshletPass {
         queue: &wgpu::Queue,
     ) -> Result<MeshletStats, crate::RenderError> {
         #[cfg(feature = "compute")]
-        if self.used_gpu_cull_last_frame
-            && let Some(culler) = self.gpu_culler.as_ref()
-        {
-            return culler.read_stats(device, queue);
+        if self.used_gpu_cull_last_frame {
+            let mut total = MeshletStats::default();
+            if let Some(culler) = self.gpu_culler.as_ref()
+                && culler.active_slot_count > 0
+            {
+                total.accumulate(culler.read_stats(device, queue)?);
+            }
+            if let Some(inst) = self.instanced_culler.as_ref()
+                && inst.active_slot_count > 0
+            {
+                total.accumulate(inst.read_stats(device, queue)?);
+            }
+            return Ok(total);
         }
         let _ = (device, queue);
         Ok(self.last_stats)

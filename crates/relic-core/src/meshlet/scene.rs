@@ -5,11 +5,104 @@ use std::sync::Arc;
 use glam::{Quat, Vec3};
 
 use crate::camera::Camera;
+use crate::color::{hex_rgb, srgb_to_linear};
+use crate::cull::transform_aabb;
 use crate::material::StandardMaterial;
 use crate::raycast::Aabb;
 use crate::scene::{NodeId, Transform};
 
 use super::{DEFAULT_LOD_ERROR_THRESHOLD_PX, MeshletDag};
+
+/// One per-instance transform and linear RGB tint inside an instanced [`MeshletMesh`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshletInstance {
+    /// Instance transform relative to the parent [`MeshletMesh`]'s scene-graph node.
+    pub transform: Transform,
+    /// Linear RGB tint multiplied against the owning [`MeshletMesh`]'s material albedo.
+    pub color: [f32; 3],
+}
+
+impl Default for MeshletInstance {
+    #[inline]
+    fn default() -> Self {
+        Self::new(Transform::IDENTITY)
+    }
+}
+
+impl MeshletInstance {
+    /// Creates an untinted [`MeshletInstance`] at `transform`.
+    #[inline]
+    #[must_use]
+    pub const fn new(transform: Transform) -> Self {
+        Self {
+            transform,
+            color: [1.0, 1.0, 1.0],
+        }
+    }
+
+    /// Creates an untinted [`MeshletInstance`] at local `(x, y, z)`.
+    #[inline]
+    #[must_use]
+    pub fn from_xyz(x: f32, y: f32, z: f32) -> Self {
+        Self::new(Transform::from_xyz(x, y, z))
+    }
+
+    /// Sets local position.
+    #[inline]
+    #[must_use]
+    pub const fn with_position(mut self, position: Vec3) -> Self {
+        self.transform.position = position;
+        self
+    }
+
+    /// Sets local `(x, y, z)` position.
+    #[inline]
+    #[must_use]
+    pub const fn with_xyz(mut self, x: f32, y: f32, z: f32) -> Self {
+        self.transform.position = Vec3::new(x, y, z);
+        self
+    }
+
+    /// Sets local rotation.
+    #[inline]
+    #[must_use]
+    pub const fn with_rotation(mut self, rotation: Quat) -> Self {
+        self.transform.rotation = rotation;
+        self
+    }
+
+    /// Sets local non-uniform scale.
+    #[inline]
+    #[must_use]
+    pub const fn with_scale(mut self, scale: Vec3) -> Self {
+        self.transform.scale = scale;
+        self
+    }
+
+    /// Sets local uniform scale across all three axes.
+    #[inline]
+    #[must_use]
+    pub const fn with_uniform_scale(mut self, s: f32) -> Self {
+        self.transform.scale = Vec3::splat(s);
+        self
+    }
+
+    /// Sets the linear RGB tint multiplier.
+    #[inline]
+    #[must_use]
+    pub const fn with_color(mut self, color: [f32; 3]) -> Self {
+        self.color = color;
+        self
+    }
+
+    /// Sets the tint multiplier from an sRGB hex color (e.g. `0xd8c4a0`), decoded to linear RGB.
+    #[inline]
+    #[must_use]
+    pub fn with_color_hex(mut self, hex: u32) -> Self {
+        self.color = srgb_to_linear(hex_rgb(hex));
+        self
+    }
+}
 
 /// High-poly virtualized mesh rendered via continuous [`MeshletDag`] LOD and per-cluster frustum,
 /// normal-cone backface, and GPU Hi-Z occlusion culling.
@@ -23,6 +116,11 @@ pub struct MeshletMesh {
     pub material: StandardMaterial,
     /// Local transform relative to parent group (or world root).
     pub transform: Transform,
+    /// Optional per-instance transforms and tints sharing [`Self::dag`]. When empty, renders a
+    /// single instance at [`Self::transform`]; when non-empty, GPU-driven instanced cluster
+    /// culling evaluates per-instance DAG LOD, frustum, normal-cone, and Hi-Z occlusion in a
+    /// single indirect pass.
+    pub instances: Vec<MeshletInstance>,
     /// Maximum tolerable projected simplification error in screen pixels (default `1.5`).
     pub lod_error_threshold_px: f32,
     /// Replaces material albedo with deterministic per-cluster / per-LOD debug colors while
@@ -50,6 +148,7 @@ impl MeshletMesh {
             dag,
             material: material.into(),
             transform: Transform::IDENTITY,
+            instances: Vec::new(),
             lod_error_threshold_px: DEFAULT_LOD_ERROR_THRESHOLD_PX,
             debug_cluster_colors: false,
             cull_camera: None,
@@ -176,6 +275,20 @@ impl MeshletMesh {
         self.frustum_culled = frustum_culled;
         self
     }
+
+    /// Attaches per-instance transforms and tints sharing this meshlet DAG.
+    #[must_use]
+    pub fn with_instances(mut self, instances: impl Into<Vec<MeshletInstance>>) -> Self {
+        self.instances = instances.into();
+        self
+    }
+
+    /// Appends one [`MeshletInstance`] to this meshlet DAG batch.
+    #[must_use]
+    pub fn push_instance(mut self, instance: MeshletInstance) -> Self {
+        self.instances.push(instance);
+        self
+    }
 }
 
 /// Stored [`MeshletMesh`] attachment for a node in [`crate::Scene`].
@@ -187,6 +300,8 @@ pub struct MeshletMeshEntry {
     pub dag: Arc<MeshletDag>,
     /// Surface PBR / physical material.
     pub material: StandardMaterial,
+    /// Optional per-instance transforms and tints relative to [`Self::node`].
+    pub instances: Vec<MeshletInstance>,
     /// Maximum tolerable projected simplification error in screen pixels.
     pub lod_error_threshold_px: f32,
     /// Whether per-cluster debug colors are shown instead of material albedo.
@@ -210,9 +325,22 @@ impl MeshletMeshEntry {
         self.double_sided || self.material.double_sided
     }
 
-    /// Local-space [`Aabb`] of the meshlet hierarchy, if non-empty.
+    /// Local-space [`Aabb`] of the meshlet hierarchy (or the union of all [`Self::instances`]),
+    /// if non-empty.
     #[inline]
     pub fn local_bounds(&self) -> Option<Aabb> {
-        self.dag.local_aabb
+        let base = self.dag.local_aabb?;
+        if self.instances.is_empty() {
+            return Some(base);
+        }
+        let mut iter = self.instances.iter();
+        let first = iter.next()?;
+        let mut union = transform_aabb(base, first.transform.local_matrix());
+        for inst in iter {
+            let b = transform_aabb(base, inst.transform.local_matrix());
+            union.min = union.min.min(b.min);
+            union.max = union.max.max(b.max);
+        }
+        Some(union)
     }
 }

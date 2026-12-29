@@ -104,6 +104,8 @@ pub struct DynamicGiUniforms {
     pub rot_row2: [f32; 4],
     /// `[1 / irr_w, 1 / irr_h, 1 / mom_w, 1 / mom_h]`.
     pub atlas_inv_sizes: [f32; 4],
+    /// `[specular_intensity, contact_gi_intensity, contact_gi_radius, frame_phase]`.
+    pub lumen_params: [f32; 4],
     /// `[nx, ny, nz, probe_count]`.
     pub grid_dims: [u32; 4],
     /// `[rays_per_probe, proxy_count, light_count, probes_per_row]`.
@@ -112,7 +114,7 @@ pub struct DynamicGiUniforms {
     pub lights: [GpuGiLight; MAX_DYNAMIC_GI_LIGHTS],
 }
 
-const _: () = assert!(std::mem::size_of::<DynamicGiUniforms>() == 2416);
+const _: () = assert!(std::mem::size_of::<DynamicGiUniforms>() == 2432);
 const _: () = assert!(std::mem::size_of::<DynamicGiUniforms>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<DynamicGiUniforms>() <= 16_384);
 
@@ -543,6 +545,12 @@ impl DynamicGiPass {
                 1.0 / (atlases.mom_size[0] as f32),
                 1.0 / (atlases.mom_size[1] as f32),
             ],
+            lumen_params: [
+                cfg.specular_intensity,
+                cfg.contact_gi_intensity,
+                cfg.contact_gi_radius,
+                (time_step & 63) as f32,
+            ],
             grid_dims: [
                 cfg.grid_dims[0],
                 cfg.grid_dims[1],
@@ -559,7 +567,9 @@ impl DynamicGiPass {
         };
         self.pending_cold_start = !history_valid;
         self.pending_config = Some(cfg);
-        self.active_composite = cfg.irradiance_intensity > 1e-4;
+        self.active_composite = cfg.irradiance_intensity > 1e-4
+            || cfg.specular_intensity > 1e-4
+            || cfg.contact_gi_intensity > 1e-4;
         self.active_debug_probes = if cfg.debug_probes {
             atlases.probe_count
         } else {

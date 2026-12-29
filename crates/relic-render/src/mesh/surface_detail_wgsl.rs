@@ -109,11 +109,23 @@ pub(crate) const DETAIL_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: der
 /// The albedo with the detail albedo multiplied in.
 pub(crate) const DETAIL_ALBEDO_WGSL: &str = "    var albedo = in.color_metallic.rgb\n        * detail_albedo(albedo_sample.rgb, detail_sample, surface_detail.detail.x * detail_mask);";
 
-/// The shading normal with the detail normal blended over the base normal.
-pub(crate) const DETAIL_NORMAL_WGSL: &str = r#"        let mapped_n = perturb_normal_detailed(
+/// The shading normal with the detail normal blended over the base normal, plus optional
+/// procedural world-space surface weathering (snow, moss, dust, patina).
+pub(crate) const DETAIL_NORMAL_WGSL: &str = r#"        var mapped_n = perturb_normal_detailed(
             geom_n, dp1, dp2, duv1, duv2, normal_sample.rgb, normal_scale,
             decode_detail_normal(detail_sample, surface_detail.detail.y * detail_mask),
-        );"#;
+        );
+        if (surface_detail.weather_color_amount.w > 1e-4) {
+            let w_mask = eval_surface_weathering(in.world_pos, mapped_n, geom_n, ao);
+            albedo = mix(albedo, surface_detail.weather_color_amount.rgb, w_mask);
+            metallic = metallic * (1.0 - w_mask * 0.92);
+            base_raw_roughness = mix(
+                base_raw_roughness,
+                surface_detail.weather_noise_rough_cavity.z,
+                w_mask,
+            );
+            mapped_n = normalize(mix(mapped_n, geom_n, w_mask * 0.45));
+        }"#;
 
 /// Bindings and helpers of the surface-detail variant.
 pub(crate) const SURFACE_DETAIL_WGSL: &str = r#"
@@ -127,7 +139,84 @@ struct SurfaceDetail {
     parallax: vec4<f32>,
     // `x` fade start, `y` fade end, in world units from the camera.
     parallax_fade: vec4<f32>,
+    // Procedural weathering linear RGB (`xyz`) and coverage amount (`w`).
+    weather_color_amount: vec4<f32>,
+    // `[slope_min, slope_sharpness, height_min, height_fade]`.
+    weather_slope_height: vec4<f32>,
+    // `[noise_scale, noise_strength, roughness, cavity_bias]`.
+    weather_noise_rough_cavity: vec4<f32>,
 };
+
+fn weather_hash3(p: vec3<f32>) -> f32 {
+    var q = fract(p * 0.1031);
+    q += vec3<f32>(dot(q, q.zyx + vec3<f32>(31.32)));
+    return fract((q.x + q.y) * q.z);
+}
+
+fn weather_noise3(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (vec3<f32>(3.0) - 2.0 * f);
+    let n000 = weather_hash3(i + vec3<f32>(0.0, 0.0, 0.0));
+    let n100 = weather_hash3(i + vec3<f32>(1.0, 0.0, 0.0));
+    let n010 = weather_hash3(i + vec3<f32>(0.0, 1.0, 0.0));
+    let n110 = weather_hash3(i + vec3<f32>(1.0, 1.0, 0.0));
+    let n001 = weather_hash3(i + vec3<f32>(0.0, 0.0, 1.0));
+    let n101 = weather_hash3(i + vec3<f32>(1.0, 0.0, 1.0));
+    let n011 = weather_hash3(i + vec3<f32>(0.0, 1.0, 1.0));
+    let n111 = weather_hash3(i + vec3<f32>(1.0, 1.0, 1.0));
+    let nx00 = mix(n000, n100, u.x);
+    let nx10 = mix(n010, n110, u.x);
+    let nx01 = mix(n001, n101, u.x);
+    let nx11 = mix(n011, n111, u.x);
+    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
+fn weather_fbm3(p: vec3<f32>) -> f32 {
+    return weather_noise3(p) * 0.65 + weather_noise3(p * 2.13 + vec3<f32>(17.3, 9.1, 5.7)) * 0.35;
+}
+
+fn eval_surface_weathering(
+    world_pos: vec3<f32>,
+    mapped_n: vec3<f32>,
+    geom_n: vec3<f32>,
+    ao: f32,
+) -> f32 {
+    let amount = surface_detail.weather_color_amount.w;
+    if amount <= 1e-4 {
+        return 0.0;
+    }
+    let slope_min = surface_detail.weather_slope_height.x;
+    let slope_sharp = max(surface_detail.weather_slope_height.y, 0.02);
+    let height_min = surface_detail.weather_slope_height.z;
+    let height_fade = surface_detail.weather_slope_height.w;
+    let noise_scale = surface_detail.weather_noise_rough_cavity.x;
+    let noise_str = surface_detail.weather_noise_rough_cavity.y;
+    let cavity_bias = surface_detail.weather_noise_rough_cavity.w;
+
+    let n_up = mix(geom_n.y, mapped_n.y, 0.65);
+    let fbm = weather_fbm3(world_pos * noise_scale);
+    let noise_mod = (fbm - 0.5) * 2.0 * noise_str;
+
+    // Slope mask with organic 3D noise breakup + AO crevice accumulation.
+    let crevice = (1.0 - clamp(ao, 0.0, 1.0)) * cavity_bias;
+    let slope_signal = n_up + noise_mod * 0.45 + crevice * 0.65;
+    let slope_mask = smoothstep(slope_min - slope_sharp, slope_min + slope_sharp, slope_signal);
+
+    // Optional signed height band (>0 accumulates above height_min, <0 accumulates below).
+    var height_mask = 1.0;
+    if abs(height_fade) > 1e-4 {
+        let h_val = world_pos.y + noise_mod * abs(height_fade) * 0.35;
+        if height_fade > 0.0 {
+            height_mask = smoothstep(height_min, height_min + height_fade, h_val);
+        } else {
+            height_mask = 1.0 - smoothstep(height_min + height_fade, height_min, h_val);
+        }
+    }
+
+    let raw_cov = clamp(slope_mask * height_mask * amount * (1.0 + crevice * 0.4), 0.0, 1.0);
+    return smoothstep(0.05, 0.92, raw_cov);
+}
 
 // Bound only by this shader variant, so the `@group(1)` material layout of every other
 // pipeline keeps its texture count.

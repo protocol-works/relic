@@ -28,6 +28,7 @@ impl Scene {
             node,
             dag: mesh.dag,
             material: mesh.material,
+            instances: mesh.instances,
             lod_error_threshold_px: mesh.lod_error_threshold_px,
             debug_cluster_colors: mesh.debug_cluster_colors,
             cull_camera: mesh.cull_camera,

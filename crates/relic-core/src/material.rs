@@ -16,9 +16,11 @@ mod physical_ext;
 mod strand;
 mod surface_detail;
 mod thin_ext;
+mod weathering;
 
 #[cfg(feature = "pbr-strand")]
 pub use strand::StrandParams;
+pub use weathering::SurfaceWeathering;
 
 pub use surface_detail::{
     DETAIL_NEUTRAL, DetailMap, MAX_PARALLAX_STEPS, PARALLAX_MIN_COS, Parallax, blend_detail_normal,
@@ -136,6 +138,8 @@ pub struct StandardMaterial {
     /// Parallax occlusion mapping from the height in the normal map's alpha (see
     /// [`Parallax`]; default `None`).
     pub parallax: Option<Parallax>,
+    /// Procedural world-space surface weathering (snow, moss, dust, patina; default `None`).
+    pub weathering: Option<SurfaceWeathering>,
     /// Surface wetness / puddle saturation in `0.0..=1.0` (`0.0` = dry, `1.0` = soaked; see
     /// [`Self::with_wetness`]).
     pub wetness: f32,
@@ -228,6 +232,7 @@ impl StandardMaterial {
             translucency_color: [1.0, 1.0, 1.0],
             detail_map: None,
             parallax: None,
+            weathering: None,
             wetness: 0.0,
             glint_strength: 0.0,
             glint_density: 64.0,

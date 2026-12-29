@@ -165,6 +165,7 @@ pub struct DynamicWorldGi {
     intensity: f32,
     hysteresis: f32,
     move_light: f32,
+    lumen_lite: bool,
     debug_probes: bool,
     animate: bool,
     shutter_node: Option<NodeId>,
@@ -209,6 +210,7 @@ impl DynamicWorldGi {
             intensity: DEFAULT_INTENSITY,
             hysteresis: DEFAULT_HYSTERESIS,
             move_light: DEFAULT_MOVE_LIGHT,
+            lumen_lite: true,
             debug_probes: false,
             animate: true,
             shutter_node: None,
@@ -258,6 +260,9 @@ impl DynamicWorldGi {
                 .with_max_ray_distance(20.0)
                 .with_sky_intensity(0.12)
                 .with_bounce_intensity(0.84)
+                .with_specular_intensity(if self.lumen_lite { 0.45 } else { 0.0 })
+                .with_contact_gi_intensity(if self.lumen_lite { 0.75 } else { 0.0 })
+                .with_contact_gi_radius(1.5)
                 .with_debug_probes(self.debug_probes)
                 .with_debug_probe_radius(0.12);
             self.scene.set_dynamic_gi(Some(cfg));
@@ -684,6 +689,8 @@ impl FeatureScene for DynamicWorldGi {
                 MOVE_LIGHT_RANGE.0,
                 MOVE_LIGHT_RANGE.1,
             ),
+            Control::toggle("lumen-lite", "Lumen-lite GI", self.lumen_lite)
+                .with_hint("World-space DDGI specular lobe + near-field contact GI"),
             Control::toggle("debug-probes", "Debug Probes", self.debug_probes)
                 .with_hint("Show 3D octahedral irradiance probe spheres"),
             Control::toggle("animate", "Animate", self.animate)
@@ -712,6 +719,10 @@ impl FeatureScene for DynamicWorldGi {
             ("move-light", ControlInput::Slider(v)) if v.is_finite() => {
                 self.move_light = v.clamp(MOVE_LIGHT_RANGE.0, MOVE_LIGHT_RANGE.1);
                 self.sync_dynamic_actors();
+            }
+            ("lumen-lite", ControlInput::Toggle(on)) => {
+                self.lumen_lite = on;
+                self.sync_gi_config();
             }
             ("debug-probes", ControlInput::Toggle(on)) => {
                 self.debug_probes = on;

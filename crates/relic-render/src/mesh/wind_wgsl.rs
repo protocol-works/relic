@@ -10,6 +10,27 @@ pub(crate) const WIND_UNIFORM_FIELDS_WGSL: &str = r#"    wind_dir_strength: vec4
     wind_params: vec4<f32>,
 "#;
 
+/// Values of [`WIND_UNIFORM_FIELDS_WGSL`]: the direction and strength of `wind`, then `time` (wrapped),
+/// gust speed, gust frequency and turbulence. What is no number counts as calm.
+pub(crate) fn wind_uniforms(wind: &relic_core::WindConfig, time: f32) -> [[f32; 4]; 2] {
+    let number = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let d = wind.normalized_direction();
+    let time = if time.is_finite() {
+        time.rem_euclid(1000.0)
+    } else {
+        0.0
+    };
+    [
+        [d.x, d.y, d.z, number(wind.strength)],
+        [
+            time,
+            number(wind.gust_speed),
+            number(wind.gust_frequency),
+            number(wind.turbulence).min(2.0),
+        ],
+    ]
+}
+
 /// Helper functions injected into mesh vertex shaders when `foliage-wind` is enabled.
 ///
 /// All bitwise sub-expressions are explicitly parenthesized to satisfy Chrome Tint's strict

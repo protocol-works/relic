@@ -6,8 +6,13 @@
     reason = "shared TAA test harness helpers are each used by a subset of integration test binaries"
 )]
 
+use std::ops::Range;
+
 use relic_core::glam::{Quat, Vec3};
-use relic_core::{BoxGeometry, Camera, Mesh, PerspectiveCamera, Scene, StandardMaterial};
+use relic_core::{
+    AmbientLight, BoxGeometry, Camera, DirectionalLight, Mesh, PerspectiveCamera, Scene,
+    StandardMaterial, Texture2D,
+};
 use relic_render::{
     EffectComposer, GpuContext, OffscreenTarget, PostProcessConfig, Renderer, TaaConfig,
     TargetFormats, ToneMapping,
@@ -260,4 +265,58 @@ pub(crate) fn wires() -> Scene {
             .with_rotation(Quat::from_rotation_z(0.21)),
     );
     scene
+}
+
+/// A lit wall of light and dark tiles, on which a trail shows.
+pub(crate) fn wall() -> Scene {
+    let mut scene = Scene::new()
+        .with_background(0x101826)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.8))
+        .with_directional_light(DirectionalLight::new(Vec3::new(0.2, 0.4, 1.0), 1.5));
+    let tiles = scene.add_texture(Texture2D::checkerboard(64, 16, 0x203242, 0x9ab0c0));
+    scene.add_mesh(
+        Mesh::new(
+            BoxGeometry::new(8.0, 6.0, 0.1),
+            StandardMaterial::from_hex(0xffffff)
+                .with_roughness(0.9)
+                .with_albedo_map(tiles),
+        )
+        .with_xyz(0.0, 0.0, -0.8),
+    );
+    scene
+}
+
+/// How much the pixels in `columns` and `rows` change from one frame to the next while `edit` moves
+/// `scene`, and how far they are from the same frames drawn without any history, as means.
+pub(crate) fn unrest(
+    gpu: &GpuContext,
+    mut scene: Scene,
+    cam: &Camera,
+    (columns, rows): (Range<u32>, Range<u32>),
+    edit: impl Fn(&mut Scene, u32),
+) -> (f32, f32) {
+    let mut rig = Box::new(Rig::new(gpu, W, H, 1));
+    let mut plain = Box::new(Rig::new(gpu, W, H, 1));
+    rig.converge(&scene, cam, taa());
+    let apart = |a: &Frame, b: &Frame| {
+        let all = columns
+            .clone()
+            .flat_map(|x| rows.clone().map(move |y| (x, y)));
+        let sum: f32 = all.map(|(x, y)| (a.luma(x, y) - b.luma(x, y)).abs()).sum();
+        sum / (columns.len() * rows.len()) as f32
+    };
+    let (mut jumps, mut off) = (0.0, 0.0);
+    let mut last: Option<Frame> = None;
+    for step in 1..=24 {
+        edit(&mut scene, step);
+        let jittered = rig.composer.taa_jittered_camera(cam);
+        let shown = rig.render(&scene, cam, taa());
+        // What the edit itself starts anew has settled by then.
+        if step > 8 {
+            off += apart(&shown, &plain.render(&scene, &jittered, bare())) / 16.0;
+            jumps += last.map_or(0.0, |last| apart(&shown, &last)) / 16.0;
+        }
+        last = Some(shown);
+    }
+    (jumps, off)
 }

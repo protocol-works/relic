@@ -148,7 +148,9 @@ impl Renderer {
             match item.kind {
                 SortedKind::Batch(draw) => self.sorted_draws.push(SortedDraw::Mesh(draw)),
                 SortedKind::Mesh(mesh) => {
+                    let (node, instance) = (mesh.node, mesh.instance);
                     if let Some(draw) = self.append_sorted_mesh_instance(mesh) {
+                        self.motion.record_film(node, &draw, instance);
                         Self::push_or_coalesce_sorted_mesh(&mut self.sorted_draws, draw);
                     }
                 }
