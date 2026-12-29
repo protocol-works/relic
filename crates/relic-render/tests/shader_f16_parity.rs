@@ -245,7 +245,7 @@ fn default_headless_device_keeps_shader_f16_off_until_opted_in() {
         return;
     };
     let adapter_offers =
-        supported_shader_f16_features(&opt_in_gpu.adapter).contains(SHADER_F16_FEATURES);
+        supported_shader_f16_features(&opt_in_gpu.adapter).intersects(SHADER_F16_FEATURES);
     assert_eq!(supports_shader_f16(&opt_in_gpu.device), adapter_offers);
 }
 

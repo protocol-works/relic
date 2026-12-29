@@ -114,6 +114,7 @@ impl OffscreenTarget {
                 color: color_format,
                 depth: DEPTH_FORMAT,
                 samples: 1,
+                foveated: false,
             },
             msaa_view: None,
             resolve_texture,

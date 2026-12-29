@@ -3,12 +3,12 @@
 
 use std::ptr;
 
-use ash::vk;
 use openxr::sys;
 use relic_core::XrPose;
-use relic_render::{StereoSwapchainAttachments, StereoTarget};
+use relic_render::{MultiviewColor, StereoSwapchainAttachments, StereoTarget};
+use wgpu::vk;
 
-use super::vulkan::{StereoSwapchain, wrap_swapchain_image_with_use};
+use super::vulkan::{ArrayImage, ImageKind, StereoSwapchain, acquire, with_queue};
 use crate::config::XrError;
 
 /// Acquired motion-vector (`Rgba16Float`) and depth (`Depth32Float`) views for one Application
@@ -32,11 +32,34 @@ pub struct SpaceWarpTarget<'a> {
 }
 
 struct ArraySwapchain {
+    // Declared, and so dropped, before the swapchain that owns the images.
+    images: Vec<ArrayImage>,
     handle: openxr::Swapchain<openxr::Vulkan>,
-    _textures: Vec<wgpu::Texture>,
-    left_views: Vec<wgpu::TextureView>,
-    right_views: Vec<wgpu::TextureView>,
-    array_views: Vec<wgpu::TextureView>,
+}
+
+/// The acquired `motion` and `depth` images of a frame.
+fn target<'a>(
+    (motion, motion_idx): (&'a ArraySwapchain, usize),
+    (depth, depth_idx): (&'a ArraySwapchain, usize),
+    extent: [u32; 2],
+) -> Result<SpaceWarpTarget<'a>, XrError> {
+    let motion = motion
+        .images
+        .get(motion_idx)
+        .ok_or_else(|| XrError::Runtime(String::from("spacewarp motion index out of bounds")))?;
+    let depth = depth
+        .images
+        .get(depth_idx)
+        .ok_or_else(|| XrError::Runtime(String::from("spacewarp depth index out of bounds")))?;
+    Ok(SpaceWarpTarget {
+        left_motion: &motion.left,
+        right_motion: &motion.right,
+        array_motion: &motion.both,
+        left_depth: &depth.left,
+        right_depth: &depth.right,
+        array_depth: &depth.both,
+        extent,
+    })
 }
 
 /// Pair of 2-layer `D2Array` OpenXR swapchains (motion vectors + depth) for `XR_FB_space_warp`.
@@ -84,23 +107,26 @@ impl SpaceWarpSwapchains {
             session,
             device,
             vk::Format::R16G16B16A16_SFLOAT,
-            wgpu::TextureFormat::Rgba16Float,
             openxr::SwapchainUsageFlags::COLOR_ATTACHMENT,
-            wgpu::TextureUses::COLOR_TARGET,
-            w,
-            h,
-            "relic-openxr-spacewarp-motion",
+            ImageKind::color(
+                "relic-openxr-spacewarp-motion",
+                wgpu::TextureFormat::Rgba16Float,
+            ),
+            extent,
         )?;
         let depth = create_array_swap(
             session,
             device,
             vk::Format::D32_SFLOAT,
-            wgpu::TextureFormat::Depth32Float,
             openxr::SwapchainUsageFlags::DEPTH_STENCIL_ATTACHMENT,
-            wgpu::TextureUses::DEPTH_STENCIL_WRITE,
-            w,
-            h,
-            "relic-openxr-spacewarp-depth",
+            ImageKind {
+                layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                ..ImageKind::color(
+                    "relic-openxr-spacewarp-depth",
+                    wgpu::TextureFormat::Depth32Float,
+                )
+            },
+            extent,
         )?;
         eprintln!(
             "relic-xr: XR_FB_space_warp swapchains ready {w}x{h} (2-layer Rgba16Float + Depth32Float)"
@@ -134,39 +160,15 @@ impl SpaceWarpSwapchains {
             SpaceWarpTarget<'_>,
         ),
     ) -> Result<(), XrError> {
-        let motion_idx = self.motion.handle.acquire_image().map_err(runtime_err)? as usize;
-        self.motion
-            .handle
-            .wait_image(openxr::Duration::INFINITE)
-            .map_err(runtime_err)?;
-        let depth_idx = self.depth.handle.acquire_image().map_err(runtime_err)? as usize;
-        self.depth
-            .handle
-            .wait_image(openxr::Duration::INFINITE)
-            .map_err(runtime_err)?;
+        let motion_idx = acquire(queue, &mut self.motion.handle)?;
+        let depth_idx = acquire(queue, &mut self.depth.handle)?;
 
         let render_res = (|| -> Result<(), XrError> {
-            let sw_target = SpaceWarpTarget {
-                left_motion: self.motion.left_views.get(motion_idx).ok_or_else(|| {
-                    XrError::Runtime(String::from("spacewarp motion index out of bounds"))
-                })?,
-                right_motion: self.motion.right_views.get(motion_idx).ok_or_else(|| {
-                    XrError::Runtime(String::from("spacewarp motion index out of bounds"))
-                })?,
-                array_motion: self.motion.array_views.get(motion_idx).ok_or_else(|| {
-                    XrError::Runtime(String::from("spacewarp motion index out of bounds"))
-                })?,
-                left_depth: self.depth.left_views.get(depth_idx).ok_or_else(|| {
-                    XrError::Runtime(String::from("spacewarp depth index out of bounds"))
-                })?,
-                right_depth: self.depth.right_views.get(depth_idx).ok_or_else(|| {
-                    XrError::Runtime(String::from("spacewarp depth index out of bounds"))
-                })?,
-                array_depth: self.depth.array_views.get(depth_idx).ok_or_else(|| {
-                    XrError::Runtime(String::from("spacewarp depth index out of bounds"))
-                })?,
-                extent: self.extent,
-            };
+            let sw_target = target(
+                (&self.motion, motion_idx),
+                (&self.depth, depth_idx),
+                self.extent,
+            )?;
             color.render_eyes(
                 device,
                 queue,
@@ -178,8 +180,8 @@ impl SpaceWarpSwapchains {
             )
         })();
 
-        let release_motion = self.motion.handle.release_image();
-        let release_depth = self.depth.handle.release_image();
+        let release_motion = with_queue(queue, || self.motion.handle.release_image());
+        let release_depth = with_queue(queue, || self.depth.handle.release_image());
         render_res?;
         release_motion.map_err(runtime_err)?;
         release_depth.map_err(runtime_err)?;
@@ -198,50 +200,26 @@ impl SpaceWarpSwapchains {
             &wgpu::Device,
             &wgpu::Queue,
             &mut wgpu::CommandEncoder,
-            &wgpu::TextureView,
+            MultiviewColor<'_>,
             SpaceWarpTarget<'_>,
         ),
     ) -> Result<(), XrError> {
-        let motion_idx = self.motion.handle.acquire_image().map_err(runtime_err)? as usize;
-        self.motion
-            .handle
-            .wait_image(openxr::Duration::INFINITE)
-            .map_err(runtime_err)?;
-        let depth_idx = self.depth.handle.acquire_image().map_err(runtime_err)? as usize;
-        self.depth
-            .handle
-            .wait_image(openxr::Duration::INFINITE)
-            .map_err(runtime_err)?;
+        let motion_idx = acquire(queue, &mut self.motion.handle)?;
+        let depth_idx = acquire(queue, &mut self.depth.handle)?;
 
         let render_res = (|| -> Result<(), XrError> {
-            let sw_target = SpaceWarpTarget {
-                left_motion: self.motion.left_views.get(motion_idx).ok_or_else(|| {
-                    XrError::Runtime(String::from("spacewarp motion index out of bounds"))
-                })?,
-                right_motion: self.motion.right_views.get(motion_idx).ok_or_else(|| {
-                    XrError::Runtime(String::from("spacewarp motion index out of bounds"))
-                })?,
-                array_motion: self.motion.array_views.get(motion_idx).ok_or_else(|| {
-                    XrError::Runtime(String::from("spacewarp motion index out of bounds"))
-                })?,
-                left_depth: self.depth.left_views.get(depth_idx).ok_or_else(|| {
-                    XrError::Runtime(String::from("spacewarp depth index out of bounds"))
-                })?,
-                right_depth: self.depth.right_views.get(depth_idx).ok_or_else(|| {
-                    XrError::Runtime(String::from("spacewarp depth index out of bounds"))
-                })?,
-                array_depth: self.depth.array_views.get(depth_idx).ok_or_else(|| {
-                    XrError::Runtime(String::from("spacewarp depth index out of bounds"))
-                })?,
-                extent: self.extent,
-            };
-            color.render_multiview(device, queue, quads, &mut |dev, q, enc, array_view| {
-                record(dev, q, enc, array_view, sw_target);
+            let sw_target = target(
+                (&self.motion, motion_idx),
+                (&self.depth, depth_idx),
+                self.extent,
+            )?;
+            color.render_multiview(device, queue, quads, &mut |dev, q, enc, picture| {
+                record(dev, q, enc, picture, sw_target);
             })
         })();
 
-        let release_motion = self.motion.handle.release_image();
-        let release_depth = self.depth.handle.release_image();
+        let release_motion = with_queue(queue, || self.motion.handle.release_image());
+        let release_depth = with_queue(queue, || self.depth.handle.release_image());
         render_res?;
         release_motion.map_err(runtime_err)?;
         release_depth.map_err(runtime_err)?;
@@ -348,12 +326,9 @@ fn create_array_swap(
     session: &openxr::Session<openxr::Vulkan>,
     device: &wgpu::Device,
     vk_format: vk::Format,
-    wgpu_format: wgpu::TextureFormat,
     xr_usage: openxr::SwapchainUsageFlags,
-    initial_use: wgpu::TextureUses,
-    width: u32,
-    height: u32,
-    label: &'static str,
+    kind: ImageKind,
+    [width, height]: [u32; 2],
 ) -> Result<ArraySwapchain, XrError> {
     let handle = session
         .create_swapchain(&openxr::SwapchainCreateInfo {
@@ -369,73 +344,12 @@ fn create_array_swap(
         })
         .map_err(runtime_err)?;
     let raw_images = handle.enumerate_images().map_err(runtime_err)?;
-    let size = wgpu::Extent3d {
-        width,
-        height,
-        depth_or_array_layers: 2,
-    };
-    let hal_desc = wgpu_hal::TextureDescriptor {
-        label: Some(label),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu_format,
-        usage: initial_use,
-        memory_flags: wgpu_hal::MemoryFlags::empty(),
-        view_formats: Vec::new(),
-    };
-    let wgpu_desc = wgpu::TextureDescriptor {
-        label: Some(label),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    };
-
-    let mut textures = Vec::with_capacity(raw_images.len());
-    let mut left_views = Vec::with_capacity(raw_images.len());
-    let mut right_views = Vec::with_capacity(raw_images.len());
-    let mut array_views = Vec::with_capacity(raw_images.len());
-    for raw_img in raw_images {
-        let tex =
-            wrap_swapchain_image_with_use(device, raw_img, &hal_desc, &wgpu_desc, initial_use)?;
-        let left_view = tex.create_view(&wgpu::TextureViewDescriptor {
-            label: Some(label),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            base_array_layer: 0,
-            array_layer_count: Some(1),
-            ..Default::default()
-        });
-        let right_view = tex.create_view(&wgpu::TextureViewDescriptor {
-            label: Some(label),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            base_array_layer: 1,
-            array_layer_count: Some(1),
-            ..Default::default()
-        });
-        let array_view = tex.create_view(&wgpu::TextureViewDescriptor {
-            label: Some(label),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            base_array_layer: 0,
-            array_layer_count: Some(2),
-            ..Default::default()
-        });
-        textures.push(tex);
-        left_views.push(left_view);
-        right_views.push(right_view);
-        array_views.push(array_view);
-    }
-
     Ok(ArraySwapchain {
+        images: raw_images
+            .into_iter()
+            .map(|raw| kind.wrap_array(device, raw, [width, height]))
+            .collect(),
         handle,
-        _textures: textures,
-        left_views,
-        right_views,
-        array_views,
     })
 }
 

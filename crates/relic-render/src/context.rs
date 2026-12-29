@@ -32,22 +32,33 @@ pub fn supports_hdr_compact(device: &wgpu::Device) -> bool {
     device.features().contains(HDR_COMPACT_FEATURES)
 }
 
-/// Optional [`wgpu::Features`] flag enabling WGSL `enable f16;` half-precision arithmetic
+/// Optional [`wgpu::Features`] flags enabling WGSL `enable f16;` half-precision arithmetic
 /// (`f16` / `vecN<f16>`) in Relic's PBR fragment BRDF inner loops and post-processing shaders.
-pub const SHADER_F16_FEATURES: wgpu::Features = wgpu::Features::SHADER_F16;
+///
+/// Either flag is enough: `SHADER_F16_ARITHMETIC` allows `f16` values inside a shader, and
+/// `SHADER_F16` also allows them in buffers and between the shader stages. Most mobile GPUs
+/// (such as Adreno 740 on Quest 3) offer only the first.
+pub const SHADER_F16_FEATURES: wgpu::Features =
+    wgpu::Features::SHADER_F16.union(wgpu::Features::SHADER_F16_ARITHMETIC);
 
-/// Returns [`SHADER_F16_FEATURES`] if `adapter` supports WGSL `enable f16;`, or
-/// [`wgpu::Features::empty()`] otherwise.
+/// Returns the subset of [`SHADER_F16_FEATURES`] supported by `adapter`, which is empty when it
+/// has no WGSL `enable f16;`.
 #[inline]
 pub fn supported_shader_f16_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     adapter.features() & SHADER_F16_FEATURES
 }
 
-/// Returns `true` when `device` was created with [`SHADER_F16_FEATURES`] enabled, allowing
+/// Returns `true` when `device` was created with any of [`SHADER_F16_FEATURES`] enabled, allowing
 /// `enable f16;` PBR BRDF and post-processing fast paths.
 #[inline]
 pub fn supports_shader_f16(device: &wgpu::Device) -> bool {
-    device.features().contains(SHADER_F16_FEATURES)
+    device.features().intersects(SHADER_F16_FEATURES)
+}
+
+/// Whether shaders on `device` may also pass `f16` values from the vertex to the fragment stage.
+#[inline]
+pub(crate) fn supports_shader_f16_varyings(device: &wgpu::Device) -> bool {
+    device.features().contains(wgpu::Features::SHADER_F16)
 }
 
 /// Optional [`wgpu::Features`] flags enabling subgroup / SIMDgroup collective operations
@@ -72,30 +83,55 @@ pub fn supports_subgroups(device: &wgpu::Device) -> bool {
     device.features().contains(SUBGROUP_FEATURES)
 }
 
-/// Optional [`wgpu::Features`] flags enabling multisampled `D2Array` color/depth attachments.
-///
-/// `rune-gpu` does not expose `wgpu`'s native-only `MULTISAMPLE_ARRAY` or
-/// `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES` extension flags, so multiview targets degrade
-/// cleanly to `1×` MSAA.
-pub const MULTISAMPLE_ARRAY_FEATURES: wgpu::Features = wgpu::Features::empty();
+/// Optional [`wgpu::Features`] flags enabling multisampled `D2Array` color/depth attachments
+/// (`2×` and `4×` MSAA on `2`-layer multiview targets via [`wgpu::Features::MULTISAMPLE_ARRAY`]
+/// plus [`wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`] for `2×` MSAA format
+/// capabilities).
+pub const MULTISAMPLE_ARRAY_FEATURES: wgpu::Features = wgpu::Features::MULTISAMPLE_ARRAY
+    .union(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
 
 /// Returns the subset of [`MULTISAMPLE_ARRAY_FEATURES`] supported by `adapter`.
-pub fn supported_multisample_array_features(_adapter: &wgpu::Adapter) -> wgpu::Features {
-    wgpu::Features::empty()
+///
+/// [`wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`] is included only when the adapter
+/// renders the colour, HDR and depth formats at `2×` MSAA: some adapters offer the feature with
+/// `4×` and `8×` alone, and a device cannot be asked for its sample counts later.
+pub fn supported_multisample_array_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    let mut features = adapter.features() & MULTISAMPLE_ARRAY_FEATURES;
+    let formats = [
+        DEFAULT_COLOR_FORMAT,
+        wgpu::TextureFormat::Rgba16Float,
+        DEPTH_FORMAT,
+    ];
+    if !formats.into_iter().all(|format| {
+        adapter
+            .get_texture_format_features(format)
+            .flags
+            .sample_count_supported(2)
+    }) {
+        features.remove(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    }
+    features
 }
 
-/// Returns `true` when `device` was created with multisampled `D2Array` attachment support.
+/// Returns `true` when `device` was created with [`wgpu::Features::MULTISAMPLE_ARRAY`] enabled,
+/// allowing multisampled `D2Array` attachments (`4×` MSAA, and `2×` MSAA when
+/// [`wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`] is also enabled).
 #[inline]
-pub fn supports_multisample_array(_device: &wgpu::Device) -> bool {
-    false
+pub fn supports_multisample_array(device: &wgpu::Device) -> bool {
+    device
+        .features()
+        .contains(wgpu::Features::MULTISAMPLE_ARRAY)
 }
 
 /// Optional [`wgpu::Features`] flags enabling single-pass stereoscopic multiview rendering
-/// (`VK_KHR_multiview` / `RenderPassDescriptor::multiview_mask`, `@builtin(view_index)`).
+/// (`VK_KHR_multiview` / `RenderPassDescriptor::multiview_mask`, `@builtin(view_index)`) together
+/// with multisampled `2`-layer `D2Array` (`2×`/`4×` MSAA) support where offered by the adapter.
 pub const MULTIVIEW_FEATURES: wgpu::Features =
     wgpu::Features::MULTIVIEW.union(MULTISAMPLE_ARRAY_FEATURES);
 
-/// Returns the subset of [`MULTIVIEW_FEATURES`] supported by `adapter`.
+/// Returns the subset of [`MULTIVIEW_FEATURES`] supported by `adapter` (always masked by
+/// `adapter.features()`, so adapters offering `MULTIVIEW` without `MULTISAMPLE_ARRAY` still enable
+/// `1×` multiview cleanly).
 pub fn supported_multiview_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     (adapter.features() & wgpu::Features::MULTIVIEW) | supported_multisample_array_features(adapter)
 }
@@ -110,12 +146,24 @@ pub fn supports_multiview(device: &wgpu::Device) -> bool {
 
 /// Normalizes a requested MSAA `samples` count (`1`, `2`, `4`) to the nearest sample count
 /// supported on `2`-layer `D2Array` multiview targets by `device`.
+///
+/// Falls back to `1` when [`supports_multisample_array`] is `false`, to `2` when `samples == 2`
+/// and [`wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`] is enabled, and to `4` for
+/// `samples >= 3` (or `samples == 2` without adapter-specific format features).
 #[inline]
 pub fn normalize_multiview_samples(device: &wgpu::Device, samples: u32) -> u32 {
     if samples <= 1 || !supports_multisample_array(device) {
         return 1;
     }
-    4
+    if samples == 2
+        && device
+            .features()
+            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+    {
+        2
+    } else {
+        4
+    }
 }
 
 /// Returns `true` when `device` supports single-pass multiview rendering at the exact requested
@@ -125,6 +173,12 @@ pub fn supports_multiview_samples(device: &wgpu::Device, samples: u32) -> bool {
     supports_multiview(device)
         && match samples {
             0 | 1 => true,
+            2 => {
+                supports_multisample_array(device)
+                    && device
+                        .features()
+                        .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+            }
             4 => supports_multisample_array(device),
             _ => false,
         }
@@ -509,6 +563,9 @@ pub struct TargetFormats {
     pub depth: wgpu::TextureFormat,
     /// MSAA sample count (`1` or `4` are universally supported).
     pub samples: u32,
+    /// Whether single-pass stereo passes carry a fragment density map (`FoveationMap`), for which
+    /// their pipelines must be made. Every other pass ignores it.
+    pub foveated: bool,
 }
 
 impl Default for TargetFormats {
@@ -517,11 +574,29 @@ impl Default for TargetFormats {
             color: DEFAULT_COLOR_FORMAT,
             depth: DEPTH_FORMAT,
             samples: DEFAULT_SAMPLES,
+            foveated: false,
         }
     }
 }
 
 impl TargetFormats {
+    /// Creates a pipeline that draws into passes of these formats, which for single-pass stereo with
+    /// [`Self::foveated`] differ from ordinary ones.
+    pub(crate) fn create_pipeline(
+        &self,
+        device: &wgpu::Device,
+        desc: &wgpu::RenderPipelineDescriptor<'_>,
+    ) -> wgpu::RenderPipeline {
+        #[cfg(all(feature = "xr", any(target_os = "linux", target_os = "android")))]
+        if self.foveated && desc.multiview_mask.is_some() {
+            return device.create_render_pipeline_with_vk_fragment_density_map(
+                desc,
+                crate::xr::DENSITY_MAP_FORMAT,
+            );
+        }
+        device.create_render_pipeline(desc)
+    }
+
     /// Single-sample (`1×` MSAA) offscreen formats using [`DEFAULT_COLOR_FORMAT`] and
     /// [`DEPTH_FORMAT`].
     ///
@@ -536,6 +611,7 @@ impl TargetFormats {
             color: DEFAULT_COLOR_FORMAT,
             depth: DEPTH_FORMAT,
             samples: 1,
+            foveated: false,
         }
     }
 
@@ -554,6 +630,7 @@ impl TargetFormats {
             color,
             depth: DEPTH_FORMAT,
             samples: samples.max(1),
+            foveated: false,
         }
     }
 

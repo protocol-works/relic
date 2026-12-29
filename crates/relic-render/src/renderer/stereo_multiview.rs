@@ -371,7 +371,11 @@ impl Renderer {
     ) {
         if crate::supports_multiview(device) {
             let samples = crate::normalize_multiview_samples(device, formats.samples);
-            let mv_formats = crate::context::TargetFormats { samples, ..formats };
+            let mv_formats = crate::context::TargetFormats {
+                samples,
+                foveated: formats.foveated && crate::supports_foveation(device),
+                ..formats
+            };
             self.ensure_formats_with_multiview(device, mv_formats, STEREO_MULTIVIEW_MASK);
         } else {
             self.ensure_formats(device, formats);
@@ -502,7 +506,8 @@ impl Renderer {
 
         self.begin_timed_frame(encoder, None);
         self.motion.begin_frame(true);
-        self.ensure_formats_with_multiview(device, target.formats, STEREO_MULTIVIEW_MASK);
+        let formats = target.pass_formats();
+        self.ensure_formats_with_multiview(device, formats, STEREO_MULTIVIEW_MASK);
         let active_size = target.active_extent();
         self.set_viewport_size(active_size[0], active_size[1]);
         self.render_offscreen_views(device, queue, Some(encoder), scene, &center_cam);
@@ -534,7 +539,7 @@ impl Renderer {
             self.hidden_area_mask.prepare(
                 device,
                 &mut uploader,
-                target.formats,
+                formats,
                 STEREO_MULTIVIEW_MASK,
                 left_cam.proj_matrix(),
                 right_cam.proj_matrix(),

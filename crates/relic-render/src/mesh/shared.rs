@@ -1229,9 +1229,9 @@ impl SharedMeshPipelines {
         let module = self
             .resources
             .monocular_shader(profile, solid, coverage, detail);
-        self.resources
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        self.formats.create_pipeline(
+            &self.resources.device,
+            &wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
                 vertex: wgpu::VertexState {
@@ -1256,6 +1256,7 @@ impl SharedMeshPipelines {
                 multisample,
                 multiview_mask: self.multiview_mask,
                 cache: None,
-            })
+            },
+        )
     }
 }

@@ -70,6 +70,7 @@ impl EmbeddedViewport {
                 color,
                 depth: DEPTH_FORMAT,
                 samples: formats.samples.clamp(1, 4),
+                foveated: false,
             }
         } else {
             formats
@@ -174,6 +175,7 @@ impl EmbeddedViewport {
                 color,
                 depth: DEPTH_FORMAT,
                 samples: self.formats.samples.clamp(1, 4),
+                foveated: false,
             }
         } else {
             self.formats

@@ -6,6 +6,7 @@
 //! [`wgpu::Limits::downlevel_defaults()`], with `#![forbid(unsafe_code)]`.
 
 mod composite;
+mod foveation;
 mod hidden_mask;
 mod multiview;
 mod space_warp;
@@ -15,6 +16,9 @@ use crate::post::{EffectComposer, PostProcessConfig};
 use crate::target::OffscreenTarget;
 
 pub use self::composite::{StereoCompositePass, StereoDisplayMode};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) use self::foveation::DENSITY_MAP_FORMAT;
+pub use self::foveation::{FoveationMap, MultiviewColor, supports_foveation};
 pub(crate) use self::hidden_mask::{HiddenAreaMaskState, HiddenMaskPipeline};
 pub(crate) use self::multiview::STEREO_MULTIVIEW_MASK;
 pub use self::multiview::{MultiviewTarget, StereoMultiviewAttachments};
@@ -73,6 +77,7 @@ impl<'a> EyeTarget<'a> {
                 color: color_format,
                 depth: DEPTH_FORMAT,
                 samples: 1,
+                foveated: false,
             },
         }
     }

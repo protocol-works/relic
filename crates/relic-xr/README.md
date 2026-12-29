@@ -11,9 +11,9 @@ Stereoscopic XR and OpenXR 1.x runtime bridge for [Relic](../../README.md).
    - `relic_render`: `StereoTarget`, `StereoOffscreenTargets`, `StereoSwapchainAttachments`, `StereoComposer`, `StereoCompositePass`, and `Renderer::encode_stereo_into` / `encode_stereo_with_composer` / `encode_stereo_with_stereo_composer` — preparing scene lighting and the `ShadowAtlas` **once** per frame and encoding both eyes into a single `wgpu::CommandEncoder`.
 2. **Runtime bridge (`relic-xr`)**:
    - **Default features (`#![forbid(unsafe_code)]`)**: `XrConfig`, `XrSession`, `XrFrame`, `XrBackend`, `XrReferenceSpace::{Local, Stage}`, `XrActions`, and `MockXrSession` / `HeadlessXrBackend` for CI tests and headset-free stereo simulation on Metal, Vulkan, or DX12.
-   - **`--features openxr`**: `OpenXrBackend` connecting dynamically to the host's OpenXR 1.x loader (`openxr::Entry::load`) via `XR_KHR_vulkan_enable2` and zero-copy `wgpu-hal` Vulkan swapchain wrapping.
+   - **`--features openxr`**: `OpenXrBackend` connecting dynamically to the host's OpenXR 1.x loader (`openxr::Entry::load`) via `XR_KHR_vulkan_enable2` and zero-copy Vulkan swapchain wrapping, with `XR_FB_foveation_vulkan` fixed foveated rendering and `XR_FB_space_warp`. Linux and Android only: `rune-gpu` has no Vulkan backend elsewhere, and there the feature adds nothing.
 
-## OpenXR headset usage (Linux, Windows, Meta Quest Link / Monado / SteamVR)
+## OpenXR headset usage (Meta Quest, and Linux with Monado / WiVRn / SteamVR)
 
 ```rust,no_run
 use relic_core::{DirectionalLight, Mesh, PlaneGeometry, Scene, SphereGeometry, StandardMaterial, glam::Vec3};
@@ -25,9 +25,9 @@ fn main() -> Result<(), relic_xr::XrError> {
         .with_reference_space(XrReferenceSpace::Stage)
         .with_samples(4);
 
-    #[cfg(feature = "openxr")]
+    #[cfg(all(feature = "openxr", any(target_os = "linux", target_os = "android")))]
     let mut xr = XrSession::new_openxr(config)?;
-    #[cfg(not(feature = "openxr"))]
+    #[cfg(not(all(feature = "openxr", any(target_os = "linux", target_os = "android"))))]
     let mut xr = XrSession::new_mock(config)?;
 
     xr.set_post_processing(Some(PostProcessConfig::default()));
@@ -57,14 +57,15 @@ fn main() -> Result<(), relic_xr::XrError> {
 ### Runtime notes
 
 - **Linux**: start Monado (`monado-service`), WiVRn, or SteamVR so `XR_RUNTIME_JSON` points to an active runtime exposing `XR_KHR_vulkan_enable2`.
-- **Windows**: SteamVR, Meta Quest Link, Virtual Desktop VDXR, or Windows Mixed Reality OpenXR provide `openxr_loader.dll` and `XR_KHR_vulkan_enable2`.
 - **Standalone Quest (Android)**: package as an Android OpenXR APK with `libopenxr_loader.so` and enable `--features openxr`.
-- **macOS / Headless CI**: `cargo check --features openxr` compiles cleanly without a native OpenXR loader installed (dynamic loading via `Entry::load`), and `MockXrSession` executes full stereo GPU rendering on Metal.
+- **macOS, Windows, headless CI**: `--features openxr` compiles but adds no backend. `MockXrSession` executes full stereo GPU rendering on Metal, DX12, or Vulkan.
+- **Single-pass stereo**: `OpenXrBackend::render_multiview_frame_with` hands out a `MultiviewColor`. Pass it to `StereoMultiviewAttachments::target`, with attachments made for `target_formats()`, and foveation applies by itself.
 
 ## Testing
 
 ```bash
 cargo test --manifest-path crates/relic-xr/Cargo.toml
 cargo clippy --manifest-path crates/relic-xr/Cargo.toml --all-targets -- -D warnings
-cargo clippy --manifest-path crates/relic-xr/Cargo.toml --features openxr --all-targets -- -D warnings
+# The OpenXR backend itself, from any computer with `rustup target add aarch64-linux-android`:
+cargo clippy --manifest-path crates/relic-xr/Cargo.toml --features openxr --all-targets --target aarch64-linux-android -- -D warnings
 ```

@@ -7,9 +7,9 @@
 //!   [`XrConfig`], [`XrSession`], [`XrFrame`], [`XrBackend`], [`XrReferenceSpace`], [`XrActions`],
 //!   and [`MockXrSession`] / [`HeadlessXrBackend`] — running deterministic stereo rendering tests
 //!   on Metal, Vulkan, or DX12 with zero headset attached.
-//! * **`--features openxr`**: adds [`OpenXrBackend`], connecting dynamically to the host's active
+//! * **`--features openxr`** (Linux and Android): adds [`OpenXrBackend`], connecting dynamically to the host's active
 //!   OpenXR runtime (SteamVR, Monado, WiVRn, Meta Quest Link, ALVR, Android/Quest) via
-//!   `XR_KHR_vulkan_enable2` and zero-copy `wgpu-hal` Vulkan swapchain wrapping into
+//!   `XR_KHR_vulkan_enable2` and zero-copy Vulkan swapchain wrapping into
 //!   [`relic_render::Renderer::encode_stereo_into`].
 //!
 //! ```no_run
@@ -43,7 +43,7 @@
 
 pub mod config;
 pub mod mock;
-#[cfg(feature = "openxr")]
+#[cfg(all(feature = "openxr", any(target_os = "linux", target_os = "android")))]
 pub mod openxr_backend;
 
 pub use config::{
@@ -52,17 +52,17 @@ pub use config::{
     XrQuadLayer, XrQuadLayerId, XrReferenceSpace, XrSessionState,
 };
 pub use mock::HeadlessXrBackend;
-#[cfg(feature = "openxr")]
+#[cfg(all(feature = "openxr", any(target_os = "linux", target_os = "android")))]
 pub use openxr_backend::{OpenXrBackend, SpaceWarpTarget};
 pub use relic_core::{
     DEFAULT_XR_FAR, DEFAULT_XR_IPD_METERS, DEFAULT_XR_NEAR, XrButtons, XrControllerState, XrEye,
     XrFov, XrHand, XrPose, XrStereoViews, XrView,
 };
 pub use relic_render::{
-    DEFAULT_UPSCALE_SHARPNESS, EyeTarget, PostProcessConfig, RenderStats, Renderer,
-    SpatialUpscalePass, StereoComposer, StereoCompositePass, StereoDisplayMode,
-    StereoOffscreenTargets, StereoSwapchainAttachments, StereoTarget, UpscaleConfig, UpscaleFilter,
-    wgpu,
+    DEFAULT_UPSCALE_SHARPNESS, EyeTarget, FoveationMap, MultiviewColor, PostProcessConfig,
+    RenderStats, Renderer, SpatialUpscalePass, StereoComposer, StereoCompositePass,
+    StereoDisplayMode, StereoOffscreenTargets, StereoSwapchainAttachments, StereoTarget,
+    UpscaleConfig, UpscaleFilter, wgpu,
 };
 
 use relic_core::Scene;
@@ -72,7 +72,7 @@ use relic_render::TargetFormats;
 pub type MockXrSession = XrSession<HeadlessXrBackend>;
 
 /// Convenience alias for a live OpenXR 1.x headset [`XrSession`] backed by [`OpenXrBackend`].
-#[cfg(feature = "openxr")]
+#[cfg(all(feature = "openxr", any(target_os = "linux", target_os = "android")))]
 pub type OpenXrSession = XrSession<OpenXrBackend>;
 
 /// Runtime-agnostic stereoscopic XR backend interface implemented by [`HeadlessXrBackend`] and
@@ -147,7 +147,7 @@ impl XrSession<HeadlessXrBackend> {
     }
 }
 
-#[cfg(feature = "openxr")]
+#[cfg(all(feature = "openxr", any(target_os = "linux", target_os = "android")))]
 impl XrSession<OpenXrBackend> {
     /// Connects to the active OpenXR 1.x headset runtime via `XR_KHR_vulkan_enable2` and creates a
     /// live [`XrSession`].
@@ -566,8 +566,12 @@ mod tests {
         assert!(quad.intersect_ray(&back_ray).is_none());
     }
 
-    #[cfg(feature = "openxr")]
+    #[cfg(all(feature = "openxr", any(target_os = "linux", target_os = "android")))]
     #[test]
+    #[cfg_attr(
+        target_os = "android",
+        ignore = "Android's OpenXR loader needs an activity, which a test binary does not have"
+    )]
     fn openxr_dynamic_loader_fails_cleanly_without_headset_or_falls_back_to_mock() {
         let cfg = XrConfig::new().with_eye_resolution(64, 64);
         match OpenXrSession::new_openxr(cfg.clone()) {

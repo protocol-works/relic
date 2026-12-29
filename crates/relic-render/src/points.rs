@@ -15,7 +15,7 @@ use relic_core::{Camera, Fog};
 use wgpu::util::DeviceExt;
 
 use crate::color_hook::ColorHookBinding;
-use crate::context::{TargetFormats, color_target, supports_shader_f16, uniform_entry};
+use crate::context::{TargetFormats, color_target, supports_shader_f16_varyings, uniform_entry};
 use crate::irradiance_volume::{
     IrradianceVolumeBinding, ProbeLightGroup, ProbeShader, probe_variant_wgsl,
 };
@@ -714,7 +714,7 @@ impl PointsPass {
 
     fn disc_lean_shader(&self) -> &wgpu::ShaderModule {
         self.disc_lean_shader.get_or_init(|| {
-            let source = if supports_shader_f16(&self.device) {
+            let source = if supports_shader_f16_varyings(&self.device) {
                 POINTS_DISC_LEAN_F16_WGSL
             } else {
                 POINTS_DISC_LEAN_WGSL
@@ -790,8 +790,9 @@ impl PointsPass {
                 wgpu::BlendState::ALPHA_BLENDING
             };
             let fs_entry = if textured { "fs_textured" } else { "fs_disc" };
-            self.device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            self.formats.create_pipeline(
+                &self.device,
+                &wgpu::RenderPipelineDescriptor {
                     label: Some("relic-points-pipeline"),
                     layout: Some(&self.pipeline_layouts[usize::from(probe)]),
                     vertex: wgpu::VertexState {
@@ -817,7 +818,8 @@ impl PointsPass {
                     multisample: self.formats.multisample(),
                     multiview_mask: self.multiview_mask,
                     cache: None,
-                })
+                },
+            )
         })
     }
 
@@ -1304,12 +1306,8 @@ mod tests {
                 mv.contains("@builtin(view_index) view_index: u32"),
                 "probe={probe}: missing @builtin(view_index)"
             );
-            let wgsl_check = mv.replace("@builtin(view_index)", "@location(15)");
-            rune_wgsl::parse_and_validate_with_caps(
-                &wgsl_check,
-                rune_wgsl::WgslCapabilities::empty(),
-            )
-            .expect("validate multiview points WGSL");
+            rune_wgsl::parse_and_validate_with_caps(&mv, rune_wgsl::WgslCapabilities::MULTIVIEW)
+                .expect("validate multiview points WGSL");
             let vert_out = mv
                 .split("struct VertOut {")
                 .nth(1)

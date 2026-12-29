@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Verifies every Rune git dependency across crates/relic-render/Cargo.toml,
-# crates/relic-rune/Cargo.toml, and examples/rune-embed/Cargo.toml shares one identical
-# (git URL, rev), matches both Cargo.lock and examples/rune-embed/Cargo.lock, and produces zero
+# crates/relic-rune/Cargo.toml, examples/rune-embed/Cargo.toml, and crates/relic-xr/Cargo.toml
+# shares one identical (git URL, rev), matches Cargo.lock, examples/rune-embed/Cargo.lock, and
+# crates/relic-xr/Cargo.lock, and produces zero
 # `Patch ... was not used` warnings under `cargo check --offline`.
 set -euo pipefail
 
@@ -10,10 +11,12 @@ cd "$(dirname "$0")/.."
 M0="crates/relic-render/Cargo.toml"
 M1="crates/relic-rune/Cargo.toml"
 M2="examples/rune-embed/Cargo.toml"
+M3="crates/relic-xr/Cargo.toml"
 LOCK_ROOT="Cargo.lock"
 LOCK_EMBED="examples/rune-embed/Cargo.lock"
+LOCK_XR="crates/relic-xr/Cargo.lock"
 
-for f in "$M0" "$M1" "$M2" "$LOCK_ROOT" "$LOCK_EMBED"; do
+for f in "$M0" "$M1" "$M2" "$M3" "$LOCK_ROOT" "$LOCK_EMBED" "$LOCK_XR"; do
   if [ ! -f "$f" ]; then
     echo "check-rune-pins: missing required file $f" >&2
     exit 1
@@ -71,11 +74,13 @@ extract_manifest_pins() {
 extract_manifest_pins "$M0" > "$pins_tmp"
 extract_manifest_pins "$M1" >> "$pins_tmp"
 extract_manifest_pins "$M2" >> "$pins_tmp"
+extract_manifest_pins "$M3" >> "$pins_tmp"
 
 errors=0
 m0_count=0
 m1_count=0
 m2_count=0
+m3_count=0
 
 while IFS=$'\t' read -r loc sec key url rev; do
   [ -n "$loc" ] || continue
@@ -83,6 +88,7 @@ while IFS=$'\t' read -r loc sec key url rev; do
     "$M0":*) m0_count=$((m0_count + 1)) ;;
     "$M1":*) m1_count=$((m1_count + 1)) ;;
     "$M2":*) m2_count=$((m2_count + 1)) ;;
+    "$M3":*) m3_count=$((m3_count + 1)) ;;
   esac
   if [ -z "$url" ]; then
     echo "check-rune-pins: $loc ($sec.$key) is missing git = \"...\"" >&2
@@ -94,7 +100,7 @@ while IFS=$'\t' read -r loc sec key url rev; do
   fi
 done < "$pins_tmp"
 
-for pair in "$M0:$m0_count" "$M1:$m1_count" "$M2:$m2_count"; do
+for pair in "$M0:$m0_count" "$M1:$m1_count" "$M2:$m2_count" "$M3:$m3_count"; do
   manifest="${pair%%:*}"
   count="${pair##*:}"
   if [ "$count" -eq 0 ]; then
@@ -161,6 +167,7 @@ check_lockfile() {
 if [ -n "$expected_url" ] && [ -n "$expected_rev" ]; then
   check_lockfile "$LOCK_ROOT"
   check_lockfile "$LOCK_EMBED"
+  check_lockfile "$LOCK_XR"
 fi
 
 if [ "$errors" -ne 0 ]; then

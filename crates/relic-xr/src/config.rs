@@ -22,7 +22,7 @@ pub enum XrError {
     UnsupportedExtension(String),
     /// An OpenXR API call returned an error.
     Runtime(String),
-    /// Vulkan / `wgpu-hal` graphics device or swapchain interop failed.
+    /// Vulkan graphics device or swapchain interop failed.
     Vulkan(String),
     /// Underlying `relic-render` GPU error.
     Render(RenderError),
@@ -38,7 +38,7 @@ impl fmt::Display for XrError {
                 write!(f, "OpenXR runtime lacks required extension {ext}")
             }
             Self::Runtime(e) => write!(f, "OpenXR runtime error: {e}"),
-            Self::Vulkan(e) => write!(f, "OpenXR Vulkan / wgpu-hal interop error: {e}"),
+            Self::Vulkan(e) => write!(f, "OpenXR Vulkan interop error: {e}"),
             Self::Render(e) => write!(f, "XR render error: {e}"),
             Self::SessionNotRunning => write!(f, "XR session is not currently running"),
         }
@@ -240,7 +240,7 @@ pub struct XrConfig {
     /// by default).
     pub layer_sharpening: XrLayerSharpening,
     /// Fixed Foveated Rendering level requested via `XR_FB_foveation` + `XR_FB_foveation_vulkan`
-    /// when compiled with `feature = "openxr-foveation"` (`Off` by default).
+    /// (`Off` by default).
     pub foveation_level: XrFoveationLevel,
     /// Optional [`wgpu::Features`] to enable where the adapter has them (none by default).
     pub optional_features: wgpu::Features,
@@ -439,7 +439,7 @@ impl XrConfig {
     }
 
     /// Sets the [`XrFoveationLevel`] requested via `XR_FB_foveation` + `XR_FB_foveation_vulkan`
-    /// when compiled with `feature = "openxr-foveation"` (`Off` by default).
+    /// (`Off` by default).
     #[inline]
     #[must_use]
     pub const fn with_foveation_level(mut self, level: XrFoveationLevel) -> Self {
@@ -458,7 +458,10 @@ impl XrConfig {
 
     /// Eye resolution for a runtime that recommends `recommended` pixels on one axis and accepts
     /// at most `max`.
-    #[cfg(any(feature = "openxr", test))]
+    #[cfg(any(
+        test,
+        all(feature = "openxr", any(target_os = "linux", target_os = "android"))
+    ))]
     pub(crate) fn scaled_extent(&self, recommended: u32, max: u32) -> u32 {
         let scaled = (f64::from(recommended) * f64::from(self.render_scale)).round() as u32;
         scaled.clamp(1, max.max(1))
@@ -468,7 +471,10 @@ impl XrConfig {
 /// Clamps an optional Dynamic Resolution Scaling sub-extent `requested` into `1..=max_extent`,
 /// aligning each axis down to an even pixel count (`>= 2` whenever `max_extent >= 2`) so stereo
 /// sub-viewports and OpenXR `SwapchainSubImage::image_rect` extents stay tile- and chroma-aligned.
-#[cfg(any(feature = "openxr", test))]
+#[cfg(any(
+    test,
+    all(feature = "openxr", any(target_os = "linux", target_os = "android"))
+))]
 pub(crate) fn sanitize_sub_extent(requested: Option<[u32; 2]>, max_extent: [u32; 2]) -> [u32; 2] {
     let max_w = max_extent[0].max(1);
     let max_h = max_extent[1].max(1);

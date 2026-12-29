@@ -958,32 +958,35 @@ impl ShaderPass {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &VERTEX_ATTRS,
         })];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("relic-custom-wgsl-pipeline"),
-            layout: Some(&self.pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &buffers,
+        let pipeline = self.formats.create_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("relic-custom-wgsl-pipeline"),
+                layout: Some(&self.pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &buffers,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &color_target(self.formats.color, key.blend.to_blend_state()),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: self.formats.depth_state(key.depth_write, compare),
+                multisample: self.formats.multisample(),
+                multiview_mask: self.multiview_mask,
+                cache: None,
             },
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &color_target(self.formats.color, key.blend.to_blend_state()),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode,
-                ..Default::default()
-            },
-            depth_stencil: self.formats.depth_state(key.depth_write, compare),
-            multisample: self.formats.multisample(),
-            multiview_mask: self.multiview_mask,
-            cache: None,
-        });
+        );
         self.pipelines.insert(
             cache_key,
             CachedShaderPipeline {
