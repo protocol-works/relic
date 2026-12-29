@@ -467,35 +467,109 @@ fn count_keys(@builtin(global_invocation_id) id: vec3<u32>) {
     atomicAdd(&buckets[key], 1u);
 }
 
-// One invocation per block of 256 buckets: its total count.
+var<workgroup> scan_smem: array<u32, 256>;
+
+// Pass 1 (256 workgroups x 256 threads = 65536 threads): parallel exclusive Blelloch scan
+// within each 256-bucket block, storing each block's total count into `block_sums[wid.x]`.
 @compute @workgroup_size(256)
-fn sum_blocks(@builtin(global_invocation_id) id: vec3<u32>) {
-    let first = id.x * BLOCK;
-    var total = 0u;
-    for (var k = 0u; k < BLOCK; k += 1u) {
-        total += atomicLoad(&buckets[first + k]);
+fn scan_blocks(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let tid = lid.x;
+    let val = atomicLoad(&buckets[gid.x]);
+    scan_smem[tid] = val;
+    workgroupBarrier();
+
+    // Up-sweep (reduce) phase.
+    var offset = 1u;
+    for (var d = 128u; d > 0u; d >>= 1u) {
+        if tid < d {
+            let ai = offset * (2u * tid + 1u) - 1u;
+            let bi = offset * (2u * tid + 2u) - 1u;
+            scan_smem[bi] += scan_smem[ai];
+        }
+        offset <<= 1u;
+        workgroupBarrier();
     }
-    block_sums[id.x] = total;
+
+    if tid == 0u {
+        block_sums[wid.x] = scan_smem[255u];
+        scan_smem[255u] = 0u;
+    }
+    workgroupBarrier();
+
+    // Down-sweep phase.
+    for (var d = 1u; d < 256u; d <<= 1u) {
+        offset >>= 1u;
+        if tid < d {
+            let ai = offset * (2u * tid + 1u) - 1u;
+            let bi = offset * (2u * tid + 2u) - 1u;
+            let t = scan_smem[ai];
+            scan_smem[ai] = scan_smem[bi];
+            scan_smem[bi] += t;
+        }
+        workgroupBarrier();
+    }
+
+    atomicStore(&buckets[gid.x], scan_smem[tid]);
 }
 
-// One invocation per block: replace each count with the number of splats in earlier buckets.
+// Pass 2 (1 workgroup x 256 threads): parallel exclusive Blelloch scan over the 256 block sums,
+// writing total surviving splat count into `DrawIndirectArgs` at `block_sums[INDIRECT_BASE..]`.
 @compute @workgroup_size(256)
-fn prefix_sum(@builtin(global_invocation_id) id: vec3<u32>) {
-    var offset = 0u;
-    for (var block = 0u; block < id.x; block += 1u) {
-        offset += block_sums[block];
+fn scan_block_sums(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    scan_smem[tid] = block_sums[tid];
+    workgroupBarrier();
+
+    var offset = 1u;
+    for (var d = 128u; d > 0u; d >>= 1u) {
+        if tid < d {
+            let ai = offset * (2u * tid + 1u) - 1u;
+            let bi = offset * (2u * tid + 2u) - 1u;
+            scan_smem[bi] += scan_smem[ai];
+        }
+        offset <<= 1u;
+        workgroupBarrier();
     }
-    let first = id.x * BLOCK;
-    for (var k = 0u; k < BLOCK; k += 1u) {
-        let count = atomicLoad(&buckets[first + k]);
-        atomicStore(&buckets[first + k], offset);
-        offset += count;
-    }
-    if id.x == 255u {
+
+    if tid == 0u {
+        let total = scan_smem[255u];
         block_sums[INDIRECT_BASE + 0u] = 6u;
-        block_sums[INDIRECT_BASE + 1u] = offset;
+        block_sums[INDIRECT_BASE + 1u] = total;
         block_sums[INDIRECT_BASE + 2u] = 0u;
         block_sums[INDIRECT_BASE + 3u] = 0u;
+        scan_smem[255u] = 0u;
+    }
+    workgroupBarrier();
+
+    for (var d = 1u; d < 256u; d <<= 1u) {
+        offset >>= 1u;
+        if tid < d {
+            let ai = offset * (2u * tid + 1u) - 1u;
+            let bi = offset * (2u * tid + 2u) - 1u;
+            let t = scan_smem[ai];
+            scan_smem[ai] = scan_smem[bi];
+            scan_smem[bi] += t;
+        }
+        workgroupBarrier();
+    }
+
+    block_sums[tid] = scan_smem[tid];
+}
+
+// Pass 3 (256 workgroups x 256 threads): add each block's global prefix offset to its 256 buckets.
+@compute @workgroup_size(256)
+fn add_block_offsets(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let base = block_sums[wid.x];
+    if base != 0u {
+        let cur = atomicLoad(&buckets[gid.x]);
+        atomicStore(&buckets[gid.x], cur + base);
     }
 }
 "#;

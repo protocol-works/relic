@@ -597,6 +597,19 @@ impl InstanceBvh {
 
     /// [`Self::build`] in the allocations of `spare`, an index that is no longer used.
     fn build_reusing(spare: Option<Self>, geometry_aabb: Aabb, matrices: &[Mat4]) -> Self {
+        Self::build_from_bounds(
+            spare,
+            matrices.iter().map(|&m| instance_aabb(geometry_aabb, m)),
+        )
+    }
+
+    /// Builds an index from an exact-size iterator of per-instance local AABBs, reusing `spare`'s
+    /// allocations when provided.
+    pub(crate) fn build_from_bounds(
+        spare: Option<Self>,
+        bounds_iter: impl ExactSizeIterator<Item = Aabb>,
+    ) -> Self {
+        let count = bounds_iter.len();
         let mut bvh = spare.unwrap_or_else(|| Self {
             id: 0,
             raw_bounds: Vec::new(),
@@ -625,9 +638,8 @@ impl InstanceBvh {
         raw_bounds.clear();
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
-        raw_bounds.reserve(matrices.len());
-        for m in matrices {
-            let b = instance_aabb(geometry_aabb, *m);
+        raw_bounds.reserve(count);
+        for b in bounds_iter {
             let c = (b.min + b.max) * 0.5;
             lo = lo.min(c);
             hi = hi.max(c);
@@ -651,7 +663,7 @@ impl InstanceBvh {
         order.reserve(keys.len());
         slot_bounds.reserve(keys.len());
         slot_of.clear();
-        slot_of.resize(matrices.len(), 0);
+        slot_of.resize(count, 0);
         for (slot, &key) in keys.iter().enumerate() {
             let instance = key as u32;
             order.push(instance);

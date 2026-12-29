@@ -175,11 +175,11 @@ fn cull_slice(@builtin(global_invocation_id) id: vec3<u32>) {
     let tx1 = u32(clamp(floor(max_tx.x), 0.0, hi_w - 1.0));
     let ty1 = u32(clamp(floor(max_tx.y), 0.0, hi_h - 1.0));
 
-    // Pick tightest mip (0..=5) where AABB fits in <= 2x2 texels (at most 4 loads).
+    // Pick tightest mip (0..=3) where AABB fits in <= 2x2 texels (at most 4 loads).
     let span = max(tx1 - tx0, ty1 - ty0);
     var mip = 0u;
     if span > 1u {
-        mip = min(5u, 32u - countLeadingZeros(span - 1u));
+        mip = min(3u, 32u - countLeadingZeros(span - 1u));
     }
     let mx0 = tx0 >> mip;
     let my0 = ty0 >> mip;

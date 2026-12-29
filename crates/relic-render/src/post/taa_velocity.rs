@@ -41,6 +41,21 @@ impl TaaPrevInstance {
         }
     }
 
+    /// Reconstructs the world model matrix from `(position, scale, rotation)`.
+    #[inline]
+    pub(crate) fn model_matrix(&self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(
+            Vec3::new(self.scale[0], self.scale[1], self.scale[2]),
+            Quat::from_xyzw(
+                self.rotation[0],
+                self.rotation[1],
+                self.rotation[2],
+                self.rotation[3],
+            ),
+            Vec3::new(self.pos[0], self.pos[1], self.pos[2]),
+        )
+    }
+
     /// Constructs a [`TaaPrevInstance`] directly from decomposed `(position, scale, rotation)`.
     #[inline]
     pub(crate) fn from_trs(position: Vec3, scale: Vec3, rotation: Quat) -> Self {
