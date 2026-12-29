@@ -60,10 +60,17 @@ impl GpuSpotGobo {
 ///   `spot_shadow.xyz` = linear ground color).
 /// * `4.0`: Rect area (`pos_kind.xyz` = panel centre, `dir_range.xyz` and `spot_shadow.xyz` = its
 ///   half-width and half-height edge vectors; see [`Self::rect_area`]).
+/// * `5.0`: Disc area (`pos_kind.xyz` = disc centre, `dir_range.xyz` and `spot_shadow.xyz` = two
+///   orthogonal radius vectors in the disc plane, `dir_range.w` = `1.0` when two-sided; see
+///   [`Self::disc_area`]).
+/// * `6.0`: Tube area (`pos_kind.xyz` = tube centre, `dir_range.xyz` = half-spine vector,
+///   `dir_range.w` = capsule radius, `spot_shadow.xyz` = unit axis, `spot_shadow.w` = half-length;
+///   see [`Self::tube_area`]).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuLight {
-    /// `xyz` = world position (Point / Spot / Rect area); `w` = light kind (`0.0..=4.0`).
+    /// `xyz` = world position (Point / Spot / Rect, Disc, or Tube area); `w` = light kind
+    /// (`0.0..=6.0`).
     pub pos_kind: [f32; 4],
     /// `xyz` = unit direction (*towards* light for Directional/Spot; `up` axis for Hemisphere),
     /// or the half-width edge vector of a Rect area panel;
@@ -81,6 +88,10 @@ pub struct GpuLight {
     /// * Hemisphere (`kind == 3.0`): `xyz` = **linear** RGB ground color, `w` = `0.0`.
     /// * Rect area (`kind == 4.0`): `xyz` = half-height edge vector, with the half-width edge
     ///   vector in `dir_range.xyz` (see [`Self::rect_area`]).
+    /// * Disc area (`kind == 5.0`): `xyz` = second orthogonal radius vector, paired with the first
+    ///   in `dir_range.xyz` and `two_sided` in `dir_range.w` (see [`Self::disc_area`]).
+    /// * Tube area (`kind == 6.0`): `xyz` = unit spine axis, `w` = spine half-length (see
+    ///   [`Self::tube_area`]).
     pub spot_shadow: [f32; 4],
 }
 
@@ -220,6 +231,19 @@ impl GpuLight {
     pub fn with_point_shadow_slots(mut self, first_slot: usize) -> Self {
         if (self.pos_kind[3] - 1.0).abs() < 0.25 && first_slot < MAX_SHADOW_MAPS {
             self.spot_shadow[2] = first_slot as f32;
+        }
+        self
+    }
+
+    /// Associates a directional light with demand-paged clipmap Virtual Shadow Maps
+    /// ([`crate::VirtualShadowPass`], `--features virtual-shadows`).
+    #[cfg(feature = "virtual-shadows")]
+    #[inline]
+    #[must_use]
+    pub fn with_virtual_shadow(mut self) -> Self {
+        if self.pos_kind[3] < 0.5 {
+            self.spot_shadow[0] = 1.0;
+            self.spot_shadow[2] = crate::virtual_shadows::VSM_SHADOW_SLOT_SENTINEL;
         }
         self
     }

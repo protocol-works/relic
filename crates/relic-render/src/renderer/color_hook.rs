@@ -135,6 +135,10 @@ impl Renderer {
         if let Some(dust_motes) = &mut self.dust_motes {
             dust_motes.ensure_formats(device, formats);
         }
+        #[cfg(feature = "dynamic-gi")]
+        if let Some(dynamic_gi) = &mut self.dynamic_gi {
+            dynamic_gi.ensure_formats(device, formats);
+        }
         if self.points.take().is_some() {
             self.points_bgs.clear();
         }
@@ -174,6 +178,10 @@ impl Renderer {
         #[cfg(feature = "meshlets")]
         {
             self.meshlet_pass = None;
+        }
+        #[cfg(feature = "dynamic-gi")]
+        {
+            self.dynamic_gi = None;
         }
     }
 }

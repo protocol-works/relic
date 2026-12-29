@@ -17,6 +17,7 @@ mod character_rig;
 mod dispersion_decals;
 mod dust_motes;
 mod dynamic_bounce;
+mod dynamic_gi;
 mod fine_detail;
 mod froxel_fog;
 mod geometry;
@@ -41,6 +42,7 @@ mod terrain_cdlod;
 mod text;
 mod vbgi_atmosphere;
 mod velvet_strand;
+mod virtual_shadows;
 mod wet_reflections;
 
 use std::path::Path;
@@ -61,6 +63,7 @@ pub use character_rig::CharacterRig;
 pub use dispersion_decals::DispersionDecals;
 pub use dust_motes::DustMotesAtrium;
 pub use dynamic_bounce::DynamicBounce;
+pub use dynamic_gi::DynamicWorldGi;
 pub use fine_detail::FineDetail;
 pub use froxel_fog::FroxelFogHall;
 pub use geometry::ProceduralGeometry;
@@ -84,6 +87,7 @@ pub use terrain_cdlod::TerrainCdlod;
 pub use text::Typography;
 pub use vbgi_atmosphere::VbgiAtmosphere;
 pub use velvet_strand::VelvetStrand;
+pub use virtual_shadows::VirtualShadowColonnade;
 pub use wet_reflections::WetReflections;
 
 /// Static description of a feature scene, shown in menus and the info panel.
@@ -237,6 +241,10 @@ pub const FEATURES: &[FeatureEntry] = &[
         build: || Box::new(FroxelFogHall::new()),
     },
     FeatureEntry {
+        info: DynamicWorldGi::INFO,
+        build: || Box::new(DynamicWorldGi::new()),
+    },
+    FeatureEntry {
         info: VelvetStrand::INFO,
         build: || Box::new(VelvetStrand::new()),
     },
@@ -251,6 +259,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: MeshletLod::INFO,
         build: || Box::new(MeshletLod::new()),
+    },
+    FeatureEntry {
+        info: VirtualShadowColonnade::INFO,
+        build: || Box::new(VirtualShadowColonnade::new()),
     },
 ];
 

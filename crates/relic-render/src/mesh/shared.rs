@@ -7,7 +7,9 @@
 mod shared_scene;
 #[path = "statics.rs"]
 mod statics;
-pub(crate) use shared_scene::{ActiveMeshDrawState, MeshDrawEncoder, SharedLitScene};
+pub(crate) use shared_scene::{
+    ActiveMeshDrawState, MeshDrawEncoder, SceneBindGroupKey, SharedLitScene,
+};
 use statics::SharedMeshStatics;
 
 use std::num::NonZeroU32;
@@ -209,6 +211,11 @@ impl SharedMeshResources {
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
+                    #[cfg(feature = "virtual-shadows")]
+                    uniform_entry(
+                        crate::virtual_shadows::VSM_UNIFORM_BINDING,
+                        wgpu::ShaderStages::FRAGMENT,
+                    ),
                 ],
             ),
         });
@@ -313,6 +320,11 @@ impl SharedMeshResources {
                     wgpu::BindGroupEntry {
                         binding: SPOT_GOBO_SAMPLER_BINDING,
                         resource: wgpu::BindingResource::Sampler(dummy_ibl.sampler()),
+                    },
+                    #[cfg(feature = "virtual-shadows")]
+                    wgpu::BindGroupEntry {
+                        binding: crate::virtual_shadows::VSM_UNIFORM_BINDING,
+                        resource: self.dummy_vsm_buffer.as_entire_binding(),
                     },
                 ],
             ),

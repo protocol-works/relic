@@ -5,7 +5,7 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 
 use glam::{Mat4, Vec3};
 
-use crate::area_light::RectAreaLight;
+use crate::area_light::{DiscAreaLight, RectAreaLight, TubeAreaLight};
 use crate::color::{hex_rgb, srgb_to_linear};
 use crate::geometry::MeshData;
 use crate::material::{DirectionalLight, PointLight, SpotLight};
@@ -330,6 +330,89 @@ impl LightHelper {
         LineSegments::from_colored_vertices(vertices).with_name("rect_area_light_helper")
     }
 
+    /// Builds a circular disc area light gizmo: a 32-segment perimeter circle, two orthogonal
+    /// diameters, and a short directional arrow along [`DiscAreaLight::direction`] (on both faces
+    /// when [`DiscAreaLight::two_sided`] is `true`).
+    pub fn disc_area(light: &DiscAreaLight) -> LineSegments {
+        let color = normalize_light_rgba(light.color, 1.0);
+        let forward = light.direction();
+        let (half_x, half_y) = light.half_axes();
+        let radius = half_x.length().max(0.01);
+        let u_axis = half_x / radius;
+        let v_axis = half_y / radius;
+
+        let mut vertices = Vec::with_capacity(88);
+        push_circle(
+            light.position,
+            u_axis,
+            v_axis,
+            radius,
+            32,
+            color,
+            &mut vertices,
+        );
+        vertices.push(LineVertexData::new(light.position - half_x, color));
+        vertices.push(LineVertexData::new(light.position + half_x, color));
+        vertices.push(LineVertexData::new(light.position - half_y, color));
+        vertices.push(LineVertexData::new(light.position + half_y, color));
+
+        let reach = radius.max(0.05);
+        let mut push_arrow = |dir: Vec3| {
+            let tip = light.position + dir * reach;
+            vertices.push(LineVertexData::new(light.position, color));
+            vertices.push(LineVertexData::new(tip, color));
+            let head_base = tip - dir * (reach * 0.3);
+            for fin in [u_axis, -u_axis, v_axis, -v_axis] {
+                vertices.push(LineVertexData::new(tip, color));
+                vertices.push(LineVertexData::new(head_base + fin * (reach * 0.15), color));
+            }
+        };
+        push_arrow(forward);
+        if light.two_sided {
+            push_arrow(-forward);
+        }
+
+        LineSegments::from_colored_vertices(vertices).with_name("disc_area_light_helper")
+    }
+
+    /// Builds a capsule / tube area light gizmo: end-cap rings at [`TubeAreaLight::start`] and
+    /// [`TubeAreaLight::end`], 4 longitudinal side rails, and hemispherical end-cap arcs.
+    pub fn tube_area(light: &TubeAreaLight) -> LineSegments {
+        let color = normalize_light_rgba(light.color, 1.0);
+        let axis = light.unit_axis();
+        let (u_axis, v_axis, _) = orthonormal_basis(axis);
+        let r = light.radius.abs().max(0.01);
+        let (start, end) = light.endpoints();
+
+        let mut vertices = Vec::with_capacity(176);
+        push_circle(start, u_axis, v_axis, r, 24, color, &mut vertices);
+        if start.distance_squared(end) > 1e-8 {
+            push_circle(end, u_axis, v_axis, r, 24, color, &mut vertices);
+            for radial in [u_axis * r, -u_axis * r, v_axis * r, -v_axis * r] {
+                vertices.push(LineVertexData::new(start + radial, color));
+                vertices.push(LineVertexData::new(end + radial, color));
+            }
+        }
+        // Outward hemispherical arcs at both capsule ends.
+        const CAP_STEPS: u32 = 12;
+        for (cap_center, outward) in [(start, -axis), (end, axis)] {
+            for plane_axis in [u_axis, v_axis] {
+                for i in 0..CAP_STEPS {
+                    let a0 = (i as f32 / CAP_STEPS as f32) * std::f32::consts::PI;
+                    let a1 = ((i + 1) as f32 / CAP_STEPS as f32) * std::f32::consts::PI;
+                    let (s0, c0) = a0.sin_cos();
+                    let (s1, c1) = a1.sin_cos();
+                    let p0 = cap_center + (plane_axis * c0 + outward * s0) * r;
+                    let p1 = cap_center + (plane_axis * c1 + outward * s1) * r;
+                    vertices.push(LineVertexData::new(p0, color));
+                    vertices.push(LineVertexData::new(p1, color));
+                }
+            }
+        }
+
+        LineSegments::from_colored_vertices(vertices).with_name("tube_area_light_helper")
+    }
+
     /// Builds a spotlight cone frustum wireframe from `light.position` along `light.direction`
     /// out to `light.range`, including outer and inner penumbra end circles.
     pub fn spot(light: &SpotLight) -> LineSegments {
@@ -591,5 +674,22 @@ mod tests {
         assert!((arrow[0].pos - light.position).length() < 1e-5);
         let along = (arrow[1].pos - arrow[0].pos).normalize();
         assert!((along - light.direction()).length() < 1e-5);
+
+        let disc = DiscAreaLight::look_at(Vec3::new(0.0, 2.5, 1.5), Vec3::ZERO, 0xffe8c0, 5.0, 0.8)
+            .with_two_sided(true);
+        let disc_helper = LightHelper::disc_area(&disc);
+        assert!(!disc_helper.vertices.is_empty());
+        assert_eq!(disc_helper.vertices.len() % 2, 0);
+
+        let tube = TubeAreaLight::from_endpoints(
+            Vec3::new(-1.5, 2.0, 0.0),
+            Vec3::new(1.5, 2.0, 0.0),
+            0x48d8ff,
+            6.0,
+            0.08,
+        );
+        let tube_helper = LightHelper::tube_area(&tube);
+        assert!(!tube_helper.vertices.is_empty());
+        assert_eq!(tube_helper.vertices.len() % 2, 0);
     }
 }

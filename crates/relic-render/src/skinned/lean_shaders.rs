@@ -11,12 +11,14 @@ use crate::mesh::lean_wgsl::brdf::{
     LEAN_BRDF_CORE_F16_WGSL, LEAN_LIGHT_BODY_F16_WGSL, LEAN_LIGHT_BODY_WGSL,
     MESH_PLAIN_POINT_BODY_F16_WGSL,
 };
+use crate::mesh::physical_wgsl::ltc_wgsl::ltc_lean_surface_evals_f32_literal;
 use crate::mesh::wgsl::{BASE_SAMPLES_WGSL, MESH_PLAIN_POINT_BODY_WGSL};
 
 /// Isotropic `f32` `LeanBrdfSurface` helpers shared by `fs_lean_solid` inside the skinned WGSL
 /// module (reusing `d_ggx_a2`, `f_schlick`, `ltc_frame`, `ltc_polygon`, and `ltc_specular` already
 /// declared in `SKINNED_HEAD_WGSL` and `PHYSICAL_EXT_WGSL`).
-const SKINNED_LEAN_BRDF_HELPERS_WGSL: &str = r#"
+const SKINNED_LEAN_BRDF_HELPERS_WGSL: &str = concat!(
+    r#"
 struct LeanBrdfSurface {
     n: vec3<f32>,
     v: vec3<f32>,
@@ -74,32 +76,9 @@ fn eval_lean_direct_brdf(
     let base = (vec3<f32>(1.0) - f) * surf.albedo_diff + spec;
     return base * (radiance * ndotl);
 }
-
-fn eval_lean_rect_area_light(
-    surf: LeanBrdfSurface,
-    roughness: f32,
-    rel: vec3<f32>,
-    half_x: vec3<f32>,
-    half_y: vec3<f32>,
-    radiance: vec3<f32>,
-) -> vec3<f32> {
-    if dot(cross(half_y, half_x), rel) >= 0.0 {
-        return vec3<f32>(0.0);
-    }
-    let c0 = rel + half_x + half_y;
-    let c1 = rel - half_x + half_y;
-    let c2 = rel - half_x - half_y;
-    let c3 = rel + half_x - half_y;
-    let frame = ltc_frame(surf.n, surf.v);
-
-    let diffuse = ltc_polygon(frame, c0, c1, c2, c3);
-    let spec = ltc_specular(frame, surf.ndotv, roughness, c0, c1, c2, c3);
-    let kd = vec3<f32>(1.0) - f_schlick(surf.ndotv, surf.f0);
-    let lit = kd * surf.albedo_diff * (PI * diffuse)
-        + surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y;
-    return lit * radiance;
-}
-"#;
+"#,
+    ltc_lean_surface_evals_f32_literal!(),
+);
 
 /// Solid (`alpha_cutoff == 0.0`), unlit (`emissive < 0.0`) fragment entry point: zero `discard`,
 /// reads only `albedo_tex` when bound, and skips normals, lightmaps, IBL, shadows, and lights.

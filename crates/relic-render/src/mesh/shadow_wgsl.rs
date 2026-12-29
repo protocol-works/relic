@@ -18,7 +18,9 @@
 //! - **Beside the box** (outside the tile in `x` or `y`): the map holds nothing about its light
 //!   ray, so it is lit. The box has to reach the receivers for their shadows to show.
 
-pub(crate) const SHADOW_SAMPLING_WGSL: &str = r#"
+macro_rules! shadow_sampling_head_wgsl {
+    () => {
+        r#"
 const SHADOW_POISSON_8: array<vec2<f32>, 8> = array<vec2<f32>, 8>(
     vec2<f32>(-0.7071,  0.2929),
     vec2<f32>( 0.2588,  0.9659),
@@ -263,7 +265,13 @@ fn sample_shadow_pcf(
     normal_offset: f32,
     frag_xy: vec2<f32>,
 ) -> f32 {
-    let raw_ndotl = dot(geom_n, light_dir);
+"#
+    };
+}
+
+macro_rules! shadow_sampling_tail_wgsl {
+    () => {
+        r#"    let raw_ndotl = dot(geom_n, light_dir);
     if raw_ndotl <= 0.0 {
         return 0.0;
     }
@@ -471,4 +479,18 @@ fn sample_point_shadow_pcf(
         get_shadow_pcss_radius(slot_idx),
     );
 }
-"#;
+"#
+    };
+}
+
+#[cfg(not(feature = "virtual-shadows"))]
+pub(crate) const SHADOW_SAMPLING_WGSL: &str =
+    concat!(shadow_sampling_head_wgsl!(), shadow_sampling_tail_wgsl!(),);
+
+#[cfg(feature = "virtual-shadows")]
+pub(crate) const SHADOW_SAMPLING_WGSL: &str = concat!(
+    crate::virtual_shadows::wgsl::vsm_sampling_wgsl!(),
+    shadow_sampling_head_wgsl!(),
+    "    if slot_idx == 16u {\n        return sample_vsm_shadow_pcf(world_pos, geom_n, light_dir, frag_xy);\n    }\n",
+    shadow_sampling_tail_wgsl!(),
+);

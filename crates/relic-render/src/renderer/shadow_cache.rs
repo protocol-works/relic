@@ -461,6 +461,10 @@ impl Renderer {
     /// Forces every active shadow-atlas tile to re-render on the next frame.
     pub fn invalidate_shadow_cache(&mut self) {
         self.shadow_cache.invalidate();
+        #[cfg(feature = "virtual-shadows")]
+        if let Some(vsm) = &mut self.virtual_shadows {
+            vsm.invalidate();
+        }
     }
 
     /// Invalidates a single shadow-atlas tile `slot` so it re-renders on the next frame while
@@ -473,6 +477,10 @@ impl Renderer {
     /// forcing an immediate refresh (including amortized far CSM cascades) for affected tiles
     /// while preserving unaffected static tiles. Returns the number of tiles invalidated.
     pub fn invalidate_shadow_region(&mut self, world_aabb: Aabb) -> usize {
+        #[cfg(feature = "virtual-shadows")]
+        if let Some(vsm) = &mut self.virtual_shadows {
+            vsm.invalidate_world_aabb(world_aabb);
+        }
         self.shadow_cache.invalidate_aabb(world_aabb)
     }
 }

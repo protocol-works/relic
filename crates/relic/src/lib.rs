@@ -360,17 +360,17 @@ pub mod prelude {
         DEFAULT_ALPHA_MIP_SCALE, DEFAULT_ARC_DIVISIONS, DEFAULT_CREASE_ANGLE,
         DEFAULT_CURVE_SEGMENTS, DEFAULT_DECAL_NORMAL_OFFSET, DEFAULT_TEXT_CURVE_SEGMENTS,
         DEFAULT_XR_FAR, DEFAULT_XR_IPD_METERS, DEFAULT_XR_NEAR, Decal, DecalEntry, DecalGeometry,
-        DecalMode, DecalProjector, DetailMap, DirectionalLight, EllipseCurve, EnvPreset,
-        EnvironmentConfig, EnvironmentMap, ExtrudeGeometry, ExtrudeOptions, FillRule, Fog, Font,
-        FontError, Frustum, FrustumPlane, GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X, GIZMO_COLOR_XYZ,
-        GIZMO_COLOR_Y, GIZMO_COLOR_Z, GaussianSplat, GaussianSplatCloud, Geometry, GeometryVideo,
-        GeometryVideoConfig, GeometryVideoDecodeScratch, GeometryVideoError, GizmoAxis, GizmoMode,
-        GizmoSpace, GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfExporter, GltfImageFormat,
-        GltfLoadOptions, GltfSceneInstance, GlyphId, GlyphOutline, GlyphPoint, Group,
-        HemisphereLight, HitEvent, HitHandler, HoverChangeHandler, ImageDecoder, ImportedAlphaMode,
-        ImportedAnimation, ImportedAnimationChannel, ImportedChannelProperty, ImportedImage,
-        ImportedInterpolation, ImportedMaterial, ImportedMesh, ImportedMorphTarget, ImportedNode,
-        ImportedPrimitive, ImportedScene, ImportedSkin, ImportedTexture, InstanceBvh,
+        DecalMode, DecalProjector, DetailMap, DirectionalLight, DiscAreaLight, EllipseCurve,
+        EnvPreset, EnvironmentConfig, EnvironmentMap, ExtrudeGeometry, ExtrudeOptions, FillRule,
+        Fog, Font, FontError, Frustum, FrustumPlane, GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X,
+        GIZMO_COLOR_XYZ, GIZMO_COLOR_Y, GIZMO_COLOR_Z, GaussianSplat, GaussianSplatCloud, Geometry,
+        GeometryVideo, GeometryVideoConfig, GeometryVideoDecodeScratch, GeometryVideoError,
+        GizmoAxis, GizmoMode, GizmoSpace, GlbBuilder, GltfAnimatedInstance, GltfAsset,
+        GltfExporter, GltfImageFormat, GltfLoadOptions, GltfSceneInstance, GlyphId, GlyphOutline,
+        GlyphPoint, Group, HemisphereLight, HitEvent, HitHandler, HoverChangeHandler, ImageDecoder,
+        ImportedAlphaMode, ImportedAnimation, ImportedAnimationChannel, ImportedChannelProperty,
+        ImportedImage, ImportedInterpolation, ImportedMaterial, ImportedMesh, ImportedMorphTarget,
+        ImportedNode, ImportedPrimitive, ImportedScene, ImportedSkin, ImportedTexture, InstanceBvh,
         InstancedMesh, InstancedMeshEntry, Interpolation, IrradianceVolume, Key3d, KeyframeTrack,
         LatheGeometry, LatheOptions, LayoutGlyph, LightHelper, Lightmap, LightmapBake,
         LightmapFilter, LightmapPlacement, LineCurve, LineCurve2, LineCurve3, LineEntry,
@@ -389,8 +389,8 @@ pub mod prelude {
         SplatTransparencyMode, SpotLight, Sprite, SpriteEntry, StandardMaterial, SweepOptions,
         TextAlign, TextGeometry, TextGlyph, TextLayout, TextMesh, TextOptions, Texture2D,
         TextureFilter, TextureId, TextureWrap, TorusGeometry, TrackTarget, TrackValues, Transform,
-        TransformControls, TriangleHit, TubeGeometry, TubeOptions, UnwrapOptions, VatMesh,
-        VatMeshEntry, VatSource, Vertex, Water, WaterCourse, WaterEntry, WaterSection,
+        TransformControls, TriangleHit, TubeAreaLight, TubeGeometry, TubeOptions, UnwrapOptions,
+        VatMesh, VatMeshEntry, VatSource, Vertex, Water, WaterCourse, WaterEntry, WaterSection,
         WaterSurface, WaveLayer, XrButtons, XrControllerState, XrEye, XrFov, XrHand, XrPose,
         XrStereoViews, XrView, bake_irradiance_volume, bake_lightmaps, bake_scene_lightmaps,
         bounding_sphere_of_aabb, box_mesh, capsule_mesh, cone_mesh, cubemap_face_direction,
@@ -436,6 +436,8 @@ pub mod prelude {
     };
     #[cfg(feature = "weather-rain")]
     pub use relic_render::RainConfig;
+    #[cfg(all(feature = "dynamic-gi", feature = "compute"))]
+    pub use relic_render::supports_dynamic_gi_compute;
     pub use relic_render::wgpu;
     #[cfg(feature = "aerial-perspective")]
     pub use relic_render::{
@@ -490,6 +492,13 @@ pub mod prelude {
         DUST_MOTE_VERTICES, DustMotesConfig, DustMotesPass, DustMotesUniforms, MAX_DUST_MOTE_SIZE,
         MAX_DUST_MOTE_SPOTS, MAX_DUST_MOTES, MIN_DUST_MOTE_SIZE,
     };
+    #[cfg(feature = "dynamic-gi")]
+    pub use relic_render::{
+        DEFAULT_DYNAMIC_GI_GRID_DIMS, DYNAMIC_GI_IRRADIANCE_OCT_SIZE, DYNAMIC_GI_MOMENTS_OCT_SIZE,
+        DynamicGiConfig, DynamicGiPass, DynamicGiStats, DynamicGiUniforms, GpuGiLight, GpuGiProxy,
+        MAX_DYNAMIC_GI_AXIS, MAX_DYNAMIC_GI_LIGHTS, MAX_DYNAMIC_GI_PROBES, MAX_DYNAMIC_GI_PROXIES,
+        MAX_DYNAMIC_GI_RAYS_PER_PROBE, MIN_DYNAMIC_GI_AXIS, MIN_DYNAMIC_GI_RAYS_PER_PROBE,
+    };
     #[cfg(feature = "meshlets")]
     pub use relic_render::{
         DEFAULT_LOD_ERROR_THRESHOLD_PX, DagCutResult, GpuMeshletCluster, GpuMeshletVertex,
@@ -501,6 +510,18 @@ pub mod prelude {
     #[cfg(feature = "pbr-sss")]
     pub use relic_render::{
         DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig,
+    };
+    #[cfg(feature = "virtual-shadows")]
+    pub use relic_render::{
+        DEFAULT_VSM_BIAS, DEFAULT_VSM_CLIPMAP_LEVELS, DEFAULT_VSM_FIRST_EXTENT,
+        DEFAULT_VSM_NORMAL_BIAS, DEFAULT_VSM_PAGES_PER_CLIPMAP, DEFAULT_VSM_PCF_RADIUS,
+        DEFAULT_VSM_PHYSICAL_POOL_PAGES, GpuVsmClipmap, MAX_VSM_CLIPMAP_LEVELS,
+        MAX_VSM_PAGES_PER_CLIPMAP, MAX_VSM_PHYSICAL_POOL_PAGES, MAX_VSM_TOTAL_VIRTUAL_PAGES,
+        MIN_VSM_CLIPMAP_LEVELS, MIN_VSM_PAGES_PER_CLIPMAP, MIN_VSM_PHYSICAL_POOL_PAGES,
+        VSM_PAGE_GUARD_TEXELS, VSM_PAGE_INNER_TEXELS, VSM_PAGE_RENDERED_THIS_FRAME_BIT,
+        VSM_PAGE_RESIDENT_BIT, VSM_PAGE_TABLE_VEC4S, VSM_PAGE_TEXELS, VSM_SHADOW_SLOT_SENTINEL,
+        VSM_UNIFORM_BINDING, VirtualShadowConfig, VirtualShadowPass, VirtualShadowStats,
+        VsmUniforms, pack_vsm_page_entry,
     };
     #[cfg(feature = "decals")]
     pub use relic_render::{DecalGpu, DecalPass, DecalUniforms};

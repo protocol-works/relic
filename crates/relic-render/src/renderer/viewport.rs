@@ -186,6 +186,14 @@ impl EmbeddedViewport {
         self.renderer.stats()
     }
 
+    /// Virtual Shadow Map telemetry recorded during the most recently encoded frame
+    /// (`--features virtual-shadows`).
+    #[cfg(feature = "virtual-shadows")]
+    #[inline]
+    pub fn virtual_shadow_stats(&self) -> crate::VirtualShadowStats {
+        self.renderer.virtual_shadow_stats()
+    }
+
     /// Returns `true` while temporal anti-aliasing ([`crate::TaaConfig`]) has not yet converged
     /// on this viewport, so the host should draw another frame before resting. A viewport whose
     /// TAA was enabled but has not drawn with it yet is settling too.

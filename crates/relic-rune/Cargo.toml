@@ -35,6 +35,8 @@ dust-motes = ["relic/dust-motes"]
 pbr-strand = ["relic/pbr-strand"]
 meshlets = ["relic/meshlets"]
 volumetric-fog = ["relic/volumetric-fog"]
+dynamic-gi = ["relic/dynamic-gi"]
+virtual-shadows = ["relic/virtual-shadows"]
 tooling = ["rune/tooling"]
 
 [dependencies]

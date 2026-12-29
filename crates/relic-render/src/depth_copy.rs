@@ -151,7 +151,7 @@ impl SceneDepthCopy {
     }
 
     /// Frees the copy's texture and keeps the pipeline.
-    #[cfg(any(feature = "water", feature = "decals"))]
+    #[cfg(any(feature = "water", feature = "decals", feature = "dynamic-gi"))]
     pub(crate) fn release_texture(&mut self) {
         self.texture = None;
         self.source = None;

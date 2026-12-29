@@ -64,10 +64,16 @@ impl Renderer {
             other => {
                 let shadow_cam = other.shadow_camera(camera);
                 let fit = caster_bounds.sphere().or_else(|| plane_bounds.sphere());
+                #[cfg(feature = "virtual-shadows")]
+                let mut encoder = encoder;
+                #[cfg(feature = "virtual-shadows")]
+                let lighting_enc = encoder.as_deref_mut();
+                #[cfg(not(feature = "virtual-shadows"))]
+                let lighting_enc = encoder;
                 let (lighting, shadow_frustums, lit) = self.build_lighting_with_shadow_camera(
                     device,
                     queue,
-                    encoder,
+                    lighting_enc,
                     scene,
                     camera,
                     right_camera,
@@ -83,6 +89,12 @@ impl Renderer {
                     frame,
                     &shadow_frustums,
                     scratch,
+                );
+                #[cfg(feature = "virtual-shadows")]
+                let mut lit = lit;
+                #[cfg(feature = "virtual-shadows")]
+                self.prepare_virtual_shadows(
+                    device, queue, encoder, scene, shadow_cam, frame, &mut lit, scratch,
                 );
                 #[cfg(feature = "meshlets")]
                 {
@@ -231,6 +243,12 @@ impl Renderer {
             frame,
         );
 
+        #[cfg(feature = "virtual-shadows")]
+        let shadow_view = match self.virtual_shadows.as_ref().filter(|v| v.is_active()) {
+            Some(vsm) => vsm.atlas_view(),
+            None => self.shadow_atlas.view_for_count(self.shadow_count),
+        };
+        #[cfg(not(feature = "virtual-shadows"))]
         let shadow_view = self.shadow_atlas.view_for_count(self.shadow_count);
         let shadow_sampler = self.shadow_atlas.sampler();
         Self::upload_mesh_batches(

@@ -338,6 +338,28 @@ impl Renderer {
         }
 
         self.shadow_atlas.ensure_dummy_cleared(encoder);
+        #[cfg(feature = "virtual-shadows")]
+        let vsm_cohosting = {
+            let pass_name = if self.offscreen.pass.is_some() {
+                "offscreen views"
+            } else {
+                "shadow maps"
+            };
+            let mut cohosting = false;
+            if let Some(vsm) = &mut self.virtual_shadows {
+                cohosting = vsm.is_cohosting_spot_shadows();
+                if vsm.has_raster_work() {
+                    let vsm_ts = crate::timing::pass_writes(
+                        self.gpu_timer.as_ref().map(crate::timing::GpuTimer::passes),
+                        pass_name,
+                    );
+                    vsm.encode_raster(encoder, &self.batches, &self.material_bgs, vsm_ts);
+                }
+            }
+            cohosting
+        };
+        #[cfg(not(feature = "virtual-shadows"))]
+        let vsm_cohosting = false;
         let count = self.shadow_count;
         if count == 0 {
             return;
@@ -349,13 +371,25 @@ impl Renderer {
         if dirty_count == 0 {
             return;
         }
-        let partial_update = dirty_count < count;
+        let partial_update = vsm_cohosting || dirty_count < count;
         let load_op = if partial_update {
             wgpu::LoadOp::Load
         } else {
             wgpu::LoadOp::Clear(1.0)
         };
-        let timestamps = self.pass_timestamps("shadow maps");
+        let timestamps = if vsm_cohosting {
+            None
+        } else {
+            self.pass_timestamps("shadow maps")
+        };
+        #[cfg(feature = "virtual-shadows")]
+        let mut pass = match (vsm_cohosting, self.virtual_shadows.as_ref()) {
+            (true, Some(vsm)) => vsm.begin_cohosted_spot_pass(encoder, timestamps),
+            _ => self
+                .shadow_atlas
+                .begin_timed_pass_with_load(encoder, load_op, timestamps),
+        };
+        #[cfg(not(feature = "virtual-shadows"))]
         let mut pass = self
             .shadow_atlas
             .begin_timed_pass_with_load(encoder, load_op, timestamps);
@@ -365,10 +399,29 @@ impl Renderer {
             }
             if self.shadow_is_octa[slot] {
                 if partial_update {
+                    #[cfg(feature = "virtual-shadows")]
+                    if vsm_cohosting {
+                        crate::VirtualShadowPass::set_cohosted_tile_viewport(
+                            &mut pass, slot, count,
+                        );
+                    } else {
+                        self.shadow_atlas.set_tile_viewport(&mut pass, slot, count);
+                    }
+                    #[cfg(not(feature = "virtual-shadows"))]
                     self.shadow_atlas.set_tile_viewport(&mut pass, slot, count);
                     shadow_pass.clear_tile(&mut pass);
                 }
                 for hemi in 0..2 {
+                    #[cfg(feature = "virtual-shadows")]
+                    if vsm_cohosting {
+                        crate::VirtualShadowPass::set_cohosted_hemisphere_viewport(
+                            &mut pass, slot, count, hemi,
+                        );
+                    } else {
+                        self.shadow_atlas
+                            .set_tile_hemisphere_viewport(&mut pass, slot, count, hemi);
+                    }
+                    #[cfg(not(feature = "virtual-shadows"))]
                     self.shadow_atlas
                         .set_tile_hemisphere_viewport(&mut pass, slot, count, hemi);
                     if !self.shadow_draws[slot].is_empty() {
@@ -438,6 +491,13 @@ impl Renderer {
                 }
                 continue;
             }
+            #[cfg(feature = "virtual-shadows")]
+            if vsm_cohosting {
+                crate::VirtualShadowPass::set_cohosted_tile_viewport(&mut pass, slot, count);
+            } else {
+                self.shadow_atlas.set_tile_viewport(&mut pass, slot, count);
+            }
+            #[cfg(not(feature = "virtual-shadows"))]
             self.shadow_atlas.set_tile_viewport(&mut pass, slot, count);
             if partial_update {
                 shadow_pass.clear_tile(&mut pass);
@@ -640,6 +700,17 @@ impl Renderer {
         // Water covers the opaque scene it shows, and what is transparent blends over it.
         self.offscreen.water.draw(pass);
         self.draw_over_water(pass);
+    }
+
+    /// What lies on the opaque scene and reads the copies taken of it: decals and indirect light.
+    pub(super) fn draw_over_opaque(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.decals.draw(pass);
+        #[cfg(feature = "dynamic-gi")]
+        if self.offscreen.pass.is_none()
+            && let Some(dynamic_gi) = &self.dynamic_gi
+        {
+            dynamic_gi.draw_composite(pass);
+        }
     }
 
     /// What [`Self::draw_transmissive_and_transparent_phase`] draws after the water.

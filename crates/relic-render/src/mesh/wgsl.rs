@@ -855,7 +855,7 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                             * color_int.w;
                     }
                 }
-            } else {
+            } else if kind < 4.5 {
                 let color_int = light.color_intensity;
                 if color_int.w > 0.0 {
                     lo += eval_rect_area_light(
@@ -863,6 +863,31 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                         pos_kind.xyz - in.world_pos,
                         light.dir_range.xyz,
                         light.spot_shadow.xyz,
+                        color_int.rgb * color_int.w,
+                    );
+                }
+            } else if kind < 5.5 {
+                let color_int = light.color_intensity;
+                if color_int.w > 0.0 {
+                    lo += eval_disc_area_light(
+                        surf, roughness, cc_rough, sheen_rough,
+                        pos_kind.xyz - in.world_pos,
+                        light.dir_range.xyz,
+                        light.spot_shadow.xyz,
+                        light.dir_range.w,
+                        color_int.rgb * color_int.w,
+                    );
+                }
+            } else {
+                let color_int = light.color_intensity;
+                if color_int.w > 0.0 {
+                    lo += eval_tube_area_light(
+                        surf, roughness, cc_rough, sheen_rough,
+                        pos_kind.xyz - in.world_pos,
+                        light.dir_range.xyz,
+                        light.dir_range.w,
+                        light.spot_shadow.xyz,
+                        light.spot_shadow.w,
                         color_int.rgb * color_int.w,
                     );
                 }
@@ -1031,8 +1056,9 @@ const MESH_FRAGMENT_MID_WGSL: &str = r#"
 
 "#;
 
-/// Fragment stage after the trailing unshadowed point-light loop.
-const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
+macro_rules! mesh_fragment_tail_body_wgsl {
+    () => {
+        r#"
 //@hook:        hook_here = _relic_hook_at(in.world_pos);
 //@hook:        let hdr = _relic_hook_grade(lo, hook_here);
         let hdr = lo; //@nohook
@@ -1070,7 +1096,18 @@ const MESH_FRAGMENT_TAIL_WGSL: &str = r#"
     }
     return vec4<f32>(rgb, alpha);
 }
-"#;
+"#
+    };
+}
+
+/// Fragment stage after the trailing unshadowed point-light loop.
+#[cfg(not(feature = "virtual-shadows"))]
+const MESH_FRAGMENT_TAIL_WGSL: &str = mesh_fragment_tail_body_wgsl!();
+#[cfg(feature = "virtual-shadows")]
+const MESH_FRAGMENT_TAIL_WGSL: &str = concat!(
+    "\n        lo = apply_vsm_debug_overlay(lo, in.world_pos);",
+    mesh_fragment_tail_body_wgsl!(),
+);
 
 /// The lit fragment stage shared by [`super::InstancedMeshPass`] and [`crate::VatMeshPass`].
 ///

@@ -52,10 +52,10 @@ pub(super) struct InstancedState {
 pub(super) struct InstancedCache {
     pub(super) states: FastHashMap<GeoKey, InstancedState>,
     scratch: Vec<InstanceData>,
-    ranges: Vec<Range<u32>>,
+    pub(super) ranges: Vec<Range<u32>>,
     culled_ranges: Vec<Range<u32>>,
     /// Shadow casters of the frame being prepared.
-    casters: Vec<InstancedCaster>,
+    pub(super) casters: Vec<InstancedCaster>,
     /// Persistent per-tier instance buckets reused across multi-LOD `InstancedMesh` nodes.
     pub(super) lod_buckets: Vec<Vec<InstanceData>>,
     /// How far away every translucent instance in those is, squared, and its place in them.
@@ -228,7 +228,7 @@ fn parts(scene: &Scene) -> impl Iterator<Item = Part<'_>> {
 }
 
 /// The instances behind a retained batch key, and whether they are culled.
-fn instances_of(scene: &Scene, key: GeoKey) -> Option<(Instances<'_>, bool)> {
+pub(super) fn instances_of(scene: &Scene, key: GeoKey) -> Option<(Instances<'_>, bool)> {
     match key {
         GeoKey::Instanced(_, node) => {
             let mesh = scene.instanced_mesh(node)?;
@@ -245,10 +245,10 @@ fn instances_of(scene: &Scene, key: GeoKey) -> Option<(Instances<'_>, bool)> {
 /// An opaque retained batch that casts shadows this frame.
 #[derive(Debug)]
 pub(super) struct InstancedCaster {
-    node: NodeId,
-    batch_id: BatchId,
-    key: GeoKey,
-    cutout: Option<(MatTexId, bool)>,
+    pub(super) node: NodeId,
+    pub(super) batch_id: BatchId,
+    pub(super) key: GeoKey,
+    pub(super) cutout: Option<(MatTexId, bool)>,
 }
 
 impl InstancedCaster {
