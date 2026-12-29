@@ -25,7 +25,7 @@ pub use cut::{
     projected_sphere_error_px, select_dag_cut,
 };
 pub use dag::{build_meshlet_dag, build_meshlet_dag_indexed};
-pub use scene::{MeshletMesh, MeshletMeshEntry};
+pub use scene::{MeshletInstance, MeshletMesh, MeshletMeshEntry};
 
 /// Maximum number of unique vertices stored in a single [`MeshletCluster`].
 pub const MAX_MESHLET_VERTICES: usize = 64;

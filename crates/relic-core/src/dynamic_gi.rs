@@ -86,6 +86,17 @@ pub struct DynamicGiConfig {
     pub debug_probes: bool,
     /// World-space sphere radius in metres when [`Self::debug_probes`] is `true`.
     pub debug_probe_radius: f32,
+    /// World-space indirect specular / glossy reflection intensity (`0.0..=4.0`, default `0.0`).
+    /// Samples the live DDGI octahedral radiance field along the view reflection vector with
+    /// Schlick Fresnel grazing weighting so smooth surfaces reflect off-screen dynamic lighting.
+    pub specular_intensity: f32,
+    /// Near-field screen-space contact GI bounce & crevice occlusion strength (`0.0..=4.0`,
+    /// default `0.0`). Evaluates short-range horizon bounce in the composite pass to bridge
+    /// sub-probe contact seams.
+    pub contact_gi_intensity: f32,
+    /// Maximum world-space search radius in metres for near-field contact GI (`0.15..=8.0`,
+    /// default `1.6`).
+    pub contact_gi_radius: f32,
 }
 
 impl Default for DynamicGiConfig {
@@ -116,6 +127,9 @@ impl DynamicGiConfig {
             bounce_intensity: 0.75,
             debug_probes: false,
             debug_probe_radius: 0.14,
+            specular_intensity: 0.0,
+            contact_gi_intensity: 0.0,
+            contact_gi_radius: 1.6,
         }
     }
 
@@ -257,6 +271,42 @@ impl DynamicGiConfig {
         self
     }
 
+    /// Sets the world-space indirect specular / glossy reflection intensity (`0.0..=4.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_specular_intensity(mut self, specular_intensity: f32) -> Self {
+        self.specular_intensity = specular_intensity;
+        self
+    }
+
+    /// Sets the near-field screen-space contact GI & occlusion intensity (`0.0..=4.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_contact_gi_intensity(mut self, contact_gi_intensity: f32) -> Self {
+        self.contact_gi_intensity = contact_gi_intensity;
+        self
+    }
+
+    /// Sets the near-field screen-space contact GI world-space radius in metres (`0.15..=8.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_contact_gi_radius(mut self, contact_gi_radius: f32) -> Self {
+        self.contact_gi_radius = contact_gi_radius;
+        self
+    }
+
+    /// Enables balanced "Lumen-lite" hybrid GI: world-space DDGI specular reflection lobe
+    /// (`specular_intensity = 0.55`) paired with near-field screen-space contact GI & crevice
+    /// grounding (`contact_gi_intensity = 0.85`, `contact_gi_radius = 1.6 m`).
+    #[inline]
+    #[must_use]
+    pub const fn with_lumen_lite(mut self) -> Self {
+        self.specular_intensity = 0.55;
+        self.contact_gi_intensity = 0.85;
+        self.contact_gi_radius = 1.6;
+        self
+    }
+
     /// Returns a finite, clamped copy safe for GPU buffer and texture allocation.
     #[must_use]
     pub fn sanitized(self) -> Self {
@@ -311,6 +361,9 @@ impl DynamicGiConfig {
             bounce_intensity: clamp_fin(self.bounce_intensity, 0.0, 0.95, 0.75),
             debug_probes: self.debug_probes,
             debug_probe_radius: clamp_fin(self.debug_probe_radius, 0.02, 1.5, 0.14),
+            specular_intensity: clamp_fin(self.specular_intensity, 0.0, 4.0, 0.0),
+            contact_gi_intensity: clamp_fin(self.contact_gi_intensity, 0.0, 4.0, 0.0),
+            contact_gi_radius: clamp_fin(self.contact_gi_radius, 0.15, 8.0, 1.6),
         }
     }
 

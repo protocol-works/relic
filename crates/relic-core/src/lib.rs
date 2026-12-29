@@ -237,15 +237,15 @@ pub use material::{
     AmbientLight, BlendMode, DEFAULT_ALPHA_MIP_SCALE, DETAIL_NEUTRAL, DetailMap, DirectionalLight,
     Fog, HemisphereLight, MAX_PARALLAX_STEPS, Material, MeshPhysicalMaterial, PARALLAX_MIN_COS,
     Parallax, PhysicalMaterial, PointLight, ShaderMaterial, SpotLight, StandardMaterial,
-    blend_detail_normal, decode_detail_normal, detail_albedo_factor,
+    SurfaceWeathering, blend_detail_normal, decode_detail_normal, detail_albedo_factor,
 };
 pub use mesh_opt::{FORSYTH_CACHE_SIZE, compute_acmr, optimize_vertex_cache_indices};
 #[cfg(feature = "meshlets")]
 pub use meshlet::{
     DEFAULT_LOD_ERROR_THRESHOLD_PX, DagCutResult, MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES,
-    MeshletCluster, MeshletCullParams, MeshletDag, MeshletGroup, MeshletMesh, MeshletMeshEntry,
-    MeshletStats, build_meshlet_dag, build_meshlet_dag_indexed, decompose_world_cull_scale,
-    is_cluster_backfacing, projected_sphere_error_px, select_dag_cut,
+    MeshletCluster, MeshletCullParams, MeshletDag, MeshletGroup, MeshletInstance, MeshletMesh,
+    MeshletMeshEntry, MeshletStats, build_meshlet_dag, build_meshlet_dag_indexed,
+    decompose_world_cull_scale, is_cluster_backfacing, projected_sphere_error_px, select_dag_cut,
 };
 pub use offscreen::{
     CUBE_CAMERA_FACES, CubeCamera, CubeCameraId, Reflector, ReflectorEntry, RefreshPolicy,

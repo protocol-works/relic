@@ -26,6 +26,7 @@ mod grass_meadow;
 mod instancing;
 mod light_shafts;
 mod living_water;
+mod meshlet_instanced;
 mod meshlet_lod;
 mod neon_crt;
 mod pbr_papers;
@@ -38,6 +39,7 @@ mod stage;
 mod stereo_xr;
 mod subsurface_sss;
 mod surface_detail;
+mod surface_weathering;
 mod terrain_cdlod;
 mod text;
 mod vbgi_atmosphere;
@@ -72,6 +74,7 @@ pub use grass_meadow::GrassMeadow;
 pub use instancing::Instancing;
 pub use light_shafts::LightShaftHall;
 pub use living_water::LivingWater;
+pub use meshlet_instanced::MeshletInstancedGarden;
 pub use meshlet_lod::MeshletLod;
 pub use neon_crt::NeonCrt;
 pub use pbr_papers::PbrPapers;
@@ -83,6 +86,7 @@ pub use splats::GaussianSplats;
 pub use stereo_xr::StereoXr;
 pub use subsurface_sss::SubsurfaceSss;
 pub use surface_detail::SurfaceDetail;
+pub use surface_weathering::SurfaceWeatheringShowcase;
 pub use terrain_cdlod::TerrainCdlod;
 pub use text::Typography;
 pub use vbgi_atmosphere::VbgiAtmosphere;
@@ -263,6 +267,14 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: VirtualShadowColonnade::INFO,
         build: || Box::new(VirtualShadowColonnade::new()),
+    },
+    FeatureEntry {
+        info: MeshletInstancedGarden::INFO,
+        build: || Box::new(MeshletInstancedGarden::new()),
+    },
+    FeatureEntry {
+        info: SurfaceWeatheringShowcase::INFO,
+        build: || Box::new(SurfaceWeatheringShowcase::new()),
     },
 ];
 

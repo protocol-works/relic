@@ -727,3 +727,42 @@ fn buried_and_wall_embedded_probes_relocate_or_deactivate_without_corner_scallop
         "wall-embedded probes must relocate/deactivate without dark corner scallops or cool-blue ambient washout: corner={wall_floor_corner:?}, mid={mid_wall:?}"
     );
 }
+
+#[test]
+fn lumen_lite_specular_and_contact_gi_enhance_indirect_lighting() {
+    let Some(gpu) = gpu_compute() else { return };
+    let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    let target = OffscreenTarget::new(&gpu.device, 128, 128, renderer.formats());
+
+    let gi_base = DynamicGiConfig::new()
+        .with_grid_dims([6, 3, 5])
+        .with_probe_spacing([1.25, 1.25, 1.25])
+        .with_origin([0.0, 1.8, -1.0])
+        .with_follow_camera(false)
+        .with_hysteresis(0.0)
+        .with_irradiance_intensity(2.0)
+        .with_sky_intensity(0.0)
+        .with_rays_per_probe(64);
+    let (mut scene, cam) = build_offscreen_crimson_bounce_scene(Some(gi_base));
+    renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
+    let base_rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+
+    scene.set_dynamic_gi(Some(gi_base.with_lumen_lite()));
+    renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
+    let lumen_rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+
+    let diff_sum: u64 = base_rgba
+        .iter()
+        .zip(&lumen_rgba)
+        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+        .sum();
+    assert!(
+        diff_sum > 2_000,
+        "Lumen-lite specular + contact GI must measurably alter indirect lighting (diff_sum={diff_sum})"
+    );
+    let lumen_center = patch_mean_rgb(&lumen_rgba, 128, 44, 44, 84, 84);
+    assert!(
+        lumen_center[0] > lumen_center[2] + 10.0,
+        "Lumen-lite composite must preserve warm crimson bounce coloration: {lumen_center:?}"
+    );
+}
