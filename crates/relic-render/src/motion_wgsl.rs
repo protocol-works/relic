@@ -403,8 +403,58 @@ pub(crate) fn build_reactive_mask_wgsl(depth_msaa: bool) -> String {
     } else {
         "@group(0) @binding(1) var scene_depth: texture_depth_2d;"
     };
-    format!("{depth_decl}\n{REACTIVE_MASK_BODY_WGSL}")
+    #[cfg(not(feature = "foliage-wind"))]
+    {
+        format!("{depth_decl}\n{REACTIVE_MASK_BODY_WGSL}\n{REACTIVE_CALM_WGSL}")
+    }
+    #[cfg(feature = "foliage-wind")]
+    {
+        use crate::mesh::wind_wgsl::{WIND_HELPERS_WGSL, WIND_UNIFORM_FIELDS_WGSL};
+        let body = REACTIVE_MASK_BODY_WGSL.replace(
+            "    motion: vec4<f32>,\n};",
+            &format!("    motion: vec4<f32>,\n{WIND_UNIFORM_FIELDS_WGSL}}};"),
+        );
+        format!("{depth_decl}\n{body}\n{WIND_HELPERS_WGSL}\n{REACTIVE_WIND_WGSL}")
+    }
 }
+
+/// Without `foliage-wind` a mesh stands where its placement says.
+#[cfg(not(feature = "foliage-wind"))]
+const REACTIVE_CALM_WGSL: &str = r#"
+fn sway_of(packed_rim: f32) -> f32 {
+    return 0.0;
+}
+
+fn swayed(pos: vec3<f32>, uv: vec2<f32>, world: vec3<f32>, origin: vec3<f32>, sway: f32) -> vec3<f32> {
+    return world;
+}
+"#;
+
+/// Bends meshes as the scene pass does, so that the mark of one that leans towards the eye is not
+/// taken for something behind it.
+#[cfg(feature = "foliage-wind")]
+const REACTIVE_WIND_WGSL: &str = r#"
+fn sway_of(packed_rim: f32) -> f32 {
+    return select(0.0, unpack_rim_wind(packed_rim).y, u.wind_dir_strength.w > 0.0);
+}
+
+fn swayed(pos: vec3<f32>, uv: vec2<f32>, world: vec3<f32>, origin: vec3<f32>, sway: f32) -> vec3<f32> {
+    return apply_foliage_wind(pos, uv, world, origin, sway);
+}
+
+/// Of meshes that write depth, only those that sway are marked: motion vectors carry the others.
+@vertex
+fn vs_reactive_swaying(v: MeshVertIn) -> ReactiveOut {
+    if sway_of(v.inst_material.y) <= 0.0 {
+        var none: ReactiveOut;
+        none.position = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+        none.weight = 0.0;
+        none.moves = 0.0;
+        return none;
+    }
+    return marked_mesh(v);
+}
+"#;
 
 const REACTIVE_MASK_BODY_WGSL: &str = r#"
 struct ReactiveCamera {
@@ -413,9 +463,14 @@ struct ReactiveCamera {
     camera_right: vec4<f32>,
     camera_up: vec4<f32>,
     viewport: vec4<f32>,
+    /// Clip space of this frame to that of the last one, as TAA reprojects its history.
+    reproject: mat4x4<f32>,
+    /// `x` is `1.0` when `motion_depth` holds the meshes that moved this frame.
+    motion: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: ReactiveCamera;
+@group(0) @binding(2) var motion_depth: texture_depth_2d;
 
 /// `weight`, unless something stands before the surface at `frag_pos`, whose depth changes by `slope`
 /// from pixel to pixel.
@@ -438,6 +493,7 @@ fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
 
 struct MeshVertIn {
     @location(0) pos: vec3<f32>,
+    @location(2) uv: vec2<f32>,
     @location(3) inst_pos: vec4<f32>,
     @location(4) inst_scale: vec4<f32>,
     @location(5) inst_rot: vec4<f32>,
@@ -449,6 +505,8 @@ struct MeshVertIn {
 struct ReactiveOut {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) weight: f32,
+    /// `1.0` where a mesh sways, which nothing but the mark tells TAA.
+    @location(1) @interpolate(flat) moves: f32,
 };
 
 fn compute_material_reactive_weight(opacity: f32, packed_cutoff: f32, transmission: f32) -> f32 {
@@ -461,11 +519,13 @@ fn compute_material_reactive_weight(opacity: f32, packed_cutoff: f32, transmissi
     return clamp(0.40 + 0.55 * clamp(opacity, 0.0, 1.0), 0.40, 0.95);
 }
 
-@vertex
-fn vs_reactive_mesh(v: MeshVertIn) -> ReactiveOut {
-    let world = v.inst_pos.xyz + quat_rotate(v.inst_rot, v.pos * v.inst_scale.xyz);
+fn marked_mesh(v: MeshVertIn) -> ReactiveOut {
+    let still = v.inst_pos.xyz + quat_rotate(v.inst_rot, v.pos * v.inst_scale.xyz);
+    let sway = sway_of(v.inst_material.y);
+    let world = swayed(v.pos, v.uv, still, v.inst_pos.xyz, sway);
     var out: ReactiveOut;
     out.position = u.view_proj * vec4<f32>(world, 1.0);
+    out.moves = select(0.0, 1.0, sway > 0.0);
     out.weight = compute_material_reactive_weight(
         v.inst_material.z,
         v.inst_shadow_flags.z,
@@ -474,10 +534,55 @@ fn vs_reactive_mesh(v: MeshVertIn) -> ReactiveOut {
     return out;
 }
 
+@vertex
+fn vs_reactive_mesh(v: MeshVertIn) -> ReactiveOut {
+    return marked_mesh(v);
+}
+
 @fragment
 fn fs_reactive_mesh(in: ReactiveOut) -> @location(0) vec4<f32> {
     let slope = fwidth(in.position.z);
     return vec4<f32>(unoccluded_weight(in.position, slope, in.weight), 0.0, 0.0, 1.0);
+}
+
+/// Where TAA looks for the history of what `frag_xy` shows at `depth`, in pixels.
+fn history_px(frag_xy: vec2<f32>, depth: f32) -> vec2<f32> {
+    let uv = frag_xy * u.viewport.zw;
+    let h = u.reproject * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    return h.xy / max(h.w, 1e-6) * vec2<f32>(0.5, -0.5) * u.viewport.xy;
+}
+
+/// Whether TAA may follow a moved mesh at `px`, as its resolve does within a pixel of one that shows.
+fn follows_a_moved_mesh(px: vec2<i32>, depth: f32) -> bool {
+    if u.motion.x <= 0.5 {
+        return false;
+    }
+    let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
+    var nearest = 1.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let q = clamp(px + vec2<i32>(x, y), vec2<i32>(0), max_px);
+            nearest = min(nearest, textureLoad(motion_depth, q, 0));
+        }
+    }
+    return nearest < 1.0 && nearest <= depth + 0.02 * max(1.0 - depth, 1e-4) + 1e-5;
+}
+
+/// A film that stands still and writes no depth. TAA follows what shows through it, which is right for
+/// the film too while both stay together: only where they part does the film need its mark.
+@fragment
+fn fs_reactive_film(in: ReactiveOut) -> @location(0) vec4<f32> {
+    let slope = fwidth(in.position.z);
+    let weight = unoccluded_weight(in.position, slope, in.weight);
+    let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
+    let px = clamp(vec2<i32>(in.position.xy), vec2<i32>(0), max_px);
+    let behind = textureLoad(scene_depth, px, 0);
+    if in.moves > 0.5 || follows_a_moved_mesh(px, behind) {
+        return vec4<f32>(weight, 0.0, 0.0, 1.0);
+    }
+    let apart = history_px(in.position.xy, in.position.z) - history_px(in.position.xy, behind);
+    // A quarter of a pixel a frame is as much as the resolve blurs by itself.
+    return vec4<f32>(weight * clamp(4.0 * length(apart), 0.0, 1.0), 0.0, 0.0, 1.0);
 }
 
 struct WaterInstIn {

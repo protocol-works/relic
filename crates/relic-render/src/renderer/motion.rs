@@ -1,25 +1,28 @@
 //! Previous-frame placements of opaque meshes (`MeshEntry`, `LodEntry`, `InstancedMesh`,
 //! `BatchedMesh`, and `SkinnedMesh`) for the temporal anti-aliasing velocity prepass, and built-in
 //! scene reactive mask stamping (`Water`, transmissive glass, alpha-blended meshes/sprites/points,
-//! and moving thin cutouts).
+//! and thin cutouts that move or sway).
 
 use std::ops::Range;
 
 use glam::{Mat4, Vec3};
 use relic_core::{Camera, InstanceBvh, NodeId, Scene};
 
+use super::batch_arena::BatchId;
 use super::geo_key::GeoKey;
+use super::material_cache::MatTexId;
 #[cfg(feature = "skinned")]
 use super::scratch::SkinnedPaletteUniforms;
 use super::taa_signature::ContentWatch;
-use super::{Renderer, SortedDraw, TransmissiveDraw};
+use super::{MeshDraw, Renderer, SortedDraw, TransmissiveDraw};
 use crate::mesh::InstanceData;
 #[cfg(feature = "skinned")]
 use crate::motion::SkinnedMotionTracker;
 #[cfg(feature = "water")]
 use crate::motion::WaterReactiveInstance;
 use crate::motion::{
-    InstancedMotionTracker, MOTION_EVICTION_HORIZON, ReactiveMaskPass, placed_differently,
+    InstancedMotionTracker, MOTION_EVICTION_HORIZON, ReactiveMaskPass, ReactiveMesh,
+    placed_differently,
 };
 use crate::post::{EffectComposer, TaaPrevInstance};
 
@@ -73,6 +76,13 @@ pub(super) struct MotionHistory {
     /// Previous-frame world & 64-bone palette tracker for `SkinnedMesh`.
     #[cfg(feature = "skinned")]
     pub(super) skinned: SkinnedMotionTracker,
+    /// The films of this view and of the last frame.
+    films: super::FastHashMap<NodeId, Film>,
+    films_last: super::FastHashMap<NodeId, Film>,
+    /// Instances of each batch that are films and not as they were last frame, ascending.
+    restless: super::FastHashMap<BatchId, Vec<u32>>,
+    /// The batches of the instances last uploaded for [`MotionHistory::films_left`].
+    left: Vec<BatchId>,
     /// Lazy depth-tested scene reactive mask pipelines.
     pub(super) reactive_mask: ReactiveMaskPass,
     /// Whether any mesh drawn this view moved since the last frame.
@@ -81,6 +91,23 @@ pub(super) struct MotionHistory {
     changed: bool,
     /// The scene as last frame left it, to compare with this frame.
     content: ContentWatch,
+}
+
+/// How a film was drawn: a see-through mesh without depth writes.
+#[derive(Clone, Copy, Debug)]
+struct Film {
+    batch: BatchId,
+    tex: MatTexId,
+    instance: InstanceData,
+    /// Whether it was drawn just so the frame before.
+    still: bool,
+}
+
+impl Film {
+    fn drawn_as(&self, other: &Self) -> bool {
+        (self.batch, self.tex) == (other.batch, other.tex)
+            && bytemuck::bytes_of(&self.instance) == bytemuck::bytes_of(&other.instance)
+    }
 }
 
 /// Runs of consecutive indices in `sorted` that fall inside `range`.
@@ -140,6 +167,7 @@ impl MotionHistory {
         }
         self.prev_stamp = self.cur_stamp;
         std::mem::swap(&mut self.prev, &mut self.cur);
+        std::mem::swap(&mut self.films_last, &mut self.films);
         self.bump_cur_stamp();
 
         let frame = self.frame;
@@ -159,6 +187,12 @@ impl MotionHistory {
         }
         self.bump_cur_stamp();
         self.moved = false;
+        self.films.clear();
+        self.restless.retain(|_, slots| {
+            let used = !slots.is_empty();
+            slots.clear();
+            used
+        });
         self.max_cur_node_idx = 0;
         #[cfg(feature = "skinned")]
         self.skinned.begin_view();
@@ -179,6 +213,7 @@ impl MotionHistory {
         }
         if self.scene_id != 0 && self.scene_id != scene_id {
             self.prev_stamp = 0;
+            self.films_last.clear();
             self.instanced.reset();
             #[cfg(feature = "skinned")]
             self.skinned.reset();
@@ -211,6 +246,44 @@ impl MotionHistory {
     /// an updated `InstancedMesh`).
     pub(super) fn note_change(&mut self) {
         self.changed |= self.enabled;
+    }
+
+    /// Records that `draw` shows the single mesh `node` as `instance`, if it is a film.
+    pub(super) fn record_film(&mut self, node: NodeId, draw: &MeshDraw, instance: InstanceData) {
+        if !self.enabled || !is_film(draw) {
+            return;
+        }
+        let mut film = Film {
+            batch: draw.batch_id,
+            tex: draw.tex,
+            instance,
+            still: false,
+        };
+        film.still = (self.films_last.get(&node)).is_some_and(|last| last.drawn_as(&film));
+        if !film.still {
+            let slots = self.restless.entry(draw.batch_id).or_default();
+            slots.push(draw.range.start);
+        }
+        self.films.insert(node, film);
+    }
+
+    /// The films of the last frame that are gone or no longer as they were, whose places need a mark of
+    /// their own: the last mask has one in full only of films that were not still then either, and
+    /// does not count in a frame that marks nothing.
+    fn films_left(&self) -> impl Iterator<Item = &Film> + '_ {
+        self.films_last
+            .iter()
+            .filter(|(node, last)| match self.films.get(node) {
+                Some(now) => last.still && !now.still,
+                None => true,
+            })
+            .map(|(_, last)| last)
+    }
+
+    /// Runs of the instances of `draw` that moved this frame.
+    fn moved_runs(&self, draw: &MeshDraw) -> impl Iterator<Item = Range<u32>> + '_ {
+        let moved = self.batches.get(&draw.key).map_or(&[][..], |b| &b.moved);
+        runs_within(moved, draw.range.clone())
     }
 
     /// Whether this frame moved a mesh the main view draws, and whether `scene` changed since
@@ -476,6 +549,48 @@ impl MotionHistory {
     }
 }
 
+/// Whether a see-through `draw` is of [`Film`]s. A mesh that writes depth hides from TAA what moves
+/// behind it, and those that change their shape or keep their instances in a batch of their own are
+/// not recorded.
+fn is_film(draw: &MeshDraw) -> bool {
+    !draw.pipeline.depth_write
+        && !matches!(
+            draw.key,
+            GeoKey::Morphed(..)
+                | GeoKey::Instanced(..)
+                | GeoKey::InstancedLod(..)
+                | GeoKey::Batched(..)
+        )
+}
+
+/// Whether anything in `scene` can sway.
+fn is_windy(scene: &Scene) -> bool {
+    #[cfg(feature = "foliage-wind")]
+    {
+        scene.wind.strength > 0.0
+    }
+    #[cfg(not(feature = "foliage-wind"))]
+    {
+        let _ = scene;
+        false
+    }
+}
+
+/// How an opaque `draw` that is not solid (a cutout, a fading level of detail, foliage) is marked, besides
+/// those of its instances that moved. It writes depth, so TAA finds the history of what stands still as
+/// it does for a solid mesh. What changes its shape has no motion vectors.
+fn opaque_mark(draw: &MeshDraw, windy: bool) -> Option<ReactiveMesh> {
+    if !draw.pipeline.depth_write || matches!(draw.key, GeoKey::Morphed(..)) {
+        return Some(ReactiveMesh::Marked);
+    }
+    #[cfg(feature = "foliage-wind")]
+    if windy {
+        return Some(ReactiveMesh::Swaying);
+    }
+    let _ = windy;
+    None
+}
+
 impl Renderer {
     /// Starts motion tracking for a frame rendered through `composer`.
     pub(super) fn begin_motion_frame(&mut self, composer: &EffectComposer, scene_id: u64) {
@@ -590,9 +705,9 @@ impl Renderer {
         }
     }
 
-    /// Whether the prepared view contains any built-in reactive surface (`Water`, transmissive
-    /// glass, alpha-blended mesh/sprite/point, or alpha cutout).
-    pub(super) fn has_builtin_reactive_draws(&self) -> bool {
+    /// Whether the prepared view of `scene` contains any built-in reactive surface (`Water`,
+    /// transmissive glass, alpha-blended mesh/sprite/point, or a cutout that moved or may sway).
+    pub(super) fn has_builtin_reactive_draws(&self, scene: &Scene) -> bool {
         #[cfg(feature = "water")]
         let has_water = self.offscreen.water.draw_count() > 0;
         #[cfg(not(feature = "water"))]
@@ -602,7 +717,11 @@ impl Renderer {
             || !self.transmissive_draws.is_empty()
             || !self.sorted_draws.is_empty()
             || !self.points_draws.is_empty()
-            || !self.nonsolid_opaque_draws().is_empty()
+            || self.motion.films_left().next().is_some()
+            || self.nonsolid_opaque_draws().iter().any(|draw| {
+                opaque_mark(draw, is_windy(scene)).is_some()
+                    || self.motion.moved_runs(draw).next().is_some()
+            })
     }
 
     /// Prepares uniform and water-instance buffers for stamping built-in reactive surfaces into
@@ -620,6 +739,7 @@ impl Renderer {
         let depth_view = hdr.depth_view()?;
         let depth_msaa = hdr.formats().samples > 1;
         let viewport = (hdr.width(), hdr.height());
+        let motion = composer.taa_reactive_motion(jittered_camera)?;
 
         let mut waters = std::mem::take(self.motion.reactive_mask.water_scratch_mut());
         waters.clear();
@@ -637,6 +757,10 @@ impl Renderer {
         #[cfg(not(feature = "water"))]
         let _ = scene;
         let water_count = waters.len() as u32;
+        self.motion.left.clear();
+        let left = self.motion.films_left().map(|f| (f.batch, f.instance));
+        let (batches, left): (Vec<_>, Vec<_>) = left.unzip();
+        self.motion.left = batches;
         {
             let mut uploader =
                 crate::upload::BufferUploader::from_belt(&mut self.staging_belt, encoder, queue);
@@ -645,24 +769,54 @@ impl Renderer {
                 &mut uploader,
                 jittered_camera,
                 viewport,
-                depth_view,
-                depth_msaa,
+                (depth_view, depth_msaa),
+                &motion,
+                #[cfg(feature = "foliage-wind")]
+                crate::mesh::wind_wgsl::wind_uniforms(&scene.wind, scene.time),
                 &waters,
             );
+            let mask = &mut self.motion.reactive_mask;
+            mask.prepare_left(device, &mut uploader, &left);
         }
         *self.motion.reactive_mask.water_scratch_mut() = waters;
         Some(water_count)
     }
 
+    /// Marks in last frame's mask, in full, where the prepared films that left were. Returns `false` if
+    /// none did.
+    pub(super) fn mark_films_left(
+        &self,
+        composer: &mut EffectComposer,
+        encoder: &mut wgpu::CommandEncoder,
+        device: &wgpu::Device,
+        depth_msaa: bool,
+    ) -> bool {
+        if self.motion.left.is_empty() {
+            return false;
+        }
+        let Some(mut pass) = composer.begin_taa_last_reactive_mask(encoder) else {
+            return false;
+        };
+        for (i, &batch) in (0..).zip(&self.motion.left) {
+            if let Some(batch) = self.batches.get_id(batch) {
+                let mask = &self.motion.reactive_mask;
+                mask.draw_left(device, depth_msaa, &mut pass, &batch.pass, i);
+            }
+        }
+        true
+    }
+
     /// Stamps all prepared built-in reactive surfaces into `pass` (`relic-taa-reactive-pass`).
     pub(super) fn draw_builtin_reactive_mask<'a>(
         &'a self,
+        scene: &Scene,
         device: &wgpu::Device,
         depth_msaa: bool,
         water_count: u32,
         pass: &mut wgpu::RenderPass<'a>,
     ) -> bool {
         let mask = &self.motion.reactive_mask;
+        let marked = ReactiveMesh::Marked;
         let mut drew = false;
         #[cfg(feature = "water")]
         if water_count > 0 {
@@ -676,17 +830,30 @@ impl Renderer {
             if let TransmissiveDraw::Mesh(mesh) = draw
                 && let Some(batch) = self.batches.get_id(mesh.batch_id)
             {
-                mask.draw_meshes(device, depth_msaa, pass, &batch.pass, mesh.range.clone());
+                let range = mesh.range.clone();
+                mask.draw_meshes(device, depth_msaa, marked, pass, &batch.pass, range);
                 drew = true;
             }
         }
         for draw in &self.sorted_draws {
             match draw {
                 SortedDraw::Mesh(mesh) => {
-                    if let Some(batch) = self.batches.get_id(mesh.batch_id) {
-                        mask.draw_meshes(device, depth_msaa, pass, &batch.pass, mesh.range.clone());
-                        drew = true;
+                    let Some(batch) = self.batches.get_id(mesh.batch_id) else {
+                        continue;
+                    };
+                    let mut draw = |which, range| {
+                        mask.draw_meshes(device, depth_msaa, which, pass, &batch.pass, range);
+                    };
+                    if is_film(mesh) {
+                        draw(ReactiveMesh::Film, mesh.range.clone());
+                        if let Some(slots) = self.motion.restless.get(&mesh.batch_id) {
+                            runs_within(slots, mesh.range.clone())
+                                .for_each(|run| draw(marked, run));
+                        }
+                    } else {
+                        draw(marked, mesh.range.clone());
                     }
+                    drew = true;
                 }
                 SortedDraw::Sprite(sprite) => {
                     if let Some(sprites) = &self.sprites {
@@ -713,10 +880,23 @@ impl Renderer {
                 }
             }
         }
+        let windy = is_windy(scene);
         for draw in self.nonsolid_opaque_draws() {
-            if let Some(batch) = self.batches.get_id(draw.batch_id) {
-                mask.draw_meshes(device, depth_msaa, pass, &batch.pass, draw.range.clone());
+            let Some(batch) = self.batches.get_id(draw.batch_id) else {
+                continue;
+            };
+            let mut stamp = |which, range| {
+                mask.draw_meshes(device, depth_msaa, which, pass, &batch.pass, range);
                 drew = true;
+            };
+            let whole = opaque_mark(draw, windy);
+            if let Some(which) = whole {
+                stamp(which, draw.range.clone());
+            }
+            if whole != Some(marked) {
+                self.motion
+                    .moved_runs(draw)
+                    .for_each(|run| stamp(marked, run));
             }
         }
         drew

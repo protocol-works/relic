@@ -618,6 +618,64 @@ fn color_hook_render_pass_hook_and_warm_scene_preserve_contracts() {
     );
 }
 
+/// Water that glass shows is drawn in a pass of its own, before the one that all else blends in.
+#[cfg(feature = "water")]
+#[test]
+fn indirect_light_is_laid_on_once_whether_glass_shows_the_water_or_not() {
+    use relic_core::{PhysicalMaterial, Water, WaterSurface};
+
+    let Some(gpu) = gpu_compute() else { return };
+    let gi = DynamicGiConfig::new()
+        .with_grid_dims([8, 4, 6])
+        .with_probe_spacing([1.05, 1.05, 1.2])
+        .with_origin([-0.1, 1.9, -0.4])
+        .with_follow_camera(false)
+        .with_irradiance_intensity(1.2)
+        .with_sky_intensity(0.0)
+        .with_rays_per_probe(64);
+    let render = |gi: DynamicGiConfig, behind_glass: bool| {
+        let (mut scene, cam) = build_offscreen_crimson_bounce_scene(Some(gi));
+        let pool = WaterSurface::lake().with_behind_glass(behind_glass);
+        scene.add_water(
+            Water::new(6.0, 2.0)
+                .with_surface(pool)
+                .with_position(Vec3::new(0.6, 1.0, -2.5)),
+        );
+        let glass = PhysicalMaterial::refractive_glass(0xffffff, 1.0, 0.04)
+            .with_thickness(0.1)
+            .with_clearcoat(0.0, 0.08)
+            .with_rim(0.0);
+        let pane = BoxGeometry::new(0.7, 1.4, 0.1);
+        scene.add_mesh(Mesh::new(pane, glass).with_xyz(1.3, 1.6, -1.0));
+        let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+        let target = OffscreenTarget::new(&gpu.device, 128, 128, renderer.formats());
+        for _ in 0..3 {
+            renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
+        }
+        let rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+        // The back wall beside the pane, the water beside it, and the wall through it.
+        [(10, 34, 70, 84), (10, 95, 70, 104), (90, 46, 112, 80)]
+            .map(|(x0, y0, x1, y1)| patch_mean_rgb(&rgba, 128, x0, y0, x1, y1)[0])
+    };
+    let dark = render(DynamicGiConfig::disabled(), true);
+    let (apart, shown) = (render(gi, false), render(gi, true));
+    eprintln!("wall, water, wall through glass: {dark:?} dark, {apart:?}, behind glass {shown:?}");
+    assert!(
+        (dark[0] + 20.0..200.0).contains(&apart[0]),
+        "indirect light shows and has room to double: {apart:?}, was {dark:?}"
+    );
+    for i in [0, 1] {
+        assert!(
+            (shown[i] - apart[i]).abs() < 1.0,
+            "{shown:?} against {apart:?}"
+        );
+    }
+    assert!(
+        shown[2] > dark[2] + 20.0 && shown[2] < 1.1 * shown[0],
+        "the glass shows the wall as lit as it is: {shown:?}"
+    );
+}
+
 #[test]
 fn metal_gpu_timings_report_dynamic_gi_pass_latency() {
     let opts = GpuContextOptions::new()
