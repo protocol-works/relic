@@ -12,7 +12,7 @@ flowchart LR
     core["relic-core<br/>glam"]
     physics["relic-physics"]
     image["relic-image<br/>png, zune-jpeg"]
-    render["relic-render<br/>wgpu"]
+    render["relic-render<br/>rune-gpu + rune-wgsl"]
     facade["relic<br/>facade + prelude"]
     rune["relic-rune<br/>rune"]
     core --> physics
@@ -34,7 +34,7 @@ flowchart LR
 | `relic-rune` | The Rune bridge: `RelicCompositor`, `Scene3d` / `Canvas3d` elements, viewport slots, anchor pins | be depended on by the crates above |
 
 `relic-rune` and `examples/rune-embed` are excluded from the root workspace, so the core crates
-build from crates.io `wgpu` + `glam` with no `[patch.crates-io]` overrides. `examples/scenes` holds
+build on `rune-gpu` + `rune-wgsl` + `glam` with no `[patch.crates-io]` overrides. `examples/scenes` holds
 the showcase scenes and is GPU- and UI-free like `relic-core`; the `demo` and `rune-embed` hosts
 both draw them.
 

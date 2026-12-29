@@ -1,6 +1,6 @@
 # Relic
 
-A small, portable, Three.js-style 3D engine for Rust on `wgpu` + `glam`: a retained keyed scene, PBR
+A small, portable, Three.js-style 3D engine for Rust on `rune-gpu` + `glam`: a retained keyed scene, PBR
 and IBL materials, raycasting, automatic instancing, deterministic physics, and zero-copy viewports
 inside [Rune](https://github.com/anomalyco/rune) UIs.
 
@@ -55,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | --- | --- | --- |
 | [`relic-core`](crates/relic-core) | Keyed `Scene` and `SceneHost`, geometry, curves and 3D text, materials, lights, animation, picking, gizmos, and file loaders | `glam` |
 | [`relic-physics`](crates/relic-physics) | Deterministic rigid bodies, joints and queries, damped springs, camera rigs | `relic-core` |
-| [`relic-render`](crates/relic-render) | `Renderer`, shadows, IBL, refraction, post-processing, Gaussian splats, embeddable viewports | `relic-core`, `wgpu` |
+| [`relic-render`](crates/relic-render) | `Renderer`, shadows, IBL, refraction, post-processing, Gaussian splats, embeddable viewports | `relic-core`, `rune-gpu`, `rune-wgsl` |
 | [`relic-image`](crates/relic-image) | PNG, JPEG, KTX2 and WebP decoding into `Texture2D` | `relic-core` |
 | [`relic`](crates/relic) | Facade: `use relic::prelude::*;` ([guide](crates/relic/README.md)) | the four above |
 | [`relic-rune`](crates/relic-rune) | Rune bridge: `App::with_relic()` and `.with_scene3d(...)` ([guide](crates/relic-rune/README.md)) | `relic`, `rune` |
@@ -144,20 +144,20 @@ Relic is pre-release (`0.1.0-dev`). Depend on Git:
 ```toml
 [dependencies]
 relic = { git = "https://github.com/protocol-works/relic" }
-# For Rune apps, plus Rune's own [patch.crates-io] block (see crates/relic-rune/README.md):
+# For Rune apps (no [patch.crates-io] overrides needed; see crates/relic-rune/README.md):
 relic-rune = { git = "https://github.com/protocol-works/relic" }
 ```
 
 `relic` features: `compute` (GPU particles, cloth and froxel fog), `image` (PNG and JPEG textures),
 `ktx2` and `webp`. The GPU-free crates (`relic-core`, `relic-physics`, `relic-image`) can be used on
-their own. Relic pins `wgpu ~30.0` and `glam 0.34` and re-exports both (`relic::wgpu`,
-`relic::glam`).
+their own. Relic uses Rune's direct `rune-gpu` + `rune-wgsl` backend (re-exported as `relic::wgpu`
+for API compatibility) and `glam 0.34` (`relic::glam`).
 
 ## Use it with your agent
 
 Give your coding agent this repo. Have it start from
 [`minimal_view.rs`](examples/rune-embed/examples/minimal_view.rs) for a Rune app or
-[`examples/hello`](examples/hello) for standalone `wgpu`, read the matching guide
+[`examples/hello`](examples/hello) for standalone rendering, read the matching guide
 ([`relic-rune`](crates/relic-rune/README.md) or [`relic`](crates/relic/README.md)), then check its
 own work: an interaction test that needs no GPU, and PNG snapshots at two timestamps.
 
