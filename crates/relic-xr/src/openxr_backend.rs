@@ -1,6 +1,6 @@
 //! Real OpenXR 1.x headset runtime backend (`feature = "openxr"`) using dynamic OpenXR loader
 //! discovery (`openxr::Entry::load`), `XR_KHR_vulkan_enable2` Vulkan device creation, and
-//! zero-copy `wgpu-hal` Vulkan swapchain wrapping into [`relic_render::StereoTarget`].
+//! zero-copy Vulkan swapchain wrapping into [`relic_render::StereoTarget`].
 
 mod extensions;
 mod foveation;
@@ -12,16 +12,16 @@ mod vulkan;
 
 pub use self::space_warp::SpaceWarpTarget;
 
-use ash::vk;
 use relic_core::glam::{Quat, Vec2, Vec3};
 use relic_core::{
     XrButtons, XrControllerState, XrEye, XrFov, XrHand, XrPose, XrStereoViews, XrView,
 };
-use relic_render::{StereoSwapchainAttachments, StereoTarget, TargetFormats};
+use relic_render::{MultiviewColor, StereoSwapchainAttachments, StereoTarget, TargetFormats};
+use wgpu::vk;
 
 use self::vulkan::{
     StereoSwapchain, create_reference_space, create_stereo_swapchain, init_shared_vulkan_wgpu,
-    select_blend_mode, select_swapchain_format, swapchain_target_formats,
+    select_blend_mode, select_swapchain_format, swapchain_target_formats, with_queue,
 };
 use crate::config::{
     VisibilityMaskMesh, XrActionProfile, XrActions, XrConfig, XrError, XrFoveationLevel, XrFrame,
@@ -84,6 +84,15 @@ pub struct OpenXrBackend {
     last_located_views: Option<[openxr::View; 2]>,
     /// Eye poses of the last frame the runtime tracked the head in.
     tracked_poses: Option<[openxr::Posef; 2]>,
+}
+
+impl Drop for OpenXrBackend {
+    /// Waits for the frames the GPU still draws, whose images go away with the swapchains.
+    fn drop(&mut self) {
+        if let Err(err) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+            eprintln!("relic-xr: waiting for the GPU at the end of the session failed: {err}");
+        }
+    }
 }
 
 impl std::fmt::Debug for OpenXrBackend {
@@ -176,11 +185,8 @@ impl OpenXrBackend {
             wgpu_adapter,
             device,
             queue,
-            vk_instance_raw,
-            vk_phys_raw: vk_phys_dev_raw,
-            vk_device_raw,
-            queue_family_index,
-            vulkan_fdm_enabled,
+            vk_instance,
+            vk_physical_device,
         } = init_shared_vulkan_wgpu(
             &xr_instance,
             system,
@@ -189,19 +195,19 @@ impl OpenXrBackend {
             active_exts.foveation,
         )?;
 
-        // SAFETY: `vk_instance_raw`, `vk_phys_dev_raw`, and `vk_device_raw` were created through
-        // `XR_KHR_vulkan_enable2` for `system` and outlive `session` (owned by `_wgpu_instance`
-        // and `device` fields declared above `session` in `OpenXrBackend` struct drop order).
+        // SAFETY: the instance and the device were created through `XR_KHR_vulkan_enable2` for
+        // `system`, and the guard keeps both alive until after the session is destroyed.
         let (session, frame_waiter, frame_stream) = unsafe {
-            xr_instance.create_session::<openxr::Vulkan>(
+            xr_instance.create_session_with_guard::<openxr::Vulkan>(
                 system,
                 &openxr::vulkan::SessionCreateInfo {
-                    instance: vk_instance_raw as *const _,
-                    physical_device: vk_phys_dev_raw as *const _,
-                    device: vk_device_raw as *const _,
-                    queue_family_index,
+                    instance: vk_instance.as_raw() as *const _,
+                    physical_device: vk_physical_device.as_raw() as *const _,
+                    device: device.raw_vk_device().handle().as_raw() as *const _,
+                    queue_family_index: device.graphics_queue_family(),
                     queue_index: 0,
                 },
+                Box::new((device.clone(), wgpu_instance.clone())),
             )
         }
         .map_err(runtime_err)?;
@@ -232,9 +238,8 @@ impl OpenXrBackend {
         };
         let (eye_w, eye_h) = extent(&view_cfgs[0]);
         let (right_w, right_h) = extent(&view_cfgs[1]);
-        #[cfg(feature = "openxr-foveation")]
         let (swapchain, is_foveated, active_foveation) = if active_exts.foveation
-            && vulkan_fdm_enabled
+            && relic_render::supports_foveation(&device)
             && (eye_w, eye_h) == (right_w, right_h)
         {
             match foveation::create_foveated_array_swapchain(
@@ -272,21 +277,7 @@ impl OpenXrBackend {
             )?;
             (swap, false, XrFoveationLevel::Off)
         };
-        #[cfg(not(feature = "openxr-foveation"))]
-        let (swapchain, is_foveated, active_foveation) = {
-            let _ = vulkan_fdm_enabled;
-            let swap = create_stereo_swapchain(
-                &session,
-                &device,
-                vk_color_format,
-                wgpu_color_format,
-                (eye_w, eye_h),
-                (right_w, right_h),
-            )?;
-            (swap, false, XrFoveationLevel::Off)
-        };
-
-        let formats = swapchain_target_formats(wgpu_color_format, config.samples);
+        let formats = swapchain_target_formats(wgpu_color_format, config.samples, is_foveated);
         let attachments = StereoSwapchainAttachments::new(&device, eye_w, eye_h, formats);
         let actions = bind_controller_actions(&xr_instance, &session, config.action_profile)?;
         if active_exts.color_space {
@@ -602,6 +593,7 @@ fn submit_projection_frame(
 }
 
 fn end_projection_frame(
+    queue: &wgpu::Queue,
     frame_stream: &mut openxr::FrameStream<openxr::Vulkan>,
     space: &openxr::Space,
     blend_mode: openxr::EnvironmentBlendMode,
@@ -612,15 +604,18 @@ fn end_projection_frame(
 ) -> Result<(), XrError> {
     let mut retried = false;
     loop {
-        match submit_projection_frame(
-            frame_stream,
-            space,
-            blend_mode,
-            layer_settings.as_ref(),
-            quad_layers,
-            time,
-            proj_views,
-        ) {
+        let ended = with_queue(queue, || {
+            submit_projection_frame(
+                frame_stream,
+                space,
+                blend_mode,
+                layer_settings.as_ref(),
+                quad_layers,
+                time,
+                proj_views,
+            )
+        });
+        match ended {
             Ok(()) => return Ok(()),
             // If a runtime already closed the frame on the rejected first call, a retry sees
             // `ERROR_CALL_ORDER_INVALID`; `layer_settings` is now downgraded for future frames.
@@ -792,9 +787,15 @@ impl OpenXrBackend {
             return Ok(());
         }
         let time = openxr::Time::from_nanos(frame.predicted_display_time_nanos);
-        self.frame_stream
-            .end(time, self.blend_mode, &[])
-            .map_err(runtime_err)
+        self.end_without_layers(time)
+    }
+
+    /// `xrEndFrame` with nothing to show.
+    fn end_without_layers(&mut self, time: openxr::Time) -> Result<(), XrError> {
+        with_queue(&self.queue, || {
+            self.frame_stream.end(time, self.blend_mode, &[])
+        })
+        .map_err(runtime_err)
     }
 
     /// Acquires stereo color + `XR_FB_space_warp` motion-vector and depth swapchains, invokes
@@ -824,9 +825,7 @@ impl OpenXrBackend {
         let time = openxr::Time::from_nanos(frame.predicted_display_time_nanos);
         let Some(raw_views) = self.last_located_views else {
             quad::flush_pending_standalone(&self.device, &self.queue, &mut self.quad_layers)?;
-            self.frame_stream
-                .end(time, self.blend_mode, &[])
-                .map_err(runtime_err)?;
+            self.end_without_layers(time)?;
             return Ok(());
         };
         let Some(sw) = self.space_warp.as_mut() else {
@@ -848,6 +847,7 @@ impl OpenXrBackend {
             &sw_infos,
         );
         end_projection_frame(
+            &self.queue,
             &mut self.frame_stream,
             &self.space,
             self.blend_mode,
@@ -859,7 +859,7 @@ impl OpenXrBackend {
     }
 
     /// Single-pass `VK_KHR_multiview` variant of [`Self::render_frame_with_space_warp`], passing
-    /// the 2-layer `D2Array` color view alongside [`SpaceWarpTarget`].
+    /// the 2-layer `D2Array` picture alongside [`SpaceWarpTarget`].
     pub fn render_multiview_frame_with_space_warp(
         &mut self,
         frame: &XrFrame,
@@ -868,7 +868,7 @@ impl OpenXrBackend {
             &wgpu::Device,
             &wgpu::Queue,
             &mut wgpu::CommandEncoder,
-            &wgpu::TextureView,
+            MultiviewColor<'_>,
             SpaceWarpTarget<'_>,
         ),
     ) -> Result<(), XrError> {
@@ -881,9 +881,7 @@ impl OpenXrBackend {
         let time = openxr::Time::from_nanos(frame.predicted_display_time_nanos);
         let Some(raw_views) = self.last_located_views else {
             quad::flush_pending_standalone(&self.device, &self.queue, &mut self.quad_layers)?;
-            self.frame_stream
-                .end(time, self.blend_mode, &[])
-                .map_err(runtime_err)?;
+            self.end_without_layers(time)?;
             return Ok(());
         };
         let Some(sw) = self.space_warp.as_mut() else {
@@ -904,6 +902,7 @@ impl OpenXrBackend {
             &sw_infos,
         );
         end_projection_frame(
+            &self.queue,
             &mut self.frame_stream,
             &self.space,
             self.blend_mode,
@@ -927,7 +926,7 @@ impl OpenXrBackend {
             &wgpu::Device,
             &wgpu::Queue,
             &mut wgpu::CommandEncoder,
-            &wgpu::TextureView,
+            MultiviewColor<'_>,
         ),
     ) -> Result<(), XrError> {
         if !self.session_running {
@@ -939,9 +938,7 @@ impl OpenXrBackend {
         let time = openxr::Time::from_nanos(frame.predicted_display_time_nanos);
         let Some(raw_views) = self.last_located_views else {
             quad::flush_pending_standalone(&self.device, &self.queue, &mut self.quad_layers)?;
-            self.frame_stream
-                .end(time, self.blend_mode, &[])
-                .map_err(runtime_err)?;
+            self.end_without_layers(time)?;
             return Ok(());
         };
         self.swapchain.render_multiview(
@@ -952,6 +949,7 @@ impl OpenXrBackend {
         )?;
         let proj_views = self.swapchain.projection_views(&raw_views, self.sub_extent);
         end_projection_frame(
+            &self.queue,
             &mut self.frame_stream,
             &self.space,
             self.blend_mode,
@@ -970,7 +968,8 @@ impl OpenXrBackend {
     /// stereo projection layer once pixels have been uploaded via [`Self::update_quad_layer_rgba`]
     /// and [`XrQuadLayer::visible`] is set via [`Self::set_quad_layer`].
     pub fn create_quad_layer(&mut self, width: u32, height: u32) -> Result<XrQuadLayerId, XrError> {
-        let quad = quad::QuadSwapchain::create(&self.session, &self.device, width, height)?;
+        let quad =
+            quad::QuadSwapchain::create(&self.session, &self.device, &self.queue, width, height)?;
         let id = XrQuadLayerId(self.quad_layers.len() as u32);
         self.quad_layers.push(quad);
         Ok(id)
@@ -990,7 +989,7 @@ impl OpenXrBackend {
             .quad_layers
             .get_mut(id.0 as usize)
             .ok_or_else(|| XrError::Runtime(format!("invalid XrQuadLayerId({})", id.0)))?;
-        slot.write_rgba(&self.queue, rgba)
+        slot.write_rgba(rgba)
     }
 
     /// Updates `id`'s 3D reference-space [`XrQuadLayer`] placement (`pose`, `size_meters`,
@@ -1305,7 +1304,13 @@ impl XrBackend for OpenXrBackend {
             return Ok(None);
         }
         let xr_state = self.frame_waiter.wait().map_err(runtime_err)?;
-        self.frame_stream.begin().map_err(runtime_err)?;
+        // Frees what the GPU has finished with. On Vulkan `rune-gpu` does so only here and when a
+        // window's next image is acquired, and a headset has no window: without this every frame's
+        // uploads stay in memory.
+        self.device
+            .poll(wgpu::PollType::Poll)
+            .map_err(runtime_err)?;
+        with_queue(&self.queue, || self.frame_stream.begin()).map_err(runtime_err)?;
 
         let idx = self.frame_index;
         self.frame_index = self.frame_index.saturating_add(1);
@@ -1314,9 +1319,7 @@ impl XrBackend for OpenXrBackend {
         if !xr_state.should_render {
             quad::flush_pending_standalone(&self.device, &self.queue, &mut self.quad_layers)?;
             self.last_located_views = None;
-            self.frame_stream
-                .end(time, self.blend_mode, &[])
-                .map_err(runtime_err)?;
+            self.end_without_layers(time)?;
             return Ok(Some(XrFrame {
                 frame_index: idx,
                 predicted_display_time_nanos: time.as_nanos(),
@@ -1338,9 +1341,7 @@ impl XrBackend for OpenXrBackend {
             )
             .map_err(runtime_err)?;
         if views.len() < 2 {
-            self.frame_stream
-                .end(time, self.blend_mode, &[])
-                .map_err(runtime_err)?;
+            self.end_without_layers(time)?;
             return Err(XrError::Runtime(String::from(
                 "locate_views returned fewer than 2 stereo views",
             )));
@@ -1397,9 +1398,7 @@ impl XrBackend for OpenXrBackend {
         let time = openxr::Time::from_nanos(frame.predicted_display_time_nanos);
         let Some(raw_views) = self.last_located_views else {
             quad::flush_pending_standalone(&self.device, &self.queue, &mut self.quad_layers)?;
-            self.frame_stream
-                .end(time, self.blend_mode, &[])
-                .map_err(runtime_err)?;
+            self.end_without_layers(time)?;
             return Ok(());
         };
 
@@ -1412,6 +1411,7 @@ impl XrBackend for OpenXrBackend {
         )?;
         let proj_views = self.swapchain.projection_views(&raw_views, self.sub_extent);
         end_projection_frame(
+            &self.queue,
             &mut self.frame_stream,
             &self.space,
             self.blend_mode,

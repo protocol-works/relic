@@ -578,8 +578,9 @@ impl SkinnedMeshPass {
             } else {
                 (key.blend.to_blend_state(), self.formats.multisample())
             };
-            self.device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            self.formats.create_pipeline(
+                &self.device,
+                &wgpu::RenderPipelineDescriptor {
                     label: Some("relic-skinned-mesh-pipeline"),
                     layout: Some(&self.pipeline_layout),
                     vertex: wgpu::VertexState {
@@ -604,7 +605,8 @@ impl SkinnedMeshPass {
                     multisample,
                     multiview_mask: self.multiview_mask,
                     cache: None,
-                })
+                },
+            )
         })
     }
 
@@ -1745,10 +1747,9 @@ mod tests {
             assert!(mv.contains("u.camera_pos_right.xyz"));
             assert!(mv.contains("tonemap_agx"));
 
-            let wgsl_check = mv.replace("@builtin(view_index)", "@location(15)");
             let mv_mod = rune_wgsl::parse_and_validate_with_caps(
-                &wgsl_check,
-                rune_wgsl::WgslCapabilities::empty(),
+                &mv,
+                rune_wgsl::WgslCapabilities::MULTIVIEW,
             )
             .expect("validate multiview skinned WGSL");
             assert_eq!(mv_mod.enables_f16(), shader_f16);

@@ -482,35 +482,38 @@ impl WaterPass {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("relic-water-pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<WaterVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &VERTEX_ATTRIBUTES,
-                })],
+        let pipeline = formats.create_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("relic-water-pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: size_of::<WaterVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &VERTEX_ATTRIBUTES,
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &color_target(formats.color, None),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: formats.depth_state(true, wgpu::CompareFunction::LessEqual),
+                multisample: formats.multisample(),
+                multiview_mask,
+                cache: None,
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &color_target(formats.color, None),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: formats.depth_state(true, wgpu::CompareFunction::LessEqual),
-            multisample: formats.multisample(),
-            multiview_mask,
-            cache: None,
-        });
+        );
         let blank = blank_texture(
             device,
             "relic-water-blank",
@@ -899,8 +902,7 @@ mod tests {
             )
         );
         let full_wgsl = format!("{}\n{patched}", crate::post::TONEMAP_AGX_WGSL);
-        let wgsl_check = full_wgsl.replace("@builtin(view_index)", "@location(15)");
-        rune_wgsl::parse_and_validate_with_caps(&wgsl_check, rune_wgsl::WgslCapabilities::empty())
+        rune_wgsl::parse_and_validate_with_caps(&full_wgsl, rune_wgsl::WgslCapabilities::MULTIVIEW)
             .expect("validate water multiview WGSL");
         #[cfg(feature = "xr")]
         if let Ok(gpu) =

@@ -8,7 +8,7 @@ use super::particles::{
 };
 use super::taa_mask::reactive_mask_pipeline;
 use crate::color_hook::ColorHookBinding;
-use crate::context::{TargetFormats, color_target, supports_shader_f16};
+use crate::context::{TargetFormats, color_target, supports_shader_f16_varyings};
 use crate::irradiance_volume::probe_variant_wgsl;
 
 const ADDITIVE_BLENDING: wgpu::BlendState = wgpu::BlendState {
@@ -54,7 +54,7 @@ impl ParticlePipelines {
         probe_bgl: wgpu::BindGroupLayout,
         hook: Option<&ColorHookBinding>,
     ) -> Self {
-        let wgsl_template = if supports_shader_f16(device) {
+        let wgsl_template = if supports_shader_f16_varyings(device) {
             PARTICLE_RENDER_F16_WGSL
         } else {
             PARTICLE_RENDER_WGSL

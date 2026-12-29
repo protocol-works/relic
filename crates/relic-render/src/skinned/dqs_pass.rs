@@ -73,8 +73,9 @@ impl SkinnedMeshPass {
             } else {
                 (key.blend.to_blend_state(), self.formats.multisample())
             };
-            self.device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            self.formats.create_pipeline(
+                &self.device,
+                &wgpu::RenderPipelineDescriptor {
                     label: Some("relic-skinned-dqs-mesh-pipeline"),
                     layout: Some(&self.pipeline_layout),
                     vertex: wgpu::VertexState {
@@ -99,7 +100,8 @@ impl SkinnedMeshPass {
                     multisample,
                     multiview_mask: self.multiview_mask,
                     cache: None,
-                })
+                },
+            )
         })
     }
 

@@ -10,7 +10,7 @@ use relic_core::{Camera, Fog};
 use wgpu::util::DeviceExt;
 
 use crate::color_hook::ColorHookBinding;
-use crate::context::{TargetFormats, color_target, supports_shader_f16, uniform_entry};
+use crate::context::{TargetFormats, color_target, supports_shader_f16_varyings, uniform_entry};
 use crate::irradiance_volume::{
     IrradianceVolumeBinding, ProbeLightGroup, ProbeShader, probe_variant_wgsl,
 };
@@ -420,7 +420,7 @@ impl LinePass {
         self.shaders[shader_idx].get_or_init(|| {
             let source = match shader_idx {
                 0 if self.hook.is_none() => {
-                    if supports_shader_f16(&self.device) {
+                    if supports_shader_f16_varyings(&self.device) {
                         LINE_NO_FOG_F16_WGSL.to_owned()
                     } else {
                         LINE_NO_FOG_WGSL.to_owned()
