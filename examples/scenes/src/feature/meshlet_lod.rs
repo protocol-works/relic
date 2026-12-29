@@ -13,7 +13,7 @@ use relic_core::{
     HemisphereLight, Mesh, NodeId, Scene, SphereGeometry, StandardMaterial, Transform,
 };
 #[cfg(feature = "meshlets")]
-use relic_core::{MeshletCullParams, MeshletMesh, select_dag_cut};
+use relic_core::{MeshletCullParams, MeshletMesh, MeshletVisibilityMode, select_dag_cut};
 
 use super::{Control, ControlInput, FeatureInfo, FeatureScene, Gesture, Readout};
 use crate::perf::CameraPreset;
@@ -40,6 +40,7 @@ pub struct MeshletLod {
     hero_node: Option<NodeId>,
     frozen_beacon_node: Option<NodeId>,
     debug_clusters: bool,
+    visibility_buffer: bool,
     lod_error_px: f32,
     freeze_cull: bool,
     frozen_cull_camera: Option<Camera>,
@@ -87,6 +88,7 @@ impl MeshletLod {
             hero_node: None,
             frozen_beacon_node: None,
             debug_clusters: false,
+            visibility_buffer: false,
             lod_error_px: DEFAULT_LOD_ERROR_PX,
             freeze_cull: false,
             frozen_cull_camera: None,
@@ -170,6 +172,11 @@ impl MeshletLod {
                 entry.debug_cluster_colors = self.debug_clusters;
                 entry.lod_error_threshold_px = self.lod_error_px;
                 entry.cull_camera = cull_cam;
+                entry.visibility_mode = if self.visibility_buffer {
+                    MeshletVisibilityMode::VisibilityBuffer
+                } else {
+                    MeshletVisibilityMode::Forward
+                };
             }
         }
         if let Some(beacon) = self.frozen_beacon_node {
@@ -497,6 +504,12 @@ impl FeatureScene for MeshletLod {
         vec![
             Control::toggle("debug-clusters", "Debug Clusters", self.debug_clusters)
                 .with_hint("Colorize surviving DAG clusters by ID & LOD level"),
+            Control::toggle(
+                "visibility-buffer",
+                "Visibility Buffer",
+                self.visibility_buffer,
+            )
+            .with_hint("Packed R32Uint visibility ID pass + analytical-barycentric deferred PBR"),
             Control::slider(
                 "lod-error-px",
                 "LOD Error (px)",
@@ -514,6 +527,10 @@ impl FeatureScene for MeshletLod {
         match (control, input) {
             ("debug-clusters", ControlInput::Toggle(on)) => {
                 self.debug_clusters = on;
+                self.sync_meshlet_settings();
+            }
+            ("visibility-buffer", ControlInput::Toggle(on)) => {
+                self.visibility_buffer = on;
                 self.sync_meshlet_settings();
             }
             ("lod-error-px", ControlInput::Slider(v)) if v.is_finite() => {

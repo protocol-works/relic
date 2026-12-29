@@ -244,6 +244,7 @@ impl Renderer {
         #[cfg(feature = "meshlets")]
         if let Some(mp) = &mut self.meshlet_pass {
             mp.reset_hiz_history();
+            mp.release_transient_targets();
         }
         #[cfg(feature = "dynamic-gi")]
         if let Some(dynamic_gi) = &mut self.dynamic_gi {

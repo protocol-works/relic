@@ -502,10 +502,11 @@ pub mod prelude {
     #[cfg(feature = "meshlets")]
     pub use relic_render::{
         DEFAULT_LOD_ERROR_THRESHOLD_PX, DagCutResult, GpuMeshletCluster, GpuMeshletVertex,
-        MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES, MeshletCluster, MeshletCullParams, MeshletDag,
-        MeshletDrawUniforms, MeshletGroup, MeshletInstance, MeshletMesh, MeshletMeshEntry,
-        MeshletPass, MeshletStats, build_meshlet_dag, build_meshlet_dag_indexed,
-        is_cluster_backfacing, projected_sphere_error_px, select_dag_cut,
+        MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES, MeshletCluster, MeshletConfig,
+        MeshletCullParams, MeshletDag, MeshletDrawUniforms, MeshletGroup, MeshletInstance,
+        MeshletMesh, MeshletMeshEntry, MeshletPass, MeshletStats, MeshletVisibilityMode,
+        build_meshlet_dag, build_meshlet_dag_indexed, is_cluster_backfacing,
+        projected_sphere_error_px, select_dag_cut,
     };
     #[cfg(feature = "pbr-sss")]
     pub use relic_render::{

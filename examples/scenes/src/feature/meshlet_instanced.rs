@@ -16,7 +16,9 @@ use relic_core::{
     StandardMaterial, SurfaceWeathering,
 };
 #[cfg(feature = "meshlets")]
-use relic_core::{MeshletInstance, MeshletMesh, build_meshlet_dag, torus_mesh};
+use relic_core::{
+    MeshletInstance, MeshletMesh, MeshletVisibilityMode, build_meshlet_dag, torus_mesh,
+};
 
 use super::{Control, ControlInput, FeatureInfo, FeatureScene, FeatureToneMapping, Readout};
 use crate::perf::CameraPreset;
@@ -34,6 +36,7 @@ pub struct MeshletInstancedGarden {
     meshlet_node: Option<NodeId>,
     lod_error_px: f32,
     debug_clusters: bool,
+    visibility_buffer: bool,
     leaf_tris_per_inst: u64,
 }
 
@@ -69,6 +72,7 @@ impl MeshletInstancedGarden {
             meshlet_node: None,
             lod_error_px: 1.5,
             debug_clusters: false,
+            visibility_buffer: false,
             leaf_tris_per_inst: 0,
         };
         demo.build_scene();
@@ -133,6 +137,11 @@ impl MeshletInstancedGarden {
         {
             entry.lod_error_threshold_px = self.lod_error_px;
             entry.debug_cluster_colors = self.debug_clusters;
+            entry.visibility_mode = if self.visibility_buffer {
+                MeshletVisibilityMode::VisibilityBuffer
+            } else {
+                MeshletVisibilityMode::Forward
+            };
         }
     }
 }
@@ -151,6 +160,12 @@ impl FeatureScene for MeshletInstancedGarden {
             Control::slider("lod-error", "LOD Error (px)", self.lod_error_px, 0.25, 12.0),
             Control::toggle("debug-clusters", "Debug Clusters", self.debug_clusters)
                 .with_hint("Color each meshlet cluster & LOD level uniquely"),
+            Control::toggle(
+                "visibility-buffer",
+                "Visibility Buffer",
+                self.visibility_buffer,
+            )
+            .with_hint("Packed R32Uint visibility ID pass + analytical-barycentric deferred PBR"),
         ]
     }
 
@@ -170,6 +185,10 @@ impl FeatureScene for MeshletInstancedGarden {
             }
             ("debug-clusters", ControlInput::Toggle(on)) => {
                 self.debug_clusters = on;
+                self.sync_meshlet();
+            }
+            ("visibility-buffer", ControlInput::Toggle(on)) => {
+                self.visibility_buffer = on;
                 self.sync_meshlet();
             }
             _ => {}

@@ -824,3 +824,147 @@ fn lumen_lite_specular_and_contact_gi_enhance_indirect_lighting() {
         "Lumen-lite composite must preserve warm crimson bounce coloration: {lumen_center:?}"
     );
 }
+
+#[test]
+fn gdf_sphere_tracing_produces_bounce_and_dfao() {
+    let Some(gpu) = gpu_compute() else { return };
+    let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    let target = OffscreenTarget::new(&gpu.device, 128, 128, renderer.formats());
+
+    let gi_cfg = DynamicGiConfig::new()
+        .with_grid_dims([8, 4, 6])
+        .with_probe_spacing([1.05, 1.05, 1.2])
+        .with_origin([-0.1, 1.9, -0.4])
+        .with_follow_camera(false)
+        .with_hysteresis(0.0)
+        .with_irradiance_intensity(2.2)
+        .with_sky_intensity(0.0)
+        .with_bounce_intensity(0.85)
+        .with_rays_per_probe(64)
+        .with_lumen_lite();
+    let (mut scene, cam) = build_offscreen_crimson_bounce_scene(Some(gi_cfg));
+
+    // Place a tall matte white corner pillar right next to the back wall (`z = -3.45`) to create a
+    // tight geometric crevice where 3D GDF Distance Field AO measurably darkens the crease!
+    let white = StandardMaterial::default()
+        .with_color_hex(0xf2f2f2)
+        .with_roughness(0.92);
+    scene.add_mesh(Mesh::new(BoxGeometry::new(0.8, 4.0, 0.7), white).with_xyz(0.55, 2.0, -3.50));
+
+    renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
+    let stats = renderer.dynamic_gi_stats().expect("stats present");
+    assert!(
+        stats.used_gdf_sphere_trace,
+        "compute path must activate 3D GDF sphere-tracing"
+    );
+    assert!(
+        stats.gdf_dirty_voxels > 0 && stats.surface_cache_entries > 0,
+        "frame 0 must populate GDF voxels and surface cache entries: {stats:?}"
+    );
+    let rgba = target.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+    let open_wall = patch_mean_rgb(&rgba, 128, 16, 48, 40, 74);
+    // Sample actual pillar-back-wall / floor crease (`side_r` & `floor_c`), not the flat front face.
+    let pillar_crease = patch_mean_rgb(&rgba, 128, 72, 48, 82, 74);
+    let floor_crease = patch_mean_rgb(&rgba, 128, 54, 108, 68, 126);
+    assert!(
+        open_wall[0] > 30.0 && open_wall[0] > open_wall[2] * 2.0,
+        "GDF sphere-traced scene must bounce vivid red onto open back wall: {open_wall:?}"
+    );
+    assert!(
+        pillar_crease[0] < open_wall[0] * 0.90 && floor_crease[0] < open_wall[0] * 0.85,
+        "GDF DFAO + contact GI should darken tight pillar-wall and floor creases relative to open wall: side={pillar_crease:?}, floor={floor_crease:?}, open={open_wall:?}"
+    );
+
+    // Second static frame with zero scene changes must update 0 dirty GDF voxels (incremental!).
+    renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
+    let stats2 = renderer.dynamic_gi_stats().expect("stats f1");
+    assert_eq!(
+        stats2.gdf_dirty_voxels, 0,
+        "unchanged static scene must skip dirty GDF voxel rebuilds: {stats2:?}"
+    );
+}
+
+#[test]
+fn two_bounce_occluded_alcove_receives_surface_cache_feedback() {
+    let Some(gpu) = gpu_compute() else { return };
+    let mut renderer = Renderer::new(&gpu.device, TargetFormats::default());
+    let target = OffscreenTarget::new(&gpu.device, 128, 128, renderer.formats());
+
+    // Construct a 2-bounce L-shaped corridor/alcove:
+    // - Bright sunlit vivid-crimson wall at `x = -3.8` (`A`) gets direct light.
+    // - An opaque dividing baffle wall (`x = 0.0, z in [-4.0, -0.4]`) blocks direct line-of-sight
+    //   from the far-right inner alcove (`x in [+0.4, +3.6], z = -3.8`, `C`) to wall `A`!
+    // - Wall `B` (the front/opposite wall at `z = +2.4` and ceiling) sees `A` AND illuminates `C`.
+    // Therefore, `C` receives 0 direct light AND virtually 0 1-bounce light from `A`, and relies
+    // on true 2-bounce Surface Cache feedback (`bounce_intensity = 0.88`)!
+    let build_alcove = |bounce: f32| {
+        let mut scene = zero_ambient_scene().with_directional_light(
+            DirectionalLight::new(Vec3::new(0.62, 0.78, 0.0).normalize(), 11.0)
+                .with_color_hex(0xffffff)
+                .with_csm(1, 24.0)
+                .with_cast_shadow(true),
+        );
+        let white = StandardMaterial::default()
+            .with_color_hex(0xf5f5f5)
+            .with_roughness(0.92);
+        let crimson = StandardMaterial::default()
+            .with_color_hex(0xf51424)
+            .with_roughness(0.88);
+        // Floor, ceiling, back wall, right wall, front bounce wall (`B`).
+        scene
+            .add_mesh(Mesh::new(BoxGeometry::new(8.6, 0.3, 8.0), white).with_xyz(0.0, -0.15, -0.6));
+        scene.add_mesh(Mesh::new(BoxGeometry::new(6.2, 0.3, 8.0), white).with_xyz(0.9, 4.05, -0.6));
+        scene.add_mesh(Mesh::new(BoxGeometry::new(8.6, 4.4, 0.3), white).with_xyz(0.0, 2.0, -4.2));
+        scene.add_mesh(Mesh::new(BoxGeometry::new(0.3, 4.4, 8.0), white).with_xyz(3.8, 2.0, -0.6));
+        scene.add_mesh(Mesh::new(BoxGeometry::new(8.6, 4.4, 0.3), white).with_xyz(0.0, 2.0, 3.0));
+        // Sunlit crimson wall `A` at `x = -3.8`.
+        scene.add_mesh(
+            Mesh::new(BoxGeometry::new(0.35, 4.4, 8.0), crimson).with_xyz(-3.8, 2.0, -0.6),
+        );
+        // Opaque vertical baffle sealing alcove `C` (`x > 0.2, z < -0.2`) from wall `A`.
+        scene.add_mesh(Mesh::new(BoxGeometry::new(0.3, 4.2, 4.2), white).with_xyz(0.1, 2.0, -2.1));
+
+        scene.set_dynamic_gi(Some(
+            DynamicGiConfig::new()
+                .with_grid_dims([8, 4, 7])
+                .with_probe_spacing([1.05, 1.05, 1.05])
+                .with_origin([0.0, 1.9, -0.6])
+                .with_follow_camera(false)
+                .with_hysteresis(0.35)
+                .with_irradiance_intensity(2.6)
+                .with_sky_intensity(0.0)
+                .with_bounce_intensity(bounce)
+                .with_rays_per_probe(96),
+        ));
+        let cam = PerspectiveCamera::new(0.65, 1.0, 0.1, 30.0)
+            .look_at(Vec3::new(1.9, 1.8, 2.2), Vec3::new(2.0, 1.7, -3.8))
+            .into_camera();
+        (scene, cam)
+    };
+
+    let (scene_1b, cam) = build_alcove(0.0);
+    renderer.reset_dynamic_gi_history();
+    for _ in 0..4 {
+        renderer.render(&gpu.device, &gpu.queue, &scene_1b, &cam, &target);
+    }
+    let rgba_1b = target
+        .read_rgba(&gpu.device, &gpu.queue)
+        .expect("1-bounce rgba");
+    let alcove_1b = patch_mean_rgb(&rgba_1b, 128, 36, 40, 96, 92);
+
+    let (scene_2b, _) = build_alcove(0.88);
+    renderer.reset_dynamic_gi_history();
+    for _ in 0..6 {
+        renderer.render(&gpu.device, &gpu.queue, &scene_2b, &cam, &target);
+    }
+    let rgba_2b = target
+        .read_rgba(&gpu.device, &gpu.queue)
+        .expect("2-bounce rgba");
+    let alcove_2b = patch_mean_rgb(&rgba_2b, 128, 36, 40, 96, 92);
+
+    println!("[two_bounce_alcove] 1-bounce={alcove_1b:?} multi-bounce={alcove_2b:?}");
+    assert!(
+        alcove_2b[0] > alcove_1b[0] + 5.0,
+        "multi-bounce surface-cache feedback must illuminate 2-bounce occluded alcove more brightly than 1-bounce: 1b={alcove_1b:?} vs 2b={alcove_2b:?}"
+    );
+}

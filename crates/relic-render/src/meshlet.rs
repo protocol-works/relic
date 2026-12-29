@@ -23,6 +23,8 @@ mod instanced_gpu;
 #[cfg(feature = "compute")]
 mod instanced_wgsl;
 mod types;
+mod visbuf;
+mod visbuf_wgsl;
 mod wgsl;
 
 #[cfg(test)]
@@ -54,7 +56,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use bytemuck::Zeroable;
-use relic_core::{MeshletDag, MeshletStats};
+use relic_core::{MeshletDag, MeshletStats, MeshletVisibilityMode};
 use wgpu::util::DeviceExt;
 
 use crate::context::{COVERAGE_BLEND, DEPTH_FORMAT, TargetFormats, color_target};
@@ -71,7 +73,7 @@ use types::{
     CpuFallbackDrawBuffer, MESHLET_DEPTH_VERTEX_ATTRS, MESHLET_VERTEX_ATTRS, MeshletDepthUniforms,
     PreparedMeshletDraw, PreparedMeshletShadowDraw, UploadedMeshletDag,
 };
-pub use types::{GpuMeshletCluster, GpuMeshletVertex, MeshletDrawUniforms};
+pub use types::{GpuMeshletCluster, GpuMeshletVertex, MeshletConfig, MeshletDrawUniforms};
 
 /// Frames an uploaded [`MeshletDag`] may stay unreferenced before automatic VRAM eviction.
 const MESHLET_DAG_EVICT_FRAMES: u64 = 240;
@@ -108,9 +110,13 @@ pub struct MeshletPass {
     pub(in crate::meshlet) gpu_culler: Option<cull_gpu::GpuMeshletCuller>,
     #[cfg(feature = "compute")]
     pub(in crate::meshlet) instanced_culler: Option<instanced_gpu::GpuInstancedMeshletCuller>,
+    pub(in crate::meshlet) visbuf: Option<visbuf::VisBufferPass>,
+    pub(in crate::meshlet) vis_staging: types::VisFrameStaging,
+    pub(in crate::meshlet) config: MeshletConfig,
     pub(in crate::meshlet) opaque_draws: Vec<PreparedMeshletDraw>,
     pub(in crate::meshlet) shadow_draws: [Vec<PreparedMeshletShadowDraw>; MAX_SHADOW_MAPS],
     pub(in crate::meshlet) last_stats: MeshletStats,
+    pub(in crate::meshlet) last_cpu_only_stats: MeshletStats,
     pub(in crate::meshlet) used_gpu_cull_last_frame: bool,
 }
 
@@ -262,9 +268,13 @@ impl MeshletPass {
             gpu_culler,
             #[cfg(feature = "compute")]
             instanced_culler,
+            visbuf: None,
+            vis_staging: types::VisFrameStaging::default(),
+            config: MeshletConfig::default(),
             opaque_draws: Vec::new(),
             shadow_draws: std::array::from_fn(|_| Vec::new()),
             last_stats: MeshletStats::default(),
+            last_cpu_only_stats: MeshletStats::default(),
             used_gpu_cull_last_frame: false,
         }
     }
@@ -303,6 +313,48 @@ impl MeshletPass {
             if let Some(inst) = self.instanced_culler.as_mut() {
                 inst.ensure_formats(formats);
             }
+            if let Some(vb) = self.visbuf.as_mut() {
+                vb.ensure_formats(&self.device, formats);
+            }
+        }
+    }
+
+    /// Returns the active [`MeshletConfig`].
+    #[inline]
+    pub const fn config(&self) -> MeshletConfig {
+        self.config
+    }
+
+    /// Replaces the active [`MeshletConfig`].
+    #[inline]
+    pub fn set_config(&mut self, config: MeshletConfig) {
+        self.config = config;
+    }
+
+    /// Returns the active [`MeshletVisibilityMode`].
+    #[inline]
+    pub const fn visibility_mode(&self) -> MeshletVisibilityMode {
+        self.config.visibility_mode
+    }
+
+    /// Sets the default [`MeshletVisibilityMode`] for solid opaque meshlet draws.
+    #[inline]
+    pub fn set_visibility_mode(&mut self, mode: MeshletVisibilityMode) {
+        self.config.visibility_mode = mode;
+    }
+
+    /// Whether the adapter supports the packed `R32Uint` visibility-buffer deferred resolve path
+    /// (`max_storage_buffers_per_shader_stage >= 5`, `wgpu::Features::empty()`).
+    #[inline]
+    pub fn supports_visibility_buffer(&self) -> bool {
+        self.device.limits().max_storage_buffers_per_shader_stage >= 5
+    }
+
+    /// Releases screen-sized transient visibility-buffer attachments while preserving cached DAG
+    /// buffers and compiled pipelines.
+    pub(crate) fn release_transient_targets(&mut self) {
+        if let Some(vb) = self.visbuf.as_mut() {
+            vb.release_transient_targets();
         }
     }
 
@@ -529,20 +581,14 @@ impl MeshletPass {
                 ));
             }
         }
-        let vert_usage = {
-            #[cfg(feature = "compute")]
-            {
-                if self.instanced_culler.is_some() {
-                    wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE
-                } else {
-                    wgpu::BufferUsages::VERTEX
-                }
-            }
-            #[cfg(not(feature = "compute"))]
-            {
-                wgpu::BufferUsages::VERTEX
-            }
-        };
+        let mut vert_usage = wgpu::BufferUsages::VERTEX;
+        if self.supports_visibility_buffer() {
+            vert_usage |= wgpu::BufferUsages::COPY_SRC;
+        }
+        #[cfg(feature = "compute")]
+        if self.instanced_culler.is_some() {
+            vert_usage |= wgpu::BufferUsages::STORAGE;
+        }
         let vertex_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -550,6 +596,7 @@ impl MeshletPass {
                 contents: bytemuck::cast_slice(&gpu_verts),
                 usage: vert_usage,
             });
+        let vertex_count = gpu_verts.len() as u32;
 
         let mut shadow_indices = Vec::new();
         for c in &dag.clusters {
@@ -601,14 +648,31 @@ impl MeshletPass {
             (None, None)
         };
 
+        let (vis_index_buf, vis_index_count) =
+            if self.supports_visibility_buffer() && !dag.indices.is_empty() {
+                let ib = self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("relic-meshlet-vis-indices"),
+                        contents: bytemuck::cast_slice(&dag.indices),
+                        usage: wgpu::BufferUsages::COPY_SRC,
+                    });
+                (Some(ib), dag.indices.len() as u32)
+            } else {
+                (None, 0)
+            };
+
         self.dags.insert(
             dag.id(),
             UploadedMeshletDag {
                 vertex_buf,
+                vertex_count,
                 #[cfg(feature = "compute")]
                 cluster_buf,
                 #[cfg(feature = "compute")]
                 dag_index_buf,
+                vis_index_buf,
+                vis_index_count,
                 shadow_index_buf,
                 shadow_index_count,
                 last_used_frame: frame,
@@ -622,6 +686,7 @@ impl MeshletPass {
             s.clear();
         }
         self.last_stats = MeshletStats::default();
+        self.last_cpu_only_stats = MeshletStats::default();
         self.used_gpu_cull_last_frame = false;
         #[cfg(feature = "compute")]
         if let Some(culler) = self.gpu_culler.as_mut() {
@@ -631,6 +696,25 @@ impl MeshletPass {
         if let Some(inst) = self.instanced_culler.as_mut() {
             inst.clear_frame();
         }
+        if let Some(vb) = self.visbuf.as_mut() {
+            vb.clear_frame();
+        }
+        self.vis_staging.needed_dags.clear();
+        self.vis_staging.instances.clear();
+        self.vis_staging.draws.clear();
+        self.vis_staging.cpu_pairs.clear();
+        self.vis_staging.mat_slots.clear();
+        self.vis_staging.has_front = false;
+        self.vis_staging.has_back = false;
+        self.vis_staging.use_indirect = false;
+        self.vis_staging.max_gpu_emit = 0;
+        self.vis_staging.sum_gpu_emit = 0;
+    }
+
+    /// Whether any prepared draw this frame uses the `R32Uint` visibility-buffer path.
+    #[inline]
+    pub(crate) fn has_visbuf_draws(&self) -> bool {
+        self.vis_staging.has_front || self.vis_staging.has_back
     }
 
     pub(crate) fn evict_stale(&mut self, frame: u64) {
@@ -692,7 +776,7 @@ impl MeshletPass {
     ) -> Result<MeshletStats, crate::RenderError> {
         #[cfg(feature = "compute")]
         if self.used_gpu_cull_last_frame {
-            let mut total = MeshletStats::default();
+            let mut total = self.last_cpu_only_stats;
             if let Some(culler) = self.gpu_culler.as_ref()
                 && culler.active_slot_count > 0
             {

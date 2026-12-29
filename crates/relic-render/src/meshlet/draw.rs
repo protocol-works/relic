@@ -2,7 +2,7 @@
 //! PBR draw recording for [`super::MeshletPass`].
 
 use glam::{Mat4, Quat, Vec3};
-use relic_core::{Camera, MeshletCullParams, MeshletDag, select_dag_cut};
+use relic_core::{Camera, MeshletCullParams, MeshletDag, MeshletVisibilityMode, select_dag_cut};
 
 use crate::ibl::IblEnvironment;
 use crate::irradiance_volume::LitFrameBindings;
@@ -29,6 +29,7 @@ pub(crate) struct MeshletPrepareItem<'a> {
     pub receive_shadow: bool,
     pub cast_shadow: bool,
     pub frustum_culled: bool,
+    pub visibility_mode: MeshletVisibilityMode,
     pub pipeline_key: MeshPipelineKey,
     pub solid_opaque: bool,
     pub mat_tex_slot: Option<usize>,
@@ -90,6 +91,17 @@ impl MeshletPass {
         if index_count > 0 {
             queue.write_buffer(&entry.index_buf, 0, bytemuck::cast_slice(&packed));
         }
+    }
+
+    pub(in crate::meshlet) fn visbuf_for_item(
+        &self,
+        item_mode: MeshletVisibilityMode,
+        solid_opaque: bool,
+    ) -> bool {
+        solid_opaque
+            && self.supports_visibility_buffer()
+            && (self.config.visibility_mode == MeshletVisibilityMode::VisibilityBuffer
+                || item_mode == MeshletVisibilityMode::VisibilityBuffer)
     }
 
     #[expect(
@@ -158,6 +170,7 @@ impl MeshletPass {
         self.used_gpu_cull_last_frame = can_gpu_cull;
 
         let cam_vp = camera.view_proj().to_cols_array_2d();
+        self.vis_staging.view_proj = cam_vp;
         let mut draw_cursor = 0_usize;
         let mut depth_cursor = 0_usize;
         #[cfg(feature = "compute")]
@@ -168,16 +181,18 @@ impl MeshletPass {
 
         for item in items {
             if !item.instances.is_empty() {
+                #[cfg(feature = "compute")]
                 let draw_off = (draw_cursor as u64) * self.draw_uniform_stride;
                 let cull_cam = item.cull_camera.unwrap_or(*camera);
                 let cone_culled = !item.pipeline_key.double_sided;
+                let use_visbuf = self.visbuf_for_item(item.visibility_mode, item.solid_opaque);
 
                 #[cfg(feature = "compute")]
                 if can_inst_gpu
                     && item.in_camera
                     && let Some(ic) = self.instanced_culler.as_mut()
                 {
-                    let draw_u = MeshletDrawUniforms {
+                    let mut draw_u = MeshletDrawUniforms {
                         instance: InstanceData::for_material(
                             item.material,
                             item.receive_shadow,
@@ -220,14 +235,92 @@ impl MeshletPass {
                         item.pipeline_key,
                         item.solid_opaque,
                         item.debug_cluster_colors,
+                        use_visbuf,
                         item.mat_tex_slot,
                     );
                     ic.active_slot_count = inst_slot_cursor;
+                    if use_visbuf {
+                        let mat_tag = if item.debug_cluster_colors {
+                            None
+                        } else {
+                            item.mat_tex_slot
+                        };
+                        let slot_plus_1 = mat_tag.map_or(0_u32, |s| (s as u32).saturating_add(1));
+                        if !self.vis_staging.mat_slots.contains(&mat_tag) {
+                            self.vis_staging.mat_slots.push(mat_tag);
+                        }
+                        let vis_draw_slot = self.vis_staging.draws.len() as u32;
+                        draw_u.pad[0] = [
+                            f32::from_bits(slot_plus_1),
+                            f32::from_bits(u32::from(item.pipeline_key.double_sided)),
+                            0.0,
+                            0.0,
+                        ];
+                        self.vis_staging.draws.push(draw_u);
+                        let inst_base = self.vis_staging.instances.len() as u32;
+                        for raw_i in &ic.slots[sidx].packed_instances {
+                            self.vis_staging.instances.push(*bytemuck::cast_ref(raw_i));
+                        }
+                        ic.slots[sidx].vis_inst_base = inst_base;
+                        ic.slots[sidx].vis_draw_slot = vis_draw_slot;
+                        self.vis_staging.needed_dags.push(item.dag.id());
+                        if item.pipeline_key.double_sided {
+                            self.vis_staging.has_back = true;
+                        } else {
+                            self.vis_staging.has_front = true;
+                        }
+                        self.vis_staging.use_indirect = true;
+                        let pair_total = (item.instances.len() as u32)
+                            .saturating_mul(item.dag.clusters.len() as u32);
+                        self.vis_staging.max_gpu_emit =
+                            self.vis_staging.max_gpu_emit.max(pair_total);
+                        self.vis_staging.sum_gpu_emit =
+                            self.vis_staging.sum_gpu_emit.saturating_add(pair_total);
+                    }
                     continue;
                 }
 
                 // Deterministic CPU fallback for instanced meshlets on downlevel / non-compute.
                 if item.in_camera {
+                    let mat_tag = if item.debug_cluster_colors {
+                        None
+                    } else {
+                        item.mat_tex_slot
+                    };
+                    let vis_draw_slot = if use_visbuf {
+                        let slot_plus_1 = mat_tag.map_or(0_u32, |s| (s as u32).saturating_add(1));
+                        if !self.vis_staging.mat_slots.contains(&mat_tag) {
+                            self.vis_staging.mat_slots.push(mat_tag);
+                        }
+                        let mut draw_u = MeshletDrawUniforms {
+                            instance: InstanceData::for_material(
+                                item.material,
+                                item.receive_shadow,
+                                Vec3::ZERO,
+                                (Vec3::ONE, Vec3::ONE),
+                                Quat::IDENTITY,
+                            ),
+                            debug_flags: [
+                                if item.debug_cluster_colors { 1.0 } else { 0.0 },
+                                0.0,
+                                0.0,
+                                0.0,
+                            ],
+                            pad: [[0.0; 4]; 3],
+                        };
+                        draw_u.pad[0] = [
+                            f32::from_bits(slot_plus_1),
+                            f32::from_bits(u32::from(item.pipeline_key.double_sided)),
+                            0.0,
+                            0.0,
+                        ];
+                        let s = self.vis_staging.draws.len() as u32;
+                        self.vis_staging.draws.push(draw_u);
+                        self.vis_staging.needed_dags.push(item.dag.id());
+                        s
+                    } else {
+                        0
+                    };
                     for inst in item.instances {
                         let inst_world = item.world * inst.transform.local_matrix();
                         let (scale, rot, pos) = decompose_trs(inst_world);
@@ -285,7 +378,49 @@ impl MeshletPass {
                         .with_backface_cone_cull(cone_culled);
                         let cpu_cut = select_dag_cut(item.dag, &cpu_params);
                         self.last_stats.accumulate(cpu_cut.stats);
+                        self.last_cpu_only_stats.accumulate(cpu_cut.stats);
                         if cpu_cut.visible_clusters.is_empty() {
+                            continue;
+                        }
+                        if use_visbuf {
+                            let inst_idx = self.vis_staging.instances.len() as u32;
+                            self.vis_staging.instances.push([
+                                pos.x,
+                                pos.y,
+                                pos.z,
+                                scale.x,
+                                scale.y,
+                                scale.z,
+                                1.0,
+                                0.0,
+                                rot.x,
+                                rot.y,
+                                rot.z,
+                                rot.w,
+                                inst.color[0],
+                                inst.color[1],
+                                inst.color[2],
+                                1.0,
+                            ]);
+                            for &cid in &cpu_cut.visible_clusters {
+                                if let Some(c) = item.dag.clusters.get(cid as usize) {
+                                    self.vis_staging.cpu_pairs.push(
+                                        super::types::PendingCpuVisPair {
+                                            dag_id: item.dag.id(),
+                                            idx_off: c.index_offset,
+                                            inst_idx,
+                                            tri_count: c.triangle_count,
+                                            draw_slot: vis_draw_slot,
+                                            double_sided: item.pipeline_key.double_sided,
+                                        },
+                                    );
+                                }
+                            }
+                            if item.pipeline_key.double_sided {
+                                self.vis_staging.has_back = true;
+                            } else {
+                                self.vis_staging.has_front = true;
+                            }
                             continue;
                         }
                         let cidx = cpu_slot_cursor;
@@ -298,6 +433,11 @@ impl MeshletPass {
                             pipeline_key: item.pipeline_key,
                             solid_opaque: item.solid_opaque,
                             debug_cluster_colors: item.debug_cluster_colors,
+                            use_visbuf: false,
+                            #[cfg(feature = "compute")]
+                            vis_inst_idx: 0,
+                            #[cfg(feature = "compute")]
+                            vis_draw_slot: 0,
                             mat_tex_slot: item.mat_tex_slot,
                             #[cfg(feature = "compute")]
                             gpu_slot: None,
@@ -425,12 +565,71 @@ impl MeshletPass {
             let gpu_slot: Option<usize> = None;
 
             let cpu_slot = if gpu_slot.is_none() {
+                self.last_cpu_only_stats.accumulate(cpu_cut.stats);
                 let cidx = cpu_slot_cursor;
                 cpu_slot_cursor += 1;
                 self.upload_cpu_cut(queue, cidx, item.dag, &cpu_cut.visible_clusters);
                 Some(cidx)
             } else {
                 None
+            };
+
+            let use_visbuf = self.visbuf_for_item(item.visibility_mode, item.solid_opaque);
+            let _vis_ids = if use_visbuf {
+                let mat_tag = if item.debug_cluster_colors {
+                    None
+                } else {
+                    item.mat_tex_slot
+                };
+                let slot_plus_1 = mat_tag.map_or(0_u32, |s| (s as u32).saturating_add(1));
+                if !self.vis_staging.mat_slots.contains(&mat_tag) {
+                    self.vis_staging.mat_slots.push(mat_tag);
+                }
+                let mut vis_draw = draw_u;
+                vis_draw.pad[0] = [
+                    f32::from_bits(slot_plus_1),
+                    f32::from_bits(u32::from(item.pipeline_key.double_sided)),
+                    0.0,
+                    0.0,
+                ];
+                let dslot = self.vis_staging.draws.len() as u32;
+                self.vis_staging.draws.push(vis_draw);
+                let iidx = self.vis_staging.instances.len() as u32;
+                self.vis_staging.instances.push([
+                    pos.x, pos.y, pos.z, scale.x, scale.y, scale.z, 1.0, 0.0, rot.x, rot.y, rot.z,
+                    rot.w, 1.0, 1.0, 1.0, 1.0,
+                ]);
+                self.vis_staging.needed_dags.push(item.dag.id());
+                if item.pipeline_key.double_sided {
+                    self.vis_staging.has_back = true;
+                } else {
+                    self.vis_staging.has_front = true;
+                }
+                if gpu_slot.is_some() {
+                    self.vis_staging.use_indirect = true;
+                    let c_len = item.dag.clusters.len() as u32;
+                    self.vis_staging.max_gpu_emit = self.vis_staging.max_gpu_emit.max(c_len);
+                    self.vis_staging.sum_gpu_emit =
+                        self.vis_staging.sum_gpu_emit.saturating_add(c_len);
+                } else {
+                    for &cid in &cpu_cut.visible_clusters {
+                        if let Some(c) = item.dag.clusters.get(cid as usize) {
+                            self.vis_staging
+                                .cpu_pairs
+                                .push(super::types::PendingCpuVisPair {
+                                    dag_id: item.dag.id(),
+                                    idx_off: c.index_offset,
+                                    inst_idx: iidx,
+                                    tri_count: c.triangle_count,
+                                    draw_slot: dslot,
+                                    double_sided: item.pipeline_key.double_sided,
+                                });
+                        }
+                    }
+                }
+                (iidx, dslot)
+            } else {
+                (0, 0)
             };
 
             self.opaque_draws.push(PreparedMeshletDraw {
@@ -440,6 +639,11 @@ impl MeshletPass {
                 pipeline_key: item.pipeline_key,
                 solid_opaque: item.solid_opaque,
                 debug_cluster_colors: item.debug_cluster_colors,
+                use_visbuf,
+                #[cfg(feature = "compute")]
+                vis_inst_idx: _vis_ids.0,
+                #[cfg(feature = "compute")]
+                vis_draw_slot: _vis_ids.1,
                 mat_tex_slot: item.mat_tex_slot,
                 #[cfg(feature = "compute")]
                 gpu_slot,
@@ -537,11 +741,148 @@ impl MeshletPass {
         }
     }
 
+    /// Encodes the thin `R32Uint` visibility-buffer geometry pass when any solid opaque draw
+    /// opted into [`MeshletVisibilityMode::VisibilityBuffer`].
+    pub(crate) fn encode_visbuf_pass(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        width: u32,
+        height: u32,
+        seed_depth: Option<&wgpu::TextureView>,
+    ) {
+        if !self.has_visbuf_draws() {
+            return;
+        }
+        let formats = self.formats;
+        let shared = &self.shared;
+        let device = &self.device;
+        if self.visbuf.is_none() {
+            self.visbuf = super::visbuf::VisBufferPass::try_new(device, formats, shared);
+        }
+        let Some(vb) = self.visbuf.as_mut() else {
+            return;
+        };
+        vb.ensure_formats(device, formats);
+        vb.ensure_arena(device, encoder, &self.dags, &self.vis_staging.needed_dags);
+        vb.ensure_targets(device, width, height);
+
+        let mut front_pairs: Vec<[u32; 4]> = Vec::new();
+        let mut back_pairs: Vec<[u32; 4]> = Vec::new();
+        for p in &self.vis_staging.cpu_pairs {
+            let Some(span) = vb.arena_spans.get(&p.dag_id).copied() else {
+                continue;
+            };
+            let entry = [
+                span.idx_base + p.idx_off,
+                span.vert_base,
+                p.inst_idx,
+                (p.tri_count << 16) | (p.draw_slot & 0xffff),
+            ];
+            if p.double_sided {
+                back_pairs.push(entry);
+            } else {
+                front_pairs.push(entry);
+            }
+        }
+        let pair_half_needed = (front_pairs.len().max(back_pairs.len()) as u32)
+            .max(self.vis_staging.sum_gpu_emit)
+            .max(self.vis_staging.max_gpu_emit.saturating_mul(2))
+            .max(256);
+        vb.ensure_dynamic_caps(
+            device,
+            pair_half_needed,
+            self.vis_staging.instances.len() as u32,
+            self.vis_staging.draws.len() as u32,
+            self.vis_staging.mat_slots.len().max(1),
+        );
+        vb.write_frame_buffers(
+            queue,
+            self.vis_staging.view_proj,
+            bytemuck::cast_slice(&self.vis_staging.instances),
+            bytemuck::cast_slice(&self.vis_staging.draws),
+            &front_pairs,
+            &back_pairs,
+            self.vis_staging.use_indirect,
+            self.vis_staging.mat_slots.clone(),
+            self.vis_staging.has_front,
+            self.vis_staging.has_back,
+        );
+
+        #[cfg(feature = "compute")]
+        if self.vis_staging.use_indirect {
+            let mut reqs: Vec<super::visbuf::VisEmitRequest<'_>> = Vec::new();
+            if let Some(culler) = self.gpu_culler.as_ref() {
+                for d in &self.opaque_draws {
+                    if !d.use_visbuf {
+                        continue;
+                    }
+                    if let Some(slot_idx) = d.gpu_slot
+                        && let Some(gslot) = culler.slots.get(slot_idx)
+                    {
+                        reqs.push(super::visbuf::VisEmitRequest {
+                            dag_id: d.dag_id,
+                            inst_or_pair_base: d.vis_inst_idx,
+                            draw_slot: d.vis_draw_slot,
+                            double_sided: d.pipeline_key.double_sided,
+                            src_pair_offset: 0,
+                            count_ctrl_word: 23,
+                            is_instanced: false,
+                            src_pairs: &gslot.work_buf,
+                            src_ctrl: &gslot.ctrl_buf,
+                        });
+                        if gslot.two_phase_active {
+                            reqs.push(super::visbuf::VisEmitRequest {
+                                dag_id: d.dag_id,
+                                inst_or_pair_base: d.vis_inst_idx,
+                                draw_slot: d.vis_draw_slot,
+                                double_sided: d.pipeline_key.double_sided,
+                                src_pair_offset: gslot.cluster_capacity * 2,
+                                count_ctrl_word: 31,
+                                is_instanced: false,
+                                src_pairs: &gslot.work_buf,
+                                src_ctrl: &gslot.ctrl_buf,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(ic) = self.instanced_culler.as_ref() {
+                for slot in &ic.slots[..ic.active_slot_count] {
+                    if !slot.use_visbuf {
+                        continue;
+                    }
+                    reqs.push(super::visbuf::VisEmitRequest {
+                        dag_id: slot.dag_id,
+                        inst_or_pair_base: slot.vis_inst_base,
+                        draw_slot: slot.vis_draw_slot,
+                        double_sided: slot.pipeline_key.double_sided,
+                        src_pair_offset: 0,
+                        count_ctrl_word: 1,
+                        is_instanced: true,
+                        src_pairs: &slot.visible_pairs_buf,
+                        src_ctrl: &slot.ctrl_buf,
+                    });
+                }
+            }
+            vb.encode_emit_pairs(
+                device,
+                queue,
+                encoder,
+                &self.dags,
+                &reqs,
+                self.vis_staging.max_gpu_emit,
+            );
+        }
+
+        vb.encode_geometry_pass(device, encoder, seed_depth);
+    }
+
     /// Draws solid opaque meshlet clusters into the camera depth pre-pass.
     pub(crate) fn draw_depth_prepass(&self, pass: &mut wgpu::RenderPass<'_>) {
         let mut active_ds: Option<bool> = None;
         for d in &self.opaque_draws {
-            if !d.solid_opaque {
+            if !d.solid_opaque || d.use_visbuf {
                 continue;
             }
             let Some(uploaded) = self.dags.get(&d.dag_id) else {
@@ -594,6 +935,9 @@ impl MeshletPass {
         let mut active_pipe: Option<(MeshPipelineKey, bool)> = None;
 
         for d in &self.opaque_draws {
+            if d.use_visbuf {
+                continue;
+            }
             let Some(uploaded) = self.dags.get(&d.dag_id) else {
                 continue;
             };
@@ -647,6 +991,9 @@ impl MeshletPass {
                 default_mat_bg,
                 &resolve_mat_bg,
             );
+        }
+        if let Some(vb) = self.visbuf.as_ref() {
+            vb.draw_resolve(pass, scene_bg, default_mat_bg, &resolve_mat_bg);
         }
     }
 }
