@@ -10,9 +10,10 @@
 //!   `cs_trace_caustic_photons` traces photons on an `18 × 18` shared-memory tile (`9,072` bytes),
 //!   evaluates exact 2D Jacobian area compression `I = clamp(Area_in / Area_out, 0, max_gain)`,
 //!   and writes `GpuCausticPhoton` records into a `STORAGE | VERTEX` buffer drawn in a single
-//!   hardware-instanced additive Gaussian splat pass into an `Rgba16Float` light-space spectral
-//!   caustic map (`512 × 512` or `1024 × 1024`) — zero floating-point atomics, zero storage
-//!   textures, and zero `STORAGE_BINDING` on HDR targets.
+//!   hardware-instanced additive Gaussian splat pass into ping-pong `Rgba16Float` light-space
+//!   spectral caustic maps (`512 × 512` or `1024 × 1024`) with fused TBDR temporal EMA
+//!   stabilization (`0.45` new + `0.55` reprojected history) — zero floating-point atomics, zero
+//!   storage textures, and zero `STORAGE_BINDING` on HDR targets.
 //! - On downlevel non-compute adapters (`!supports_compute` or builds without `--features compute`),
 //!   [`SpectralCausticsPass`] falls back automatically to an analytical 3-band Cauchy chromatic
 //!   caustic projection shader (`fs_caustics_fallback`).
@@ -41,8 +42,10 @@ pub use extract::{
     CausticUniforms, GpuCausticEmitter, GpuCausticPhoton, GpuCausticReceiver, MAX_CAUSTIC_RECEIVERS,
 };
 #[cfg(feature = "compute")]
-use pipelines::{CausticComputeResources, build_compute_resources};
-use pipelines::{CausticMapTarget, create_render_bgl, create_render_pipelines};
+use pipelines::{CausticComputeResources, build_compute_resources, build_temporal_bind_groups};
+use pipelines::{
+    CausticMapTarget, create_render_bgl, create_render_bind_group, create_render_pipelines,
+};
 
 /// Color format of the offscreen light-space spectral caustic map (`Rgba16Float`, filterable +
 /// additive blendable across WebGPU downlevel and native backends).
@@ -76,6 +79,21 @@ pub struct SpectralCausticsStats {
     pub used_gpu_compute: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct CausticHistoryState {
+    valid: bool,
+    parity: usize,
+    map_res: u32,
+    photon_grid: u32,
+    emitter_count: u32,
+    extent: f32,
+    dispersion: f32,
+    intensity: f32,
+    focus: Vec3,
+    sun_dir: Vec3,
+    scene_time: f32,
+}
+
 /// Real-time spectral dispersion caustics pass projecting Cauchy-refracted (`650 / 532 / 460 nm`)
 /// Jacobian photon-differential caustic webs onto receivers below water and glass lenses.
 #[derive(Debug)]
@@ -88,7 +106,7 @@ pub struct SpectralCausticsPass {
     uniform_buf: wgpu::Buffer,
     linear_sampler: wgpu::Sampler,
     dummy_caustic_map: CausticMapTarget,
-    caustic_map: Option<CausticMapTarget>,
+    caustic_maps: Option<[CausticMapTarget; 2]>,
     depth_copy: SceneDepthCopy,
     color_copy: Option<(
         (u32, u32),
@@ -96,11 +114,15 @@ pub struct SpectralCausticsPass {
         wgpu::Texture,
         wgpu::TextureView,
     )>,
-    render_bg: Option<wgpu::BindGroup>,
+    render_bgs: [Option<wgpu::BindGroup>; 2],
     bound_shadow_ptr: usize,
+    bound_use_compute: bool,
     #[cfg(feature = "compute")]
     compute: Option<CausticComputeResources>,
     force_fallback: bool,
+    history: CausticHistoryState,
+    active_map_idx: usize,
+    pending_temporal_blend: bool,
     pending_uniforms: CausticUniforms,
     pending_grid: u32,
     active_frame: bool,
@@ -151,14 +173,18 @@ impl SpectralCausticsPass {
             uniform_buf,
             linear_sampler,
             dummy_caustic_map,
-            caustic_map: None,
+            caustic_maps: None,
             depth_copy,
             color_copy: None,
-            render_bg: None,
+            render_bgs: [None, None],
             bound_shadow_ptr: 0,
+            bound_use_compute: false,
             #[cfg(feature = "compute")]
             compute,
             force_fallback: false,
+            history: CausticHistoryState::default(),
+            active_map_idx: 0,
+            pending_temporal_blend: false,
             pending_uniforms: CausticUniforms::zeroed(),
             pending_grid: 0,
             active_frame: false,
@@ -179,7 +205,7 @@ impl SpectralCausticsPass {
                 self.depth_copy = SceneDepthCopy::new(device, formats.samples);
             }
             self.color_copy = None;
-            self.render_bg = None;
+            self.render_bgs = [None, None];
         }
     }
 
@@ -188,7 +214,8 @@ impl SpectralCausticsPass {
     pub fn set_force_fallback(&mut self, force_fallback: bool) {
         if self.force_fallback != force_fallback {
             self.force_fallback = force_fallback;
-            self.render_bg = None;
+            self.render_bgs = [None, None];
+            self.history.valid = false;
         }
     }
 
@@ -211,29 +238,38 @@ impl SpectralCausticsPass {
     #[inline]
     #[must_use]
     pub fn caustic_map_view(&self) -> Option<&wgpu::TextureView> {
-        self.caustic_map.as_ref().map(|m| &m.view)
+        self.caustic_maps
+            .as_ref()
+            .map(|maps| &maps[self.active_map_idx & 1].view)
     }
 
     pub(crate) fn compiled_pipeline_count(&self) -> usize {
         #[cfg(feature = "compute")]
-        let comp_pipes = if self.compute.is_some() { 2 } else { 0 };
+        let comp_pipes = if self.compute.is_some() { 3 } else { 0 };
         #[cfg(not(feature = "compute"))]
         let comp_pipes = 0;
         2 + comp_pipes
     }
 
     pub(crate) fn release_transient_targets(&mut self) {
-        self.caustic_map = None;
+        self.caustic_maps = None;
         self.depth_copy.release_texture();
         self.color_copy = None;
-        self.render_bg = None;
+        self.render_bgs = [None, None];
+        #[cfg(feature = "compute")]
+        if let Some(comp) = &mut self.compute {
+            comp.temporal_bgs = [None, None];
+        }
         self.bound_shadow_ptr = 0;
+        self.history.valid = false;
     }
 
     pub(crate) fn clear_frame(&mut self) {
         self.active_frame = false;
         self.active_compute = false;
+        self.pending_temporal_blend = false;
         self.pending_grid = 0;
+        self.history.valid = false;
         self.stats = SpectralCausticsStats::default();
     }
 
@@ -244,10 +280,12 @@ impl SpectralCausticsPass {
 
     #[inline]
     pub(crate) const fn draw_count(&self) -> u32 {
-        if self.active_frame {
-            1 + if self.active_compute { 1 } else { 0 }
-        } else {
+        if !self.active_frame {
             0
+        } else if self.active_compute {
+            2 + if self.pending_temporal_blend { 1 } else { 0 }
+        } else {
+            1
         }
     }
 
@@ -256,7 +294,7 @@ impl SpectralCausticsPass {
         if !self.active_frame {
             0
         } else if self.active_compute {
-            1 + (self.stats.photon_count as u64)
+            1 + (if self.pending_temporal_blend { 1 } else { 0 }) + (self.stats.photon_count as u64)
         } else {
             1
         }
@@ -306,14 +344,42 @@ impl SpectralCausticsPass {
         #[cfg(not(feature = "compute"))]
         let use_compute = false;
 
+        if use_compute != self.bound_use_compute {
+            self.bound_use_compute = use_compute;
+            self.render_bgs = [None, None];
+            self.history.valid = false;
+        }
+
         if use_compute
             && self
-                .caustic_map
+                .caustic_maps
                 .as_ref()
-                .is_none_or(|m| m.resolution != map_res)
+                .is_none_or(|m| m[0].resolution != map_res)
         {
-            self.caustic_map = Some(CausticMapTarget::new(device, map_res));
-            self.render_bg = None;
+            self.caustic_maps = Some([
+                CausticMapTarget::new(device, map_res),
+                CausticMapTarget::new(device, map_res),
+            ]);
+            self.render_bgs = [None, None];
+            #[cfg(feature = "compute")]
+            if let Some(comp) = &mut self.compute {
+                comp.temporal_bgs = [None, None];
+            }
+            self.history.valid = false;
+        }
+
+        #[cfg(feature = "compute")]
+        if use_compute
+            && let (Some(comp), Some(maps)) = (&mut self.compute, &self.caustic_maps)
+            && comp.temporal_bgs[0].is_none()
+        {
+            comp.temporal_bgs = build_temporal_bind_groups(
+                device,
+                &comp.temporal_bgl,
+                &self.uniform_buf,
+                maps,
+                &self.linear_sampler,
+            );
         }
 
         let size = (target_size[0].max(1), target_size[1].max(1));
@@ -339,65 +405,43 @@ impl SpectralCausticsPass {
             });
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             self.color_copy = Some((size, formats.color, tex, view));
-            self.render_bg = None;
+            self.render_bgs = [None, None];
         }
 
         let (shadow_slots, shadow_cascade_count) = extract_csm_slots(lighting);
         let shadow_view = shadow_atlas.view_for_count(shadow_cascade_count as usize);
         let shadow_ptr = std::ptr::from_ref(shadow_view) as usize;
         if shadow_ptr != self.bound_shadow_ptr {
-            self.render_bg = None;
+            self.render_bgs = [None, None];
             self.bound_shadow_ptr = shadow_ptr;
         }
 
-        if self.render_bg.is_none()
+        let slots_needed = if use_compute { 2 } else { 1 };
+        if self.render_bgs[0].is_none()
             && let (Some(depth_view), Some((_, _, _, color_view))) =
                 (self.depth_copy.view(), &self.color_copy)
         {
-            let map_view = if use_compute {
-                self.caustic_map
-                    .as_ref()
-                    .map_or(&self.dummy_caustic_map.view, |m| &m.view)
-            } else {
-                &self.dummy_caustic_map.view
-            };
-            self.render_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("relic-spectral-caustics-render-bg"),
-                layout: &self.render_bgl,
-                entries: &ColorHookBinding::with_entry(
+            for slot in 0..slots_needed {
+                let map_view = if use_compute {
+                    self.caustic_maps
+                        .as_ref()
+                        .map_or(&self.dummy_caustic_map.view, |m| &m[slot].view)
+                } else {
+                    &self.dummy_caustic_map.view
+                };
+                self.render_bgs[slot] = Some(create_render_bind_group(
+                    device,
+                    &self.render_bgl,
                     self.hook.as_ref(),
-                    &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.uniform_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(depth_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(color_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::TextureView(map_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: wgpu::BindingResource::TextureView(shadow_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: wgpu::BindingResource::Sampler(shadow_atlas.sampler()),
-                        },
-                    ],
-                ),
-            }));
+                    &self.uniform_buf,
+                    depth_view,
+                    color_view,
+                    map_view,
+                    &self.linear_sampler,
+                    shadow_view,
+                    shadow_atlas.sampler(),
+                ));
+            }
         }
 
         let sun_dir = scene.directional_light.direction.normalize_or(Vec3::Y);
@@ -422,6 +466,52 @@ impl SpectralCausticsPass {
         } else {
             0.0
         };
+
+        let (dst_map_idx, temporal_params, use_temporal_blend) = if use_compute {
+            let delta_focus = cfg.focus - self.history.focus;
+            let reproj_du = delta_focus.dot(light_right) / cfg.extent;
+            let reproj_dv = -delta_focus.dot(light_up) / cfg.extent;
+            let dt_abs = (scene_time - self.history.scene_time).abs();
+            let continuous = self.history.valid
+                && self.history.map_res == map_res
+                && self.history.photon_grid == grid_n
+                && self.history.emitter_count == extracted.emitter_count
+                && (self.history.extent - cfg.extent).abs() <= 1e-3 * cfg.extent.max(1.0)
+                && (self.history.dispersion - cfg.dispersion).abs() <= 0.05
+                && (self.history.intensity - cfg.intensity).abs() <= 0.15
+                && self.history.sun_dir.dot(sun_dir) >= 0.9992
+                && reproj_du.abs() <= 0.35
+                && reproj_dv.abs() <= 0.35
+                && dt_abs <= 0.25;
+            let next_idx = if continuous {
+                1 - (self.history.parity & 1)
+            } else {
+                0
+            };
+            self.history = CausticHistoryState {
+                valid: true,
+                parity: next_idx,
+                map_res,
+                photon_grid: grid_n,
+                emitter_count: extracted.emitter_count,
+                extent: cfg.extent,
+                dispersion: cfg.dispersion,
+                intensity: cfg.intensity,
+                focus: cfg.focus,
+                sun_dir,
+                scene_time,
+            };
+            if continuous {
+                (next_idx, [reproj_du, reproj_dv, 0.55, 0.45], true)
+            } else {
+                (next_idx, [0.0, 0.0, 0.0, 1.0], false)
+            }
+        } else {
+            self.history.valid = false;
+            (0, [0.0, 0.0, 0.0, 1.0], false)
+        };
+        self.active_map_idx = dst_map_idx;
+        self.pending_temporal_blend = use_temporal_blend;
 
         self.pending_uniforms = CausticUniforms {
             view_proj: vp.to_cols_array_2d(),
@@ -458,6 +548,7 @@ impl SpectralCausticsPass {
                 extracted.lowest_floor_y,
             ],
             grid_params: [grid_f, 1.0 / grid_f, map_f, 1.0 / map_f],
+            temporal_params,
             counts: [
                 extracted.emitter_count,
                 extracted.receiver_count,
@@ -552,9 +643,11 @@ impl SpectralCausticsPass {
 
         #[cfg(feature = "compute")]
         if self.active_compute
-            && let (Some(comp), Some(map)) = (&self.compute, &self.caustic_map)
+            && let (Some(comp), Some(maps)) = (&self.compute, &self.caustic_maps)
             && let (Some(trace_bg), Some((_, photon_buf))) = (&comp.trace_bg, &comp.photon_buf)
         {
+            let dst_idx = self.active_map_idx & 1;
+            let dst_map = &maps[dst_idx];
             crate::upload::write_buffer_maybe_belt(
                 queue,
                 encoder,
@@ -581,7 +674,7 @@ impl SpectralCausticsPass {
                 let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("relic-caustics-splat-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &map.view,
+                        view: &dst_map.view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -594,6 +687,13 @@ impl SpectralCausticsPass {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
+                if self.pending_temporal_blend
+                    && let Some(temporal_bg) = &comp.temporal_bgs[dst_idx]
+                {
+                    rpass.set_pipeline(&comp.temporal_seed_pipeline);
+                    rpass.set_bind_group(0, temporal_bg, &[]);
+                    rpass.draw(0..3, 0..1);
+                }
                 rpass.set_pipeline(&comp.splat_pipeline);
                 rpass.set_vertex_buffer(0, photon_buf.slice(..));
                 rpass.draw_indirect(&comp.indirect_buf, 0);
@@ -634,7 +734,12 @@ impl SpectralCausticsPass {
         if !self.active_frame {
             return;
         }
-        let Some(bg) = &self.render_bg else {
+        let slot = if self.active_compute {
+            self.active_map_idx & 1
+        } else {
+            0
+        };
+        let Some(bg) = &self.render_bgs[slot] else {
             return;
         };
         if self.active_compute {
@@ -666,6 +771,39 @@ fn extract_csm_slots(lighting: &SceneLighting) -> ([GpuShadowSlot; 4], u32) {
 }
 
 #[cfg(test)]
+pub(crate) fn cross_backend_wgsl_sources() -> Vec<(&'static str, String)> {
+    #[cfg_attr(
+        not(feature = "compute"),
+        expect(unused_mut, reason = "compute appends 3 sources")
+    )]
+    let mut out = vec![
+        ("caustics/composite", composite_wgsl::build_composite_wgsl()),
+        ("caustics/fallback", composite_wgsl::build_fallback_wgsl()),
+    ];
+    #[cfg(feature = "compute")]
+    {
+        out.push((
+            "caustics/trace_compute",
+            format!(
+                "{}\n{}",
+                compute_wgsl::CAUSTICS_HEADER_WGSL,
+                compute_wgsl::CAUSTICS_TRACE_COMPUTE_WGSL
+            ),
+        ));
+        out.push((
+            "caustics/temporal_seed",
+            format!(
+                "{}\n{}",
+                compute_wgsl::CAUSTICS_HEADER_WGSL,
+                pipelines::CAUSTICS_TEMPORAL_SEED_WGSL
+            ),
+        ));
+        out.push(("caustics/splat", pipelines::CAUSTICS_SPLAT_WGSL.to_owned()));
+    }
+    out
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -680,20 +818,8 @@ mod tests {
 
     #[test]
     fn spectral_caustics_wgsl_validates_with_empty_caps_and_compiles_to_msl() {
-        validate_wgsl_portable(
-            "caustics-composite",
-            &composite_wgsl::build_composite_wgsl(),
-        );
-        validate_wgsl_portable("caustics-fallback", &composite_wgsl::build_fallback_wgsl());
-        #[cfg(feature = "compute")]
-        {
-            let trace_src = format!(
-                "{}\n{}",
-                compute_wgsl::CAUSTICS_HEADER_WGSL,
-                compute_wgsl::CAUSTICS_TRACE_COMPUTE_WGSL
-            );
-            validate_wgsl_portable("caustics-trace-compute", &trace_src);
-            validate_wgsl_portable("caustics-splat", pipelines::CAUSTICS_SPLAT_WGSL);
+        for (label, src) in cross_backend_wgsl_sources() {
+            validate_wgsl_portable(label, &src);
         }
     }
 }

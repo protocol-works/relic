@@ -294,12 +294,13 @@ fn fs_caustics_composite(in: FsOut) -> @location(0) vec4<f32> {
     }
 
     let splat = max(sample_caustic_map_filtered(light_uv), vec4<f32>(0.0));
-    let raw_flux = splat.rgb;
 
-    // `splat.a` is non-zero exclusively where solid glass photons landed (`0` for water photons),
-    // preventing submerged water caustics sharing orthographic `light_uv` from bleeding onto
-    // elevated dry benches/pedestals inside a glass emitter's cone.
-    let eff_glass_gate = gate.glass_gate * smoothstep(0.004, 0.055, splat.a);
+    // `splat.a` accumulates the tight pointwise upper envelope `max(R, G, B) * max(kr, kg, kb)`
+    // exclusively for solid glass photons (`0` for water photons). Clamping dry receivers by
+    // `splat.a` preserves 100% of dispersed R/G/B glass caustics while blocking submerged water
+    // caustics that share orthographic `light_uv` from bleeding onto elevated benches/pedestals.
+    let raw_flux = mix(min(splat.rgb, vec3<f32>(splat.a * 1.04)), splat.rgb, gate.water_gate);
+    let eff_glass_gate = gate.glass_gate * smoothstep(0.002, 0.035, splat.a);
     let eff_total_gate = max(eff_glass_gate, gate.water_gate);
 
     // For water caustics, flat/divergent wave troughs were already culled during photon compaction

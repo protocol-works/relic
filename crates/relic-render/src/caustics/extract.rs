@@ -99,6 +99,8 @@ pub struct CausticUniforms {
     pub solver_params: [f32; 4],
     /// `[photon_grid, 1 / photon_grid, map_resolution, 1 / map_resolution]`.
     pub grid_params: [f32; 4],
+    /// `[reproj_du, reproj_dv, prev_ema_weight, new_ema_weight]`.
+    pub temporal_params: [f32; 4],
     /// `[emitter_count, receiver_count, shadow_cascade_count, photon_grid_u32]`.
     pub counts: [u32; 4],
     /// Up to 4 directional CSM shadow-atlas slots for opaque wall/column shadow masking.
@@ -109,7 +111,7 @@ pub struct CausticUniforms {
     pub receivers: [GpuCausticReceiver; MAX_CAUSTIC_RECEIVERS],
 }
 
-const _: () = assert!(std::mem::size_of::<CausticUniforms>() == 3264);
+const _: () = assert!(std::mem::size_of::<CausticUniforms>() == 3280);
 const _: () = assert!(std::mem::size_of::<CausticUniforms>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<CausticUniforms>() <= 16_384);
 

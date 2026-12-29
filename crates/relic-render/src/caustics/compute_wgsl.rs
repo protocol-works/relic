@@ -51,6 +51,7 @@ struct CausticUniforms {
     viewport: vec4<f32>,
     solver_params: vec4<f32>,
     grid_params: vec4<f32>,
+    temporal_params: vec4<f32>,
     counts: vec4<u32>,
     shadows: array<CausticShadowSlot, 4>,
     emitters: array<GpuCausticEmitter, 16>,
@@ -539,23 +540,21 @@ fn jacobian_area(
     has_down: bool,
     has_up: bool,
 ) -> f32 {
-    var dx = vec2<f32>(0.0);
-    var dy = vec2<f32>(0.0);
-    if has_right {
-        dx = right_uv - center_uv;
-    } else if has_left {
-        dx = center_uv - left_uv;
-    } else {
+    if (!has_right && !has_left) || (!has_down && !has_up) {
         return -1.0;
     }
-    if has_down {
-        dy = down_uv - center_uv;
-    } else if has_up {
-        dy = center_uv - up_uv;
-    } else {
-        return -1.0;
-    }
-    return abs(dx.x * dy.y - dx.y * dy.x);
+    let dx_r = select(center_uv - left_uv, right_uv - center_uv, has_right);
+    let dx_l = select(right_uv - center_uv, center_uv - left_uv, has_left);
+    let dy_d = select(center_uv - up_uv, down_uv - center_uv, has_down);
+    let dy_u = select(down_uv - center_uv, center_uv - up_uv, has_up);
+    // Average opposing half-cell Jacobians + central-difference span so moving Gerstner crests
+    // and rotating prism edges straddle fold singularities (`det(J) = 0`) without vertex popping.
+    let a_rd = abs(dx_r.x * dy_d.y - dx_r.y * dy_d.x);
+    let a_lu = abs(dx_l.x * dy_u.y - dx_l.y * dy_u.x);
+    let dx_c = 0.5 * (dx_r + dx_l);
+    let dy_c = 0.5 * (dy_d + dy_u);
+    let a_c = abs(dx_c.x * dy_c.y - dx_c.y * dy_c.x);
+    return 0.5 * (0.5 * (a_rd + a_lu) + a_c);
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -651,9 +650,9 @@ fn cs_trace_caustic_photons(
                 max(u.solver_params.y * 1.28, inv_n * 1.85),
                 is_glass,
             );
-            let min_rad_uv = max(0.92 * u.grid_params.w, inv_n * select(0.52, 0.95, is_glass));
+            let min_rad_uv = max(1.02 * u.grid_params.w, inv_n * select(0.56, 0.98, is_glass));
             let max_rad_uv = select(
-                max(eff_base_rad * 1.28, inv_n * 1.28),
+                max(eff_base_rad * 1.32, inv_n * 1.35),
                 max(eff_base_rad * 2.60, inv_n * 4.20),
                 is_glass,
             );
@@ -683,35 +682,40 @@ fn cs_trace_caustic_photons(
                 );
             }
 
-            // Exact Jacobian area-compression ratios `J_c = clamp(Area_in / Area_out_c, 0, max_gain)`.
-            let j_r = select(0.0, clamp(area_in / max(area_r, 1e-9), 0.0, max_gain), area_r >= 0.0);
-            let j_g = select(0.0, clamp(area_in / max(area_g, 1e-9), 0.0, max_gain), area_g >= 0.0);
-            let j_b = select(0.0, clamp(area_in / max(area_b, 1e-9), 0.0, max_gain), area_b >= 0.0);
+            // Softened Jacobian denominator floor (`area_in * 0.065`) prevents infinite `1 / 0`
+            // fold-singularity spikes when discrete photons cross moving wave crests or prism edges.
+            let area_floor = area_in * 0.065;
+            let j_r = select(0.0, clamp(area_in / max(area_r, area_floor), 0.0, max_gain), area_r >= 0.0);
+            let j_g = select(0.0, clamp(area_in / max(area_g, area_floor), 0.0, max_gain), area_g >= 0.0);
+            let j_b = select(0.0, clamp(area_in / max(area_b, area_floor), 0.0, max_gain), area_b >= 0.0);
 
             // Adaptive C2 Wendland kernel `(1 - r^2)^3` conserving 2D polar flux `pi / 4`.
             let ref_area = select(select(area_r, area_b, area_r < 0.0), area_g, area_g >= 0.0);
-            let max_stretch = select(1.18, 2.75, is_glass);
-            let stretch = clamp(sqrt(max(ref_area, 0.0) / max(area_in, 1e-9)), 0.58, max_stretch);
+            let max_stretch = select(1.22, 2.75, is_glass);
+            let stretch = clamp(sqrt(max(ref_area, area_floor) / max(area_in, 1e-9)), 0.62, max_stretch);
             let rad_uv = clamp(eff_base_rad * stretch, min_rad_uv, max_rad_uv);
             let kernel_norm = 1.0 / max(0.78539816 * rad_uv * rad_uv, 1e-9);
 
             let max_j = max(j_r, max(j_g, j_b));
             let min_j = min(j_r, min(j_g, j_b));
             let water_crest = max(
-                smoothstep(1.12, 1.46, max_j),
-                smoothstep(0.12, 0.28, max_j - min_j),
+                smoothstep(1.06, 1.55, max_j),
+                smoothstep(0.10, 0.30, max_j - min_j),
             );
             let focus_keep = select(water_crest, 1.0, is_glass);
+            let new_w = u.temporal_params.w;
             let base_flux = min(area_in * kernel_norm, max_gain) * focus_keep;
-            let j_ref = max(select(select(j_r, j_b, j_r <= 0.0), j_g, j_g > 0.0), 1e-4);
-            let band_scale = clamp(vec3<f32>(j_r, j_g, j_b) / j_ref, vec3<f32>(0.0), vec3<f32>(2.5));
-            let splat_rgb = min(vec3<f32>(base_flux) * band_scale, vec3<f32>(max_gain)) * trans_rgb;
-
+            let active_cnt = f32(u32(j_r > 0.0) + u32(j_g > 0.0) + u32(j_b > 0.0));
+            let j_ref = max((j_r + j_g + j_b) / max(active_cnt, 1.0), 0.12);
+            let band_scale = clamp(vec3<f32>(j_r, j_g, j_b) / j_ref, vec3<f32>(0.0), vec3<f32>(2.2));
+            let splat_rgb = min(vec3<f32>(base_flux) * band_scale, vec3<f32>(max_gain)) * trans_rgb * new_w;
             let r_val = select(0.0, splat_rgb.r, (c_bands & 1u) != 0u);
             let g_val = select(0.0, splat_rgb.g, (c_bands & 2u) != 0u);
             let b_val = select(0.0, splat_rgb.b, (c_bands & 4u) != 0u);
+            let peak_rgb = max(r_val, max(g_val, b_val));
+            let glass_w = select(0.0, peak_rgb, is_glass);
 
-            if max(r_val, max(g_val, b_val)) > 1e-5 {
+            if peak_rgb > 0.014 * new_w {
                 let ur = wg_uv_r[c_slot];
                 let ug = wg_uv_g[c_slot];
                 let ub = wg_uv_b[c_slot];
@@ -725,7 +729,7 @@ fn cs_trace_caustic_photons(
                     keep = true;
                     out_photon = GpuCausticPhoton(
                         vec4<f32>(ur, ug),
-                        vec4<f32>(ub, rad_uv, kind_flag),
+                        vec4<f32>(ub, rad_uv, glass_w),
                         vec4<f32>(r_val, g_val, b_val, f32(c_bands)),
                     );
                 }

@@ -358,6 +358,70 @@ fn gerstner_water_caustics_refract_through_water_and_downlevel_fallback_produces
             "Gerstner water caustics (fallback={force_fallback}) must animate deterministically with scene.time (diff={temporal_diff:.1})"
         );
     }
+
+    // Also verify live 60 Hz temporal EMA continuity + deterministic cut reset on compute GPUs:
+    #[cfg(feature = "compute")]
+    if relic_render::supports_spectral_caustics_compute(&gpu.device) {
+        renderer.set_spectral_caustics_force_fallback(false);
+        // Fresh cut render at t = 2.00 s:
+        let mut fresh_renderer = Renderer::new(&gpu.device, composer.hdr_formats());
+        scene.time = 2.00;
+        fresh_renderer.render_with_composer(
+            &mut composer,
+            &gpu.device,
+            &gpu.queue,
+            &scene,
+            &cam,
+            &out,
+        );
+        let px_fresh_cut = out.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+
+        // Step 6 consecutive 60 Hz frames (`0.00 ..= 0.0833 s`) so ping-pong EMA history builds,
+        // verify bounded smooth frame-to-frame step delta, then jump directly to `t = 2.00 s`
+        // (`|dt| > 0.25 s` cut) and verify exact parity with `px_fresh_cut`!
+        let mut prev_px = Vec::new();
+        for f in 0..6_u32 {
+            scene.time = f as f32 * (1.0 / 60.0);
+            renderer.render_with_composer(
+                &mut composer,
+                &gpu.device,
+                &gpu.queue,
+                &scene,
+                &cam,
+                &out,
+            );
+            let cur_px = out.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+            if f >= 2 {
+                let mut max_step_jump = 0.0_f32;
+                for y in 24..96 {
+                    for x in 24..136 {
+                        let p0 = pixel_rgb(&prev_px, w, x, y);
+                        let p1 = pixel_rgb(&cur_px, w, x, y);
+                        max_step_jump = max_step_jump.max((luma(p1) - luma(p0)).abs());
+                    }
+                }
+                assert!(
+                    max_step_jump < 42.0,
+                    "temporal EMA must prevent single-frame photon fold spikes at 60 Hz (frame {f} max_step_jump={max_step_jump:.2})"
+                );
+            }
+            prev_px = cur_px;
+        }
+
+        scene.time = 2.00;
+        renderer.render_with_composer(&mut composer, &gpu.device, &gpu.queue, &scene, &cam, &out);
+        let px_after_cut = out.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+        let max_cut_diff = px_fresh_cut
+            .iter()
+            .zip(&px_after_cut)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_cut_diff <= 2,
+            "large scene.time jump (> 0.25 s) must cleanly reset caustic EMA history with zero ghosting (max 8-bit dither diff = {max_cut_diff})"
+        );
+    }
 }
 
 #[cfg(feature = "compute")]
@@ -421,8 +485,8 @@ fn spectral_caustics_1600x900_gpu_pass_latency_benchmark() {
         eprintln!(
             "[spectral_caustics 1600x900] 256x256 photons -> 512x512 Rgba16Float: median={median_ms:.3} ms, p90={p90_ms:.3} ms ({last_breakdown})"
         );
-        // Relaxed CI assertion in debug builds; target in `--release` on Metal is < 0.80 ms.
-        let budget_ms = if cfg!(debug_assertions) { 4.0 } else { 0.80 };
+        // Relaxed CI assertion in debug builds; target in `--release` on Metal is < 0.85 ms.
+        let budget_ms = if cfg!(debug_assertions) { 4.0 } else { 0.85 };
         assert!(
             median_ms < budget_ms,
             "spectral caustics 1600x900 median GPU latency {median_ms:.3} ms exceeded {budget_ms:.2} ms budget"

@@ -16,8 +16,17 @@ mod sources;
 
 #[cfg(test)]
 pub(crate) fn cross_backend_wgsl_sources() -> Vec<(&'static str, String)> {
-    let common = shaders::FROXEL_FOG_COMMON_WGSL;
-    let composite_body = format!("{common}\n{}", shaders_resolve::FROXEL_FOG_COMPOSITE_WGSL);
+    let common = format!(
+        "{}\n{}\n{}",
+        shaders::FROXEL_FOG_COMMON_WGSL,
+        crate::post::stbn::STBN_WGSL,
+        crate::post::cloud_shadow::CLOUD_SHADOW_SAMPLE_WGSL
+    );
+    let composite_body = format!(
+        "{}\n{}",
+        shaders::FROXEL_FOG_COMMON_WGSL,
+        shaders_resolve::FROXEL_FOG_COMPOSITE_WGSL
+    );
     let fallback_body = format!("{common}\n{}", shaders_resolve::FROXEL_FOG_FALLBACK_WGSL);
     vec![
         (

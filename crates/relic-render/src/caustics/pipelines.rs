@@ -17,10 +17,13 @@ use wgpu::util::DeviceExt;
 pub(super) struct CausticComputeResources {
     pub(super) trace_bgl: wgpu::BindGroupLayout,
     pub(super) trace_pipeline: wgpu::ComputePipeline,
+    pub(super) temporal_bgl: wgpu::BindGroupLayout,
+    pub(super) temporal_seed_pipeline: wgpu::RenderPipeline,
     pub(super) splat_pipeline: wgpu::RenderPipeline,
     pub(super) indirect_buf: wgpu::Buffer,
     pub(super) photon_buf: Option<(u32, wgpu::Buffer)>,
     pub(super) trace_bg: Option<wgpu::BindGroup>,
+    pub(super) temporal_bgs: [Option<wgpu::BindGroup>; 2],
 }
 
 #[derive(Debug)]
@@ -225,6 +228,92 @@ pub(super) fn create_render_pipelines(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "binds uniform, depth copy, opaque color copy, caustic map, CSM shadow view, and samplers"
+)]
+pub(super) fn create_render_bind_group(
+    device: &wgpu::Device,
+    render_bgl: &wgpu::BindGroupLayout,
+    hook: Option<&ColorHookBinding>,
+    uniform_buf: &wgpu::Buffer,
+    depth_view: &wgpu::TextureView,
+    color_view: &wgpu::TextureView,
+    map_view: &wgpu::TextureView,
+    linear_sampler: &wgpu::Sampler,
+    shadow_view: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("relic-spectral-caustics-render-bg"),
+        layout: render_bgl,
+        entries: &ColorHookBinding::with_entry(
+            hook,
+            &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(map_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(shadow_sampler),
+                },
+            ],
+        ),
+    })
+}
+
+#[cfg(feature = "compute")]
+pub(super) fn build_temporal_bind_groups(
+    device: &wgpu::Device,
+    temporal_bgl: &wgpu::BindGroupLayout,
+    uniform_buf: &wgpu::Buffer,
+    maps: &[CausticMapTarget; 2],
+    linear_sampler: &wgpu::Sampler,
+) -> [Option<wgpu::BindGroup>; 2] {
+    std::array::from_fn(|dst_idx| {
+        let prev_view = &maps[1 - dst_idx].view;
+        Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-spectral-caustics-temporal-bg"),
+            layout: temporal_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(prev_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(linear_sampler),
+                },
+            ],
+        }))
+    })
+}
+
 #[cfg(feature = "compute")]
 pub(super) fn build_compute_resources(device: &wgpu::Device) -> Option<CausticComputeResources> {
     if !supports_spectral_caustics_compute(device) {
@@ -350,6 +439,72 @@ pub(super) fn build_compute_resources(device: &wgpu::Device) -> Option<CausticCo
         cache: None,
     });
 
+    let temporal_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("relic-caustics-temporal-bgl"),
+        entries: &[
+            uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let temporal_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("relic-caustics-temporal-pl"),
+        bind_group_layouts: &[Some(&temporal_bgl)],
+        immediate_size: 0,
+    });
+    let temporal_src = format!(
+        "{}\n{}",
+        compute_wgsl::CAUSTICS_HEADER_WGSL,
+        CAUSTICS_TEMPORAL_SEED_WGSL
+    );
+    let temporal_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("relic-caustics-temporal-shader"),
+        source: wgpu::ShaderSource::Wgsl(temporal_src.into()),
+    });
+    let temporal_seed_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("relic-caustics-temporal-seed-pipeline"),
+        layout: Some(&temporal_pl),
+        vertex: wgpu::VertexState {
+            module: &temporal_shader,
+            entry_point: Some("vs_caustic_temporal_seed"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &temporal_shader,
+            entry_point: Some("fs_caustic_temporal_seed"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: CAUSTIC_MAP_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
     let indirect_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("relic-caustics-splat-indirect"),
         contents: bytemuck::bytes_of(&[3_u32, 0, 0, 0]),
@@ -361,12 +516,51 @@ pub(super) fn build_compute_resources(device: &wgpu::Device) -> Option<CausticCo
     Some(CausticComputeResources {
         trace_bgl,
         trace_pipeline,
+        temporal_bgl,
+        temporal_seed_pipeline,
         splat_pipeline,
         indirect_buf,
         photon_buf: None,
         trace_bg: None,
+        temporal_bgs: [None, None],
     })
 }
+
+/// Fused TBDR fullscreen history-decay draw (`0.55 * prev`) executed at the start of
+/// `relic-caustics-splat-pass` before additive `0.45 * new` photon splatting.
+#[cfg(feature = "compute")]
+pub(super) const CAUSTICS_TEMPORAL_SEED_WGSL: &str = r#"
+@group(0) @binding(0) var<uniform> u: CausticUniforms;
+@group(0) @binding(1) var prev_caustic_map: texture_2d<f32>;
+@group(0) @binding(2) var lin_sampler: sampler;
+
+struct TemporalFsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_caustic_temporal_seed(@builtin(vertex_index) vi: u32) -> TemporalFsOut {
+    let x = f32((vi << 1u) & 2u);
+    let y = f32(vi & 2u);
+    var out: TemporalFsOut;
+    out.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    out.uv = vec2<f32>(x, y);
+    return out;
+}
+
+@fragment
+fn fs_caustic_temporal_seed(in: TemporalFsOut) -> @location(0) vec4<f32> {
+    let prev_uv = in.uv + u.temporal_params.xy;
+    let edge = min(min(prev_uv.x, 1.0 - prev_uv.x), min(prev_uv.y, 1.0 - prev_uv.y));
+    if edge <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let prev_rgba = textureSampleLevel(prev_caustic_map, lin_sampler, prev_uv, 0.0);
+    let border = smoothstep(0.0, 0.02, edge);
+    return max(prev_rgba, vec4<f32>(0.0)) * (u.temporal_params.z * border);
+}
+"#;
 
 /// Hardware-instanced oriented-capsule additive Gaussian photon splatting shaders
 /// (`vs_caustic_splat` / `fs_caustic_splat`, 1 circumscribed triangle per compacted photon).
@@ -451,12 +645,11 @@ fn vs_caustic_splat(@builtin(vertex_index) vi: u32, p: PhotonIn) -> SplatOut {
         1.0 / max(rad_uv, 1e-6),
         0.0,
     );
-    let glass = select(0.0, 1.0, p.uv_b_rad.w > 0.75);
     out.gain_rgba = vec4<f32>(
         select(0.0, p.gain_rgb.x, has_r),
         select(0.0, p.gain_rgb.y, has_g),
         select(0.0, p.gain_rgb.z, has_b),
-        glass,
+        max(p.uv_b_rad.w, 0.0),
     );
     return out;
 }
