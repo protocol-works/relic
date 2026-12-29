@@ -316,46 +316,6 @@ fn cs_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#;
 
 pub(in crate::compute) const PARTICLE_RENDER_WGSL: &str = r#"
-// Pure-WGSL IEEE-754 half-float pack/unpack shim; remove once `rune-wgsl/src/msl/` lowers
-// `{pack,unpack}2x16float` directly to Metal's `as_type<uint>(half2(...))` / `float2(as_type<half2>(...))`.
-fn _relic_f32_to_f16_bits(val: f32) -> u32 {
-    let b = bitcast<u32>(val);
-    let sign = (b >> 16u) & 0x8000u;
-    let exp = i32((b >> 23u) & 0xffu) - 112;
-    let mant = b & 0x007fffffu;
-    if exp <= 0 {
-        if exp < -10 { return sign; }
-        return sign | ((mant | 0x00800000u) >> u32(14 - exp));
-    }
-    if exp >= 31 {
-        return sign | 0x7c00u | select(0u, 0x0200u, (b & 0x7fffffffu) > 0x7f800000u);
-    }
-    return sign | (u32(exp) << 10u) | (mant >> 13u);
-}
-
-fn _relic_f16_bits_to_f32(h: u32) -> f32 {
-    let sign = (h & 0x8000u) << 16u;
-    let exp = (h >> 10u) & 0x1fu;
-    let mant = h & 0x03ffu;
-    if exp == 0u {
-        if mant == 0u { return bitcast<f32>(sign); }
-        let v = f32(mant) * (1.0 / 16777216.0);
-        return select(v, -v, sign != 0u);
-    }
-    if exp == 31u {
-        return bitcast<f32>(sign | 0x7f800000u | (mant << 13u));
-    }
-    return bitcast<f32>(sign | ((exp + 112u) << 23u) | (mant << 13u));
-}
-
-fn _relic_pack2x16float(v: vec2<f32>) -> u32 {
-    return _relic_f32_to_f16_bits(v.x) | (_relic_f32_to_f16_bits(v.y) << 16u);
-}
-
-fn _relic_unpack2x16float(p: u32) -> vec2<f32> {
-    return vec2<f32>(_relic_f16_bits_to_f32(p & 0xffffu), _relic_f16_bits_to_f32(p >> 16u));
-}
-
 struct DrawUniforms {
     view_proj: mat4x4<f32>,
     clip_right: vec4<f32>,
@@ -424,8 +384,8 @@ fn vs_main(v: VertIn) -> VertOut {
     out.clip_pos = center_clip + (u.clip_right * q.x + u.clip_up * q.y) * radius;
     out.local_xy = q;
     out.packed_color = vec2<u32>(
-        _relic_pack2x16float(v.color.rg),
-        _relic_pack2x16float(vec2<f32>(v.color.b, base_a)),
+        pack2x16float(v.color.rg),
+        pack2x16float(vec2<f32>(v.color.b, base_a)),
     );
     //@hook:    out.center = v.pos_life.xyz;
     //PROBE_VERTEX
@@ -438,8 +398,8 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     if r2 >= 0.947 {
         discard;
     }
-    let rg = _relic_unpack2x16float(in.packed_color.x);
-    let ba = _relic_unpack2x16float(in.packed_color.y);
+    let rg = unpack2x16float(in.packed_color.x);
+    let ba = unpack2x16float(in.packed_color.y);
     let falloff = exp2(r2 * -4.32808512) * (1.0 - r2);
     let core = exp2(r2 * -13.70560289) * 0.45;
     let alpha = min(ba.y * (falloff + core), 1.0);

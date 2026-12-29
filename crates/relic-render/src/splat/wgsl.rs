@@ -62,46 +62,6 @@ pub(super) fn splat_wgsl(shader_f16: bool, cutoff: SplatCutoff) -> String {
 /// tight opacity-aware quad over the projected ellipse. `SplatFootprint::project` mirrors this
 /// math on the CPU.
 const SPLAT_WGSL_TEMPLATE: &str = r#"
-// Pure-WGSL IEEE-754 half-float pack/unpack shim; remove once `rune-wgsl/src/msl/` lowers
-// `{pack,unpack}2x16float` directly to Metal's `as_type<uint>(half2(...))` / `float2(as_type<half2>(...))`.
-fn _relic_f32_to_f16_bits(val: f32) -> u32 {
-    let b = bitcast<u32>(val);
-    let sign = (b >> 16u) & 0x8000u;
-    let exp = i32((b >> 23u) & 0xffu) - 112;
-    let mant = b & 0x007fffffu;
-    if exp <= 0 {
-        if exp < -10 { return sign; }
-        return sign | ((mant | 0x00800000u) >> u32(14 - exp));
-    }
-    if exp >= 31 {
-        return sign | 0x7c00u | select(0u, 0x0200u, (b & 0x7fffffffu) > 0x7f800000u);
-    }
-    return sign | (u32(exp) << 10u) | (mant >> 13u);
-}
-
-fn _relic_f16_bits_to_f32(h: u32) -> f32 {
-    let sign = (h & 0x8000u) << 16u;
-    let exp = (h >> 10u) & 0x1fu;
-    let mant = h & 0x03ffu;
-    if exp == 0u {
-        if mant == 0u { return bitcast<f32>(sign); }
-        let v = f32(mant) * (1.0 / 16777216.0);
-        return select(v, -v, sign != 0u);
-    }
-    if exp == 31u {
-        return bitcast<f32>(sign | 0x7f800000u | (mant << 13u));
-    }
-    return bitcast<f32>(sign | ((exp + 112u) << 23u) | (mant << 13u));
-}
-
-fn _relic_pack2x16float(v: vec2<f32>) -> u32 {
-    return _relic_f32_to_f16_bits(v.x) | (_relic_f32_to_f16_bits(v.y) << 16u);
-}
-
-fn _relic_unpack2x16float(p: u32) -> vec2<f32> {
-    return vec2<f32>(_relic_f16_bits_to_f32(p & 0xffffu), _relic_f16_bits_to_f32(p >> 16u));
-}
-
 struct SplatUniforms {
     view_model: mat4x4<f32>,
     proj: mat4x4<f32>,
@@ -179,7 +139,7 @@ fn project_corner(corner: vec2<f32>, index: u32) -> ProjectedCorner {
     out.view_depth = 1.0;
 
     let t0 = fetch(index, 0u);
-    let scale_op = _relic_unpack2x16float(t0.w);
+    let scale_op = unpack2x16float(t0.w);
     let opacity = scale_op.y;
     let min_opacity = max(u.viewport.z, 0.00392);
     if opacity < min_opacity {
@@ -194,9 +154,9 @@ fn project_corner(corner: vec2<f32>, index: u32) -> ProjectedCorner {
     }
 
     let t1 = fetch(index, 1u);
-    let c0 = _relic_unpack2x16float(t1.x);
-    let c1 = _relic_unpack2x16float(t1.y);
-    let c2 = _relic_unpack2x16float(t1.z);
+    let c0 = unpack2x16float(t1.x);
+    let c1 = unpack2x16float(t1.y);
+    let c2 = unpack2x16float(t1.z);
 
     // Jacobian of pixel position with respect to view position, taken from the projection matrix
     // so perspective and orthographic cameras share one path. Far off-axis splats are evaluated
@@ -293,7 +253,7 @@ fn vs_main(@location(0) corner: vec2<f32>, @location(1) index: u32) -> VertOut {
     out.local = __V2__(p.local);
     // Finite: a colour hook may exceed a half float, and infinity times zero is not a number.
     let color = min(p.color, vec4<f32>(65504.0));
-    out.color_packed = vec2<u32>(_relic_pack2x16float(color.xy), _relic_pack2x16float(color.zw));
+    out.color_packed = vec2<u32>(pack2x16float(color.xy), pack2x16float(color.zw));
     return out;
 }
 
@@ -323,8 +283,8 @@ fn vs_oit(@location(0) corner: vec2<f32>, @location(1) index: u32) -> OitVertOut
     out.clip_pos = p.clip_pos;
     out.local = __V2__(p.local);
     out.color_packed = vec2<u32>(
-        _relic_pack2x16float(p.color.xy),
-        _relic_pack2x16float(p.color.zw),
+        pack2x16float(p.color.xy),
+        pack2x16float(p.color.zw),
     );
     out.view_depth = p.view_depth;
     return out;
@@ -333,8 +293,8 @@ fn vs_oit(@location(0) corner: vec2<f32>, @location(1) index: u32) -> OitVertOut
 @fragment
 fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     let e2 = dot(in.local, in.local);
-    let c0 = _relic_unpack2x16float(in.color_packed.x);
-    let c1 = _relic_unpack2x16float(in.color_packed.y);
+    let c0 = unpack2x16float(in.color_packed.x);
+    let c1 = unpack2x16float(in.color_packed.y);
     let falloff = __F__(c1.y) * exp2(-e2);
     __CUTOFF__
     // Premultiplied, for back-to-front "over" blending.
@@ -344,7 +304,7 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_taa_mask(in: VertOut) -> @location(0) vec4<f32> {
     let e2 = dot(in.local, in.local);
-    let c1 = _relic_unpack2x16float(in.color_packed.y);
+    let c1 = unpack2x16float(in.color_packed.y);
     let raw = __F__(c1.y) * exp2(-e2);
     let w = select(clamp(f32(raw) * 1.15, 0.0, 0.95), 0.0, e2 > MAX_E2 || raw < MIN_ALPHA);
     return vec4<f32>(w, 0.0, 0.0, 1.0);
@@ -361,8 +321,8 @@ fn fs_oit(in: OitVertOut) -> OitOut {
     if e2 > MAX_E2 {
         discard;
     }
-    let c0 = _relic_unpack2x16float(in.color_packed.x);
-    let c1 = _relic_unpack2x16float(in.color_packed.y);
+    let c0 = unpack2x16float(in.color_packed.x);
+    let c1 = unpack2x16float(in.color_packed.y);
     let alpha = f32(__F__(c1.y) * exp2(-e2));
     if alpha < 0.00392 {
         discard;
@@ -428,26 +388,6 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 /// The output buffer is the render pass's instance buffer, so nothing is read back.
 #[cfg(feature = "compute")]
 pub(super) const SPLAT_SORT_WGSL: &str = r#"
-// Pure-WGSL IEEE-754 half-float unpack shim; remove once `rune-wgsl/src/msl/` lowers `unpack2x16float`.
-fn _relic_f16_bits_to_f32(h: u32) -> f32 {
-    let sign = (h & 0x8000u) << 16u;
-    let exp = (h >> 10u) & 0x1fu;
-    let mant = h & 0x03ffu;
-    if exp == 0u {
-        if mant == 0u { return bitcast<f32>(sign); }
-        let v = f32(mant) * (1.0 / 16777216.0);
-        return select(v, -v, sign != 0u);
-    }
-    if exp == 31u {
-        return bitcast<f32>(sign | 0x7f800000u | (mant << 13u));
-    }
-    return bitcast<f32>(sign | ((exp + 112u) << 23u) | (mant << 13u));
-}
-
-fn _relic_unpack2x16float(p: u32) -> vec2<f32> {
-    return vec2<f32>(_relic_f16_bits_to_f32(p & 0xffffu), _relic_f16_bits_to_f32(p >> 16u));
-}
-
 struct SortUniforms {
     // Row 2 of view * model: dot with (center, 1) gives view-space z.
     depth_row: vec4<f32>,
@@ -492,7 +432,7 @@ fn count_keys(@builtin(global_invocation_id) id: vec3<u32>) {
         shift != 0u,
     );
     let t0 = textureLoad(splat_data, coord, 0);
-    let scale_op = _relic_unpack2x16float(t0.w);
+    let scale_op = unpack2x16float(t0.w);
     if scale_op.y < s.cull_params.x {
         keys[index] = CULLED_KEY;
         return;
@@ -566,45 +506,6 @@ fn prefix_sum(@builtin(global_invocation_id) id: vec3<u32>) {
 /// (`order[slot]`) and the 32-byte `ProjectedSplat` record (`projected[slot]`).
 #[cfg(feature = "compute")]
 pub(super) const SPLAT_SCATTER_WGSL: &str = r#"
-// Pure-WGSL IEEE-754 half-float pack/unpack shim; remove once `rune-wgsl/src/msl/` lowers `{pack,unpack}2x16float`.
-fn _relic_f32_to_f16_bits(val: f32) -> u32 {
-    let b = bitcast<u32>(val);
-    let sign = (b >> 16u) & 0x8000u;
-    let exp = i32((b >> 23u) & 0xffu) - 112;
-    let mant = b & 0x007fffffu;
-    if exp <= 0 {
-        if exp < -10 { return sign; }
-        return sign | ((mant | 0x00800000u) >> u32(14 - exp));
-    }
-    if exp >= 31 {
-        return sign | 0x7c00u | select(0u, 0x0200u, (b & 0x7fffffffu) > 0x7f800000u);
-    }
-    return sign | (u32(exp) << 10u) | (mant >> 13u);
-}
-
-fn _relic_f16_bits_to_f32(h: u32) -> f32 {
-    let sign = (h & 0x8000u) << 16u;
-    let exp = (h >> 10u) & 0x1fu;
-    let mant = h & 0x03ffu;
-    if exp == 0u {
-        if mant == 0u { return bitcast<f32>(sign); }
-        let v = f32(mant) * (1.0 / 16777216.0);
-        return select(v, -v, sign != 0u);
-    }
-    if exp == 31u {
-        return bitcast<f32>(sign | 0x7f800000u | (mant << 13u));
-    }
-    return bitcast<f32>(sign | ((exp + 112u) << 23u) | (mant << 13u));
-}
-
-fn _relic_pack2x16float(v: vec2<f32>) -> u32 {
-    return _relic_f32_to_f16_bits(v.x) | (_relic_f32_to_f16_bits(v.y) << 16u);
-}
-
-fn _relic_unpack2x16float(p: u32) -> vec2<f32> {
-    return vec2<f32>(_relic_f16_bits_to_f32(p & 0xffffu), _relic_f16_bits_to_f32(p >> 16u));
-}
-
 struct SortUniforms {
     depth_row: vec4<f32>,
     range: vec4<f32>,
@@ -686,7 +587,7 @@ fn scatter(@builtin(global_invocation_id) id: vec3<u32>) {
     order[slot] = index;
 
     let t0 = fetch(index, 0u);
-    let scale_op = _relic_unpack2x16float(t0.w);
+    let scale_op = unpack2x16float(t0.w);
     let opacity = scale_op.y;
     let min_opacity = max(u.viewport.z, 0.00392);
     if opacity < min_opacity {
@@ -703,9 +604,9 @@ fn scatter(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let t1 = fetch(index, 1u);
-    let c0 = _relic_unpack2x16float(t1.x);
-    let c1 = _relic_unpack2x16float(t1.y);
-    let c2 = _relic_unpack2x16float(t1.z);
+    let c0 = unpack2x16float(t1.x);
+    let c1 = unpack2x16float(t1.y);
+    let c2 = unpack2x16float(t1.z);
 
     let inv_w = 1.0 / clip.w;
     let ndc_raw = clip.xy * inv_w;
@@ -773,8 +674,8 @@ fn scatter(@builtin(global_invocation_id) id: vec3<u32>) {
     out.center_depth_lx = vec4<f32>(ndc_raw.x, ndc_raw.y, clip.z * inv_w, local_scale.x);
     out.axes = vec4<f32>(major_ndc.x, major_ndc.y, minor_ndc.x, minor_ndc.y);
     out.color_ly = vec4<u32>(
-        _relic_pack2x16float(rgb.xy),
-        _relic_pack2x16float(vec2<f32>(rgb.z, opacity)),
+        pack2x16float(rgb.xy),
+        pack2x16float(vec2<f32>(rgb.z, opacity)),
         bitcast<u32>(local_scale.y),
         0u,
     );

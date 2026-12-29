@@ -136,12 +136,9 @@ glam.workspace = true
 pollster.workspace = true
 relic-core.workspace = true
 relic-physics = { workspace = true, optional = true }
-# Temporary fork pin carrying upstream fixes tracked in anomalyco/rune#13284..#13288
-# (Vulkan Device::features() masking, MSL pack/unpack2x16/4x8, SPIR-V texture_cube,
-# depth textureGather, and texture_storage_2d_array/3d). Return to anomalyco/rune once merged.
-rune-wgsl = { git = "https://github.com/brxs/rune", rev = "345e727f58da0b800114da520786addb244c847c", default-features = false }
-rune-wgsl-gpu = { git = "https://github.com/brxs/rune", rev = "345e727f58da0b800114da520786addb244c847c" }
-wgpu = { package = "rune-gpu", git = "https://github.com/brxs/rune", rev = "345e727f58da0b800114da520786addb244c847c", default-features = false, features = ["dx12-backend", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler"] }
+rune-wgsl = { git = "https://github.com/anomalyco/rune", rev = "17d7a5ed3939022298e29545145ee0ca9e9b9c91", default-features = false }
+rune-wgsl-gpu = { git = "https://github.com/anomalyco/rune", rev = "17d7a5ed3939022298e29545145ee0ca9e9b9c91" }
+wgpu = { package = "rune-gpu", git = "https://github.com/anomalyco/rune", rev = "17d7a5ed3939022298e29545145ee0ca9e9b9c91", default-features = false, features = ["dx12-backend", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler"] }
 
 [dev-dependencies]
 png.workspace = true
