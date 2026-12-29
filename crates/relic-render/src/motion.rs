@@ -11,9 +11,9 @@ use relic_core::InstanceBvh;
 #[cfg(feature = "skinned")]
 use relic_core::{DualQuat, NodeId};
 
-pub(crate) use reactive::ReactiveMaskPass;
 #[cfg(feature = "water")]
 pub(crate) use reactive::WaterReactiveInstance;
+pub(crate) use reactive::{ReactiveMaskPass, ReactiveMesh, ReactiveMotion};
 
 use crate::post::TaaPrevInstance;
 #[cfg(feature = "skinned")]

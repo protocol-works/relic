@@ -7,7 +7,7 @@
 
 /// History resolve: reprojects history by closest-depth 3×3 dilated per-object velocity (or camera
 /// reprojection on static/sky pixels), detects trailing-edge disocclusions against previous-frame
-/// motion depth, scales history weight smoothly by `(1.0 - reactive)` on water/glass/particles/cutouts,
+/// motion depth, scales history weight smoothly by `(1.0 - reactive)` where the reactive mask marks,
 /// clips to the current 3×3 neighbourhood in YCoCg, and blends with firefly-weighted HDR weights.
 /// Expects the shared fullscreen vertex stage and the scene `load_depth` declaration at binding `1`.
 pub(super) const TAA_RESOLVE_WGSL: &str = r#"
@@ -384,7 +384,7 @@ fn fs_taa(in: FsOut) -> @location(0) vec4<f32> {
     }
 
     // Fast motion takes more of the current frame; reactive surfaces scale history weight smoothly
-    // by `(1.0 - reactive)` so water, glass, particles, and cutouts never ghost or smear.
+    // by `(1.0 - reactive)` so what has no motion vectors never ghosts or smears.
     let motion_px = length(motion * u.viewport.xy);
     let base_weight = max(u.params.x, u.params.y * clamp(motion_px, 0.0, 1.0));
     let reactive = read_reactive_weight(center_px);

@@ -170,7 +170,19 @@ at rest so sub-pixel detail and HDR highlights keep their energy.
 
 What blends or flows has no motion vectors either. The renderer marks it in a reactive mask, where it
 is not hidden, and TAA keeps less history there: water by `WaterSurface::taa_reactivity`, translucent
-meshes by their opacity.
+meshes by their opacity. Two kinds of surface are marked only in part, so that they do not flicker
+while something else moves:
+
+- **Cutouts** and other opaque meshes that are not solid write depth, and TAA finds their history as it
+  does for solid ones. Marked are only instances that moved, since what shows through their gaps does
+  not move along, and what sways in the wind or morphs, which has no motion vectors.
+- **Translucent meshes without depth writes** that are drawn as in the last frame show what is behind
+  them, whose history TAA follows. They are marked where a mesh with motion vectors moved behind them,
+  and as far as the moving eye parts them from what they show: not at all if they lie on it, in full
+  from a quarter of a pixel a frame on. What moves behind them without motion vectors or a mark of its
+  own is as it is without them. Where one was that is gone or changed is marked in the mask of the last
+  frame, which TAA reads too. Those that write depth hide what is behind them from TAA; they, morphed
+  meshes and the instances of `InstancedMesh` and `BatchedMesh` keep their full mark.
 
 Custom draws carry no motion vectors, so TAA neither reprojects nor anti-aliases them unless the
 app marks moving content in the reactive mask pass (`Renderer::encode_with_composer_and_reactive_draws`,

@@ -6,9 +6,10 @@ use relic_core::{Camera, Scene};
 
 use super::super::EffectComposer;
 use super::super::outline::OutlineScissorState;
-use super::super::taa::taa_jitter_ndc;
+use super::super::taa::{reprojection_matrix, taa_jitter_ndc};
 use super::super::taa_velocity::TaaVelocityPipeline;
 use super::TaaStage;
+use crate::motion::ReactiveMotion;
 
 impl EffectComposer {
     /// Returns `camera` with this frame's sub-pixel jitter while TAA ([`crate::TaaConfig`]) is
@@ -217,6 +218,57 @@ impl EffectComposer {
         }))
     }
 
+    /// Begins a pass that adds to the marks of last frame's reactive mask, after
+    /// [`Self::begin_taa_reactive_mask`] kept it: what turns out to have left had none there.
+    pub(crate) fn begin_taa_last_reactive_mask<'e>(
+        &mut self,
+        encoder: &'e mut wgpu::CommandEncoder,
+    ) -> Option<wgpu::RenderPass<'e>> {
+        let stage = self.lazy.taa.as_mut()?;
+        let t = stage.targets.as_ref()?;
+        let load = if std::mem::replace(&mut stage.reactive_last, true) {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        };
+        Some(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("relic-taa-last-reactive-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &t.reactive_prev.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        }))
+    }
+
+    /// What the resolve of this frame, drawn with `jittered_camera`, reprojects its history by.
+    pub(crate) fn taa_reactive_motion(
+        &self,
+        jittered_camera: &Camera,
+    ) -> Option<ReactiveMotion<'_>> {
+        let stage = self.lazy.taa.as_ref()?;
+        let slot = stage.active_motion_depth_slot & 1;
+        let view_proj = jittered_camera.view_proj();
+        let prev = stage.prev_camera.map_or_else(
+            || jittered_camera.with_jitter(Vec2::ZERO).view_proj(),
+            |c| c.view_proj(),
+        );
+        Some(ReactiveMotion {
+            reproject: reprojection_matrix(view_proj, prev, jittered_camera.jitter),
+            depth: &stage.targets.as_ref()?.motion_depth[slot].view,
+            slot,
+            stamped: stage.active_stamped,
+        })
+    }
+
     /// Records whether custom draws (`custom_marked`, counting as a content change) and/or
     /// built-in reactive surfaces (`builtin_marked`, reducing history persistence during active
     /// camera or scene motion without forcing a content restart) wrote into TAA's reactive mask.
@@ -228,7 +280,7 @@ impl EffectComposer {
     }
 
     /// Whether built-in reactive surfaces (`Water`, transmissive glass, alpha-blended meshes,
-    /// sprites, particles, and thin cutouts) should be stamped into TAA's reactive mask this frame:
+    /// sprites, particles, and cutouts that move or sway) should be stamped into TAA's reactive mask:
     /// `true` whenever TAA has an active history frame and either the camera or the scene is in
     /// motion, and `false` on converged/still frames so scenes at rest pay `0.000 ms` and converge
     /// to exact supersampling.

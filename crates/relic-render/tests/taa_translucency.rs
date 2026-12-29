@@ -8,35 +8,13 @@
 
 mod taa_support;
 
-use std::ops::Range;
-
 use relic_core::glam::{Mat4, Quat, Vec2, Vec3};
 use relic_core::{
-    AmbientLight, BlendMode, BoxGeometry, Camera, DirectionalLight, InstancedMesh, Mesh, NodeId,
-    PerspectiveCamera, Scene, StandardMaterial, Texture2D, Transform, Water, WaterCourse,
-    WaterSection, WaterSurface, WaveLayer,
+    BlendMode, BoxGeometry, DirectionalLight, InstancedMesh, Mesh, NodeId, PerspectiveCamera,
+    Scene, StandardMaterial, Transform, Water, WaterCourse, WaterSection, WaterSurface, WaveLayer,
 };
 use relic_render::GpuContext;
 use taa_support::*;
-
-/// A lit wall of light and dark tiles, on which a trail shows.
-fn wall() -> Scene {
-    let mut scene = Scene::new()
-        .with_background(0x101826)
-        .with_ambient_light(AmbientLight::new(0xffffff, 0.8))
-        .with_directional_light(DirectionalLight::new(Vec3::new(0.2, 0.4, 1.0), 1.5));
-    let tiles = scene.add_texture(Texture2D::checkerboard(64, 16, 0x203242, 0x9ab0c0));
-    scene.add_mesh(
-        Mesh::new(
-            BoxGeometry::new(8.0, 6.0, 0.1),
-            StandardMaterial::from_hex(0xffffff)
-                .with_roughness(0.9)
-                .with_albedo_map(tiles),
-        )
-        .with_xyz(0.0, 0.0, -0.8),
-    );
-    scene
-}
 
 /// How far a running view of [`wall`] with one thing `add`ed to it is from the same frames drawn
 /// without any history, on the pixels that the thing covers or has just left: the worst mean over
@@ -171,41 +149,6 @@ fn moving_translucent_instances_leave_no_trail() {
         eprintln!("translucent instances, depth write {depth_write}: {trail:.4?}");
         assert!(trail.0 < 0.015, "depth write {depth_write}: {}", trail.0);
     }
-}
-
-/// How much the pixels in `columns` and `rows` change from one frame to the next while `edit` moves
-/// `scene`, and how far they are from the same frames drawn without any history, as means.
-fn unrest(
-    gpu: &GpuContext,
-    mut scene: Scene,
-    cam: &Camera,
-    (columns, rows): (Range<u32>, Range<u32>),
-    edit: impl Fn(&mut Scene, u32),
-) -> (f32, f32) {
-    let mut rig = Box::new(Rig::new(gpu, W, H, 1));
-    let mut plain = Box::new(Rig::new(gpu, W, H, 1));
-    rig.converge(&scene, cam, taa());
-    let apart = |a: &Frame, b: &Frame| {
-        let all = columns
-            .clone()
-            .flat_map(|x| rows.clone().map(move |y| (x, y)));
-        let sum: f32 = all.map(|(x, y)| (a.luma(x, y) - b.luma(x, y)).abs()).sum();
-        sum / (columns.len() * rows.len()) as f32
-    };
-    let (mut jumps, mut off) = (0.0, 0.0);
-    let mut last: Option<Frame> = None;
-    for step in 1..=24 {
-        edit(&mut scene, step);
-        let jittered = rig.composer.taa_jittered_camera(cam);
-        let shown = rig.render(&scene, cam, taa());
-        // What the edit itself starts anew has settled by then.
-        if step > 8 {
-            off += apart(&shown, &plain.render(&scene, &jittered, bare())) / 16.0;
-            jumps += last.map_or(0.0, |last| apart(&shown, &last)) / 16.0;
-        }
-        last = Some(shown);
-    }
-    (jumps, off)
 }
 
 /// Rippling water under a bright and a dark sky: all of it glitters.

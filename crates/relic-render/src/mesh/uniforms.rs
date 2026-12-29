@@ -76,6 +76,8 @@ impl MeshUniforms {
         has_ibl: bool,
         has_grab: bool,
     ) -> Self {
+        #[cfg(feature = "foliage-wind")]
+        let wind = super::wind_wgsl::wind_uniforms(&scene.wind, scene.wind_time);
         let fog_range = (scene.fog_far - scene.fog_near).max(0.0);
         let light_count = scene.lights.len().min(MAX_LIGHTS);
         let mut lights = [GpuLight::zeroed(); MAX_LIGHTS];
@@ -205,38 +207,9 @@ impl MeshUniforms {
             camera_pos_right: cam_pos,
             shadow_pcss_radii,
             #[cfg(feature = "foliage-wind")]
-            wind_dir_strength: {
-                let d = scene.wind.normalized_direction();
-                let s = if scene.wind.strength.is_finite() {
-                    scene.wind.strength.max(0.0)
-                } else {
-                    0.0
-                };
-                [d.x, d.y, d.z, s]
-            },
+            wind_dir_strength: wind[0],
             #[cfg(feature = "foliage-wind")]
-            wind_params: [
-                if scene.wind_time.is_finite() {
-                    scene.wind_time.rem_euclid(1000.0)
-                } else {
-                    0.0
-                },
-                if scene.wind.gust_speed.is_finite() {
-                    scene.wind.gust_speed.max(0.0)
-                } else {
-                    0.0
-                },
-                if scene.wind.gust_frequency.is_finite() {
-                    scene.wind.gust_frequency.max(0.0)
-                } else {
-                    0.0
-                },
-                if scene.wind.turbulence.is_finite() {
-                    scene.wind.turbulence.clamp(0.0, 2.0)
-                } else {
-                    0.0
-                },
-            ],
+            wind_params: wind[1],
         }
     }
 
