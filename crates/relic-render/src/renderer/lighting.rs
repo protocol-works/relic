@@ -175,12 +175,15 @@ impl Renderer {
             &mut assignments,
             &mut assignment_count,
         );
+        let restir_owns_unshadowed =
+            self.restir_di_handles_unshadowed_lights(scene, right_camera, target_size);
         let mut pending_gobos = Vec::new();
         self.collect_spot_lights(
             device,
             queue,
             scene,
             fit,
+            restir_owns_unshadowed,
             &mut lighting,
             &mut assignments,
             &mut assignment_count,
@@ -190,6 +193,7 @@ impl Renderer {
             scene,
             shadow_camera,
             fit,
+            restir_owns_unshadowed,
             &mut lighting,
             &mut assignments,
             &mut assignment_count,
@@ -407,12 +411,17 @@ impl Renderer {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "collects scene spot lights, shadow-atlas slots, and projected gobo cookies"
+    )]
     fn collect_spot_lights(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &Scene,
         fit: Option<(Vec3, f32)>,
+        restir_owns_unshadowed: bool,
         lighting: &mut SceneLighting,
         assignments: &mut [ShadowAssignment; MAX_SHADOW_MAPS],
         assignment_count: &mut usize,
@@ -420,6 +429,9 @@ impl Renderer {
     ) {
         for light in scene.spot_lights() {
             if light.intensity <= 0.0 {
+                continue;
+            }
+            if restir_owns_unshadowed && !light.cast_shadow && light.gobo.is_none() {
                 continue;
             }
             if lighting.lights.len() >= MAX_LIGHTS {
@@ -495,13 +507,22 @@ impl Renderer {
         scene: &Scene,
         shadow_camera: &Camera,
         fit: Option<(Vec3, f32)>,
+        restir_owns_unshadowed: bool,
         lighting: &mut SceneLighting,
         assignments: &mut [ShadowAssignment; MAX_SHADOW_MAPS],
         assignment_count: &mut usize,
     ) {
         // Shadow-casting point lights first, then area and hemisphere lights (never casters, few
         // and global), then the unshadowed point lights as a contiguous trailing slice.
-        self.collect_point_lights(scene, fit, true, lighting, assignments, assignment_count);
+        self.collect_point_lights(
+            scene,
+            shadow_camera.eye,
+            fit,
+            true,
+            lighting,
+            assignments,
+            assignment_count,
+        );
         crate::area_light::collect_scene_area_lights(scene, &mut lighting.lights, MAX_LIGHTS);
         if let Some(hemi) = scene.hemisphere_light
             && hemi.intensity > 0.0
@@ -515,8 +536,19 @@ impl Renderer {
             ));
         }
 
+        if restir_owns_unshadowed {
+            return;
+        }
         let unshadowed_start = lighting.lights.len();
-        self.collect_point_lights(scene, fit, false, lighting, assignments, assignment_count);
+        self.collect_point_lights(
+            scene,
+            shadow_camera.eye,
+            fit,
+            false,
+            lighting,
+            assignments,
+            assignment_count,
+        );
         if lighting.lights.len() > unshadowed_start + 1 {
             // Depth-sort unshadowed point lights along the view axis (stable on ties) so
             // Z-binned 32-bit/8-bit cluster masks pack active lights into contiguous slots at
@@ -533,6 +565,7 @@ impl Renderer {
     fn collect_point_lights(
         &self,
         scene: &Scene,
+        camera_eye: Vec3,
         fit: Option<(Vec3, f32)>,
         want_shadow: bool,
         lighting: &mut SceneLighting,
@@ -547,6 +580,33 @@ impl Renderer {
             .chain(self.lit_frame.dynamic_bounce_lights.iter());
         #[cfg(not(feature = "dynamic-bounce"))]
         let point_lights = scene.point_lights().iter();
+
+        let cap = MAX_LIGHTS.saturating_sub(lighting.lights.len());
+        if cap == 0 {
+            return;
+        }
+        // On non-compute / offscreen fallback views with > 128 unshadowed point lights, select the
+        // `cap` highest-impact lights (`intensity / (dist^2 + 1)`) deterministically.
+        if !want_shadow && scene.point_lights().len() > cap {
+            let mut ranked: Vec<(f32, GpuLight)> = point_lights
+                .filter(|l| !l.cast_shadow && l.intensity > 0.0)
+                .map(|l| {
+                    let d2 = camera_eye.distance_squared(l.position);
+                    let score = l.intensity / (d2 + 1.0);
+                    (
+                        score,
+                        GpuLight::point(l.position, l.color, l.intensity, l.range),
+                    )
+                })
+                .collect();
+            if ranked.len() > cap {
+                ranked.select_nth_unstable_by(cap, |a, b| b.0.total_cmp(&a.0));
+                ranked.truncate(cap);
+            }
+            lighting.lights.extend(ranked.into_iter().map(|(_, gl)| gl));
+            return;
+        }
+
         for light in point_lights {
             if light.cast_shadow != want_shadow || light.intensity <= 0.0 {
                 continue;

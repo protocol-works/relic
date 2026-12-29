@@ -31,8 +31,9 @@ macro_rules! ltc_coated_surface_evals_f32_literal {
     let diffuse = ltc_polygon(frame, c0, c1, c2, c3);
     let spec = ltc_specular(frame, surf.ndotv, roughness, c0, c1, c2, c3);
     let kd = vec3<f32>(1.0) - f_schlick(surf.ndotv, surf.f0);
-    var lit = kd * surf.albedo_diff * (PI * diffuse)
-        + surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y;
+    let spec_ms = (surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y)
+        * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
+    var lit = kd * surf.albedo_diff * (PI * diffuse) + spec_ms;
 
     if (surf.sheen_inv_alpha > 0.0) {
         let sheen_albedo = sample_brdf_lut(vec2<f32>(surf.ndotv, sheen_rough)).z;
@@ -71,8 +72,9 @@ macro_rules! ltc_coated_surface_evals_f32_literal {
     let diffuse = ltc_disc_form_factor(frame, rel, hx, half_y);
     let spec = ltc_disc_specular(frame, surf.ndotv, roughness, rel, hx, half_y);
     let kd = vec3<f32>(1.0) - f_schlick(surf.ndotv, surf.f0);
-    var lit = kd * surf.albedo_diff * (PI * diffuse)
-        + surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y;
+    let spec_ms = (surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y)
+        * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
+    var lit = kd * surf.albedo_diff * (PI * diffuse) + spec_ms;
 
     if (surf.sheen_inv_alpha > 0.0) {
         let sheen_albedo = sample_brdf_lut(vec2<f32>(surf.ndotv, sheen_rough)).z;
@@ -107,8 +109,9 @@ macro_rules! ltc_coated_surface_evals_f32_literal {
     let diffuse = ltc_tube_form_factor(frame, rel, half_vec, axis, half_len, radius);
     let spec = ltc_tube_specular(frame, surf.ndotv, roughness, rel, half_vec, axis, half_len, radius);
     let kd = vec3<f32>(1.0) - f_schlick(surf.ndotv, surf.f0);
-    var lit = kd * surf.albedo_diff * (PI * diffuse)
-        + surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y;
+    let spec_ms = (surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y)
+        * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
+    var lit = kd * surf.albedo_diff * (PI * diffuse) + spec_ms;
 
     if (surf.sheen_inv_alpha > 0.0) {
         let sheen_albedo = sample_brdf_lut(vec2<f32>(surf.ndotv, sheen_rough)).z;
@@ -162,8 +165,9 @@ macro_rules! ltc_coated_surface_evals_f16_literal {
     let diffuse = ltc_polygon(frame, c0, c1, c2, c3);
     let spec = ltc_specular(frame, ndotv_f, roughness, c0, c1, c2, c3);
     let kd = vec3<f32>(1.0) - f_schlick(ndotv_f, f0_f);
-    var lit = kd * vec3<f32>(surf.albedo_diff) * (PI * diffuse)
-        + f0_f * spec.x + (vec3<f32>(1.0) - f0_f) * spec.y;
+    let spec_ms = (f0_f * spec.x + (vec3<f32>(1.0) - f0_f) * spec.y)
+        * (vec3<f32>(1.0) + f0_f * f32(surf.ms_k));
+    var lit = kd * vec3<f32>(surf.albedo_diff) * (PI * diffuse) + spec_ms;
 
     if (surf.sheen_inv_alpha > 0.0h) {
         let sheen_albedo = sample_brdf_lut(vec2<f32>(ndotv_f, sheen_rough)).z;
@@ -207,8 +211,9 @@ macro_rules! ltc_coated_surface_evals_f16_literal {
     let diffuse = ltc_disc_form_factor(frame, rel, hx, half_y);
     let spec = ltc_disc_specular(frame, ndotv_f, roughness, rel, hx, half_y);
     let kd = vec3<f32>(1.0) - f_schlick(ndotv_f, f0_f);
-    var lit = kd * vec3<f32>(surf.albedo_diff) * (PI * diffuse)
-        + f0_f * spec.x + (vec3<f32>(1.0) - f0_f) * spec.y;
+    let spec_ms = (f0_f * spec.x + (vec3<f32>(1.0) - f0_f) * spec.y)
+        * (vec3<f32>(1.0) + f0_f * f32(surf.ms_k));
+    var lit = kd * vec3<f32>(surf.albedo_diff) * (PI * diffuse) + spec_ms;
 
     if (surf.sheen_inv_alpha > 0.0h) {
         let sheen_albedo = sample_brdf_lut(vec2<f32>(ndotv_f, sheen_rough)).z;
@@ -248,8 +253,9 @@ macro_rules! ltc_coated_surface_evals_f16_literal {
     let diffuse = ltc_tube_form_factor(frame, rel, half_vec, axis, half_len, radius);
     let spec = ltc_tube_specular(frame, ndotv_f, roughness, rel, half_vec, axis, half_len, radius);
     let kd = vec3<f32>(1.0) - f_schlick(ndotv_f, f0_f);
-    var lit = kd * vec3<f32>(surf.albedo_diff) * (PI * diffuse)
-        + f0_f * spec.x + (vec3<f32>(1.0) - f0_f) * spec.y;
+    let spec_ms = (f0_f * spec.x + (vec3<f32>(1.0) - f0_f) * spec.y)
+        * (vec3<f32>(1.0) + f0_f * f32(surf.ms_k));
+    var lit = kd * vec3<f32>(surf.albedo_diff) * (PI * diffuse) + spec_ms;
 
     if (surf.sheen_inv_alpha > 0.0h) {
         let sheen_albedo = sample_brdf_lut(vec2<f32>(ndotv_f, sheen_rough)).z;
@@ -294,8 +300,9 @@ fn eval_lean_rect_area_light(
     let diffuse = ltc_polygon(frame, c0, c1, c2, c3);
     let spec = ltc_specular(frame, surf.ndotv, roughness, c0, c1, c2, c3);
     let kd = vec3<f32>(1.0) - f_schlick(surf.ndotv, surf.f0);
-    let lit = kd * surf.albedo_diff * (PI * diffuse)
-        + surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y;
+    let spec_ms = (surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y)
+        * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
+    let lit = kd * surf.albedo_diff * (PI * diffuse) + spec_ms;
     return lit * radiance;
 }
 
@@ -318,8 +325,9 @@ fn eval_lean_disc_area_light(
     let diffuse = ltc_disc_form_factor(frame, rel, hx, half_y);
     let spec = ltc_disc_specular(frame, surf.ndotv, roughness, rel, hx, half_y);
     let kd = vec3<f32>(1.0) - f_schlick(surf.ndotv, surf.f0);
-    let lit = kd * surf.albedo_diff * (PI * diffuse)
-        + surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y;
+    let spec_ms = (surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y)
+        * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
+    let lit = kd * surf.albedo_diff * (PI * diffuse) + spec_ms;
     return lit * radiance;
 }
 
@@ -338,8 +346,9 @@ fn eval_lean_tube_area_light(
     let diffuse = ltc_tube_form_factor(frame, rel, half_vec, axis, half_len, radius);
     let spec = ltc_tube_specular(frame, surf.ndotv, roughness, rel, half_vec, axis, half_len, radius);
     let kd = vec3<f32>(1.0) - f_schlick(surf.ndotv, surf.f0);
-    let lit = kd * surf.albedo_diff * (PI * diffuse)
-        + surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y;
+    let spec_ms = (surf.f0 * spec.x + (vec3<f32>(1.0) - surf.f0) * spec.y)
+        * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
+    let lit = kd * surf.albedo_diff * (PI * diffuse) + spec_ms;
     return lit * radiance;
 }
 "#
@@ -375,8 +384,9 @@ fn eval_lean_rect_area_light_h(
     let diffuse = ltc_polygon(frame, c0, c1, c2, c3);
     let spec = ltc_specular(frame, ndotv_f, roughness, c0, c1, c2, c3);
     let kd = vec3<f32>(1.0) - f_schlick(ndotv_f, f0_f);
-    let lit = kd * vec3<f32>(surf.albedo_diff) * (PI * diffuse)
-        + f0_f * spec.x + (vec3<f32>(1.0) - f0_f) * spec.y;
+    let spec_ms = (f0_f * spec.x + (vec3<f32>(1.0) - f0_f) * spec.y)
+        * (vec3<f32>(1.0) + f0_f * f32(surf.ms_k));
+    let lit = kd * vec3<f32>(surf.albedo_diff) * (PI * diffuse) + spec_ms;
     return lit * radiance;
 }
 
@@ -403,8 +413,9 @@ fn eval_lean_disc_area_light_h(
     let diffuse = ltc_disc_form_factor(frame, rel, hx, half_y);
     let spec = ltc_disc_specular(frame, ndotv_f, roughness, rel, hx, half_y);
     let kd = vec3<f32>(1.0) - f_schlick(ndotv_f, f0_f);
-    let lit = kd * vec3<f32>(surf.albedo_diff) * (PI * diffuse)
-        + f0_f * spec.x + (vec3<f32>(1.0) - f0_f) * spec.y;
+    let spec_ms = (f0_f * spec.x + (vec3<f32>(1.0) - f0_f) * spec.y)
+        * (vec3<f32>(1.0) + f0_f * f32(surf.ms_k));
+    let lit = kd * vec3<f32>(surf.albedo_diff) * (PI * diffuse) + spec_ms;
     return lit * radiance;
 }
 
@@ -427,8 +438,9 @@ fn eval_lean_tube_area_light_h(
     let diffuse = ltc_tube_form_factor(frame, rel, half_vec, axis, half_len, radius);
     let spec = ltc_tube_specular(frame, ndotv_f, roughness, rel, half_vec, axis, half_len, radius);
     let kd = vec3<f32>(1.0) - f_schlick(ndotv_f, f0_f);
-    let lit = kd * vec3<f32>(surf.albedo_diff) * (PI * diffuse)
-        + f0_f * spec.x + (vec3<f32>(1.0) - f0_f) * spec.y;
+    let spec_ms = (f0_f * spec.x + (vec3<f32>(1.0) - f0_f) * spec.y)
+        * (vec3<f32>(1.0) + f0_f * f32(surf.ms_k));
+    let lit = kd * vec3<f32>(surf.albedo_diff) * (PI * diffuse) + spec_ms;
     return lit * radiance;
 }
 "#

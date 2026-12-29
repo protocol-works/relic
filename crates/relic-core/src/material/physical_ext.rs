@@ -46,6 +46,53 @@ impl StandardMaterial {
             .with_rim(0.2)
     }
 
+    /// Preset: **Anodized Titanium**, a metallic titanium conductor coated in a high-index
+    /// titanium-dioxide (`TiO₂`, `iridescence_ior = 2.15`) anodic oxide film of `thickness_nm`
+    /// nanometres (`100..=1200` nm).
+    #[inline]
+    pub fn anodized_titanium(thickness_nm: f32, roughness: f32) -> Self {
+        let nm = if thickness_nm.is_finite() {
+            thickness_nm.clamp(100.0, MAX_FILM_THICKNESS_NM)
+        } else {
+            380.0
+        };
+        Self::metal_hex(0xb8bec8, roughness.clamp(0.04, 1.0))
+            .with_iridescence(1.0, 2.15)
+            .with_iridescence_thickness(100.0, nm)
+            .with_rim(0.18)
+    }
+
+    /// Preset: **Bismuth Crystal**, a warm metallic bismuth conductor coated in a bismuth-oxide
+    /// (`Bi₂O₃`, `iridescence_ior = 2.05`) interference film of `thickness_nm` nanometres.
+    #[inline]
+    pub fn bismuth_crystal(thickness_nm: f32, roughness: f32) -> Self {
+        let nm = if thickness_nm.is_finite() {
+            thickness_nm.clamp(100.0, MAX_FILM_THICKNESS_NM)
+        } else {
+            460.0
+        };
+        Self::metal_hex(0xc9bfb6, roughness.clamp(0.04, 1.0))
+            .with_iridescence(1.0, 2.05)
+            .with_iridescence_thickness(120.0, nm)
+            .with_rim(0.20)
+    }
+
+    /// Preset: **Oil Slick**, a dark wet asphalt / water puddle substrate (`ior = 1.33`) under a
+    /// glossy heavy hydrocarbon thin film (`iridescence_ior = 1.66`) of `thickness_nm` nanometres.
+    #[inline]
+    pub fn oil_slick(thickness_nm: f32, roughness: f32) -> Self {
+        let nm = if thickness_nm.is_finite() {
+            thickness_nm.clamp(100.0, MAX_FILM_THICKNESS_NM)
+        } else {
+            420.0
+        };
+        Self::dielectric_hex(0x06070a, roughness.clamp(0.04, 1.0))
+            .with_ior(1.33)
+            .with_iridescence(1.0, 1.66)
+            .with_iridescence_thickness(100.0, nm)
+            .with_rim(0.10)
+    }
+
     /// Makes the transmissive volume absorb light, reaching the sRGB `0xRRGGBB` `color_hex_srgb`
     /// after `distance` world units (Beer–Lambert; see [`Self::attenuation_coefficient`]).
     ///
@@ -312,6 +359,22 @@ mod tests {
         assert!(bubble.has_iridescence() && bubble.is_transmissive());
         assert!(bubble.double_sided);
         assert_eq!(bubble.thickness, 0.0);
+
+        let ti = StandardMaterial::anodized_titanium(360.0, 0.16);
+        assert!(ti.has_iridescence());
+        assert_eq!(ti.metallic, 1.0);
+        assert_eq!(ti.iridescence_thickness(), 360.0);
+
+        let bi = StandardMaterial::bismuth_crystal(480.0, 0.14);
+        assert!(bi.has_iridescence());
+        assert_eq!(bi.metallic, 1.0);
+        assert_eq!(bi.iridescence_thickness(), 480.0);
+
+        let oil = StandardMaterial::oil_slick(420.0, 0.06);
+        assert!(oil.has_iridescence());
+        assert_eq!(oil.metallic, 0.0);
+        assert!(oil.iridescence_ior > oil.ior);
+        assert_eq!(oil.iridescence_thickness(), 420.0);
     }
 
     #[cfg(feature = "pbr-dispersion")]

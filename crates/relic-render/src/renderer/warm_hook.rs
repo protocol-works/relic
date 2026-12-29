@@ -92,6 +92,13 @@ impl Renderer {
                 device, formats, hook,
             ));
         }
+        if units
+            .take(self.restir_di.is_none() && scene.restir_di.as_ref().is_some_and(|r| r.active()))
+        {
+            self.restir_di = Some(crate::restir_di::RestirDiPass::with_hook(
+                device, formats, hook,
+            ));
+        }
         #[cfg(feature = "vat")]
         self.warm_hooked_vat(device, scene, &mut units);
         #[cfg(feature = "meshlets")]
@@ -226,6 +233,7 @@ mod tests {
         {
             scene.dynamic_gi = Some(relic_core::DynamicGiConfig::new());
         }
+        scene.restir_di = Some(relic_core::RestirDiConfig::new());
         #[cfg(feature = "atmosphere")]
         scene.set_atmosphere(Some(relic_core::AtmosphereConfig::golden_hour()));
         #[cfg(feature = "volumetric-clouds")]

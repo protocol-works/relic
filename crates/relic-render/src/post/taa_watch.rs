@@ -141,6 +141,7 @@ pub(super) struct SceneWatch {
     directional: Option<DirectionalLight>,
     #[cfg(feature = "virtual-shadows")]
     virtual_shadows: Option<relic_core::VirtualShadowConfig>,
+    restir_di: Option<relic_core::RestirDiConfig>,
     fog: Option<Fog>,
     extra_directional: Vec<DirectionalLight>,
     points: Vec<PointLight>,
@@ -228,6 +229,7 @@ impl SceneWatch {
         {
             changed |= update(&mut self.virtual_shadows, scene.virtual_shadows().copied());
         }
+        changed |= update(&mut self.restir_di, scene.restir_di);
         changed |= update(&mut self.fog, scene.fog);
         changed |= update_list(
             &mut self.extra_directional,

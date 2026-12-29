@@ -297,7 +297,8 @@ pub(crate) fn light_point_tail_loop_wgsl_with(
             let plain_pbr = (!transl_on)
                 && (surf.aniso_strength <= 0.0h)
                 && (surf.sheen_inv_alpha <= 0.0h)
-                && (surf.clearcoat <= 0.0h);
+                && (surf.clearcoat <= 0.0h)
+                && (surf.irid_factor <= 0.0h);
             if (plain_pbr) {{
                 let p_n = surf.n;
                 let p_v = surf.v;
@@ -323,7 +324,8 @@ pub(crate) fn light_point_tail_loop_wgsl_with(
             let plain_pbr = (!transl_on)
                 && (surf.aniso_strength <= 0.0)
                 && (surf.sheen_inv_alpha <= 0.0)
-                && (surf.clearcoat <= 0.0);
+                && (surf.clearcoat <= 0.0)
+                && (surf.irid_factor <= 0.0);
             if (plain_pbr) {{
                 let p_n = surf.n;
                 let p_v = surf.v;

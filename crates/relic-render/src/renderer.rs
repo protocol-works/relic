@@ -312,6 +312,7 @@ pub struct Renderer {
     meshlet_pass: Option<crate::meshlet::MeshletPass>,
     #[cfg(feature = "dynamic-gi")]
     dynamic_gi: Option<crate::dynamic_gi::DynamicGiPass>,
+    restir_di: Option<crate::restir_di::RestirDiPass>,
     points_draws: Vec<PrimDraw>,
     line_verts: Vec<LineVertex>,
     sprite_instances: Vec<SpriteInstance>,
@@ -469,6 +470,7 @@ impl Renderer {
             meshlet_pass: None,
             #[cfg(feature = "dynamic-gi")]
             dynamic_gi: None,
+            restir_di: None,
             points_draws: Vec::new(),
             line_verts: Vec::new(),
             sprite_instances: Vec::new(),
@@ -945,6 +947,12 @@ impl Renderer {
         {
             self.prepare_dynamic_gi(device, queue, scene, camera, size);
         }
+        if single_eye
+            && self.offscreen.pass.is_none()
+            && let Some(size) = target_size
+        {
+            self.prepare_restir_di(device, queue, scene, camera, size);
+        }
 
         // 5. Finalize exact RenderStats across shadow + main passes.
         let upload_us = phase_clock.lap();
@@ -1090,7 +1098,17 @@ impl Renderer {
                 false
             }
         };
-        if self.scene_capture.any() || self.decals.has_draws() || has_dust_motes || has_dynamic_gi {
+        let has_restir_di = self.offscreen.pass.is_none()
+            && self
+                .restir_di
+                .as_ref()
+                .is_some_and(crate::restir_di::RestirDiPass::has_draws);
+        if self.scene_capture.any()
+            || self.decals.has_draws()
+            || has_dust_motes
+            || has_dynamic_gi
+            || has_restir_di
+        {
             {
                 let ts = self.pass_timestamps("scene opaque");
                 let mut pass = if prepass_ran {
@@ -1099,6 +1117,17 @@ impl Renderer {
                     target.begin_clear_pass(encoder, clear, true, true, ts)
                 };
                 self.draw_opaque_phase_with_prepass(&mut pass, prepass_ran);
+            }
+            #[cfg(feature = "compute")]
+            if has_restir_di {
+                self.encode_restir_di(device, queue, encoder, target);
+                if self.scene_capture.any()
+                    && let Some(restir_di) = &self.restir_di
+                {
+                    let ts = self.pass_timestamps("restir resolve");
+                    let mut pass = target.begin_load_pass(encoder, true, true, ts);
+                    restir_di.draw_resolve(&mut pass);
+                }
             }
             if self.scene_capture.any()
                 && let Some(grab) = &mut self.transmission_grab
@@ -1232,6 +1261,7 @@ mod prepare_upload;
 mod prims;
 #[cfg(any(feature = "reflector", feature = "water"))]
 mod reflector_cache;
+mod restir_di;
 mod scratch;
 mod shadow_cache;
 mod shadow_casters;

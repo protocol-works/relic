@@ -64,7 +64,7 @@ fn v_neubelt(ndotv: f32, ndotl: f32) -> f32 {
 @fragment
 fn fs_brdf_lut(in: FsOut) -> @location(0) vec4<f32> {
     let ndotv = clamp(in.uv.x, 1e-3, 1.0);
-    let roughness = clamp(in.uv.y, 0.02, 1.0);
+    let roughness = clamp(in.uv.y, 1e-3, 1.0);
     let v = vec3<f32>(sqrt(max(1.0 - ndotv * ndotv, 0.0)), 0.0, ndotv);
 
     var scale = 0.0;
@@ -72,7 +72,7 @@ fn fs_brdf_lut(in: FsOut) -> @location(0) vec4<f32> {
     var sheen_sum = 0.0;
     let sheen_alpha = max(roughness * roughness, 0.002);
 
-    const SAMPLES: u32 = 64u;
+    const SAMPLES: u32 = 256u;
     for (var i: u32 = 0u; i < SAMPLES; i = i + 1u) {
         let xi = hammersley(i, SAMPLES);
         let h = importance_sample_ggx(xi, roughness);

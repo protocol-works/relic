@@ -365,6 +365,11 @@ struct BrdfSurface {
     aniso_at: f32,
     aniso_ab: f32,
     aniso_iso: f32,
+    base_f0: vec3<f32>,
+    metallic: f32,
+    irid_factor: f32,
+    irid_ior: f32,
+    irid_thickness_nm: f32,
     ms_k: f32,
 };
 
@@ -421,6 +426,11 @@ fn build_brdf_surface(
     surf.aniso_at = alpha;
     surf.aniso_ab = alpha;
     surf.aniso_iso = alpha * alpha;
+    surf.base_f0 = f0;
+    surf.metallic = metallic;
+    surf.irid_factor = 0.0;
+    surf.irid_ior = 1.3;
+    surf.irid_thickness_nm = 0.0;
     surf.ms_k = 0.0;
     return surf;
 }
@@ -440,7 +450,17 @@ fn eval_direct_brdf(
     let omk = 1.0 - surf.k_direct;
     let vis_v = 0.25 / max(surf.ndotv * omk + surf.k_direct, 1e-5);
     let spec_scalar = (d * vis_v) / max(ndotl * omk + surf.k_direct, 1e-5);
-    let f = f_schlick(vdoth, surf.f0);
+    var f = f_schlick(vdoth, surf.f0);
+    if surf.irid_factor > 0.0 {
+        let f_airy = eval_iridescence_airy(
+            vdoth,
+            surf.irid_ior,
+            surf.irid_thickness_nm,
+            surf.base_f0,
+            surf.metallic,
+        );
+        f = mix(f_schlick(vdoth, surf.base_f0), f_airy, surf.irid_factor);
+    }
     let spec = spec_scalar * f * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
     var base = (vec3<f32>(1.0) - f) * surf.albedo_diff + spec;
 
@@ -605,15 +625,21 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
         let v = normalize(u.camera_pos.xyz - in.world_pos);
         let ndotv = max(dot(n, v), 1e-4);
-        var f0 = mix(vec3<f32>(dielec_f0), albedo, metallic);
+        let base_f0 = mix(vec3<f32>(dielec_f0), albedo, metallic);
+        var f0 = base_f0;
         // `xyz` Beer-Lambert absorption per world unit, `w` iridescence strength.
         let volume_iridescence = in.volume_iridescence;
         // `xy` anisotropy strength * (cos, sin) of its rotation, `z` film IOR, `w` film nm.
         let aniso_film = in.aniso_film;
+        var irid_factor = 0.0;
+        let irid_ior = max(aniso_film.z, 1.0);
+        let irid_thickness_nm = max(aniso_film.w, 0.0);
         if volume_iridescence.w > 1e-4 {
-            f0 = iridescent_f0(
-                f0, ndotv, min(volume_iridescence.w, 1.0), max(aniso_film.z, 1.0), max(aniso_film.w, 0.0),
+            irid_factor = min(volume_iridescence.w, 1.0);
+            let f_airy_v = eval_iridescence_airy(
+                ndotv, irid_ior, irid_thickness_nm, base_f0, metallic,
             );
+            f0 = mix(base_f0, f_airy_v, irid_factor);
         }
 
 /*TRANSLUCENCY*/
@@ -621,6 +647,10 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
             n, v, ndotv, albedo, f0, metallic, roughness,
             diffuse_loss, clearcoat, cc_rough, sheen_rgb, sheen_rough,
         );
+        surf.base_f0 = base_f0;
+        surf.irid_factor = irid_factor;
+        surf.irid_ior = irid_ior;
+        surf.irid_thickness_nm = irid_thickness_nm;
         var brdf_lut = vec2<f32>(1.0, 0.0);
         var ms_k = 0.0;
         if ((u.ibl_params.x > 0.0) || (u.irr_fog.w > 0.5)) {
@@ -644,11 +674,24 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         var f_env: vec3<f32>;
         var kd_env: vec3<f32>;
         if u.ibl_params.x > 0.0 {
-            f_env = (f0 * brdf_lut.x + vec3<f32>(brdf_lut.y)) * (vec3<f32>(1.0) + f0 * ms_k);
+            if irid_factor > 0.0 {
+                let f_base_env = (base_f0 * brdf_lut.x + vec3<f32>(brdf_lut.y)) * (vec3<f32>(1.0) + base_f0 * ms_k);
+                let e_ss_irid = brdf_lut.x + brdf_lut.y;
+                let f_irid_env = f0 * e_ss_irid * (vec3<f32>(1.0) + f0 * ms_k);
+                f_env = mix(f_base_env, f_irid_env, irid_factor);
+            } else {
+                f_env = (f0 * brdf_lut.x + vec3<f32>(brdf_lut.y)) * (vec3<f32>(1.0) + f0 * ms_k);
+            }
             kd_env = max(vec3<f32>(1.0) - f_env, vec3<f32>(0.0)) * (1.0 - metallic);
         } else {
-            f_env = f_schlick_roughness(ndotv, f0, roughness);
-            kd_env = (vec3<f32>(1.0) - f_env) * (1.0 - metallic);
+            if irid_factor > 0.0 {
+                let f_base_env = f_schlick_roughness(ndotv, base_f0, roughness);
+                let f_irid_env = mix(f0, max(vec3<f32>(1.0 - roughness), f0), pow5(clamp(1.0 - ndotv, 0.0, 1.0)) * 0.25);
+                f_env = mix(f_base_env, f_irid_env, irid_factor);
+            } else {
+                f_env = f_schlick_roughness(ndotv, f0, roughness);
+            }
+            kd_env = max(vec3<f32>(1.0) - f_env, vec3<f32>(0.0)) * (1.0 - metallic);
         }
         var f_cc_env = 0.0;
         if surf.clearcoat > 0.0 {

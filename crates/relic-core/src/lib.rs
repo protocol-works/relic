@@ -111,6 +111,7 @@ pub mod png;
 #[cfg(feature = "weather-rain")]
 pub mod rain;
 pub mod raycast;
+pub mod restir_di;
 pub mod scene;
 pub mod shape;
 pub mod skin;
@@ -263,6 +264,12 @@ pub use rain::RainConfig;
 pub use raycast::{
     Aabb, AabbHit, Collider, ColliderShape, RayHit, Raycaster, TriangleHit, raycast_aabb,
     raycast_sphere, raycast_triangle,
+};
+pub use restir_di::{
+    DEFAULT_RESTIR_INITIAL_CANDIDATES, DEFAULT_RESTIR_SPATIAL_PASSES, DEFAULT_RESTIR_SPATIAL_TAPS,
+    DEFAULT_RESTIR_TEMPORAL_M_CAP, MAX_RESTIR_DI_LIGHTS, MAX_RESTIR_INITIAL_CANDIDATES,
+    MAX_RESTIR_SPATIAL_PASSES, MAX_RESTIR_SPATIAL_TAPS, MIN_RESTIR_INITIAL_CANDIDATES,
+    MIN_RESTIR_SPATIAL_TAPS, RestirDiConfig,
 };
 pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
 pub use shape::{

@@ -92,6 +92,7 @@ pub mod post;
 #[cfg(feature = "reflector")]
 pub mod reflector;
 pub mod renderer;
+pub mod restir_di;
 pub mod ribbon;
 #[cfg(test)]
 mod shader_census;
@@ -265,6 +266,16 @@ pub use renderer::{
     CpuFrameTimings, EmbeddedViewport, GpuOcclusionConfig, GpuOcclusionStats, KeptTextures,
     RenderStats, Renderer, SceneRenderer, TextureBudget, ViewportPool, WarmBudget, WarmProgress,
 };
+pub use restir_di::{
+    DEFAULT_RESTIR_INITIAL_CANDIDATES, DEFAULT_RESTIR_SPATIAL_PASSES, DEFAULT_RESTIR_SPATIAL_TAPS,
+    DEFAULT_RESTIR_TEMPORAL_M_CAP, GpuRestirBvhNode, GpuRestirLight, MAX_RESTIR_BVH_LEAVES,
+    MAX_RESTIR_BVH_NODES, MAX_RESTIR_DI_LIGHTS, MAX_RESTIR_INITIAL_CANDIDATES,
+    MAX_RESTIR_SPATIAL_PASSES, MAX_RESTIR_SPATIAL_TAPS, MIN_RESTIR_INITIAL_CANDIDATES,
+    MIN_RESTIR_SPATIAL_TAPS, Reservoir, RestirDiConfig, RestirDiPass, RestirDiStats,
+    RestirUniforms,
+};
+#[cfg(feature = "compute")]
+pub use restir_di::{RestirGbufferPipelines, supports_restir_di_compute};
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
 pub use shader_pass::{
     RelicModel, RelicScene, SHADER_PRELUDE_WGSL, SHADER_PROBE_LIGHT_WGSL, ShaderDrawCall,

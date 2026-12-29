@@ -29,6 +29,7 @@ use crate::material::{
     StandardMaterial,
 };
 use crate::raycast::{Collider, ColliderShape, RayHit, Raycaster};
+use crate::restir_di::RestirDiConfig;
 use crate::scene::stamp::Stamped;
 use crate::scene::{NodeId, SceneGraph, Transform};
 use crate::skin::{
@@ -194,6 +195,9 @@ pub struct Scene {
     /// Optional demand-paged clipmap Virtual Shadow Maps (`--features virtual-shadows`).
     #[cfg(feature = "virtual-shadows")]
     pub virtual_shadows: Option<VirtualShadowConfig>,
+    /// Optional Spatiotemporal Reservoir Resampling Direct Illumination (`RestirDiPass`,
+    /// up to 2,048 dynamic lights in `O(1)` per pixel).
+    pub restir_di: Option<RestirDiConfig>,
 }
 
 impl Default for Scene {
@@ -275,6 +279,7 @@ impl Scene {
             dynamic_gi: None,
             #[cfg(feature = "virtual-shadows")]
             virtual_shadows: None,
+            restir_di: None,
         }
     }
 

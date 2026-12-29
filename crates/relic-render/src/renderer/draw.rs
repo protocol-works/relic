@@ -702,8 +702,14 @@ impl Renderer {
         self.draw_over_water(pass);
     }
 
-    /// What lies on the opaque scene and reads the copies taken of it: decals and indirect light.
+    /// What lies on the opaque scene and reads the copies taken of it: decals, ReSTIR DI, and indirect light.
     pub(super) fn draw_over_opaque(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.offscreen.pass.is_none()
+            && !self.scene_capture.any()
+            && let Some(restir_di) = &self.restir_di
+        {
+            restir_di.draw_resolve(pass);
+        }
         self.decals.draw(pass);
         #[cfg(feature = "dynamic-gi")]
         if self.offscreen.pass.is_none()

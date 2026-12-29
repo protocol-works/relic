@@ -90,12 +90,11 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
         SceneKind::Feature(id) => match id.info().id {
             "area-lights" | "light-shafts" | "baked-light" | "vbgi-atmosphere" | "sky-clouds"
             | "wet-reflections" | "aerial-gtso" | "rain-storm" | "dynamic-bounce"
-            | "dust-motes" | "froxel-fog" | "dynamic-gi" | "virtual-shadows" => {
-                SceneCategory::Lighting
-            }
+            | "dust-motes" | "froxel-fog" | "dynamic-gi" | "virtual-shadows"
+            | "restir-many-lights" => SceneCategory::Lighting,
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
             | "grass-meadow" | "dispersion-decals" | "subsurface-sss" | "velvet-strand"
-            | "surface-weathering" => SceneCategory::Materials,
+            | "surface-weathering" | "spectral-materials" => SceneCategory::Materials,
             "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod"
             | "meshlet-lod" | "meshlet-instanced" => SceneCategory::Geometry,
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
@@ -128,9 +127,11 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "froxel-fog" => "200x112x80 3D froxel volumetric fog & mist banks",
             "dynamic-gi" => "World-space DDGI probes & Chebyshev wall guard",
             "virtual-shadows" => "Demand-paged clipmap virtual shadow maps",
+            "restir-many-lights" => "576+ dynamic lanterns in O(1)/px via ReSTIR DI",
             "fine-detail" => "Micro-normal & parallax relief detail",
             "surface-detail" => "Layered roughness & normal maps",
             "pbr-papers" => "Sheen, anisotropy & iridescence BRDFs",
+            "spectral-materials" => "Belcour-Barla Airy thin film & multi-scatter GGX",
             "living-water" => "Animated ocean waves & foliage wind",
             "grass-meadow" => "50K+ Bezier grass blades, wind & trampling",
             "dispersion-decals" => "Spectral glass dispersion & weathering decals",
@@ -180,11 +181,13 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "froxel-fog",
             "dynamic-gi",
             "virtual-shadows",
+            "restir-many-lights",
         ],
         SceneCategory::Materials => &[
             "fine-detail",
             "surface-detail",
             "pbr-papers",
+            "spectral-materials",
             "living-water",
             "grass-meadow",
             "dispersion-decals",
@@ -692,8 +695,8 @@ mod tests {
             );
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
-        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 13);
-        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 10);
+        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 14);
+        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 11);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 8);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 8);
     }
