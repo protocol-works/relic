@@ -99,6 +99,12 @@ impl Renderer {
                 device, formats, hook,
             ));
         }
+        #[cfg(feature = "water")]
+        if units.take(self.spectral_caustics.is_none() && scene.caustics_active()) {
+            self.spectral_caustics = Some(crate::caustics::SpectralCausticsPass::with_hook(
+                device, formats, hook,
+            ));
+        }
         #[cfg(feature = "vat")]
         self.warm_hooked_vat(device, scene, &mut units);
         #[cfg(feature = "meshlets")]
@@ -234,6 +240,11 @@ mod tests {
             scene.dynamic_gi = Some(relic_core::DynamicGiConfig::new());
         }
         scene.restir_di = Some(relic_core::RestirDiConfig::new());
+        #[cfg(feature = "water")]
+        {
+            scene.set_caustics(Some(relic_core::CausticConfig::new()));
+            scene.add_caustic_emitter(relic_core::CausticEmitter::sphere(Vec3::Y, 0.4));
+        }
         #[cfg(feature = "atmosphere")]
         scene.set_atmosphere(Some(relic_core::AtmosphereConfig::golden_hour()));
         #[cfg(feature = "volumetric-clouds")]

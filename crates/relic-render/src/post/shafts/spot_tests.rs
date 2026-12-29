@@ -80,6 +80,15 @@ fn march(
     });
     let gobo = VolumetricGoboFallback::new(device, "shafts-test");
     let (gobo_view, gobo_sampler) = gobo.resolve(None);
+    let mut stbn = StbnLut::new(device, "shafts-test-stbn");
+    stbn.ensure_uploaded(&gpu.queue);
+    let mut cloud = CloudShadowFallback::new(device, "shafts-test-cloud");
+    cloud.ensure_uploaded(&gpu.queue);
+    let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("shafts-test"),
         layout,
@@ -90,6 +99,9 @@ fn march(
             sampler_bind(3, &shadow_sampler),
             view_entry(4, gobo_view),
             sampler_bind(5, gobo_sampler),
+            view_entry(6, stbn.view()),
+            view_entry(7, cloud.view()),
+            sampler_bind(8, &linear_sampler),
         ],
     });
     let bytes_per_row = HALF.0 * 16;

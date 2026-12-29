@@ -63,6 +63,7 @@ pub mod bake;
 pub mod batched;
 pub mod bvh;
 pub mod camera;
+pub mod caustics;
 #[cfg(feature = "volumetric-clouds")]
 pub mod clouds;
 pub mod color;
@@ -165,6 +166,12 @@ pub use bake::{
 pub use batched::{BatchPart, BatchedMesh};
 pub use bvh::{Bvh, BvhStats, BvhTraverseStats, raycast_aabb_distance};
 pub use camera::{Camera, OrthographicCamera, PerspectiveCamera, Projection, Ray};
+pub use caustics::{
+    CAUSTIC_INV_LAMBDA_UM2, CAUSTIC_WAVELENGTH_NM, CausticConfig, CausticEmitter,
+    CausticEmitterShape, DEFAULT_CAUSTIC_MAP_RESOLUTION, DEFAULT_CAUSTIC_PHOTON_GRID,
+    MAX_CAUSTIC_EMITTERS, MAX_CAUSTIC_MAP_RESOLUTION, MAX_CAUSTIC_PHOTON_GRID,
+    MIN_CAUSTIC_MAP_RESOLUTION, MIN_CAUSTIC_PHOTON_GRID, cauchy_ior_rgb,
+};
 #[cfg(feature = "volumetric-clouds")]
 pub use clouds::{MAX_VOLUMETRIC_CLOUD_STEPS, MIN_VOLUMETRIC_CLOUD_STEPS, VolumetricCloudConfig};
 pub use color_hook::ColorHookValues;

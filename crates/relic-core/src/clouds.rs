@@ -46,8 +46,20 @@ pub struct VolumetricCloudConfig {
     /// `0.0..=4.0` (default `1.0`).
     pub ambient_scale: f32,
     /// Raymarch step count through the cloud shell, clamped to
-    /// [`MIN_VOLUMETRIC_CLOUD_STEPS`]`..=`[`MAX_VOLUMETRIC_CLOUD_STEPS`] (default `48`).
+    /// [`MIN_VOLUMETRIC_CLOUD_STEPS`]`..=`[`MAX_VOLUMETRIC_CLOUD_STEPS`] (default `24`).
     pub steps: u32,
+    /// Sun-space cloud shadow optical depth / contrast in `0.0..=1.0` (`0.0` disables the
+    /// `512 × 512` `R16Float` cloud shadow map; default `0.85`).
+    pub shadow_strength: f32,
+    /// World/sun-space width in metres covered by the `512 × 512` `R16Float` cloud shadow map
+    /// around the active camera (`16.0..=8000.0`, default `220.0`).
+    pub shadow_extent: f32,
+    /// Horizontal frequency multiplier on cloud-deck billows and crepuscular gaps projected into
+    /// the sun-space cloud shadow map (`0.25..=64.0`, default `16.0`).
+    pub shadow_scale: f32,
+    /// Scalar direct-sunlight attenuation strength applied to foreground terrain and architecture
+    /// under cloud shadows in `0.0..=1.0` (default `0.42`).
+    pub surface_shadow: f32,
 }
 
 impl Default for VolumetricCloudConfig {
@@ -74,6 +86,10 @@ impl VolumetricCloudConfig {
             silver_lining: 0.85,
             ambient_scale: 1.0,
             steps: 24,
+            shadow_strength: 0.85,
+            shadow_extent: 220.0,
+            shadow_scale: 16.0,
+            surface_shadow: 0.42,
         }
     }
 
@@ -165,6 +181,41 @@ impl VolumetricCloudConfig {
         self
     }
 
+    /// Sets the sun-space cloud shadow modulation depth in `0.0..=1.0` (`0.0` disables cloud
+    /// shadow map rendering and sampling).
+    #[inline]
+    #[must_use]
+    pub const fn with_shadow_strength(mut self, shadow_strength: f32) -> Self {
+        self.shadow_strength = shadow_strength;
+        self
+    }
+
+    /// Sets the world/sun-space square coverage extent in metres of the `512 × 512` `R16Float`
+    /// cloud shadow map (`16.0..=8000.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_shadow_extent(mut self, shadow_extent: f32) -> Self {
+        self.shadow_extent = shadow_extent;
+        self
+    }
+
+    /// Sets the horizontal spatial frequency multiplier of projected cloud-deck shadows
+    /// (`0.25..=64.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_shadow_scale(mut self, shadow_scale: f32) -> Self {
+        self.shadow_scale = shadow_scale;
+        self
+    }
+
+    /// Sets the scalar direct-light cloud shadow attenuation on foreground surfaces (`0.0..=1.0`).
+    #[inline]
+    #[must_use]
+    pub const fn with_surface_shadow(mut self, surface_shadow: f32) -> Self {
+        self.surface_shadow = surface_shadow;
+        self
+    }
+
     /// Returns a copy with every field clamped to finite, physically valid ranges.
     #[inline]
     #[must_use]
@@ -196,7 +247,19 @@ impl VolumetricCloudConfig {
             steps: self
                 .steps
                 .clamp(MIN_VOLUMETRIC_CLOUD_STEPS, MAX_VOLUMETRIC_CLOUD_STEPS),
+            shadow_strength: finite_clamp(self.shadow_strength, 0.0, 1.0, 0.85),
+            shadow_extent: finite_clamp(self.shadow_extent, 16.0, 8_000.0, 220.0),
+            shadow_scale: finite_clamp(self.shadow_scale, 0.25, 64.0, 16.0),
+            surface_shadow: finite_clamp(self.surface_shadow, 0.0, 1.0, 0.42),
         }
+    }
+
+    /// Whether this configuration renders the `512 × 512` `R16Float` sun-space cloud shadow map.
+    #[inline]
+    #[must_use]
+    pub fn shadow_active(&self) -> bool {
+        let s = self.sanitized();
+        self.active() && s.shadow_strength > 0.001
     }
 
     /// Whether this configuration will render visible clouds.
@@ -259,5 +322,17 @@ mod tests {
         assert_eq!(s.silver_lining, 3.0);
         assert_eq!(s.ambient_scale, 0.0);
         assert_eq!(s.steps, MIN_VOLUMETRIC_CLOUD_STEPS);
+        assert!(def.shadow_active());
+        assert!(!def.with_shadow_strength(0.0).shadow_active());
+        let sc = def
+            .with_shadow_strength(1.5)
+            .with_shadow_extent(2.0)
+            .with_shadow_scale(200.0)
+            .with_surface_shadow(-1.0)
+            .sanitized();
+        assert_eq!(sc.shadow_strength, 1.0);
+        assert_eq!(sc.shadow_extent, 16.0);
+        assert_eq!(sc.shadow_scale, 64.0);
+        assert_eq!(sc.surface_shadow, 0.0);
     }
 }

@@ -253,6 +253,10 @@ impl Renderer {
         if let Some(restir_di) = &mut self.restir_di {
             restir_di.release_transient_targets();
         }
+        #[cfg(feature = "water")]
+        if let Some(caustics) = &mut self.spectral_caustics {
+            caustics.release_transient_targets();
+        }
     }
 
     /// Number of shadow-atlas slots rendered for the most recently prepared frame.
@@ -347,6 +351,14 @@ impl Renderer {
         #[cfg(not(feature = "virtual-shadows"))]
         let vsm_pipelines = 0_usize;
 
+        #[cfg(feature = "water")]
+        let caustics_pipelines = self.spectral_caustics.as_ref().map_or(
+            0,
+            crate::caustics::SpectralCausticsPass::compiled_pipeline_count,
+        );
+        #[cfg(not(feature = "water"))]
+        let caustics_pipelines = 0_usize;
+
         let total = self.mesh_shared.compiled_pipeline_count()
             + self.compiled_skinned_pipeline_count()
             + self.compiled_vat_pipeline_count()
@@ -367,6 +379,7 @@ impl Renderer {
                 .as_ref()
                 .map_or(0, crate::points::PointsPass::compiled_pipeline_count)
             + usize::from(self.ribbons.is_some())
+            + caustics_pipelines
             + xr_pipelines;
         total.min(u32::MAX as usize) as u32
     }
@@ -621,6 +634,10 @@ impl Renderer {
         }
         if let Some(restir_di) = &self.restir_di {
             tally.add_uniform_pass(restir_di.draw_count(), restir_di.triangle_count());
+        }
+        #[cfg(feature = "water")]
+        if let Some(caustics) = &self.spectral_caustics {
+            tally.add_uniform_pass(caustics.draw_count(), caustics.triangle_count());
         }
         if self.backdrop.is_active() {
             tally.add_draw(1);

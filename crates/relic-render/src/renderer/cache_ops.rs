@@ -76,6 +76,10 @@ impl Renderer {
         if let Some(restir_di) = &mut self.restir_di {
             restir_di.clear_frame();
         }
+        #[cfg(feature = "water")]
+        if let Some(caustics) = &mut self.spectral_caustics {
+            caustics.clear_frame();
+        }
         self.points_draws.clear();
         self.line_verts.clear();
         self.sprite_instances.clear();

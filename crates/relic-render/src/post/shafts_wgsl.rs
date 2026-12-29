@@ -36,6 +36,8 @@ struct ShaftUniforms {
     bounds_min: vec4<f32>,
     // [max_x, max_y, max_z, 0.0]
     bounds_max: vec4<f32>,
+    cloud_shadow_matrix: mat4x4<f32>,
+    cloud_shadow_params: vec4<f32>,
     light_gobo_slots: vec4<i32>,
     lights: array<ShaftLight, 4>,
     shadows: array<ShaftShadowSlot, 16>,
@@ -115,6 +117,42 @@ pub(super) const SHAFT_MARCH_WGSL: &str = r#"
 @group(0) @binding(3) var shadow_sampler: sampler_comparison;
 @group(0) @binding(4) var gobo_atlas: texture_2d<f32>;
 @group(0) @binding(5) var gobo_sampler: sampler;
+@group(0) @binding(6) var stbn_tex: texture_2d<f32>;
+@group(0) @binding(7) var cloud_shadow_tex: texture_2d<f32>;
+@group(0) @binding(8) var cloud_shadow_sampler: sampler;
+
+fn shaft_stbn_1d(px: vec2<u32>, frame: u32) -> f32 {
+    let macro_f = (frame >> 2u) & 63u;
+    let coord = vec2<i32>(
+        i32((px.x + macro_f * 29u) & 63u),
+        i32((px.y + macro_f * 47u) & 63u),
+    );
+    let blue = textureLoad(stbn_tex, coord, 0).r;
+    return fract(blue + f32(frame & 63u) * 0.61803398875);
+}
+
+fn shaft_cloud_vis(world_pos: vec3<f32>) -> f32 {
+    if u.cloud_shadow_params.x < 0.5 {
+        return 1.0;
+    }
+    let clip = u.cloud_shadow_matrix * vec4<f32>(world_pos, 1.0);
+    let uv = vec2<f32>(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    if edge <= 0.002 {
+        return 1.0;
+    }
+    let trans = clamp(
+        textureSampleLevel(
+            cloud_shadow_tex,
+            cloud_shadow_sampler,
+            clamp(uv, vec2<f32>(0.002), vec2<f32>(0.998)),
+            0.0,
+        ).r,
+        0.0,
+        1.0,
+    );
+    return mix(1.0, trans, smoothstep(0.002, 0.08, edge));
+}
 
 fn shaft_gobo_slot(light_idx: u32) -> i32 {
     switch (light_idx & 3u) {
@@ -273,6 +311,7 @@ fn march_directional_ortho(base_slot: u32, cascades: u32, margin: f32, m: March)
         duvz3 = vec3<f32>(dc3.x * 0.5, -dc3.y * 0.5, dc3.z);
     }
 
+    var p = m.p0;
     var atten = m.atten0;
     var vis_accum = 0.0;
     for (var i: u32 = 0u; i < m.steps; i = i + 1u) {
@@ -317,7 +356,9 @@ fn march_directional_ortho(base_slot: u32, cascades: u32, margin: f32, m: March)
         if !decided {
             vis = past_far.x;
         }
+        vis *= shaft_cloud_vis(p);
         vis_accum += vis * atten;
+        p += m.dp;
         uvz0 += duvz0;
         if cascades > 1u { uvz1 += duvz1; }
         if cascades > 2u { uvz2 += duvz2; }
@@ -351,6 +392,7 @@ fn march_directional_persp(base_slot: u32, cascades: u32, margin: f32, m: March)
         if !decided {
             vis = past_far.x;
         }
+        vis *= shaft_cloud_vis(p);
         vis_accum += vis * atten;
         p += m.dp;
         atten *= m.atten_step;
@@ -541,9 +583,10 @@ fn fs_march(in: FsOut) -> @location(0) vec4<f32> {
     let step_len = (t_end - t_start) / f32(steps);
     let half_texel = vec2<f32>(0.5) / vec2<f32>(max(textureDimensions(shadow_atlas), vec2<u32>(1u)));
 
-    let jitter_px = vec2<f32>(half_px) + vec2<f32>(5.588238 * u.temporal.x);
-    let ign = fract(52.9829189 * fract(0.06711056 * jitter_px.x + 0.00583715 * jitter_px.y));
-    let haze_t0 = ign * step_len;
+    // Spatiotemporal Blue-Noise (STBN) raymarch start-offset jitter converges in 2-4 frames
+    // without screen-space diagonal IGN striping or contour banding.
+    let stbn_jitter = shaft_stbn_1d(vec2<u32>(half_px), u32(max(u.temporal.x, 0.0) + 0.5));
+    let haze_t0 = stbn_jitter * step_len;
     let t0 = t_start + haze_t0;
     let m = March(
         origin,

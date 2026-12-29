@@ -478,9 +478,10 @@ fn prepare_environment_stages(
     };
     #[cfg(feature = "volumetric-clouds")]
     let color = if plan.clouds {
+        let sources = lazy.cloud_sources.as_ref();
         lazy.clouds
             .get_or_insert_with(|| Box::new(CloudStage::new(cx.device)))
-            .prepare(cx, &color)
+            .prepare(cx, &color, sources)
     } else {
         color
     };
@@ -529,13 +530,39 @@ fn prepare_lighting_stages(
     } else {
         color
     };
+    #[cfg(feature = "volumetric-clouds")]
+    let cloud_shadow = if plan.clouds {
+        lazy.clouds
+            .as_ref()
+            .and_then(|c| c.shadow_binding())
+            .cloned()
+    } else {
+        None
+    };
+    #[cfg(all(
+        not(feature = "volumetric-clouds"),
+        any(feature = "postfx-extended", feature = "volumetric-fog")
+    ))]
+    let cloud_shadow: Option<crate::post::cloud_shadow::CloudShadowBinding> = None;
+    #[cfg(all(
+        feature = "volumetric-clouds",
+        not(any(feature = "postfx-extended", feature = "volumetric-fog"))
+    ))]
+    let _ = &cloud_shadow;
+
     #[cfg(feature = "postfx-extended")]
     let color = if plan.shafts
         && let Some(sources) = &lazy.shaft_sources
     {
         lazy.shafts
             .get_or_insert_with(|| Box::new(ShaftStage::new(cx.device)))
-            .prepare(cx, &color, sources, cfg.light_shafts.temporal)
+            .prepare(
+                cx,
+                &color,
+                sources,
+                cfg.light_shafts.temporal,
+                cloud_shadow.as_ref(),
+            )
     } else {
         color
     };
@@ -554,7 +581,7 @@ fn prepare_lighting_stages(
     {
         lazy.froxel_fog
             .get_or_insert_with(|| Box::new(FroxelFogPass::new(cx.device)))
-            .prepare(cx, &color, sources)
+            .prepare(cx, &color, sources, cloud_shadow.as_ref())
     } else {
         color
     };
@@ -607,12 +634,14 @@ fn encode_environment_stages(
     #[cfg(feature = "aerial-perspective")] aerial_sources: Option<&AerialPerspectiveSources>,
     #[cfg(feature = "volumetric-clouds")] cloud_sources: Option<&VolumetricCloudSources>,
 ) {
+    #[cfg(not(any(feature = "pbr-sss", feature = "aerial-perspective")))]
+    let _ = (&mut belt, cfg);
     #[cfg(not(any(
         feature = "pbr-sss",
         feature = "aerial-perspective",
         feature = "volumetric-clouds"
     )))]
-    let _ = (lazy, cx, mask, encoder, &mut belt, cfg);
+    let _ = (lazy, cx, mask, encoder);
 
     #[cfg(feature = "pbr-sss")]
     if mask & SSS_BIT != 0
@@ -672,11 +701,38 @@ fn encode_lighting_stages(
             stage.encode(cx, encoder, belt.as_deref_mut(), &cfg.ssr, velocity_stamped);
         }
     }
+    #[cfg(feature = "volumetric-clouds")]
+    let cloud_shadow = if mask & CLOUDS_BIT != 0 {
+        lazy.clouds
+            .as_ref()
+            .and_then(|c| c.shadow_binding())
+            .cloned()
+    } else {
+        None
+    };
+    #[cfg(all(
+        not(feature = "volumetric-clouds"),
+        any(feature = "postfx-extended", feature = "volumetric-fog")
+    ))]
+    let cloud_shadow: Option<crate::post::cloud_shadow::CloudShadowBinding> = None;
+    #[cfg(all(
+        feature = "volumetric-clouds",
+        not(any(feature = "postfx-extended", feature = "volumetric-fog"))
+    ))]
+    let _ = &cloud_shadow;
+
     #[cfg(feature = "postfx-extended")]
     if mask & SHAFT_BIT != 0
         && let (Some(stage), Some(sources)) = (&mut lazy.shafts, shaft_sources)
     {
-        stage.encode(cx, encoder, belt.as_deref_mut(), &cfg.light_shafts, sources);
+        stage.encode(
+            cx,
+            encoder,
+            belt.as_deref_mut(),
+            &cfg.light_shafts,
+            sources,
+            cloud_shadow.as_ref(),
+        );
     }
     #[cfg(feature = "compute")]
     if mask & FROXEL_BIT != 0
@@ -688,7 +744,13 @@ fn encode_lighting_stages(
     if mask & VOLUMETRIC_FOG_BIT != 0
         && let (Some(stage), Some(sources)) = (&mut lazy.froxel_fog, volumetric_fog_sources)
     {
-        stage.encode(cx, encoder, belt.as_deref_mut(), sources);
+        stage.encode(
+            cx,
+            encoder,
+            belt.as_deref_mut(),
+            sources,
+            cloud_shadow.as_ref(),
+        );
     }
     #[cfg(feature = "weather-rain")]
     if mask & RAIN_BIT != 0

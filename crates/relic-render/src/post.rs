@@ -34,6 +34,7 @@ mod bokeh;
 mod chain;
 #[cfg(feature = "postfx-cinematic")]
 mod cinematic;
+pub(crate) mod cloud_shadow;
 #[cfg(feature = "volumetric-clouds")]
 mod clouds;
 #[cfg(feature = "volumetric-clouds")]
@@ -84,6 +85,7 @@ mod sss;
 #[cfg(feature = "pbr-sss")]
 mod sss_wgsl;
 pub(crate) mod stage;
+pub(crate) mod stbn;
 mod taa;
 mod taa_stage;
 mod taa_velocity;
@@ -98,6 +100,7 @@ mod warm;
 pub use bokeh::{BOKEH_SENSOR_HEIGHT_M, BokehConfig};
 #[cfg(feature = "postfx-cinematic")]
 pub use cinematic::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
+pub use cloud_shadow::{CLOUD_SHADOW_MAP_FORMAT, CLOUD_SHADOW_MAP_SIZE};
 #[cfg(feature = "volumetric-clouds")]
 pub use clouds::VolumetricCloudSources;
 pub(crate) use color_hook::HookedScene;
@@ -145,6 +148,7 @@ pub use ssao_bent::{bent_specular_occlusion, specular_occlusion};
 pub use ssr::{MAX_SSR_STEPS, SsrConfig};
 pub(crate) use ssr_surface::ActiveSurfaceDrawState;
 pub use ssr_surface::SsrSurfacePipeline;
+pub use stbn::{STBN_LUT_FORMAT, STBN_LUT_SIZE, stbn_tile_rgba8};
 #[cfg(any(feature = "compute", feature = "volumetric-fog"))]
 pub(crate) use taa::is_camera_cut;
 pub use taa::{MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES, TAA_REACTIVE_MASK_FORMAT, TaaConfig};

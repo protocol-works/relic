@@ -10,8 +10,11 @@ use super::{
 };
 use crate::color_hook::ColorHookBinding;
 use crate::context::uniform_entry;
+use crate::post::cloud_shadow::CLOUD_SHADOW_SAMPLE_WGSL;
 use crate::post::create_fullscreen_pipeline;
 use crate::post::stage::{depth_entry, fullscreen_shader, hooked_fullscreen_shader, sampler_entry};
+use crate::post::stbn::STBN_WGSL;
+use crate::texture::sampled_texture_entry;
 
 #[derive(Debug)]
 pub(super) struct ComputePipelines {
@@ -108,12 +111,40 @@ pub(super) fn build_compute_pipelines(
             count: None,
         },
         storage_3d_write_entry(5),
+        wgpu::BindGroupLayoutEntry {
+            binding: 6,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 7,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 8,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
     ];
     let inject_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("relic-froxel-fog-inject-bgl"),
         entries: &ColorHookBinding::with_compute_layout_entry(hook, &inject_base_entries),
     });
-    let inject_src = format!("{FROXEL_FOG_COMMON_WGSL}\n{FROXEL_FOG_INJECT_WGSL}");
+    let inject_src = format!(
+        "{FROXEL_FOG_COMMON_WGSL}\n{STBN_WGSL}\n{CLOUD_SHADOW_SAMPLE_WGSL}\n{FROXEL_FOG_INJECT_WGSL}"
+    );
     let inject_shader = crate::shader_module::create(
         device,
         "relic-froxel-fog-inject-shader",
@@ -230,12 +261,15 @@ pub(super) fn build_fallback_pipeline(
     let base_entries = [
         uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
         depth_entry(1, msaa),
+        sampled_texture_entry(2),
+        sampler_entry(3),
     ];
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("relic-froxel-fog-fallback-bgl"),
         entries: &ColorHookBinding::with_layout_entry(hook, &base_entries),
     });
-    let fallback_src = format!("{FROXEL_FOG_COMMON_WGSL}\n{FROXEL_FOG_FALLBACK_WGSL}");
+    let fallback_src =
+        format!("{FROXEL_FOG_COMMON_WGSL}\n{CLOUD_SHADOW_SAMPLE_WGSL}\n{FROXEL_FOG_FALLBACK_WGSL}");
     let shader = hooked_fullscreen_shader(
         device,
         "relic-froxel-fog-fallback-shader",

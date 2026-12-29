@@ -89,6 +89,8 @@ pub(crate) struct FroxelFogUniforms {
     pub(super) counts: [u32; 4],
     pub(super) bounds_min: [f32; 4],
     pub(super) bounds_max: [f32; 4],
+    pub(super) cloud_shadow_matrix: [[f32; 4]; 4],
+    pub(super) cloud_shadow_params: [f32; 4],
     pub(super) slice_active_bits: [u32; 4],
     /// Per-Z-slice `(vol_mask_even, light_mask_even, vol_mask_odd, light_mask_odd)` for 80 slices.
     pub(super) slice_masks: [[u32; 4]; 40],
@@ -99,7 +101,7 @@ pub(crate) struct FroxelFogUniforms {
     pub(super) volumes: [GpuFogVolume; MAX_FOG_VOLUMES],
 }
 
-const _: () = assert!(std::mem::size_of::<FroxelFogUniforms>() == 7184);
+const _: () = assert!(std::mem::size_of::<FroxelFogUniforms>() == 7264);
 const _: () = assert!(std::mem::size_of::<FroxelFogUniforms>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<FroxelFogUniforms>() <= 16_384);
 

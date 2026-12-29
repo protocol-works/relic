@@ -153,6 +153,8 @@ pub(super) struct SceneWatch {
     volumetric_fog: Option<VolumetricFogConfig>,
     #[cfg(feature = "volumetric-fog")]
     fog_volumes: Vec<FogVolume>,
+    caustics: Option<relic_core::CausticConfig>,
+    caustic_emitters: Vec<relic_core::CausticEmitter>,
 }
 
 /// Stores `current` into `kept` and returns whether it differed.
@@ -245,6 +247,8 @@ impl SceneWatch {
             changed |= update(&mut self.volumetric_fog, scene.volumetric_fog);
             changed |= update_list(&mut self.fog_volumes, scene.fog_volumes());
         }
+        changed |= update(&mut self.caustics, scene.caustics);
+        changed |= update_list(&mut self.caustic_emitters, scene.caustic_emitters());
         let first = !std::mem::replace(&mut self.seen, true);
         SceneChange {
             changed: changed && !first,

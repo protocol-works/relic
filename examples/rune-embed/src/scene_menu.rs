@@ -91,10 +91,12 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
             "area-lights" | "light-shafts" | "baked-light" | "vbgi-atmosphere" | "sky-clouds"
             | "wet-reflections" | "aerial-gtso" | "rain-storm" | "dynamic-bounce"
             | "dust-motes" | "froxel-fog" | "dynamic-gi" | "virtual-shadows"
-            | "restir-many-lights" => SceneCategory::Lighting,
+            | "restir-many-lights" | "cloud-godrays" => SceneCategory::Lighting,
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
             | "grass-meadow" | "dispersion-decals" | "subsurface-sss" | "velvet-strand"
-            | "surface-weathering" | "spectral-materials" => SceneCategory::Materials,
+            | "surface-weathering" | "spectral-materials" | "spectral-caustics" => {
+                SceneCategory::Materials
+            }
             "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod"
             | "meshlet-lod" | "meshlet-instanced" => SceneCategory::Geometry,
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
@@ -128,6 +130,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "dynamic-gi" => "World-space DDGI probes & Chebyshev wall guard",
             "virtual-shadows" => "Demand-paged clipmap virtual shadow maps",
             "restir-many-lights" => "576+ dynamic lanterns in O(1)/px via ReSTIR DI",
+            "cloud-godrays" => "Cloud-shadowed froxel god-rays & STBN",
             "fine-detail" => "Micro-normal & parallax relief detail",
             "surface-detail" => "Layered roughness & normal maps",
             "pbr-papers" => "Sheen, anisotropy & iridescence BRDFs",
@@ -138,6 +141,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "subsurface-sss" => "Separable screen-space subsurface scattering",
             "velvet-strand" => "Dual-lobe anisotropic strand & velvet fuzz",
             "surface-weathering" => "Procedural snow, moss, dust & bronze patina",
+            "spectral-caustics" => "GPU spectral photon-splatted rainbow caustics",
             "neon-crt" => "Emissive ribbons & CRT phosphor pass",
             "primitives" => "Parametric solids & smooth normals",
             "geometry" => "Extrusions, lathes & spline sweeps",
@@ -182,6 +186,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "dynamic-gi",
             "virtual-shadows",
             "restir-many-lights",
+            "cloud-godrays",
         ],
         SceneCategory::Materials => &[
             "fine-detail",
@@ -194,6 +199,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "subsurface-sss",
             "velvet-strand",
             "surface-weathering",
+            "spectral-caustics",
             "neon-crt",
         ],
         SceneCategory::Geometry => &[

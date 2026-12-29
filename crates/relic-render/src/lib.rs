@@ -58,6 +58,8 @@ pub mod atmosphere_lut;
 #[cfg(feature = "audio-reactive")]
 pub mod audio_spectrum;
 pub mod blit;
+#[cfg(feature = "water")]
+pub mod caustics;
 pub mod color_hook;
 #[cfg(feature = "compute")]
 pub mod compute;
@@ -129,6 +131,13 @@ pub use atmosphere_lut::AerialPerspectiveSources;
 #[cfg(feature = "audio-reactive")]
 pub use audio_spectrum::{GpuAudioSpectrum, RelicAudioUniform, SHADER_AUDIO_WGSL};
 pub use blit::{BlitPass, BlitSource};
+#[cfg(all(feature = "water", feature = "compute"))]
+pub use caustics::supports_spectral_caustics_compute;
+#[cfg(feature = "water")]
+pub use caustics::{
+    CAUSTIC_MAP_FORMAT, CausticUniforms, GpuCausticEmitter, GpuCausticPhoton, GpuCausticReceiver,
+    MAX_CAUSTIC_RECEIVERS, SpectralCausticsPass, SpectralCausticsStats,
+};
 pub use color_hook::{ColorHook, ColorHookBinding, ColorHookError};
 #[cfg(feature = "compute")]
 pub use compute::{
@@ -184,17 +193,18 @@ pub use points::{PointInstance, PointsPass, PointsUniforms};
 #[cfg(feature = "weather-rain")]
 pub use post::RainConfig;
 pub use post::{
-    BOKEH_SENSOR_HEIGHT_M, BloomConfig, BokehConfig, ContactShadowConfig,
-    DEFAULT_UPSCALE_SHARPNESS, EffectComposer, FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z,
-    FilmGrainConfig, FroxelFogConfig, FroxelFogLights, FroxelFogSources, LightShaftConfig,
-    LightShaftLights, LightShaftSources, MAX_BLOOM_MIPS, MAX_CONTACT_SHADOW_STEPS,
-    MAX_FROXEL_LIGHTS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS, MAX_RADIANCE_CASCADES,
-    MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS, MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES,
-    MIN_RADIANCE_CASCADES, OUTLINE_MASK_FORMAT, OcclusionIblSources, OutlineConfig,
-    OutlineMaskPipeline, PostProcessConfig, RadianceCascadesConfig, RenderPassFrame,
-    RenderPassHook, RenderPassId, RenderPassSetup, RenderPassStage, SmaaConfig, SpatialUpscalePass,
-    SsaoConfig, SsrConfig, SsrSurfacePipeline, TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping,
-    UpscaleConfig, UpscaleFilter, VignetteConfig, bent_specular_occlusion, specular_occlusion,
+    BOKEH_SENSOR_HEIGHT_M, BloomConfig, BokehConfig, CLOUD_SHADOW_MAP_FORMAT,
+    CLOUD_SHADOW_MAP_SIZE, ContactShadowConfig, DEFAULT_UPSCALE_SHARPNESS, EffectComposer,
+    FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z, FilmGrainConfig, FroxelFogConfig, FroxelFogLights,
+    FroxelFogSources, LightShaftConfig, LightShaftLights, LightShaftSources, MAX_BLOOM_MIPS,
+    MAX_CONTACT_SHADOW_STEPS, MAX_FROXEL_LIGHTS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS,
+    MAX_RADIANCE_CASCADES, MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS, MAX_TAA_SAMPLES,
+    MAX_TAA_SETTLE_FRAMES, MIN_RADIANCE_CASCADES, OUTLINE_MASK_FORMAT, OcclusionIblSources,
+    OutlineConfig, OutlineMaskPipeline, PostProcessConfig, RadianceCascadesConfig, RenderPassFrame,
+    RenderPassHook, RenderPassId, RenderPassSetup, RenderPassStage, STBN_LUT_FORMAT, STBN_LUT_SIZE,
+    SmaaConfig, SpatialUpscalePass, SsaoConfig, SsrConfig, SsrSurfacePipeline,
+    TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping, UpscaleConfig, UpscaleFilter, VignetteConfig,
+    bent_specular_occlusion, specular_occlusion, stbn_tile_rgba8,
 };
 #[cfg(feature = "postfx-cinematic")]
 pub use post::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
@@ -221,6 +231,12 @@ pub use relic_core::{AERIAL_PERSPECTIVE_LUT_SIZE, AerialPerspectiveConfig};
 pub use relic_core::{
     BounceEmitter, BounceLightSample, DEFAULT_BOUNCE_DAMPING, DEFAULT_BOUNCE_NORMAL_OFFSET,
     DynamicBounceConfig, DynamicBounceSolver, MAX_BOUNCE_CONE_RAYS, MAX_DYNAMIC_BOUNCE_LIGHTS,
+};
+pub use relic_core::{
+    CAUSTIC_INV_LAMBDA_UM2, CAUSTIC_WAVELENGTH_NM, CausticConfig, CausticEmitter,
+    CausticEmitterShape, DEFAULT_CAUSTIC_MAP_RESOLUTION, DEFAULT_CAUSTIC_PHOTON_GRID,
+    MAX_CAUSTIC_EMITTERS, MAX_CAUSTIC_MAP_RESOLUTION, MAX_CAUSTIC_PHOTON_GRID,
+    MIN_CAUSTIC_MAP_RESOLUTION, MIN_CAUSTIC_PHOTON_GRID, cauchy_ior_rgb,
 };
 #[cfg(feature = "dust-motes")]
 pub use relic_core::{
