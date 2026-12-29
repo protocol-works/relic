@@ -13,6 +13,20 @@ use crate::scene::{NodeId, Transform};
 
 use super::{DEFAULT_LOD_ERROR_THRESHOLD_PX, MeshletDag};
 
+/// Rasterization and material-shading pipeline for [`MeshletMesh`] geometry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MeshletVisibilityMode {
+    /// Standard forward PBR meshlet rasterization (default, runs on all downlevel/WebGL2 adapters).
+    #[default]
+    Forward,
+    /// Two-stage visibility-buffer pipeline: writes a packed `R32Uint` triangle/cluster/instance ID
+    /// (`((pair_idx + 1) << 7) | local_tri`) + depth in a thin geometry pass with zero shading,
+    /// then resolves full PBR + IBL + shadows once per visible pixel using analytical barycentrics
+    /// and explicit `textureSampleGrad` derivatives. Automatically falls back to [`Self::Forward`]
+    /// on adapters without sufficient fragment storage buffers.
+    VisibilityBuffer,
+}
+
 /// One per-instance transform and linear RGB tint inside an instanced [`MeshletMesh`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshletInstance {
@@ -137,6 +151,8 @@ pub struct MeshletMesh {
     pub receive_shadow: bool,
     /// Whether camera frustum culling applies to this mesh and its clusters (default `true`).
     pub frustum_culled: bool,
+    /// Rasterization & material-shading path ([`MeshletVisibilityMode::Forward`] by default).
+    pub visibility_mode: MeshletVisibilityMode,
 }
 
 impl MeshletMesh {
@@ -156,6 +172,7 @@ impl MeshletMesh {
             cast_shadow: true,
             receive_shadow: true,
             frustum_culled: true,
+            visibility_mode: MeshletVisibilityMode::Forward,
         }
     }
 
@@ -289,6 +306,13 @@ impl MeshletMesh {
         self.instances.push(instance);
         self
     }
+
+    /// Selects the rasterization & material-shading path (`Forward` or `VisibilityBuffer`).
+    #[must_use]
+    pub const fn with_visibility_mode(mut self, mode: MeshletVisibilityMode) -> Self {
+        self.visibility_mode = mode;
+        self
+    }
 }
 
 /// Stored [`MeshletMesh`] attachment for a node in [`crate::Scene`].
@@ -316,6 +340,8 @@ pub struct MeshletMeshEntry {
     pub receive_shadow: bool,
     /// Whether camera frustum culling applies to this mesh.
     pub frustum_culled: bool,
+    /// Rasterization & material-shading path (`Forward` or `VisibilityBuffer`).
+    pub visibility_mode: MeshletVisibilityMode,
 }
 
 impl MeshletMeshEntry {

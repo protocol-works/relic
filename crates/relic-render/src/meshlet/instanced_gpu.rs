@@ -73,6 +73,9 @@ pub(super) struct GpuInstancedMeshletSlot {
     pub pipeline_key: MeshPipelineKey,
     pub solid_opaque: bool,
     pub debug_cluster_colors: bool,
+    pub use_visbuf: bool,
+    pub vis_inst_base: u32,
+    pub vis_draw_slot: u32,
     pub mat_tex_slot: Option<usize>,
     pub cull_uniforms: InstancedMeshletCullUniforms,
     pub depth_uniforms: InstancedDepthUniforms,
@@ -120,6 +123,9 @@ impl GpuInstancedMeshletSlot {
             pipeline_key: MeshPipelineKey::OPAQUE,
             solid_opaque: true,
             debug_cluster_colors: false,
+            use_visbuf: false,
+            vis_inst_base: 0,
+            vis_draw_slot: 0,
             mat_tex_slot: None,
             cull_uniforms: InstancedMeshletCullUniforms::zeroed(),
             depth_uniforms: InstancedDepthUniforms::zeroed(),
@@ -357,6 +363,7 @@ impl GpuInstancedMeshletCuller {
         pipeline_key: MeshPipelineKey,
         solid_opaque: bool,
         debug_cluster_colors: bool,
+        use_visbuf: bool,
         mat_tex_slot: Option<usize>,
     ) {
         let inst_count = instances.len() as u32;
@@ -381,6 +388,7 @@ impl GpuInstancedMeshletCuller {
         slot.pipeline_key = pipeline_key;
         slot.solid_opaque = solid_opaque;
         slot.debug_cluster_colors = debug_cluster_colors;
+        slot.use_visbuf = use_visbuf;
         slot.mat_tex_slot = mat_tex_slot;
         slot.packed_instances.clear();
         slot.packed_instances.extend(
@@ -699,7 +707,7 @@ impl GpuInstancedMeshletCuller {
         pass: &mut wgpu::RenderPass<'_>,
     ) {
         for slot in &self.slots[..self.active_slot_count] {
-            if !slot.solid_opaque {
+            if !slot.solid_opaque || slot.use_visbuf {
                 continue;
             }
             let Some(bg) = slot.depth_bg.as_ref() else {
@@ -720,6 +728,9 @@ impl GpuInstancedMeshletCuller {
         resolve_mat_bg: &impl Fn(usize) -> Option<&'a wgpu::BindGroup>,
     ) {
         for slot in &self.slots[..self.active_slot_count] {
+            if slot.use_visbuf {
+                continue;
+            }
             let Some(bg) = slot.lit_bg.as_ref() else {
                 continue;
             };

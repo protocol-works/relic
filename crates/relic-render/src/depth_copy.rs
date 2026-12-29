@@ -209,4 +209,52 @@ impl SceneDepthCopy {
         pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
+
+    /// Records a WebGPU-portable fullscreen depth copy from `src_view` into `dst_view` without
+    /// requiring `COPY_SRC` / `COPY_DST` usage flags on `Depth32Float` attachments.
+    #[cfg(feature = "meshlets")]
+    pub(crate) fn copy_view_into(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        dst_view: &wgpu::TextureView,
+    ) {
+        if !self
+            .source
+            .as_ref()
+            .is_some_and(|(view, _)| view == src_view)
+        {
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("relic-depth-copy-into-bg"),
+                layout: &self.bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                }],
+            });
+            self.source = Some((src_view.clone(), bind_group));
+        }
+        let Some((_, bind_group)) = &self.source else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("relic-depth-copy-into"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: dst_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
 }

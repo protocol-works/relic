@@ -616,3 +616,197 @@ fn instanced_meshlet_dag_renders_many_instances_with_per_instance_lod() {
         "instanced meshlet culling must actively cull LOD + frustum while drawing visible clusters: {stats:?}"
     );
 }
+
+#[test]
+fn meshlet_visibility_buffer_matches_forward_shading_single_and_instanced() {
+    let ctx = match relic_render::GpuContext::headless_with(
+        relic_render::GpuContextOptions::new().with_compute(true),
+    ) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            return;
+        }
+    };
+    let dag = sculpted_sphere_dag();
+    let cam = Camera::perspective(
+        Vec3::new(0.0, 0.35, 5.0),
+        Vec3::ZERO,
+        Vec3::Y,
+        0.72,
+        1.0,
+        0.2,
+        100.0,
+    );
+
+    // Checkerboard albedo texture exercises analytical `db_dx/db_dy` + `textureSampleGrad`!
+    let mut checker = vec![0_u8; 64 * 64 * 4];
+    for y in 0..64_u32 {
+        for x in 0..64_u32 {
+            let white = ((x / 8) + (y / 8)) % 2 == 0;
+            let off = ((y * 64 + x) * 4) as usize;
+            let c = if white { 232_u8 } else { 70_u8 };
+            checker[off] = c;
+            checker[off + 1] = if white { 214 } else { 118 };
+            checker[off + 2] = if white { 176 } else { 168 };
+            checker[off + 3] = 255;
+        }
+    }
+    let tex = relic_core::Texture2D::from_rgba8(64, 64, checker);
+
+    for samples in [1_u32, 4_u32] {
+        let formats = TargetFormats {
+            samples,
+            ..TargetFormats::default()
+        };
+        let target = OffscreenTarget::new(&ctx.device, 192, 192, formats);
+
+        let mut scene = lit_studio_scene().with_background(0x142238);
+        let tex_id = scene.add_texture(tex.clone());
+        let textured_mat = StandardMaterial::dielectric_hex(0xffffff, 0.38)
+            .with_albedo_map(tex_id)
+            .with_uv_scale(3.0, 2.0);
+        let n_single = scene.add_meshlet_mesh(
+            MeshletMesh::new(Arc::clone(&dag), textured_mat)
+                .with_xyz(-0.95, 0.0, 0.0)
+                .with_uniform_scale(0.85)
+                .with_lod_error_threshold_px(1.5),
+        );
+        let n_inst = scene.add_meshlet_mesh(
+            MeshletMesh::new(
+                Arc::clone(&dag),
+                StandardMaterial::metal_hex(0xdca854, 0.28),
+            )
+            .with_instances([
+                relic_core::MeshletInstance::from_xyz(1.0, 0.35, -0.8)
+                    .with_uniform_scale(0.62)
+                    .with_color_hex(0xffffff),
+                relic_core::MeshletInstance::from_xyz(1.05, -0.55, -2.0)
+                    .with_uniform_scale(0.58)
+                    .with_color_hex(0x88c0f0),
+            ])
+            .with_lod_error_threshold_px(1.5),
+        );
+
+        let mut fwd_renderer = Renderer::new(&ctx.device, formats);
+        fwd_renderer.render(&ctx.device, &ctx.queue, &scene, &cam, &target);
+        let fwd_rgba = target.read_rgba(&ctx.device, &ctx.queue).expect("fwd rgba");
+
+        scene
+            .meshlet_mesh_mut(n_single)
+            .expect("single")
+            .visibility_mode = relic_core::MeshletVisibilityMode::VisibilityBuffer;
+        scene
+            .meshlet_mesh_mut(n_inst)
+            .expect("inst")
+            .visibility_mode = relic_core::MeshletVisibilityMode::VisibilityBuffer;
+
+        let mut vis_renderer = Renderer::new(&ctx.device, formats);
+        vis_renderer.set_gpu_culling(true);
+        assert!(
+            vis_renderer.supports_meshlet_visibility_buffer(),
+            "compute headless device must expose >= 5 storage buffers for visbuf"
+        );
+        vis_renderer.render(&ctx.device, &ctx.queue, &scene, &cam, &target);
+        vis_renderer.render(&ctx.device, &ctx.queue, &scene, &cam, &target);
+        let vis_rgba = target.read_rgba(&ctx.device, &ctx.queue).expect("vis rgba");
+
+        let mut sq_err = 0.0_f64;
+        let mut lit_vis_px = 0_usize;
+        for (pa, pb) in fwd_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(vis_rgba.as_chunks::<4>().0)
+        {
+            if pb[0].abs_diff(20) > 6 || pb[1].abs_diff(34) > 6 || pb[2].abs_diff(56) > 6 {
+                lit_vis_px += 1;
+            }
+            for c in 0..3 {
+                let d = f64::from(pa[c]) - f64::from(pb[c]);
+                sq_err += d * d;
+            }
+        }
+        let rmse = (sq_err / (192.0 * 192.0 * 3.0)).sqrt();
+        println!("[meshlet_visbuf] samples={samples} lit_px={lit_vis_px} rmse={rmse:.3}");
+        assert!(
+            lit_vis_px > 4_000,
+            "visbuf (samples={samples}) rendered too few meshlet pixels: {lit_vis_px}"
+        );
+        // Allow small silhouette AA delta at 4× MSAA (visbuf is 1× visibility ID); 1× should match tightly.
+        let max_rmse = if samples == 1 { 6.0 } else { 14.0 };
+        assert!(
+            rmse < max_rmse,
+            "visbuf (samples={samples}) diverged from forward shading: RMSE={rmse:.3} (limit {max_rmse})"
+        );
+    }
+
+    // Exercise EffectComposer (HDR Rgba16Float) + 128 instanced meshlets (sum_emit > 4096 realloc path).
+    let formats = TargetFormats {
+        samples: 1,
+        ..TargetFormats::default()
+    };
+    let target = OffscreenTarget::new(&ctx.device, 320, 180, formats);
+    let mut composer = relic_render::EffectComposer::with_config(
+        &ctx.device,
+        320,
+        180,
+        1,
+        relic_render::PostProcessConfig::default(),
+    );
+    let mut scene = lit_studio_scene().with_background(0x142238);
+    let mut insts = Vec::new();
+    for iz in 0..16 {
+        for ix in 0..8 {
+            insts.push(
+                relic_core::MeshletInstance::from_xyz(
+                    (ix as f32 - 3.5) * 2.4,
+                    0.0,
+                    -2.0 - (iz as f32) * 3.0,
+                )
+                .with_uniform_scale(0.8)
+                .with_color_hex(0xdca854),
+            );
+        }
+    }
+    scene.add_meshlet_mesh(
+        MeshletMesh::new(
+            Arc::clone(&dag),
+            StandardMaterial::metal_hex(0xdca854, 0.28),
+        )
+        .with_instances(insts)
+        .with_lod_error_threshold_px(1.5)
+        .with_visibility_mode(relic_core::MeshletVisibilityMode::VisibilityBuffer),
+    );
+    let cam_hdr = Camera::perspective(
+        Vec3::new(0.0, 4.0, 10.0),
+        Vec3::new(0.0, 0.0, -10.0),
+        Vec3::Y,
+        0.68,
+        320.0 / 180.0,
+        0.35,
+        240.0,
+    );
+    let mut hdr_renderer = Renderer::new(&ctx.device, formats);
+    hdr_renderer.set_gpu_culling(true);
+    hdr_renderer.render_with_composer(
+        &mut composer,
+        &ctx.device,
+        &ctx.queue,
+        &scene,
+        &cam_hdr,
+        &target,
+    );
+    let hdr_rgba = target.read_rgba(&ctx.device, &ctx.queue).expect("hdr rgba");
+    let lit_hdr = hdr_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] > 90 && px[1] > 60)
+        .count();
+    println!("[meshlet_visbuf_hdr_128] lit_hdr={lit_hdr}");
+    assert!(
+        lit_hdr > 2_000,
+        "HDR EffectComposer + 128 instanced visbuf rendered too few pixels: {lit_hdr}"
+    );
+}

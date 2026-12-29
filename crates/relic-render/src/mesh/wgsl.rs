@@ -1136,6 +1136,51 @@ pub(crate) fn mesh_fragment_wgsl_mode_with(
     detail: bool,
     caps: MeshShaderCaps,
 ) -> String {
+    let (samples, albedo, normal, detail_helpers) = if detail {
+        (
+            DETAIL_SAMPLES_WGSL,
+            DETAIL_ALBEDO_WGSL,
+            DETAIL_NORMAL_WGSL,
+            SURFACE_DETAIL_WGSL,
+        )
+    } else {
+        (BASE_SAMPLES_WGSL, BASE_ALBEDO_WGSL, BASE_NORMAL_WGSL, "")
+    };
+    mesh_fragment_wgsl_core(
+        solid,
+        coverage,
+        samples,
+        albedo,
+        normal,
+        detail_helpers,
+        caps,
+    )
+}
+
+/// Builds Relic's full PBR + IBL + shadow fragment shader substituting custom material-sampling
+/// and analytical-derivative WGSL (`samples_wgsl`) for deferred visibility-buffer resolve passes.
+#[cfg(feature = "meshlets")]
+pub(crate) fn mesh_fragment_wgsl_custom_samples(solid: bool, custom_samples_wgsl: &str) -> String {
+    mesh_fragment_wgsl_core(
+        solid,
+        false,
+        custom_samples_wgsl,
+        BASE_ALBEDO_WGSL,
+        BASE_NORMAL_WGSL,
+        "",
+        MeshShaderCaps::default(),
+    )
+}
+
+fn mesh_fragment_wgsl_core(
+    solid: bool,
+    coverage: bool,
+    samples: &str,
+    albedo: &str,
+    normal: &str,
+    detail_helpers: &str,
+    caps: MeshShaderCaps,
+) -> String {
     let (cutout, shadow_fade, helpers) = if solid {
         (SOLID_ALPHA_WGSL, SOLID_SHADOW_FADE_WGSL, "")
     } else if coverage {
@@ -1150,16 +1195,6 @@ pub(crate) fn mesh_fragment_wgsl_mode_with(
             DITHER_SHADOW_FADE_WGSL,
             CUTOUT_HELPERS_WGSL,
         )
-    };
-    let (samples, albedo, normal, detail_helpers) = if detail {
-        (
-            DETAIL_SAMPLES_WGSL,
-            DETAIL_ALBEDO_WGSL,
-            DETAIL_NORMAL_WGSL,
-            SURFACE_DETAIL_WGSL,
-        )
-    } else {
-        (BASE_SAMPLES_WGSL, BASE_ALBEDO_WGSL, BASE_NORMAL_WGSL, "")
     };
     let wgsl = if caps.shader_f16 {
         wgsl_f16::build_full_physical_f16_fragment_wgsl(

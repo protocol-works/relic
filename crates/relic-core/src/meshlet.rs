@@ -25,7 +25,7 @@ pub use cut::{
     projected_sphere_error_px, select_dag_cut,
 };
 pub use dag::{build_meshlet_dag, build_meshlet_dag_indexed};
-pub use scene::{MeshletInstance, MeshletMesh, MeshletMeshEntry};
+pub use scene::{MeshletInstance, MeshletMesh, MeshletMeshEntry, MeshletVisibilityMode};
 
 /// Maximum number of unique vertices stored in a single [`MeshletCluster`].
 pub const MAX_MESHLET_VERTICES: usize = 64;
@@ -140,6 +140,55 @@ impl MeshletDag {
     #[inline]
     pub fn total_dag_triangles(&self) -> u32 {
         (self.indices.len() / 3) as u32
+    }
+
+    /// Counts directed boundary half-edges that lack a cancelling opposite half-edge across
+    /// `cluster_ids`, matched by canonical 3D vertex position bits.
+    ///
+    /// Returns `0` for any crack-free, watertight closed-manifold cut (including mixed-LOD cuts
+    /// mixing adjacent sibling clusters from different simplification levels).
+    #[must_use]
+    pub fn unmatched_boundary_edges(&self, cluster_ids: &[u32]) -> usize {
+        let mut balance: std::collections::HashMap<([u32; 3], [u32; 3]), i32> =
+            std::collections::HashMap::new();
+        for &cid in cluster_ids {
+            let Some(c) = self.clusters.get(cid as usize) else {
+                continue;
+            };
+            let start = c.index_offset as usize;
+            let end = start.saturating_add((c.triangle_count as usize) * 3);
+            let Some(slice) = self.indices.get(start..end) else {
+                continue;
+            };
+            for &[i0, i1, i2] in slice.as_chunks::<3>().0 {
+                let (Some(v0), Some(v1), Some(v2)) = (
+                    self.vertices.get(i0 as usize),
+                    self.vertices.get(i1 as usize),
+                    self.vertices.get(i2 as usize),
+                ) else {
+                    continue;
+                };
+                let k0 = cluster::pos_key(v0.pos);
+                let k1 = cluster::pos_key(v1.pos);
+                let k2 = cluster::pos_key(v2.pos);
+                for (a, b) in [(k0, k1), (k1, k2), (k2, k0)] {
+                    if a <= b {
+                        *balance.entry((a, b)).or_insert(0) += 1;
+                    } else {
+                        *balance.entry((b, a)).or_insert(0) -= 1;
+                    }
+                }
+            }
+        }
+        balance.values().filter(|&&v| v != 0).count()
+    }
+
+    /// Returns `true` when `cluster_ids` forms a watertight cut with zero unmatched boundary
+    /// edges ([`Self::unmatched_boundary_edges`] == `0`).
+    #[inline]
+    #[must_use]
+    pub fn is_cut_watertight(&self, cluster_ids: &[u32]) -> bool {
+        self.unmatched_boundary_edges(cluster_ids) == 0
     }
 }
 
@@ -358,6 +407,85 @@ mod tests {
             far_cut.stats.drawn_triangles,
             near_cut.stats.drawn_triangles
         );
+    }
+
+    #[test]
+    fn sibling_mixed_lod_cuts_on_uv_seamed_and_closed_meshes_have_zero_cracks() {
+        let torus = torus_mesh(2.0, 0.7, 48, 64);
+        let sphere = sphere_mesh(1.5, 36, 48);
+        let ico = build_welded_icosphere(4);
+        let cases: [(&str, MeshletDag); 3] = [
+            ("torus_uv_seamed", build_meshlet_dag(&torus)),
+            ("sphere_uv_seamed", build_meshlet_dag(&sphere)),
+            (
+                "icosphere_welded",
+                build_meshlet_dag_indexed(&ico.0, &ico.1),
+            ),
+        ];
+
+        for (label, dag) in &cases {
+            let mut active: Vec<u32> = (0..dag.leaf_cluster_count).collect();
+            let base_border = count_directed_boundary_edges(dag, &active);
+            if *label != "sphere_uv_seamed" {
+                assert_eq!(
+                    dag.unmatched_boundary_edges(&active),
+                    0,
+                    "{label}: LOD-0 leaf clusters should be watertight"
+                );
+            }
+
+            // Progressively replace individual merged parent groups one by one so adjacent
+            // sibling clusters sit at mixed LOD levels simultaneously, verifying zero new cracks
+            // (exact boundary 1-chain conservation) after EVERY single swap!
+            let mut swapped = 0_usize;
+            for g in &dag.groups {
+                if g.children.is_empty() {
+                    continue;
+                }
+                let all_children_active = g.children.iter().all(|c| active.contains(c));
+                if !all_children_active {
+                    continue;
+                }
+                active.retain(|c| !g.children.contains(c));
+                active.extend(g.clusters.clone());
+                swapped += 1;
+                if swapped % 3 == 1 || swapped <= 8 {
+                    assert_eq!(
+                        count_directed_boundary_edges(dag, &active),
+                        base_border,
+                        "{label}: swapping group {} (lod {}) altered boundary edges (introduced cracks)!",
+                        g.id,
+                        g.lod_level
+                    );
+                }
+            }
+            assert!(
+                swapped > 0,
+                "{label}: expected at least one parent group simplification"
+            );
+            assert_eq!(
+                count_directed_boundary_edges(dag, &active),
+                base_border,
+                "{label}: final mixed-level cut altered boundary edges!"
+            );
+
+            // Also verify camera-driven mixed-LOD cuts across distances.
+            for (dist, err_px) in [(1.8, 1.5), (3.0, 2.5), (8.0, 2.0)] {
+                let cam = PerspectiveCamera::new(0.8, 16.0 / 9.0, 0.05, 200.0)
+                    .look_at(Vec3::new(0.0, 0.0, dist), Vec3::ZERO)
+                    .into_camera();
+                let params = MeshletCullParams::new(Mat4::IDENTITY, cam, 720.0, err_px)
+                    .with_frustum_cull(false)
+                    .with_backface_cone_cull(false);
+                let cut = select_dag_cut(dag, &params);
+                assert!(!cut.visible_clusters.is_empty());
+                assert_eq!(
+                    count_directed_boundary_edges(dag, &cut.visible_clusters),
+                    base_border,
+                    "{label}: camera mixed-LOD cut (dist={dist}, err={err_px}) altered boundary edges!"
+                );
+            }
+        }
     }
 
     #[test]

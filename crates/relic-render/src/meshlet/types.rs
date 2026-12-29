@@ -2,7 +2,7 @@
 //! [`super::MeshletPass`].
 
 use bytemuck::{Pod, Zeroable};
-use relic_core::{MeshletCluster, Vertex};
+use relic_core::{MeshletCluster, MeshletVisibilityMode, Vertex};
 
 use crate::mesh::{F16_MAX, InstanceData, MeshPipelineKey, encode_f16, encode_oct_snorm16};
 
@@ -134,14 +134,44 @@ pub(super) struct MeshletDepthUniforms {
 
 const _: () = assert!(std::mem::size_of::<MeshletDepthUniforms>() == 112);
 
+/// Configuration for [`super::MeshletPass`] rasterization and material shading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MeshletConfig {
+    /// Selects forward meshlet shading (`Forward`, default) or packed `R32Uint` visibility-buffer
+    /// rasterization with analytical-barycentric deferred PBR resolve (`VisibilityBuffer`).
+    pub visibility_mode: MeshletVisibilityMode,
+}
+
+impl MeshletConfig {
+    /// Creates a default [`MeshletConfig`] ([`MeshletVisibilityMode::Forward`]).
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            visibility_mode: MeshletVisibilityMode::Forward,
+        }
+    }
+
+    /// Sets the meshlet rasterization & shading mode.
+    #[inline]
+    #[must_use]
+    pub const fn with_visibility_mode(mut self, mode: MeshletVisibilityMode) -> Self {
+        self.visibility_mode = mode;
+        self
+    }
+}
+
 /// Cached GPU upload of one [`relic_core::MeshletDag`].
 #[derive(Debug)]
 pub(crate) struct UploadedMeshletDag {
     pub vertex_buf: wgpu::Buffer,
+    pub vertex_count: u32,
     #[cfg(feature = "compute")]
     pub cluster_buf: Option<wgpu::Buffer>,
     #[cfg(feature = "compute")]
     pub dag_index_buf: Option<wgpu::Buffer>,
+    pub vis_index_buf: Option<wgpu::Buffer>,
+    pub vis_index_count: u32,
     pub shadow_index_buf: wgpu::Buffer,
     pub shadow_index_count: u32,
     pub last_used_frame: u64,
@@ -156,14 +186,44 @@ pub(super) struct CpuFallbackDrawBuffer {
 }
 
 /// Prepared per-frame draw command inside [`super::MeshletPass`].
+#[derive(Clone, Copy, Debug)]
+pub(in crate::meshlet) struct PendingCpuVisPair {
+    pub dag_id: u64,
+    pub idx_off: u32,
+    pub inst_idx: u32,
+    pub tri_count: u32,
+    pub draw_slot: u32,
+    pub double_sided: bool,
+}
+
+#[derive(Debug, Default)]
+pub(in crate::meshlet) struct VisFrameStaging {
+    pub needed_dags: Vec<u64>,
+    pub instances: Vec<[f32; 16]>,
+    pub draws: Vec<MeshletDrawUniforms>,
+    pub cpu_pairs: Vec<PendingCpuVisPair>,
+    pub mat_slots: Vec<Option<usize>>,
+    pub view_proj: [[f32; 4]; 4],
+    pub has_front: bool,
+    pub has_back: bool,
+    pub use_indirect: bool,
+    pub max_gpu_emit: u32,
+    pub sum_gpu_emit: u32,
+}
+
 #[derive(Clone, Debug)]
-pub(crate) struct PreparedMeshletDraw {
+pub(in crate::meshlet) struct PreparedMeshletDraw {
     pub dag_id: u64,
     pub draw_uniform_offset: u32,
     pub depth_uniform_offset: u32,
     pub pipeline_key: MeshPipelineKey,
     pub solid_opaque: bool,
     pub debug_cluster_colors: bool,
+    pub use_visbuf: bool,
+    #[cfg(feature = "compute")]
+    pub vis_inst_idx: u32,
+    #[cfg(feature = "compute")]
+    pub vis_draw_slot: u32,
     pub mat_tex_slot: Option<usize>,
     #[cfg(feature = "compute")]
     pub gpu_slot: Option<usize>,

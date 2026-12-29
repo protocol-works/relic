@@ -22,6 +22,9 @@ mod composite_wgsl;
 mod compute_wgsl;
 mod cpu_fallback;
 mod dispatch;
+#[cfg(feature = "compute")]
+mod gdf;
+mod gdf_wgsl;
 pub mod proxy;
 mod resources;
 #[cfg(feature = "compute")]
@@ -65,8 +68,9 @@ pub use proxy::{GpuGiLight, GpuGiProxy, MAX_DYNAMIC_GI_LIGHTS, MAX_DYNAMIC_GI_PR
 #[cfg(feature = "compute")]
 use resources::{ComputeResources, build_compute_resources};
 use resources::{
-    DebugSphereMesh, IRR_TILE_SIZE, MOM_TILE_SIZE, ProbeAtlases, compute_gi_content_hash,
-    create_render_bgl, create_render_pipelines,
+    DebugSphereMesh, IRR_TILE_SIZE, MOM_TILE_SIZE, ProbeAtlases, ScreenRadianceTargets,
+    compute_gi_content_hash, create_dummy_gdf_view, create_filter_bgl, create_gather_bgl,
+    create_render_bgl, create_render_pipelines, create_ss_pipelines,
 };
 
 /// GPU uniform block shared by [`DynamicGiPass`]'s compute and render pipelines (`2416` bytes,
@@ -106,6 +110,16 @@ pub struct DynamicGiUniforms {
     pub atlas_inv_sizes: [f32; 4],
     /// `[specular_intensity, contact_gi_intensity, contact_gi_radius, frame_phase]`.
     pub lumen_params: [f32; 4],
+    /// Previous frame's camera world → clip matrix for temporal GI reprojection.
+    pub prev_view_proj: [[f32; 4]; 4],
+    /// `xyz` = GDF volume world min corner; `w` = max voxel size in metres.
+    pub gdf_min_voxel: [f32; 4],
+    /// `xyz` = `1.0 / gdf_world_size`; `w` = SDF clamp band in metres.
+    pub gdf_inv_size_band: [f32; 4],
+    /// `[gdf_nx, gdf_ny, gdf_nz, analytic_quad_count]`.
+    pub gdf_dims_quads: [u32; 4],
+    /// `[temporal_alpha, hist_valid (0/1), dfao_strength, 0.0]`.
+    pub gi_filter_params: [f32; 4],
     /// `[nx, ny, nz, probe_count]`.
     pub grid_dims: [u32; 4],
     /// `[rays_per_probe, proxy_count, light_count, probes_per_row]`.
@@ -114,7 +128,7 @@ pub struct DynamicGiUniforms {
     pub lights: [GpuGiLight; MAX_DYNAMIC_GI_LIGHTS],
 }
 
-const _: () = assert!(std::mem::size_of::<DynamicGiUniforms>() == 2432);
+const _: () = assert!(std::mem::size_of::<DynamicGiUniforms>() == 2560);
 const _: () = assert!(std::mem::size_of::<DynamicGiUniforms>().is_multiple_of(16));
 const _: () = assert!(std::mem::size_of::<DynamicGiUniforms>() <= 16_384);
 
@@ -131,15 +145,23 @@ pub struct DynamicGiStats {
     pub light_count: u32,
     /// Whether GPU compute raytracing & octahedral update executed (`false` when using CPU fallback).
     pub used_gpu_compute: bool,
+    /// Whether the 3D Global Distance Field clipmap accelerated probe raytracing & DFAO.
+    pub used_gdf_sphere_trace: bool,
+    /// Number of GDF voxels rebuilt on the most recent frame (`0` on static converged frames).
+    pub gdf_dirty_voxels: u32,
+    /// Number of per-proxy-face Surface Cache cards updated for multi-bounce feedback.
+    pub surface_cache_entries: u32,
 }
 
-/// Returns `true` when `device` supports the storage buffers and `Rgba16Float` storage textures
-/// required by [`DynamicGiPass`]'s GPU compute pipeline.
+/// Returns `true` when `device` supports the storage buffers and storage textures required by
+/// [`DynamicGiPass`]'s GPU compute + GDF clipmap pipeline.
 #[cfg(feature = "compute")]
 #[inline]
 pub fn supports_dynamic_gi_compute(device: &wgpu::Device) -> bool {
     let limits = device.limits();
-    crate::supports_compute(device) && limits.max_storage_textures_per_shader_stage >= 2
+    crate::supports_compute(device)
+        && limits.max_storage_textures_per_shader_stage >= 2
+        && limits.max_storage_buffers_per_shader_stage >= 5
 }
 
 /// World-space Dynamic Diffuse Global Illumination (`DDGI-lite`) probe pass.
@@ -148,6 +170,10 @@ pub struct DynamicGiPass {
     hook: Option<ColorHookBinding>,
     formats: TargetFormats,
     render_bgl: wgpu::BindGroupLayout,
+    gather_bgl: wgpu::BindGroupLayout,
+    filter_bgl: wgpu::BindGroupLayout,
+    gather_pipeline: wgpu::RenderPipeline,
+    filter_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
     debug_pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
@@ -159,7 +185,11 @@ pub struct DynamicGiPass {
         wgpu::Texture,
         wgpu::TextureView,
     )>,
-    render_bgs: Option<[wgpu::BindGroup; 2]>,
+    ss_targets: Option<ScreenRadianceTargets>,
+    dummy_gdf_view: Option<wgpu::TextureView>,
+    gather_bgs: Option<[wgpu::BindGroup; 2]>,
+    filter_bgs: Option<[wgpu::BindGroup; 2]>,
+    render_bgs: Option<[wgpu::BindGroup; 4]>,
     bound_target_size: (u32, u32),
     debug_sphere: DebugSphereMesh,
     atlases: Option<ProbeAtlases>,
@@ -188,6 +218,10 @@ impl DynamicGiPass {
         hook: Option<&ColorHookBinding>,
     ) -> Self {
         let render_bgl = create_render_bgl(device, hook);
+        let gather_bgl = create_gather_bgl(device);
+        let filter_bgl = create_filter_bgl(device);
+        let (gather_pipeline, filter_pipeline) =
+            create_ss_pipelines(device, &gather_bgl, &filter_bgl);
         let (composite_pipeline, debug_pipeline) =
             create_render_pipelines(device, &render_bgl, formats, hook);
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -213,12 +247,20 @@ impl DynamicGiPass {
             hook: hook.cloned(),
             formats,
             render_bgl,
+            gather_bgl,
+            filter_bgl,
+            gather_pipeline,
+            filter_pipeline,
             composite_pipeline,
             debug_pipeline,
             uniform_buf,
             linear_sampler,
             depth_copy,
             color_copy: None,
+            ss_targets: None,
+            dummy_gdf_view: None,
+            gather_bgs: None,
+            filter_bgs: None,
             render_bgs: None,
             bound_target_size: (0, 0),
             debug_sphere,
@@ -250,6 +292,9 @@ impl DynamicGiPass {
                 self.depth_copy = SceneDepthCopy::new(device, formats.samples);
             }
             self.color_copy = None;
+            self.ss_targets = None;
+            self.gather_bgs = None;
+            self.filter_bgs = None;
             self.render_bgs = None;
             self.bound_target_size = (0, 0);
         }
@@ -260,6 +305,13 @@ impl DynamicGiPass {
         if let Some(atlases) = &mut self.atlases {
             atlases.history_valid = false;
             atlases.settle_frames_remaining = 0;
+        }
+        if let Some(ss) = &mut self.ss_targets {
+            ss.hist_valid = false;
+        }
+        #[cfg(feature = "compute")]
+        if let Some(comp) = &mut self.compute {
+            comp.gdf.invalidate();
         }
         self.frame_counter = 0;
     }
@@ -275,6 +327,9 @@ impl DynamicGiPass {
     pub(crate) fn release_transient_targets(&mut self) {
         self.depth_copy.release_texture();
         self.color_copy = None;
+        self.ss_targets = None;
+        self.gather_bgs = None;
+        self.filter_bgs = None;
         self.render_bgs = None;
         self.bound_target_size = (0, 0);
     }
@@ -319,10 +374,12 @@ impl DynamicGiPass {
             let storage = false;
 
             self.atlases = Some(ProbeAtlases::allocate(device, dims, scene_id, storage));
+            self.gather_bgs = None;
             self.render_bgs = None;
             #[cfg(feature = "compute")]
             if let Some(comp) = &mut self.compute {
                 comp.bind_groups = None;
+                comp.gdf.invalidate();
             }
             self.frame_counter = 0;
         } else if let Some(atlases) = &mut self.atlases
@@ -331,6 +388,13 @@ impl DynamicGiPass {
             atlases.prev_scene_id = scene_id;
             atlases.history_valid = false;
             atlases.settle_frames_remaining = 0;
+            if let Some(ss) = &mut self.ss_targets {
+                ss.hist_valid = false;
+            }
+            #[cfg(feature = "compute")]
+            if let Some(comp) = &mut self.compute {
+                comp.gdf.invalidate();
+            }
             self.frame_counter = 0;
         }
     }
@@ -382,9 +446,19 @@ impl DynamicGiPass {
             });
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             self.color_copy = Some((size, formats.color, tex, view));
+            self.gather_bgs = None;
+            self.filter_bgs = None;
+            self.render_bgs = None;
+        }
+        if self.ss_targets.as_ref().is_none_or(|s| s.size != size) {
+            self.ss_targets = Some(ScreenRadianceTargets::allocate(device, size));
+            self.gather_bgs = None;
+            self.filter_bgs = None;
             self.render_bgs = None;
         }
         if self.bound_target_size != size {
+            self.gather_bgs = None;
+            self.filter_bgs = None;
             self.render_bgs = None;
             self.bound_target_size = size;
         }
@@ -400,17 +474,86 @@ impl DynamicGiPass {
             false
         };
 
-        if self.render_bgs.is_none()
-            && let (Some(atlases), Some(depth_view), Some((_, _, _, color_view))) =
-                (&self.atlases, self.depth_copy.view(), &self.color_copy)
-        {
-            let bgs = std::array::from_fn(|slot| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("relic-ddgi-render-bg"),
-                    layout: &self.render_bgl,
-                    entries: &ColorHookBinding::with_entry(
-                        self.hook.as_ref(),
-                        &[
+        if !used_gpu_compute && self.dummy_gdf_view.is_none() {
+            self.dummy_gdf_view = Some(create_dummy_gdf_view(device, queue));
+        }
+
+        if let (Some(atlases), Some(depth_view), Some((_, _, _, color_view)), Some(ss)) = (
+            &self.atlases,
+            self.depth_copy.view(),
+            &self.color_copy,
+            &self.ss_targets,
+        ) {
+            if self.gather_bgs.is_none() {
+                let gdf_view = {
+                    #[cfg(feature = "compute")]
+                    {
+                        self.compute
+                            .as_ref()
+                            .map(|c| &c.gdf.view)
+                            .or(self.dummy_gdf_view.as_ref())
+                    }
+                    #[cfg(not(feature = "compute"))]
+                    {
+                        self.dummy_gdf_view.as_ref()
+                    }
+                };
+                if let Some(gv) = gdf_view {
+                    self.gather_bgs = Some(std::array::from_fn(|slot| {
+                        device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("relic-ddgi-gather-bg"),
+                            layout: &self.gather_bgl,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: self.uniform_buf.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(depth_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::TextureView(color_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &atlases.irr_view[slot],
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &atlases.mom_view[slot],
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 5,
+                                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 6,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &atlases.state_view[slot],
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 7,
+                                    resource: wgpu::BindingResource::TextureView(gv),
+                                },
+                            ],
+                        })
+                    }));
+                }
+            }
+            if self.filter_bgs.is_none() {
+                self.filter_bgs = Some(std::array::from_fn(|hslot| {
+                    let prev = 1 - hslot;
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("relic-ddgi-filter-bg"),
+                        layout: &self.filter_bgl,
+                        entries: &[
                             wgpu::BindGroupEntry {
                                 binding: 0,
                                 resource: self.uniform_buf.as_entire_binding(),
@@ -421,35 +564,90 @@ impl DynamicGiPass {
                             },
                             wgpu::BindGroupEntry {
                                 binding: 2,
-                                resource: wgpu::BindingResource::TextureView(color_view),
+                                resource: wgpu::BindingResource::TextureView(&ss.raw_view),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 3,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &atlases.irr_view[slot],
-                                ),
+                                resource: wgpu::BindingResource::TextureView(&ss.gbuf_view[hslot]),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 4,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &atlases.mom_view[slot],
-                                ),
+                                resource: wgpu::BindingResource::TextureView(&ss.hist_view[prev]),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 5,
-                                resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                                resource: wgpu::BindingResource::TextureView(&ss.gbuf_view[prev]),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 6,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &atlases.state_view[slot],
-                                ),
+                                resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
                             },
                         ],
-                    ),
-                })
-            });
-            self.render_bgs = Some(bgs);
+                    })
+                }));
+            }
+            if self.render_bgs.is_none() {
+                let bgs = std::array::from_fn(|idx| {
+                    let slot = idx / 2;
+                    let hslot = idx % 2;
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("relic-ddgi-render-bg"),
+                        layout: &self.render_bgl,
+                        entries: &ColorHookBinding::with_entry(
+                            self.hook.as_ref(),
+                            &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: self.uniform_buf.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(depth_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::TextureView(color_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &atlases.irr_view[slot],
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &atlases.mom_view[slot],
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 5,
+                                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 6,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &atlases.state_view[slot],
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 7,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &ss.hist_view[hslot],
+                                    ),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 8,
+                                    resource: wgpu::BindingResource::TextureView(
+                                        &ss.gbuf_view[hslot],
+                                    ),
+                                },
+                            ],
+                        ),
+                    })
+                });
+                self.render_bgs = Some(bgs);
+            }
         }
 
         let Some(atlases) = &mut self.atlases else {
@@ -488,6 +686,80 @@ impl DynamicGiPass {
         let vp = camera.view_proj();
         let inv_vp = vp.inverse();
         let (w_f, h_f) = (size.0 as f32, size.1 as f32);
+
+        let (prev_vp, ss_hist_valid) = self
+            .ss_targets
+            .as_ref()
+            .map_or((vp, false), |s| (s.prev_view_proj, s.hist_valid));
+        let grid_max = grid_min
+            + glam::Vec3::new(
+                (cfg.grid_dims[0] - 1) as f32,
+                (cfg.grid_dims[1] - 1) as f32,
+                (cfg.grid_dims[2] - 1) as f32,
+            ) * glam::Vec3::from_array(cfg.probe_spacing);
+
+        let (gdf_min_voxel, gdf_inv_size_band, gdf_dims_quads, used_gdf, dirty_voxels) = {
+            #[cfg(feature = "compute")]
+            if let Some(comp) = &mut self.compute {
+                comp.gdf.prepare_update(
+                    queue,
+                    grid_min,
+                    grid_max,
+                    glam::Vec3::from_array(cfg.probe_spacing),
+                    self.extractor.proxies(),
+                );
+                let vs = comp.gdf.voxel_size;
+                let gs = comp.gdf.gdf_size;
+                (
+                    [
+                        comp.gdf.gdf_min.x,
+                        comp.gdf.gdf_min.y,
+                        comp.gdf.gdf_min.z,
+                        vs.max_element().max(0.05),
+                    ],
+                    [1.0 / gs.x, 1.0 / gs.y, 1.0 / gs.z, comp.gdf.sdf_band],
+                    [
+                        gdf::GDF_DIM_X,
+                        gdf::GDF_DIM_Y,
+                        gdf::GDF_DIM_Z,
+                        comp.gdf.quad_indices.len() as u32,
+                    ],
+                    true,
+                    comp.gdf.last_dirty_voxels,
+                )
+            } else {
+                (
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0, 1.0, 1.0, 100.0],
+                    [1, 1, 1, 0],
+                    false,
+                    0,
+                )
+            }
+            #[cfg(not(feature = "compute"))]
+            {
+                let _ = grid_max;
+                (
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0, 1.0, 1.0, 100.0],
+                    [1, 1, 1, 0],
+                    false,
+                    0,
+                )
+            }
+        };
+        let temporal_alpha = if !ss_hist_valid || !history_valid || cfg.hysteresis <= 1e-4 {
+            1.0
+        } else {
+            (1.0 - cfg.hysteresis * 0.72).clamp(0.18, 0.55)
+        };
+        let dfao_strength = if used_gdf && cfg.contact_gi_intensity > 1e-4 {
+            0.88
+        } else if used_gdf {
+            0.35
+        } else {
+            0.0
+        };
 
         self.pending_uniforms = DynamicGiUniforms {
             view_proj: vp.to_cols_array_2d(),
@@ -551,6 +823,20 @@ impl DynamicGiPass {
                 cfg.contact_gi_radius,
                 (time_step & 63) as f32,
             ],
+            prev_view_proj: prev_vp.to_cols_array_2d(),
+            gdf_min_voxel,
+            gdf_inv_size_band,
+            gdf_dims_quads,
+            gi_filter_params: [
+                temporal_alpha,
+                if ss_hist_valid && history_valid {
+                    1.0
+                } else {
+                    0.0
+                },
+                dfao_strength,
+                0.0,
+            ],
             grid_dims: [
                 cfg.grid_dims[0],
                 cfg.grid_dims[1],
@@ -565,6 +851,12 @@ impl DynamicGiPass {
             ],
             lights: lighting.lights,
         };
+        if let Some(ss) = &mut self.ss_targets {
+            if ss.hist_valid {
+                ss.hist_slot = 1 - ss.hist_slot;
+            }
+            ss.prev_view_proj = vp;
+        }
         self.pending_cold_start = !history_valid;
         self.pending_config = Some(cfg);
         self.active_composite = cfg.irradiance_intensity > 1e-4
@@ -581,6 +873,16 @@ impl DynamicGiPass {
             proxy_count,
             light_count: lighting.light_count,
             used_gpu_compute,
+            used_gdf_sphere_trace: used_gdf,
+            gdf_dirty_voxels: dirty_voxels,
+            #[cfg(feature = "compute")]
+            surface_cache_entries: if used_gdf {
+                proxy_count * gdf::SC_CARDS_PER_PROXY as u32
+            } else {
+                0
+            },
+            #[cfg(not(feature = "compute"))]
+            surface_cache_entries: 0,
         };
 
         if !used_gpu_compute && let Some(atlases) = &mut self.atlases {
