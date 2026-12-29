@@ -57,7 +57,11 @@ pub struct StagingBelt {
     active_chunks: Vec<Chunk>,
     closed_chunks: Vec<Chunk>,
     free_chunks: Vec<Chunk>,
-    returned: Arc<Mutex<Vec<Chunk>>>,
+    /// Chunks awaiting async remap completion, owned directly by the belt (never captured in
+    /// `map_async` callbacks) so dropping the belt never leaves an `Arc<Device>` reference cycle.
+    pending_chunks: Vec<(u64, Chunk)>,
+    ready_ids: Arc<Mutex<Vec<u64>>>,
+    next_chunk_id: u64,
 }
 
 impl fmt::Debug for StagingBelt {
@@ -81,18 +85,27 @@ impl StagingBelt {
             active_chunks: Vec::new(),
             closed_chunks: Vec::new(),
             free_chunks: Vec::new(),
-            returned: Arc::new(Mutex::new(Vec::new())),
+            pending_chunks: Vec::new(),
+            ready_ids: Arc::new(Mutex::new(Vec::new())),
+            next_chunk_id: 0,
         }
     }
 
     fn receive_chunks(&mut self) {
         let mut guard = self
-            .returned
+            .ready_ids
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for mut chunk in guard.drain(..) {
-            chunk.offset = 0;
-            self.free_chunks.push(chunk);
+        for ready_id in guard.drain(..) {
+            if let Some(pos) = self
+                .pending_chunks
+                .iter()
+                .position(|(id, _)| *id == ready_id)
+            {
+                let (_, mut chunk) = self.pending_chunks.swap_remove(pos);
+                chunk.offset = 0;
+                self.free_chunks.push(chunk);
+            }
         }
     }
 
@@ -163,18 +176,21 @@ impl StagingBelt {
     pub fn recall(&mut self) {
         self.receive_chunks();
         for chunk in self.closed_chunks.drain(..) {
-            let returned = Arc::clone(&self.returned);
-            let buffer = chunk.buffer.clone();
-            buffer
+            let id = self.next_chunk_id;
+            self.next_chunk_id = self.next_chunk_id.wrapping_add(1);
+            let ready_ids = Arc::clone(&self.ready_ids);
+            chunk
+                .buffer
                 .slice(..)
                 .map_async(wgpu::MapMode::Write, move |res| {
                     if res.is_ok() {
-                        returned
+                        ready_ids
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push(chunk);
+                            .push(id);
                     }
                 });
+            self.pending_chunks.push((id, chunk));
         }
     }
 
@@ -183,16 +199,18 @@ impl StagingBelt {
         self.finish();
         self.receive_chunks();
         for chunk in self.closed_chunks.drain(..) {
-            let returned = Arc::clone(&self.returned);
-            let buffer = chunk.buffer.clone();
-            encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Write, .., move |res| {
+            let id = self.next_chunk_id;
+            self.next_chunk_id = self.next_chunk_id.wrapping_add(1);
+            let ready_ids = Arc::clone(&self.ready_ids);
+            encoder.map_buffer_on_submit(&chunk.buffer, wgpu::MapMode::Write, .., move |res| {
                 if res.is_ok() {
-                    returned
+                    ready_ids
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(chunk);
+                        .push(id);
                 }
             });
+            self.pending_chunks.push((id, chunk));
         }
     }
 }
