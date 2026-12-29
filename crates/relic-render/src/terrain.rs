@@ -312,25 +312,31 @@ fn upload_heightmap(
             slopes.extend([along_x, along_z].map(f32_to_f16_clamped));
         }
     }
-    let upload = |label, format, data: &[u8]| {
-        let texture = device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: hf.width(),
-                    height: hf.height(),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
+    let upload = |label, format, bytes_per_texel: u32, data: &[u8]| {
+        let size = wgpu::Extent3d {
+            width: hf.width(),
+            height: hf.height(),
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            texture.as_image_copy(),
             data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(hf.width().saturating_mul(bytes_per_texel)),
+                rows_per_image: Some(hf.height()),
+            },
+            size,
         );
         texture.create_view(&wgpu::TextureViewDescriptor::default())
     };
@@ -341,11 +347,13 @@ fn upload_heightmap(
         height_view: upload(
             "relic-terrain-heightmap",
             wgpu::TextureFormat::Rg8Unorm,
+            2,
             &heights,
         ),
         slope_view: upload(
             "relic-terrain-slopes",
             wgpu::TextureFormat::Rg16Float,
+            4,
             bytemuck::cast_slice(&slopes),
         ),
     }

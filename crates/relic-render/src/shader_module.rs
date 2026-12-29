@@ -79,6 +79,7 @@ pub(crate) fn create(
     hook: Option<HookShader<'_>>,
     patch: Option<Patch<'_>>,
 ) -> wgpu::ShaderModule {
+    rune_wgsl_gpu::install();
     let source = source(src, hook, patch);
     #[cfg(test)]
     tests::inspect(label, &source, hook.is_some());

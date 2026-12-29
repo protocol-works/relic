@@ -87,7 +87,11 @@ impl<'a, E: MeshDrawEncoder<'a>> MeshDrawEncoder<'a> for TrackedMeshEncoder<'a, 
     #[inline]
     fn set_mesh_vertex_buffer(&mut self, slot: u32, buffer_slice: wgpu::BufferSlice<'a>) {
         if let Some(tracked) = self.vertex_buffers.get_mut(slot as usize) {
-            if *tracked == Some(buffer_slice) {
+            if tracked.is_some_and(|prev| {
+                prev.buffer() == buffer_slice.buffer()
+                    && prev.offset() == buffer_slice.offset()
+                    && prev.size() == buffer_slice.size()
+            }) {
                 return;
             }
             *tracked = Some(buffer_slice);
@@ -102,7 +106,12 @@ impl<'a, E: MeshDrawEncoder<'a>> MeshDrawEncoder<'a> for TrackedMeshEncoder<'a, 
         index_format: wgpu::IndexFormat,
     ) {
         let next = (buffer_slice, index_format);
-        if self.index_buffer == Some(next) {
+        if self.index_buffer.is_some_and(|(prev, fmt)| {
+            fmt == index_format
+                && prev.buffer() == buffer_slice.buffer()
+                && prev.offset() == buffer_slice.offset()
+                && prev.size() == buffer_slice.size()
+        }) {
             return;
         }
         self.index_buffer = Some(next);

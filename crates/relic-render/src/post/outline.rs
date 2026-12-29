@@ -604,7 +604,7 @@ impl EffectComposer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        belt: Option<&mut wgpu::util::StagingBelt>,
+        belt: Option<&mut crate::upload::StagingBelt>,
         dst_view: &wgpu::TextureView,
         dst_format: wgpu::TextureFormat,
         dst_width: u32,

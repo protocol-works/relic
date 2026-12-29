@@ -324,7 +324,7 @@ pub struct Renderer {
     gpu_cull: gpu_cull::RendererGpuCull,
     gpu_timer: Option<crate::timing::GpuTimer>,
     gpu_timing_detail: crate::timing::GpuTimingDetail,
-    staging_belt: wgpu::util::StagingBelt,
+    staging_belt: crate::upload::StagingBelt,
     staging_belt_chunk_size: wgpu::BufferAddress,
     #[cfg(feature = "xr")]
     last_stereo_lighting_builds: u32,
@@ -355,6 +355,7 @@ impl Renderer {
         sphere_capacity: usize,
         ribbon_vertex_capacity: usize,
     ) -> Self {
+        rune_wgsl_gpu::install();
         let camera_binding = CameraBinding::new(device);
         let mesh_shared = Arc::new(SharedMeshPipelines::new(device, formats));
         let depth_camera_bg = mesh_shared
@@ -480,7 +481,7 @@ impl Renderer {
             gpu_cull: gpu_cull::RendererGpuCull::new(device),
             gpu_timer: None,
             gpu_timing_detail: crate::timing::GpuTimingDetail::Coarse,
-            staging_belt: wgpu::util::StagingBelt::new(
+            staging_belt: crate::upload::StagingBelt::new(
                 device.clone(),
                 crate::upload::DEFAULT_STAGING_BELT_CHUNK_SIZE,
             ),
@@ -497,20 +498,20 @@ impl Renderer {
         }
     }
 
-    /// Current [`wgpu::util::StagingBelt`] chunk size in bytes used for batched per-frame dynamic
+    /// Current [`crate::upload::StagingBelt`] chunk size in bytes used for batched per-frame dynamic
     /// buffer uploads.
     #[inline]
     pub fn staging_belt_chunk_size(&self) -> wgpu::BufferAddress {
         self.staging_belt_chunk_size
     }
 
-    /// Sets the [`wgpu::util::StagingBelt`] chunk size in bytes for future dynamic buffer uploads
+    /// Sets the [`crate::upload::StagingBelt`] chunk size in bytes for future dynamic buffer uploads
     /// (clamped to at least 64 KiB and aligned to [`wgpu::COPY_BUFFER_ALIGNMENT`]).
     pub fn set_staging_belt_chunk_size(&mut self, chunk_size: wgpu::BufferAddress) {
         let sanitized = crate::upload::sanitize_chunk_size(chunk_size);
         if sanitized != self.staging_belt_chunk_size {
             self.staging_belt_chunk_size = sanitized;
-            self.staging_belt = wgpu::util::StagingBelt::new(self.device.clone(), sanitized);
+            self.staging_belt = crate::upload::StagingBelt::new(self.device.clone(), sanitized);
         }
     }
 

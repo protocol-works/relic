@@ -176,7 +176,7 @@ impl DynamicGiPass {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        belt: &mut wgpu::util::StagingBelt,
+        belt: &mut crate::upload::StagingBelt,
         timer: Option<&PassTimer>,
     ) {
         #[cfg(not(feature = "compute"))]

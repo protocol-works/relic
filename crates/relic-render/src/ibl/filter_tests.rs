@@ -148,11 +148,41 @@ fn read_level(gpu: &GpuContext, cube: &wgpu::TextureView, size: u32, level: u32)
             label: Some("read-cube"),
             source: wgpu::ShaderSource::Wgsl(READ_CUBE_WGSL.into()),
         });
+    let bgl = gpu
+        .device
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("read-cube-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+    let pipeline_layout = gpu
+        .device
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("read-cube-layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
     let pipeline = gpu
         .device
         .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("read-cube"),
-            layout: None,
+            layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs"),
@@ -174,7 +204,7 @@ fn read_level(gpu: &GpuContext, cube: &wgpu::TextureView, size: u32, level: u32)
     let sampler = gpu.device.create_sampler(&Default::default());
     let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("read-cube"),
-        layout: &pipeline.get_bind_group_layout(0),
+        layout: &bgl,
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,

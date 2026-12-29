@@ -1,6 +1,6 @@
 # relic-render
 
-The portable `wgpu` renderer for [Relic](https://github.com/protocol-works/relic). Default builds
+The portable `rune-gpu` + `rune-wgsl` renderer (re-exported as `relic_render::wgpu`) for [Relic](https://github.com/protocol-works/relic). Default builds
 request `wgpu::Features::empty()` and use only uniform buffers, so they run on Metal, Vulkan, DX12
 and WebGPU, with `#![forbid(unsafe_code)]`.
 

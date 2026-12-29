@@ -50,15 +50,19 @@ pub fn supports_shader_f16(device: &wgpu::Device) -> bool {
     device.features().contains(SHADER_F16_FEATURES)
 }
 
-/// Optional [`wgpu::Features`] flag enabling subgroup / SIMDgroup collective operations
+/// Optional [`wgpu::Features`] flags enabling subgroup / SIMDgroup collective operations
 /// (`subgroupOr`) to scalarize Relic's clustered forward light loops across active lanes.
 pub const SUBGROUP_FEATURES: wgpu::Features = wgpu::Features::SUBGROUP;
 
-/// Returns [`SUBGROUP_FEATURES`] if `adapter` supports subgroup collective operations, or
-/// [`wgpu::Features::empty()`] otherwise.
+/// Returns [`SUBGROUP_FEATURES`] if `adapter` and the active WGSL compiler support subgroup
+/// collective operations, or [`wgpu::Features::empty()`] otherwise.
+///
+/// Note: `rune-wgsl` does not yet implement `enable subgroups;` / `subgroupOr`, so this returns
+/// [`wgpu::Features::empty()`] to route clustered forward passes through Relic's portable scalar
+/// path on all backends.
 #[inline]
-pub fn supported_subgroup_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    adapter.features() & SUBGROUP_FEATURES
+pub fn supported_subgroup_features(_adapter: &wgpu::Adapter) -> wgpu::Features {
+    wgpu::Features::empty()
 }
 
 /// Returns `true` when `device` was created with [`SUBGROUP_FEATURES`] enabled, allowing
@@ -68,55 +72,30 @@ pub fn supports_subgroups(device: &wgpu::Device) -> bool {
     device.features().contains(SUBGROUP_FEATURES)
 }
 
-/// Optional [`wgpu::Features`] flags enabling multisampled `D2Array` color/depth attachments
-/// (`2×` and `4×` MSAA on `2`-layer multiview targets via [`wgpu::Features::MULTISAMPLE_ARRAY`]
-/// plus [`wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`] for `2×` MSAA format
-/// capabilities).
-pub const MULTISAMPLE_ARRAY_FEATURES: wgpu::Features = wgpu::Features::MULTISAMPLE_ARRAY
-    .union(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+/// Optional [`wgpu::Features`] flags enabling multisampled `D2Array` color/depth attachments.
+///
+/// `rune-gpu` does not expose `wgpu`'s native-only `MULTISAMPLE_ARRAY` or
+/// `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES` extension flags, so multiview targets degrade
+/// cleanly to `1×` MSAA.
+pub const MULTISAMPLE_ARRAY_FEATURES: wgpu::Features = wgpu::Features::empty();
 
 /// Returns the subset of [`MULTISAMPLE_ARRAY_FEATURES`] supported by `adapter`.
-///
-/// [`wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`] is included only when the adapter
-/// renders the colour, HDR and depth formats at `2×` MSAA: some adapters offer the feature with
-/// `4×` and `8×` alone, and a device cannot be asked for its sample counts later.
-pub fn supported_multisample_array_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    let mut features = adapter.features() & MULTISAMPLE_ARRAY_FEATURES;
-    let formats = [
-        DEFAULT_COLOR_FORMAT,
-        wgpu::TextureFormat::Rgba16Float,
-        DEPTH_FORMAT,
-    ];
-    if !formats.into_iter().all(|format| {
-        adapter
-            .get_texture_format_features(format)
-            .flags
-            .sample_count_supported(2)
-    }) {
-        features.remove(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
-    }
-    features
+pub fn supported_multisample_array_features(_adapter: &wgpu::Adapter) -> wgpu::Features {
+    wgpu::Features::empty()
 }
 
-/// Returns `true` when `device` was created with [`wgpu::Features::MULTISAMPLE_ARRAY`] enabled,
-/// allowing multisampled `D2Array` attachments (`4×` MSAA, and `2×` MSAA when
-/// [`wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`] is also enabled).
+/// Returns `true` when `device` was created with multisampled `D2Array` attachment support.
 #[inline]
-pub fn supports_multisample_array(device: &wgpu::Device) -> bool {
-    device
-        .features()
-        .contains(wgpu::Features::MULTISAMPLE_ARRAY)
+pub fn supports_multisample_array(_device: &wgpu::Device) -> bool {
+    false
 }
 
 /// Optional [`wgpu::Features`] flags enabling single-pass stereoscopic multiview rendering
-/// (`VK_KHR_multiview` / `RenderPassDescriptor::multiview_mask`, `@builtin(view_index)`) together
-/// with multisampled `2`-layer `D2Array` (`2×`/`4×` MSAA) support where offered by the adapter.
+/// (`VK_KHR_multiview` / `RenderPassDescriptor::multiview_mask`, `@builtin(view_index)`).
 pub const MULTIVIEW_FEATURES: wgpu::Features =
     wgpu::Features::MULTIVIEW.union(MULTISAMPLE_ARRAY_FEATURES);
 
-/// Returns the subset of [`MULTIVIEW_FEATURES`] supported by `adapter` (always masked by
-/// `adapter.features()`, so adapters offering `MULTIVIEW` without `MULTISAMPLE_ARRAY` still enable
-/// `1×` multiview cleanly).
+/// Returns the subset of [`MULTIVIEW_FEATURES`] supported by `adapter`.
 pub fn supported_multiview_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     (adapter.features() & wgpu::Features::MULTIVIEW) | supported_multisample_array_features(adapter)
 }
@@ -131,24 +110,12 @@ pub fn supports_multiview(device: &wgpu::Device) -> bool {
 
 /// Normalizes a requested MSAA `samples` count (`1`, `2`, `4`) to the nearest sample count
 /// supported on `2`-layer `D2Array` multiview targets by `device`.
-///
-/// Falls back to `1` when [`supports_multisample_array`] is `false`, to `2` when `samples == 2`
-/// and [`wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`] is enabled, and to `4` for
-/// `samples >= 3` (or `samples == 2` without adapter-specific format features).
 #[inline]
 pub fn normalize_multiview_samples(device: &wgpu::Device, samples: u32) -> u32 {
     if samples <= 1 || !supports_multisample_array(device) {
         return 1;
     }
-    if samples == 2
-        && device
-            .features()
-            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-    {
-        2
-    } else {
-        4
-    }
+    4
 }
 
 /// Returns `true` when `device` supports single-pass multiview rendering at the exact requested
@@ -158,12 +125,6 @@ pub fn supports_multiview_samples(device: &wgpu::Device, samples: u32) -> bool {
     supports_multiview(device)
         && match samples {
             0 | 1 => true,
-            2 => {
-                supports_multisample_array(device)
-                    && device
-                        .features()
-                        .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-            }
             4 => supports_multisample_array(device),
             _ => false,
         }
@@ -449,6 +410,7 @@ impl GpuContext {
 
     /// Async form of [`Self::headless_with`].
     pub async fn headless_with_async(options: GpuContextOptions) -> Result<Self, RenderError> {
+        rune_wgsl_gpu::install();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {

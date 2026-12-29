@@ -380,7 +380,11 @@ mod tests {
                 ps.draw(&dl4_queue, &mut rpass, &cam);
             }
             dl4_queue.submit([enc.finish()]);
-            assert!(pollster::block_on(err_scope.pop()).is_none());
+            let err = pollster::block_on(err_scope.pop());
+            assert!(
+                err.is_none(),
+                "unexpected validation error on downlevel compute device: {err:?}"
+            );
         }
     }
 }

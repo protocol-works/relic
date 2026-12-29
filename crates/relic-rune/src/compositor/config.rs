@@ -193,12 +193,9 @@ impl<S: 'static> RelicConfig<S> {
     /// let config = RelicConfig::<AppState>::new().features(TEXTURE_COMPRESSION_FEATURES);
     /// ```
     ///
-    /// This is off by default because it has a cost on macOS: Rune's native Metal backend, the
-    /// default there, offers neither BC nor ASTC. When a compositor wants a feature that backend
-    /// lacks, Rune draws the **whole app** (2D UI included) with wgpu instead and reports a
-    /// one-time `GpuBackendFeatureFallback` diagnostic. Opt in when texture memory matters more
-    /// to your app than Rune's native renderer; on other platforms Rune already draws with wgpu
-    /// and the request is free.
+    /// `rune-gpu` enables the subset of BC, ASTC, and ETC2 formats supported directly by the host
+    /// GPU (including BC and ASTC on Apple Silicon Metal), falling back transparently to decoded
+    /// RGBA8 uploads for any format the adapter does not offer.
     #[must_use]
     pub fn features(mut self, features: wgpu::Features) -> Self {
         self.features = features;

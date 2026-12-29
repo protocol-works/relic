@@ -75,6 +75,7 @@ pub struct BlitPass {
 impl BlitPass {
     /// Creates the shader, layout, and a linear sampler.
     pub fn new(device: &wgpu::Device) -> Self {
+        rune_wgsl_gpu::install();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-blit-shader"),
             source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),

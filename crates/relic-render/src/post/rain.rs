@@ -190,7 +190,7 @@ impl RainStage {
         &self,
         cx: &StageCx<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        belt: Option<&mut wgpu::util::StagingBelt>,
+        belt: Option<&mut crate::upload::StagingBelt>,
         config: &RainConfig,
     ) {
         let (Some(p), Some(out), Some(bg)) = (&self.pipeline, &self.out, &self.bind_group) else {

@@ -497,7 +497,7 @@ impl CinematicStage {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        belt: Option<&mut wgpu::util::StagingBelt>,
+        belt: Option<&mut crate::upload::StagingBelt>,
         args: &CinematicEncodeArgs<'_>,
     ) {
         let key = (args.dst_format, args.depth_msaa);

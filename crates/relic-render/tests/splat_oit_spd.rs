@@ -321,9 +321,14 @@ fn oit_depth_tests_against_opaque_geometry() {
     let rgba = target.read_rgba(&gpu.device, &gpu.queue).unwrap();
     let left_red = pixel(&rgba, W / 3, H / 2);
     let right_occluded = pixel(&rgba, (W * 2) / 3, H / 2);
+    let rgba_ref = &rgba;
+    let max_red_px = (0..H)
+        .flat_map(|y| (0..W).map(move |x| (x, y, pixel(rgba_ref, x, y))))
+        .max_by_key(|(_, _, p)| p[0].saturating_sub(p[1].max(p[2])))
+        .unwrap_or((0, 0, [0; 4]));
     assert!(
         left_red[0] > 180,
-        "front splat should be visible over opaque box, got {left_red:?}"
+        "front splat should be visible over opaque box, got {left_red:?} (right={right_occluded:?}, max_red_px={max_red_px:?})"
     );
     assert!(
         right_occluded[1].abs_diff(right_occluded[0]) <= 2,

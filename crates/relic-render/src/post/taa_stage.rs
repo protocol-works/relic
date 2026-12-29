@@ -604,7 +604,7 @@ impl TaaStage {
         &mut self,
         cx: &StageCx<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        belt: Option<&mut wgpu::util::StagingBelt>,
+        belt: Option<&mut crate::upload::StagingBelt>,
     ) {
         let Some(plan) = self.plan.take() else {
             return;
@@ -833,9 +833,149 @@ mod tests {
     /// frame. Native validation lets it pass.
     #[test]
     fn depth_is_never_read_through_the_filtering_sampler() {
-        use wgpu::naga::front::wgsl;
-        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
-        use wgpu::naga::{ImageClass, TypeInner};
+        use std::collections::HashSet;
+
+        use rune_wgsl::ast::{Expr, Stmt};
+
+        fn visit_expr(
+            expr: &Expr,
+            depth_globals: &HashSet<&str>,
+            sampler_globals: &HashSet<&str>,
+            depth_reads: &mut usize,
+        ) {
+            match expr {
+                Expr::Lit(_) | Expr::Ident(_) => {}
+                Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
+                    visit_expr(expr, depth_globals, sampler_globals, depth_reads);
+                }
+                Expr::Binary { left, right, .. }
+                | Expr::Index {
+                    base: left,
+                    index: right,
+                } => {
+                    visit_expr(left, depth_globals, sampler_globals, depth_reads);
+                    visit_expr(right, depth_globals, sampler_globals, depth_reads);
+                }
+                Expr::Call { args, .. } => {
+                    let mut depth_arg: Option<&str> = None;
+                    let mut sampler_arg: Option<&str> = None;
+                    for arg in args {
+                        if let Expr::Ident(name) = arg {
+                            if depth_globals.contains(name.as_str()) {
+                                depth_arg = Some(name.as_str());
+                            }
+                            if sampler_globals.contains(name.as_str()) {
+                                sampler_arg = Some(name.as_str());
+                            }
+                        }
+                        visit_expr(arg, depth_globals, sampler_globals, depth_reads);
+                    }
+                    if let (Some(depth_name), Some(sampler_name)) = (depth_arg, sampler_arg) {
+                        assert_eq!(sampler_name, "depth_sampler", "{depth_name}");
+                        *depth_reads += 1;
+                    }
+                }
+            }
+        }
+
+        fn visit_stmts(
+            stmts: &[Stmt],
+            depth_globals: &HashSet<&str>,
+            sampler_globals: &HashSet<&str>,
+            depth_reads: &mut usize,
+        ) {
+            for stmt in stmts {
+                match stmt {
+                    Stmt::Block(inner) => {
+                        visit_stmts(inner, depth_globals, sampler_globals, depth_reads);
+                    }
+                    Stmt::Let { init, .. } | Stmt::Const { init, .. } => {
+                        visit_expr(init, depth_globals, sampler_globals, depth_reads);
+                    }
+                    Stmt::Var { init: Some(e), .. }
+                    | Stmt::PhonyAssign { rhs: e, .. }
+                    | Stmt::Return { value: Some(e), .. }
+                    | Stmt::Expr(e) => {
+                        visit_expr(e, depth_globals, sampler_globals, depth_reads);
+                    }
+                    Stmt::Var { init: None, .. }
+                    | Stmt::Return { value: None, .. }
+                    | Stmt::Break(_)
+                    | Stmt::Continue(_)
+                    | Stmt::Discard(_) => {}
+                    Stmt::Assign { lhs, rhs, .. } => {
+                        visit_expr(lhs, depth_globals, sampler_globals, depth_reads);
+                        visit_expr(rhs, depth_globals, sampler_globals, depth_reads);
+                    }
+                    Stmt::IncrDecr { lhs, .. } => {
+                        visit_expr(lhs, depth_globals, sampler_globals, depth_reads);
+                    }
+                    Stmt::If {
+                        cond,
+                        then_body,
+                        else_body,
+                        ..
+                    } => {
+                        visit_expr(cond, depth_globals, sampler_globals, depth_reads);
+                        visit_stmts(then_body, depth_globals, sampler_globals, depth_reads);
+                        if let Some(eb) = else_body {
+                            visit_stmts(eb, depth_globals, sampler_globals, depth_reads);
+                        }
+                    }
+                    Stmt::For {
+                        init,
+                        cond,
+                        update,
+                        body,
+                        ..
+                    } => {
+                        if let Some(i) = init {
+                            visit_stmts(
+                                std::slice::from_ref(i),
+                                depth_globals,
+                                sampler_globals,
+                                depth_reads,
+                            );
+                        }
+                        if let Some(c) = cond {
+                            visit_expr(c, depth_globals, sampler_globals, depth_reads);
+                        }
+                        if let Some(u) = update {
+                            visit_stmts(
+                                std::slice::from_ref(u),
+                                depth_globals,
+                                sampler_globals,
+                                depth_reads,
+                            );
+                        }
+                        visit_stmts(body, depth_globals, sampler_globals, depth_reads);
+                    }
+                    Stmt::While { cond, body, .. } => {
+                        visit_expr(cond, depth_globals, sampler_globals, depth_reads);
+                        visit_stmts(body, depth_globals, sampler_globals, depth_reads);
+                    }
+                    Stmt::Loop {
+                        body, continuing, ..
+                    } => {
+                        visit_stmts(body, depth_globals, sampler_globals, depth_reads);
+                        if let Some(cont) = continuing {
+                            visit_stmts(cont, depth_globals, sampler_globals, depth_reads);
+                        }
+                    }
+                    Stmt::Switch {
+                        selector, cases, ..
+                    } => {
+                        visit_expr(selector, depth_globals, sampler_globals, depth_reads);
+                        for case in cases {
+                            for sel in &case.selectors {
+                                visit_expr(sel, depth_globals, sampler_globals, depth_reads);
+                            }
+                            visit_stmts(&case.body, depth_globals, sampler_globals, depth_reads);
+                        }
+                    }
+                }
+            }
+        }
 
         let bodies = [
             (false, TAA_RESOLVE_WGSL, TAA_UPSCALE_WGSL),
@@ -843,27 +983,37 @@ mod tests {
         ];
         for (f16, resolve, upscale) in bodies {
             let source = fullscreen_source(Some(false), f16, &format!("{resolve}\n{upscale}"));
-            let module = wgsl::parse_str(&source).expect("the resolve parses");
-            let info = Validator::new(ValidationFlags::all(), Capabilities::all())
-                .validate(&module)
-                .expect("the resolve validates");
+            let validated = rune_wgsl::parse_and_validate_with_caps(
+                &source,
+                rune_wgsl::WgslCapabilities::empty(),
+            )
+            .expect("the resolve validates");
+            let ast = rune_wgsl::parser::parse_module(&source).expect("the resolve parses");
+            let depth_globals: HashSet<&str> = validated
+                .globals()
+                .iter()
+                .filter(|g| matches!(g.ty, rune_wgsl::Type::TextureDepth2d))
+                .map(|g| g.name.as_str())
+                .collect();
+            let sampler_globals: HashSet<&str> = validated
+                .globals()
+                .iter()
+                .filter(|g| {
+                    matches!(
+                        g.ty,
+                        rune_wgsl::Type::Sampler | rune_wgsl::Type::SamplerComparison
+                    )
+                })
+                .map(|g| g.name.as_str())
+                .collect();
             let mut depth_reads = 0;
-            for entry in 0..module.entry_points.len() {
-                for pair in &info.get_entry_point(entry).sampling_set {
-                    let image = &module.global_variables[pair.image];
-                    let sampler = module.global_variables[pair.sampler].name.as_deref();
-                    let depth = matches!(
-                        module.types[image.ty].inner,
-                        TypeInner::Image {
-                            class: ImageClass::Depth { .. },
-                            ..
-                        }
-                    );
-                    if depth {
-                        assert_eq!(sampler, Some("depth_sampler"), "{:?}", image.name);
-                        depth_reads += 1;
-                    }
-                }
+            for func in &ast.functions {
+                visit_stmts(
+                    &func.body,
+                    &depth_globals,
+                    &sampler_globals,
+                    &mut depth_reads,
+                );
             }
             assert!(depth_reads > 0, "nothing was checked");
         }

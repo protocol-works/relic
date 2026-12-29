@@ -489,7 +489,7 @@ impl AerialPerspectiveStage {
         &self,
         cx: &StageCx<'_>,
         encoder: &mut wgpu::CommandEncoder,
-        belt: Option<&mut wgpu::util::StagingBelt>,
+        belt: Option<&mut crate::upload::StagingBelt>,
         sources: &AerialPerspectiveSources,
     ) {
         let (Some(pipe), Some(out), Some((_, bg))) = (&self.pipeline, &self.out, &self.bind_group)

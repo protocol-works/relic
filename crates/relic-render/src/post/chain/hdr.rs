@@ -278,7 +278,7 @@ impl EffectComposer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        mut belt: Option<&mut wgpu::util::StagingBelt>,
+        mut belt: Option<&mut crate::upload::StagingBelt>,
         camera: &Camera,
     ) {
         let mask = self.lazy.mask;
@@ -602,7 +602,7 @@ fn encode_environment_stages(
     cx: &StageCx<'_>,
     mask: u16,
     encoder: &mut wgpu::CommandEncoder,
-    mut belt: Option<&mut wgpu::util::StagingBelt>,
+    mut belt: Option<&mut crate::upload::StagingBelt>,
     cfg: &PostProcessConfig,
     #[cfg(feature = "aerial-perspective")] aerial_sources: Option<&AerialPerspectiveSources>,
     #[cfg(feature = "volumetric-clouds")] cloud_sources: Option<&VolumetricCloudSources>,
@@ -639,7 +639,7 @@ fn encode_lighting_stages(
     cx: &StageCx<'_>,
     mask: u16,
     encoder: &mut wgpu::CommandEncoder,
-    mut belt: Option<&mut wgpu::util::StagingBelt>,
+    mut belt: Option<&mut crate::upload::StagingBelt>,
     cfg: &PostProcessConfig,
     #[cfg(feature = "postfx-extended")] shaft_sources: Option<
         &crate::post::shafts::LightShaftSources,

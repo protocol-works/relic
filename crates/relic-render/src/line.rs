@@ -778,17 +778,14 @@ mod tests {
 
     #[test]
     fn line_no_fog_wgsl_f32_and_f16_validate() {
-        use wgpu::naga::front::wgsl;
-        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
-
-        for (label, src, caps) in [
-            ("f32", LINE_NO_FOG_WGSL, Capabilities::empty()),
-            ("f16", LINE_NO_FOG_F16_WGSL, Capabilities::SHADER_FLOAT16),
+        for (label, src, expect_f16) in [
+            ("f32", LINE_NO_FOG_WGSL, false),
+            ("f16", LINE_NO_FOG_F16_WGSL, true),
         ] {
-            let module = wgsl::parse_str(src).unwrap_or_else(|e| panic!("parse {label}: {e}"));
-            Validator::new(ValidationFlags::all(), caps)
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("validate {label}: {e}"));
+            let validated =
+                rune_wgsl::parse_and_validate_with_caps(src, rune_wgsl::WgslCapabilities::empty())
+                    .unwrap_or_else(|e| panic!("validate {label}: {e}"));
+            assert_eq!(validated.enables_f16(), expect_f16);
         }
     }
 }

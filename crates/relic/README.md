@@ -1,7 +1,7 @@
 # relic
 
 The facade crate for [Relic](https://github.com/protocol-works/relic), a small, portable,
-Three.js-style 3D engine for Rust on `wgpu` + `glam`. It re-exports
+Three.js-style 3D engine for Rust on `rune-gpu` + `glam`. It re-exports
 [`relic-core`](../relic-core), [`relic-physics`](../relic-physics) and
 [`relic-render`](../relic-render), plus `relic::glam` and `relic::wgpu`, behind one import:
 

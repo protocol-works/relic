@@ -705,48 +705,46 @@ fn cs_polish_tagged(
     }
     workgroupBarrier();
 
-    if atomicLoad(&wg_polish_moved) == 0u {
-        let out_c = base_c + i32(lid.x);
-        let out_r = base_r + i32(lid.y);
-        if out_c < cols && out_r < rows {
-            let g_idx = u32(out_r * cols + out_c);
-            dst_verts[g_idx] = src_verts[g_idx];
-        }
-        return;
-    }
+    let tile_moved = atomicLoad(&wg_polish_moved) != 0u;
 
-    for (var slot: u32 = flat_tid; slot < 324u; slot = slot + 64u) {
-        let lx = i32(slot % 18u);
-        let ly = i32(slot / 18u);
-        if lx >= 2 && lx < 16 && ly >= 2 && ly < 16 {
-            polish_tile_a[slot] = polish_tile_eval(
-                polish_tile_b[slot], polish_tile_b[slot - 1u], polish_tile_b[slot + 1u],
-                polish_tile_b[slot - 18u], polish_tile_b[slot + 18u], max_dx, max_dy, aspect_wy,
-            );
+    if tile_moved {
+        for (var slot: u32 = flat_tid; slot < 324u; slot = slot + 64u) {
+            let lx = i32(slot % 18u);
+            let ly = i32(slot / 18u);
+            if lx >= 2 && lx < 16 && ly >= 2 && ly < 16 {
+                polish_tile_a[slot] = polish_tile_eval(
+                    polish_tile_b[slot], polish_tile_b[slot - 1u], polish_tile_b[slot + 1u],
+                    polish_tile_b[slot - 18u], polish_tile_b[slot + 18u], max_dx, max_dy, aspect_wy,
+                );
+            }
         }
     }
     workgroupBarrier();
 
-    for (var slot: u32 = flat_tid; slot < 324u; slot = slot + 64u) {
-        let lx = i32(slot % 18u);
-        let ly = i32(slot / 18u);
-        if lx >= 3 && lx < 15 && ly >= 3 && ly < 15 {
-            polish_tile_b[slot] = polish_tile_eval(
-                polish_tile_a[slot], polish_tile_a[slot - 1u], polish_tile_a[slot + 1u],
-                polish_tile_a[slot - 18u], polish_tile_a[slot + 18u], max_dx, max_dy, aspect_wy,
-            );
+    if tile_moved {
+        for (var slot: u32 = flat_tid; slot < 324u; slot = slot + 64u) {
+            let lx = i32(slot % 18u);
+            let ly = i32(slot / 18u);
+            if lx >= 3 && lx < 15 && ly >= 3 && ly < 15 {
+                polish_tile_b[slot] = polish_tile_eval(
+                    polish_tile_a[slot], polish_tile_a[slot - 1u], polish_tile_a[slot + 1u],
+                    polish_tile_a[slot - 18u], polish_tile_a[slot + 18u], max_dx, max_dy, aspect_wy,
+                );
+            }
         }
     }
     workgroupBarrier();
 
-    for (var slot: u32 = flat_tid; slot < 324u; slot = slot + 64u) {
-        let lx = i32(slot % 18u);
-        let ly = i32(slot / 18u);
-        if lx >= 4 && lx < 14 && ly >= 4 && ly < 14 {
-            polish_tile_a[slot] = polish_tile_eval(
-                polish_tile_b[slot], polish_tile_b[slot - 1u], polish_tile_b[slot + 1u],
-                polish_tile_b[slot - 18u], polish_tile_b[slot + 18u], max_dx, max_dy, aspect_wy,
-            );
+    if tile_moved {
+        for (var slot: u32 = flat_tid; slot < 324u; slot = slot + 64u) {
+            let lx = i32(slot % 18u);
+            let ly = i32(slot / 18u);
+            if lx >= 4 && lx < 14 && ly >= 4 && ly < 14 {
+                polish_tile_a[slot] = polish_tile_eval(
+                    polish_tile_b[slot], polish_tile_b[slot - 1u], polish_tile_b[slot + 1u],
+                    polish_tile_b[slot - 18u], polish_tile_b[slot + 18u], max_dx, max_dy, aspect_wy,
+                );
+            }
         }
     }
     workgroupBarrier();
@@ -754,20 +752,20 @@ fn cs_polish_tagged(
     let out_c = base_c + i32(lid.x);
     let out_r = base_r + i32(lid.y);
     if out_c < cols && out_r < rows {
-        let out_slot = (lid.y + 5u) * 18u + (lid.x + 5u);
-        let final_v = polish_tile_eval(
-            polish_tile_a[out_slot],
-            polish_tile_a[out_slot - 1u],
-            polish_tile_a[out_slot + 1u],
-            polish_tile_a[out_slot - 18u],
-            polish_tile_a[out_slot + 18u],
-            max_dx,
-            max_dy,
-            aspect_wy,
-        );
         let g_idx = u32(out_r * cols + out_c);
         var out_vert = src_verts[g_idx];
-        if out_vert.pos_inv_mass.w > 0.0 {
+        if tile_moved && out_vert.pos_inv_mass.w > 0.0 {
+            let out_slot = (lid.y + 5u) * 18u + (lid.x + 5u);
+            let final_v = polish_tile_eval(
+                polish_tile_a[out_slot],
+                polish_tile_a[out_slot - 1u],
+                polish_tile_a[out_slot + 1u],
+                polish_tile_a[out_slot - 18u],
+                polish_tile_a[out_slot + 18u],
+                max_dx,
+                max_dy,
+                aspect_wy,
+            );
             let total_delta = final_v.xyz - out_vert.pos_inv_mass.xyz;
             out_vert.pos_inv_mass = vec4<f32>(final_v.xyz, out_vert.pos_inv_mass.w);
             out_vert.prev_or_vel = vec4<f32>(

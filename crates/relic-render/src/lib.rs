@@ -294,7 +294,7 @@ pub use timing::{
     GPU_TIMING_FEATURES, GpuTimingDetail, GpuTimings, supported_gpu_timing_features,
     supports_gpu_timings,
 };
-pub use upload::DEFAULT_STAGING_BELT_CHUNK_SIZE;
+pub use upload::{DEFAULT_STAGING_BELT_CHUNK_SIZE, StagingBelt};
 #[cfg(feature = "vat")]
 pub use vat::{GpuVatCarrierVertex, VatCarrierKey, VatEvalMode, VatMeshPass, VatUniforms};
 #[cfg(feature = "virtual-shadows")]
@@ -320,5 +320,13 @@ pub use xr::{
     StereoSwapchainAttachments, StereoTarget,
 };
 
-/// Re-export of the `wgpu` version Relic is built against.
-pub use wgpu;
+/// Re-export of the GPU backend (`rune-gpu`) Relic is built against, with `util::StagingBelt`.
+pub mod wgpu {
+    pub use ::wgpu::*;
+
+    /// Utility helpers (`DeviceExt`, `BufferInitDescriptor`, and Relic's safe [`crate::StagingBelt`]).
+    pub mod util {
+        pub use crate::upload::StagingBelt;
+        pub use ::wgpu::util::*;
+    }
+}

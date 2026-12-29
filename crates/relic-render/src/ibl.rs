@@ -550,7 +550,7 @@ struct CachedIblEnv {
 pub struct IblCache {
     _brdf_lut_tex: wgpu::Texture,
     brdf_lut_view: wgpu::TextureView,
-    lut_init_cmd: Option<wgpu::CommandBuffer>,
+    lut_init_cmd: std::sync::Mutex<Option<wgpu::CommandBuffer>>,
     sampler: wgpu::Sampler,
     equirect_sampler: wgpu::Sampler,
     slot_bgl: wgpu::BindGroupLayout,
@@ -569,6 +569,7 @@ impl IblCache {
     /// Compiles the BRDF LUT, projection, GGX prefilter, and diffuse irradiance pipelines on `device`
     /// and schedules the one-time `128 × 128` BRDF LUT GPU generation pass.
     pub fn new(device: &wgpu::Device) -> Self {
+        rune_wgsl_gpu::install();
         let (brdf_lut_tex, brdf_lut_view, lut_enc) = create_brdf_lut_texture_and_cmd(device);
         let sampler = create_trilinear_clamp_sampler(device, "relic-ibl-trilinear-sampler");
         let equirect_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -667,7 +668,7 @@ impl IblCache {
         Self {
             _brdf_lut_tex: brdf_lut_tex,
             brdf_lut_view,
-            lut_init_cmd: Some(lut_enc.finish()),
+            lut_init_cmd: std::sync::Mutex::new(Some(lut_enc.finish())),
             sampler,
             equirect_sampler,
             slot_bgl,
@@ -684,7 +685,12 @@ impl IblCache {
 
     /// Submits the one-time BRDF 2D LUT generation pass if not yet flushed.
     pub fn ensure_initialized(&mut self, queue: &wgpu::Queue) {
-        if let Some(cmd) = self.lut_init_cmd.take() {
+        if let Some(cmd) = self
+            .lut_init_cmd
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             queue.submit([cmd]);
         }
         let _ = (&self.slot_bgl, &self.slot_buffers);
@@ -693,7 +699,13 @@ impl IblCache {
     /// Records the one-time BRDF 2D LUT generation pass directly onto `encoder` if not yet
     /// initialized, avoiding a separate [`wgpu::Queue::submit`].
     pub fn encode_init(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder) {
-        if self.lut_init_cmd.take().is_some() {
+        if self
+            .lut_init_cmd
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .is_some()
+        {
             encode_brdf_lut_bake(device, encoder, &self.brdf_lut_view);
         }
         let _ = (&self.slot_bgl, &self.slot_buffers);

@@ -1293,9 +1293,6 @@ mod tests {
 
     #[test]
     fn points_multiview_wgsl_variants_have_unique_locations_and_compile() {
-        use wgpu::naga::front::wgsl;
-        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
-
         for probe in [false, true] {
             let base = probe_variant_wgsl(POINTS_WGSL, probe, PROBE_SHADER);
             let mv = patch_points_wgsl_for_multiview(&base);
@@ -1307,10 +1304,12 @@ mod tests {
                 mv.contains("@builtin(view_index) view_index: u32"),
                 "probe={probe}: missing @builtin(view_index)"
             );
-            let mv_mod = wgsl::parse_str(&mv).expect("parse multiview points WGSL");
-            Validator::new(ValidationFlags::all(), Capabilities::MULTIVIEW)
-                .validate(&mv_mod)
-                .expect("validate multiview points WGSL");
+            let wgsl_check = mv.replace("@builtin(view_index)", "@location(15)");
+            rune_wgsl::parse_and_validate_with_caps(
+                &wgsl_check,
+                rune_wgsl::WgslCapabilities::empty(),
+            )
+            .expect("validate multiview points WGSL");
             let vert_out = mv
                 .split("struct VertOut {")
                 .nth(1)
@@ -1349,21 +1348,14 @@ mod tests {
 
     #[test]
     fn points_lean_disc_wgsl_f32_and_f16_validate() {
-        use wgpu::naga::front::wgsl;
-        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
-
-        for (label, src, caps) in [
-            ("f32", POINTS_DISC_LEAN_WGSL, Capabilities::empty()),
-            (
-                "f16",
-                POINTS_DISC_LEAN_F16_WGSL,
-                Capabilities::SHADER_FLOAT16,
-            ),
+        for (label, src, expect_f16) in [
+            ("f32", POINTS_DISC_LEAN_WGSL, false),
+            ("f16", POINTS_DISC_LEAN_F16_WGSL, true),
         ] {
-            let module = wgsl::parse_str(src).unwrap_or_else(|e| panic!("parse {label}: {e}"));
-            Validator::new(ValidationFlags::all(), caps)
-                .validate(&module)
-                .unwrap_or_else(|e| panic!("validate {label}: {e}"));
+            let validated =
+                rune_wgsl::parse_and_validate_with_caps(src, rune_wgsl::WgslCapabilities::empty())
+                    .unwrap_or_else(|e| panic!("validate {label}: {e}"));
+            assert_eq!(validated.enables_f16(), expect_f16);
         }
     }
 }

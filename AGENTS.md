@@ -9,7 +9,7 @@ file via `@AGENTS.md`; keep durable repository rules here.
 crates/relic-core/      GPU- & UI-free core (`glam` only): keyed Scene, NodeMut, SceneHost/Cx3d, PBR/IBL, loaders, gizmos, BVH, curves/shapes/sweeps, TrueType fonts & 3D text
 crates/relic-physics/   GPU- & UI-free physics (`glam` + relic-core): deterministic PhysicsWorld, joints, queries, damped springs, SpringCamera, Map/Arcball/Fly camera rigs
 crates/relic-image/     GPU- & UI-free image decoding (`relic-core` + `png`, `zune-jpeg`): PNG/JPEG and opt-in `ktx2` / `webp` into `Texture2D`
-crates/relic-render/    wgpu renderer (`Features::empty()` default + opt-in `compute`): Renderer, ViewportPool, EffectComposer, IBL/CSM passes
+crates/relic-render/    rune-gpu (`wgpu`) + `rune-wgsl` renderer (`Features::empty()` default + opt-in `compute`): Renderer, ViewportPool, EffectComposer, IBL/CSM passes
 crates/relic/           standalone facade + `relic::prelude::*` (no logic; opt-in `compute`, `image`, `ktx2`, `webp`)
 crates/relic-rune/      sole Rune UI bridge: `relic_rune::prelude::*`, RelicAppExt, RelicCompositor, RelicElExt, Scene3d, Canvas3d, ViewportSlot
 examples/scenes/        shared GPU- & UI-free showcase scenes (Sculpture, Materials, Raycast, PostFX, Studio, Physics) + `feature` scene registry
@@ -19,19 +19,19 @@ scripts/                check.sh, file-size.sh (+ file-size-exceptions.txt), che
 ```
 
 - **`relic-core`, `relic-physics`, and `relic-image` never depend on `wgpu`, `winit`, `rune`, or any GPU/UI crate.**
-- **`relic-render` owns `wgpu`:** default builds require only `wgpu::Features::empty()`,
-  `Limits::downlevel_defaults()`, uniform buffers, and portable WGSL. Opt-in `--features compute`
-  adds baseline WebGPU compute shaders & storage buffers (`GpuParticleSystem`, `GpuSpringCloth`) —
-  still `wgpu::Features::empty()`, with runtime `supports_compute` graceful fallback.
+- **`relic-render` owns `rune-gpu` (re-exported as `wgpu`) + `rune-wgsl`:** default builds require
+  only `wgpu::Features::empty()`, `Limits::downlevel_defaults()`, uniform buffers, and portable
+  WGSL. Opt-in `--features compute` adds baseline WebGPU compute shaders & storage buffers
+  (`GpuParticleSystem`, `GpuSpringCloth`) — still `wgpu::Features::empty()`, with runtime
+  `supports_compute` graceful fallback.
 - **Optional `wgpu` features are opt-in only.** Library defaults (`GpuContext::headless()`,
   `GpuContextOptions::default()`, `RelicConfig::new()`) always request `Features::empty()`. An
   application may opt in through an explicit API (for example
   `GpuContextOptions::with_texture_compression`); the request is masked with `adapter.features()`
   so device creation cannot fail on it, and the path without the feature stays tested.
-- **`relic-rune` is the sole Rune bridge** (excluded from the root workspace alongside
-  `examples/rune-embed` so core crates stay pure crates.io `wgpu` + `glam` with zero
-  `[patch.crates-io]` overrides). Read [`ARCHITECTURE.md`](ARCHITECTURE.md) before changing pass
-  ordering or coordinate conventions.
+- **`relic-rune` is the sole Rune UI bridge** (sharing the exact pinned `rune-gpu` revision with
+  `relic-render` and `examples/rune-embed` with zero `[patch.crates-io]` overrides). Read
+  [`ARCHITECTURE.md`](ARCHITECTURE.md) before changing pass ordering or coordinate conventions.
 
 ## Commands
 
@@ -88,10 +88,10 @@ Toolchain: Rust `1.99.1`, edition `2024` (`rust-toolchain.toml`).
 - **File sizes (`scripts/file-size.sh`):** keep Rust files under `800` non-test lines (`1500` hard
   cap; `1000` test-module warning). Legacy >1500-line ceilings in `scripts/file-size-exceptions.txt`
   only ratchet down — split a submodule before adding to a capped file.
-- **Rune pin parity (`scripts/check-rune-pins.sh`):** every Rune git dependency and
-  `[patch.crates-io]` entry in `crates/relic-rune/Cargo.toml` and `examples/rune-embed/Cargo.toml`
-  must share one identical `(git URL, rev)` matching `examples/rune-embed/Cargo.lock` with zero
-  unused-patch warnings.
+- **Rune pin parity (`scripts/check-rune-pins.sh`):** every Rune git dependency in
+  `crates/relic-render/Cargo.toml`, `crates/relic-rune/Cargo.toml`, and
+  `examples/rune-embed/Cargo.toml` must share one identical `(git URL, rev)` matching both
+  `Cargo.lock` and `examples/rune-embed/Cargo.lock` with zero unused-patch warnings.
 - **Clippy honesty guardrails (`Cargo.toml` + `clippy.toml`):** denies `let_underscore_must_use`,
   `unused_result_ok`, `cfg_not_test`, `ignore_without_reason`, `mem_forget`, `get_unwrap`, and
   fixed-duration sleeps / thread parks / `process::abort` via `disallowed_methods`; warns on

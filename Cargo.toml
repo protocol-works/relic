@@ -50,14 +50,13 @@ relic-image = { path = "crates/relic-image", version = "0.1.0-dev" }
 relic-physics = { path = "crates/relic-physics", version = "0.1.0-dev" }
 relic-render = { path = "crates/relic-render", version = "0.1.0-dev" }
 
-bytemuck = { version = "1.25", features = ["derive"] }
+bytemuck = { version = "1.25", features = ["derive", "extern_crate_alloc"] }
 glam = "0.34"
 # Without the default `relaxed-simd`: Safari rejects a wasm module that contains such instructions,
 # even in code that never runs.
 pulp = { version = "0.22", default-features = false, features = ["std", "x86-v3"] }
 png = "0.18"
 pollster = "1"
-wgpu = { version = "~30.0.1", default-features = false }
 winit = "0.30"
 # KTX2 decoding (`relic-image/ktx2`): block decoders, zlib / zstd level supercompression.
 astc-decode = "0.3"
