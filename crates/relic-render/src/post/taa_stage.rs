@@ -852,7 +852,7 @@ mod tests {
 
     #[test]
     fn taa_uniforms_are_16_byte_aligned() {
-        assert_eq!(std::mem::size_of::<TaaUniforms>(), 160);
+        assert_eq!(std::mem::size_of::<TaaUniforms>(), 176);
         assert_eq!(std::mem::size_of::<TaaUniforms>() % 16, 0);
     }
 
