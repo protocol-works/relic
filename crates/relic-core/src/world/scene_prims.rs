@@ -18,10 +18,8 @@ impl Scene {
     }
 
     fn push_sprite_entry(&mut self, parent: Option<Group>, sprite: Sprite) -> NodeId {
-        let node = match parent {
-            Some(p) => self.graph.add_child(p, sprite.name, sprite.transform),
-            None => self.graph.add_root(sprite.name, sprite.transform),
-        };
+        let node =
+            self.add_anchored_node(parent, sprite.name, sprite.transform, sprite.world_origin);
         let idx = self.sprites.len();
         self.sprites.push(SpriteEntry {
             node,
@@ -75,10 +73,7 @@ impl Scene {
     }
 
     fn push_line_entry(&mut self, parent: Option<Group>, mut lines: LineSegments) -> NodeId {
-        let node = match parent {
-            Some(p) => self.graph.add_child(p, lines.name, lines.transform),
-            None => self.graph.add_root(lines.name, lines.transform),
-        };
+        let node = self.add_anchored_node(parent, lines.name, lines.transform, lines.world_origin);
         let even_len = lines.vertices.len() & !1;
         lines.vertices.truncate(even_len);
         self.touch_primitives();
@@ -138,10 +133,8 @@ impl Scene {
     }
 
     fn push_points_entry(&mut self, parent: Option<Group>, points: Points) -> NodeId {
-        let node = match parent {
-            Some(p) => self.graph.add_child(p, points.name, points.transform),
-            None => self.graph.add_root(points.name, points.transform),
-        };
+        let node =
+            self.add_anchored_node(parent, points.name, points.transform, points.world_origin);
         self.touch_primitives();
         let idx = self.points.len();
         self.points.push(PointsEntry {

@@ -95,13 +95,17 @@ impl ProxyExtractor {
     }
 
     /// Rebuilds the proxy list and direct light list for `scene`.
-    pub(crate) fn extract(&mut self, scene: &Scene) -> ExtractedGiLighting {
+    pub(crate) fn extract(
+        &mut self,
+        scene: &Scene,
+        worlds: &[Mat4],
+        render_origin: glam::DVec3,
+    ) -> ExtractedGiLighting {
         if self.tex_avg_cache.len() > 256 {
             self.tex_avg_cache.clear();
         }
         self.proxies.clear();
 
-        let worlds = scene.graph().world_matrices_slice();
         let visible = scene.graph().world_visibility_slice();
 
         for entry in scene.meshes() {
@@ -157,7 +161,7 @@ impl ProxyExtractor {
             }
         }
 
-        extract_lighting(scene)
+        extract_lighting(scene, render_origin)
     }
 
     fn build_proxy(
@@ -344,7 +348,7 @@ fn compute_texture_avg_linear(tex: &Texture2D, srgb: bool) -> [f32; 3] {
     [sum[0] * inv, sum[1] * inv, sum[2] * inv]
 }
 
-fn extract_lighting(scene: &Scene) -> ExtractedGiLighting {
+fn extract_lighting(scene: &Scene, render_origin: glam::DVec3) -> ExtractedGiLighting {
     let mut lights = [GpuGiLight::zeroed(); MAX_DYNAMIC_GI_LIGHTS];
     let mut n = 0_usize;
 
@@ -371,14 +375,15 @@ fn extract_lighting(scene: &Scene) -> ExtractedGiLighting {
         if n >= MAX_DYNAMIC_GI_LIGHTS {
             break;
         }
-        if spot.intensity <= 0.0 || !spot.position.is_finite() || !spot.direction.is_finite() {
+        let spot_pos = spot.relative_position(render_origin);
+        if spot.intensity <= 0.0 || !spot_pos.is_finite() || !spot.direction.is_finite() {
             continue;
         }
         let to_source = (-spot.direction).normalize_or(Vec3::Y);
         let outer = spot.outer_angle.clamp(0.01, 1.55);
         let inner = spot.inner_angle.clamp(0.0, outer);
         lights[n] = GpuGiLight {
-            pos_kind: [spot.position.x, spot.position.y, spot.position.z, 2.0],
+            pos_kind: [spot_pos.x, spot_pos.y, spot_pos.z, 2.0],
             dir_range: [to_source.x, to_source.y, to_source.z, spot.range.max(0.0)],
             color_intensity: [spot.color[0], spot.color[1], spot.color[2], spot.intensity],
             cone_params: [
@@ -395,11 +400,12 @@ fn extract_lighting(scene: &Scene) -> ExtractedGiLighting {
         if n >= MAX_DYNAMIC_GI_LIGHTS {
             break;
         }
-        if pt.intensity <= 0.0 || !pt.position.is_finite() {
+        let pt_pos = pt.relative_position(render_origin);
+        if pt.intensity <= 0.0 || !pt_pos.is_finite() {
             continue;
         }
         lights[n] = GpuGiLight {
-            pos_kind: [pt.position.x, pt.position.y, pt.position.z, 1.0],
+            pos_kind: [pt_pos.x, pt_pos.y, pt_pos.z, 1.0],
             dir_range: [0.0, 0.0, 0.0, pt.range.max(0.0)],
             color_intensity: [pt.color[0], pt.color[1], pt.color[2], pt.intensity],
             cone_params: [0.0, 0.0, if pt.cast_shadow { 1.0 } else { 0.0 }, 0.0],
@@ -407,14 +413,17 @@ fn extract_lighting(scene: &Scene) -> ExtractedGiLighting {
         n += 1;
     }
 
+    let area_shift = scene.world_origin.0 - render_origin;
     for area in scene.rect_area_lights() {
         if n >= MAX_DYNAMIC_GI_LIGHTS {
             break;
         }
-        if area.intensity <= 0.0
-            || area.width <= 0.0
-            || area.height <= 0.0
-            || !area.position.is_finite()
+        let area_pos = if area_shift == glam::DVec3::ZERO {
+            area.position
+        } else {
+            (area.position.as_dvec3() + area_shift).as_vec3()
+        };
+        if area.intensity <= 0.0 || area.width <= 0.0 || area.height <= 0.0 || !area_pos.is_finite()
         {
             continue;
         }
@@ -422,7 +431,7 @@ fn extract_lighting(scene: &Scene) -> ExtractedGiLighting {
         let normal = hw.cross(hh).normalize_or(Vec3::NEG_Z);
         let surface_area = (area.width * area.height).max(0.01);
         lights[n] = GpuGiLight {
-            pos_kind: [area.position.x, area.position.y, area.position.z, 3.0],
+            pos_kind: [area_pos.x, area_pos.y, area_pos.z, 3.0],
             dir_range: [normal.x, normal.y, normal.z, 0.0],
             color_intensity: [area.color[0], area.color[1], area.color[2], area.intensity],
             cone_params: [surface_area, 0.0, 1.0, 0.0],

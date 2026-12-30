@@ -670,7 +670,7 @@ fn wide_middle(s: &AppState) -> El {
         let settings = settings_panel::build_settings_card(s, HudLayout::Wide);
         let mut right = row().h_full().min_h(0.0).gap(8.0);
         if s.show_perf_overlay {
-            right = right.child(col().child(build_perf_overlay_card(s)));
+            right = right.child(col().child(profiler_hud::build_perf_overlay_card(s, false)));
         }
         right = right.child(settings);
         return row()
@@ -715,7 +715,7 @@ fn wide_middle(s: &AppState) -> El {
             .min_h(0.0)
             .py(8.0)
             .child(el().grow(1.0))
-            .child(col().child(build_perf_overlay_card(s))),
+            .child(col().child(profiler_hud::build_perf_overlay_card(s, false))),
         (true, Some(card)) => row()
             .w_full()
             .grow(1.0)
@@ -727,7 +727,7 @@ fn wide_middle(s: &AppState) -> El {
                     .h_full()
                     .min_h(0.0)
                     .gap(6.0)
-                    .child(build_perf_overlay_card(s))
+                    .child(profiler_hud::build_perf_overlay_card(s, true))
                     .child(col().grow(1.0).min_h(0.0).center_y().child(card)),
             ),
     }
@@ -799,7 +799,9 @@ fn compact_hud(s: &AppState, insets: [f32; 4]) -> El {
         HudPanel::Scenes => Some(scene_menu::build_scene_menu(s, layout)),
         HudPanel::Settings => Some(settings_panel::build_settings_card(s, layout)),
         HudPanel::Controls => card,
-        HudPanel::Closed => s.show_perf_overlay.then(|| build_perf_overlay_card(s)),
+        HudPanel::Closed => s
+            .show_perf_overlay
+            .then(|| profiler_hud::build_perf_overlay_card(s, false)),
     };
 
     let mut chips = row().w_full().gap(6.0).child(occlude_3d(panel_chip(
@@ -892,187 +894,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .child(viewport_el(s))
         .child(anchor_layer)
         .child(hud)
-}
-
-/// Toggleable obsidian-glass performance overlay (`"perf-overlay-card"`) below `"perf-status-pill"`.
-fn build_perf_overlay_card(s: &AppState) -> El {
-    const SPARK_H: f32 = 20.0;
-    const SPARK_CEIL_MS: f32 = 33.33;
-
-    let snap = s.frame_stats.snapshot(s.render_stats);
-    let rs = snap.render;
-    let subtle_border = ui_color(0xffffff, 0.10);
-
-    let bars: Vec<El> = s
-        .frame_stats
-        .recent_ms()
-        .iter()
-        .enumerate()
-        .map(|(i, &ms)| {
-            let norm = (ms / SPARK_CEIL_MS).clamp(0.0, 1.0);
-            let bar_h = if ms <= 0.0 {
-                2.0
-            } else {
-                (norm * SPARK_H).clamp(2.5, SPARK_H)
-            };
-            let color = if ms <= 0.0 {
-                ui_color(0xffffff, 0.10)
-            } else if ms <= 10.5 {
-                ui_color(0x34d399, 0.92) // emerald (100-120+ FPS)
-            } else if ms <= 18.0 {
-                ui_color(0xffcb52, 0.92) // gold (~60 FPS)
-            } else {
-                ui_color(0xfb7185, 0.95) // coral (>18ms spike)
-            };
-            col()
-                .key(format!("perf-spark-bar-{i}"))
-                .w(3.4)
-                .h(SPARK_H)
-                .child(el().grow(1.0))
-                .child(el().w(3.4).h(bar_h).radius(1.2).fill(color))
-        })
-        .collect();
-
-    debug_assert_eq!(bars.len(), FRAME_HISTORY_LEN);
-
-    occlude_3d(
-        col()
-            .key("perf-overlay-card")
-            .w(292.0)
-            .px(13.0)
-            .py(7.5)
-            .gap(4.0)
-            .radius(14.0)
-            .fill(ui_color(0x090b10, 0.88))
-            .border(1.0, ui_color(0xffcb52, 0.36))
-            .box_shadow(glass_shadow())
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(6.0)
-                    .child(
-                        text(format!("{:.0} FPS", snap.smoothed_fps))
-                            .key("perf-fps-value")
-                            .font(font_style(12.5, 720.0))
-                            .color(ui_color(0xffe69c, 1.0)),
-                    )
-                    .child(
-                        text(format!(
-                            "avg {:.2} ms · max {:.2} ms",
-                            snap.avg_ms, snap.max_ms
-                        ))
-                        .key("perf-ms-summary")
-                        .font(font_style(9.8, 500.0))
-                        .color(ui_color(0xb0b8c6, 0.94))
-                        .grow(1.0),
-                    )
-                    .child(keycap_pill("F3", true)),
-            )
-            .child(
-                row()
-                    .key("perf-sparkline")
-                    .w_full()
-                    .h(SPARK_H + 6.0)
-                    .px(5.0)
-                    .py(3.0)
-                    .gap(1.0)
-                    .radius(6.0)
-                    .fill(ui_color(0xffffff, 0.04))
-                    .border(1.0, subtle_border)
-                    .children(bars),
-            )
-            .child(el().w_full().h(1.0).fill(subtle_border))
-            .child(
-                col()
-                    .w_full()
-                    .gap(1.2)
-                    .child(perf_stat_row(
-                        "perf-draws",
-                        "Draws",
-                        rs.draw_calls.to_string(),
-                    ))
-                    .child(perf_stat_row(
-                        "perf-instances",
-                        "Instances",
-                        rs.instances.to_string(),
-                    ))
-                    .child(perf_stat_row(
-                        "perf-culled",
-                        "Culled Meshes",
-                        rs.culled_meshes.to_string(),
-                    ))
-                    .child(perf_stat_row(
-                        "perf-lods",
-                        "Active LODs",
-                        rs.active_lods.to_string(),
-                    ))
-                    .child(perf_stat_row(
-                        "perf-triangles",
-                        "Triangles",
-                        format_compact_u64(rs.triangles),
-                    ))
-                    .child(perf_stat_row(
-                        "perf-lights",
-                        "Lights",
-                        rs.active_lights.to_string(),
-                    ))
-                    .child(perf_stat_row(
-                        "perf-shadows",
-                        "Shadow Tiles",
-                        rs.shadow_tiles.to_string(),
-                    ))
-                    .child(perf_stat_row(
-                        "perf-prims",
-                        "Particles / Sprites / Lines",
-                        format!(
-                            "{} / {} / {}",
-                            format_particle_count(rs.particles as usize),
-                            rs.sprites,
-                            rs.lines
-                        ),
-                    ))
-                    .child(perf_stat_row(
-                        "perf-caches",
-                        "Cached Batches / Textures",
-                        format!("{} / {}", rs.cached_batches, rs.cached_textures),
-                    ))
-                    .children(gpu_pass_rows(s)),
-            ),
-    )
-}
-
-pub(crate) fn perf_stat_row(key: &str, label: &str, value: String) -> El {
-    row()
-        .w_full()
-        .center_y()
-        .child(
-            text(label)
-                .font(font_style(10.0, 480.0))
-                .color(ui_color(0x98a1b2, 0.94))
-                .grow(1.0),
-        )
-        .child(
-            text(value)
-                .key(key)
-                .font(font_style(10.5, 620.0))
-                .color(ui_color(0xf5f7fa, 1.0)),
-        )
-}
-
-/// Rows of the performance overlay giving each pass's GPU time, while the device has timestamp
-/// queries (`GpuTimings`); none otherwise.
-pub(crate) fn gpu_pass_rows(s: &AppState) -> Vec<El> {
-    let Some(timings) = &s.gpu_timings else {
-        return Vec::new();
-    };
-    let total = format!("{:.2} ms", timings.total_ms());
-    let mut rows = vec![perf_stat_row("perf-gpu-total", "GPU passes", total)];
-    rows.extend(timings.passes().iter().map(|(name, ms)| {
-        let key = format!("perf-gpu-{}", name.replace(' ', "-"));
-        perf_stat_row(&key, &format!("  {name}"), format!("{ms:.2} ms"))
-    }));
-    rows
 }
 
 #[cfg(test)]

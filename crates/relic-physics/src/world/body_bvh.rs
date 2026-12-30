@@ -8,8 +8,10 @@ use glam::Vec3;
 use relic_core::{Aabb, Ray};
 
 use super::{BodyArenaEntry, PhysicsWorld};
-use crate::body::RigidBodyId;
-use crate::query::{PhysicsRayHit, SweepHit, raycast_shape, sweep_sphere_shape};
+use crate::body::{RigidBodyId, normalize_quat_safe};
+use crate::query::{
+    PhysicsRayHit, SweepHit, raycast_shape, sweep_capsule_shape, sweep_sphere_shape,
+};
 
 const NUM_SAH_BINS: usize = 12;
 const MAX_LEAF_BODIES: usize = 4;
@@ -670,6 +672,77 @@ impl PhysicsWorld {
                 best_limit + 1e-4
             },
         );
+        best
+    }
+
+    pub(super) fn sweep_capsule_bvh(
+        &self,
+        origin: Vec3,
+        cap_rot: glam::Quat,
+        r: f32,
+        hh: f32,
+        unit_dir: Vec3,
+        max_distance: f32,
+        exclude: Option<RigidBodyId>,
+    ) -> Option<SweepHit> {
+        let mut best_limit = max_distance;
+        let mut best: Option<SweepHit> = None;
+        let bvh = self.query_bvh.get_or_build(&self.slots);
+        let ray = Ray {
+            origin,
+            dir: unit_dir,
+        };
+        let q_cap = normalize_quat_safe(cap_rot);
+        let half_seg = (q_cap * Vec3::Y) * hh;
+        let pad = half_seg.abs() + Vec3::splat(r + 1e-4);
+        bvh.traverse_ray_padded(&ray, pad, max_distance + 1e-4, |bvh_entry, cur_best| {
+            let id = RigidBodyId::from_parts(bvh_entry.slot_index, bvh_entry.generation);
+            if exclude == Some(id) {
+                return cur_best;
+            }
+            let Some(slot) = self
+                .slots
+                .get(bvh_entry.slot_index as usize)
+                .and_then(|e| e.slot.as_ref())
+            else {
+                return cur_best;
+            };
+            if let Some((dist, point, normal)) = sweep_capsule_shape(
+                origin,
+                q_cap,
+                r,
+                hh,
+                unit_dir,
+                best_limit,
+                &slot.body.shape,
+                slot.body.position,
+                slot.body.rotation,
+                slot.valid_cached_bvh(),
+                Some(bvh_entry.aabb),
+            ) {
+                let wins = match best {
+                    None => true,
+                    Some(prev) => dist < prev.distance || (dist <= prev.distance && id < prev.body),
+                };
+                if wins {
+                    best_limit = dist;
+                    let toi = if max_distance > 1e-8 {
+                        (dist / max_distance).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    best = Some(SweepHit {
+                        body: id,
+                        distance: dist,
+                        toi,
+                        point,
+                        normal,
+                        center_at_hit: origin + unit_dir * dist,
+                    });
+                }
+            }
+            best_limit + 1e-4
+        });
         best
     }
 }

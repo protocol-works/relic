@@ -872,12 +872,20 @@ impl Renderer {
         if !scene.vfx_emitters().is_empty() {
             return false;
         }
+        let rel_camera = if self.floating_origin.camera_already_relative {
+            *camera
+        } else {
+            camera.relative_to(self.floating_origin.active_origin.0)
+        };
+        let camera = &rel_camera;
+        let mut taken_worlds = Vec::new();
+        let worlds = self.take_or_borrow_worlds(scene, &mut taken_worlds);
         // Only reuse when water/decals did not require per-eye frustum re-collection.
         if !scene.waters().is_empty() || !scene.decals().is_empty() {
             let prev_mips = self.scene_capture.needs_mips();
             let water_captures =
-                self.collect_water(device, queue, scene, camera, target_size.is_some());
-            self.collect_decals(device, queue, scene, camera, target_size);
+                self.collect_water(device, queue, scene, worlds, camera, target_size.is_some());
+            self.collect_decals(device, queue, scene, worlds, camera, target_size);
             self.scene_capture = super::SceneCapture::of(
                 !self.transmissive_draws.is_empty(),
                 prev_mips,
@@ -967,7 +975,7 @@ impl Renderer {
             self.offscreen.water.upload(
                 device,
                 &mut uploader,
-                scene,
+                (scene, worlds),
                 camera,
                 main_view,
                 water_frame,
@@ -975,7 +983,7 @@ impl Renderer {
             self.decals.upload(
                 device,
                 &mut uploader,
-                scene,
+                (scene, worlds),
                 camera,
                 &self.textures,
                 &self.mesh_shared.resources().defaults,
@@ -1069,6 +1077,7 @@ impl Renderer {
         self.shadow_count = saved_shadow_count;
         self.stats.uploaded_instances = 0;
         self.stats.culled_meshes = 0;
+        self.restore_taken_worlds(taken_worlds);
         self.stats.cpu.opaque_bundle_hit = false;
         true
     }

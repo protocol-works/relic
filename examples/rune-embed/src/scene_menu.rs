@@ -95,11 +95,13 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
             | "grass-meadow" | "dispersion-decals" | "subsurface-sss" | "velvet-strand"
             | "surface-weathering" | "spectral-materials" | "spectral-caustics"
-            | "vfx-particles" => SceneCategory::Materials,
+            | "multilayer-pbr" | "vfx-particles" => SceneCategory::Materials,
             "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod"
             | "meshlet-lod" | "meshlet-instanced" => SceneCategory::Geometry,
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
-            | "stereo-xr" | "character-rig" | "character-lab" => SceneCategory::Systems,
+            | "stereo-xr" | "character-rig" | "character-lab" | "navmesh-crowd" => {
+                SceneCategory::Systems
+            }
             _ => SceneCategory::Systems,
         },
     }
@@ -140,6 +142,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "subsurface-sss" => "Separable screen-space subsurface scattering",
             "velvet-strand" => "Dual-lobe anisotropic strand & velvet fuzz",
             "surface-weathering" => "Procedural snow, moss, dust & bronze patina",
+            "multilayer-pbr" => "4-layer height-blended PBR & DVec3 origin",
             "spectral-caustics" => "GPU spectral photon-splatted rainbow caustics",
             "vfx-particles" => "Flipbook fire, Beer-Lambert lit smoke & sparks",
             "neon-crt" => "Emissive ribbons & CRT phosphor pass",
@@ -159,6 +162,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "stereo-xr" => "Side-by-side & anaglyph XR stereo",
             "character-rig" => "IK, inertialization, spring cape & DQS skinning",
             "character-lab" => "Procedural SDF creatures, geodesic bind & IK",
+            "navmesh-crowd" => "Baked NavMesh, A* funnel & RVO2/ORCA crowd",
             _ => id.info().summary,
         },
     }
@@ -199,6 +203,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "subsurface-sss",
             "velvet-strand",
             "surface-weathering",
+            "multilayer-pbr",
             "spectral-caustics",
             "vfx-particles",
             "neon-crt",
@@ -222,6 +227,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "stereo-xr",
             "character-rig",
             "character-lab",
+            "navmesh-crowd",
         ],
     };
     let mut out = Vec::with_capacity(ordered_ids.len());
@@ -703,9 +709,9 @@ mod tests {
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 15);
-        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 13);
+        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 14);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 8);
-        assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 8);
+        assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 9);
     }
 
     #[test]

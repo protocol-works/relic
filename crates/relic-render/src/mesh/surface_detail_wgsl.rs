@@ -110,7 +110,7 @@ pub(crate) const DETAIL_SAMPLES_WGSL: &str = r#"    // CRITICAL PORTABILITY: der
 pub(crate) const DETAIL_ALBEDO_WGSL: &str = "    var albedo = in.color_metallic.rgb\n        * detail_albedo(albedo_sample.rgb, detail_sample, surface_detail.detail.x * detail_mask);";
 
 /// The shading normal with the detail normal blended over the base normal, plus optional
-/// procedural world-space surface weathering (snow, moss, dust, patina).
+/// procedural world-space surface weathering and secondary height-contrasted [`MaterialLayer`].
 pub(crate) const DETAIL_NORMAL_WGSL: &str = r#"        var mapped_n = perturb_normal_detailed(
             geom_n, dp1, dp2, duv1, duv2, normal_sample.rgb, normal_scale,
             decode_detail_normal(detail_sample, surface_detail.detail.y * detail_mask),
@@ -125,6 +125,36 @@ pub(crate) const DETAIL_NORMAL_WGSL: &str = r#"        var mapped_n = perturb_no
                 w_mask,
             );
             mapped_n = normalize(mix(mapped_n, geom_n, w_mask * 0.45));
+        }
+        if (surface_detail.layer_color_coverage.w > 1e-4) {
+            let v_mask_src = select(
+                clamp(in.uv.y, 0.0, 1.0),
+                roughness_sample.a,
+                (mat_skip & 8u) == 0u,
+            );
+            let h_tex = select(1.0, clamp(normal_sample.a, 0.0, 1.0), (mat_skip & 4u) == 0u);
+            let layer_eval = eval_material_layer(
+                in.world_pos, mapped_n, geom_n, h_tex, ao, v_mask_src,
+            );
+            let l_mask = layer_eval.x;
+            extra_wetness = layer_eval.y;
+            if (l_mask > 1e-5) {
+                albedo = mix(albedo, surface_detail.layer_color_coverage.rgb, l_mask);
+                base_raw_roughness = clamp(
+                    mix(base_raw_roughness, surface_detail.layer_pbr_mode.x, l_mask),
+                    0.04,
+                    1.0,
+                );
+                metallic = clamp(
+                    mix(metallic, surface_detail.layer_pbr_mode.y, l_mask),
+                    0.0,
+                    1.0,
+                );
+                let l_flat = clamp(l_mask * surface_detail.layer_surface.x, 0.0, 1.0);
+                mapped_n = normalize(mix(mapped_n, geom_n, l_flat));
+                let cc_occlude = l_mask * (1.0 - clamp(surface_detail.layer_surface.y, 0.0, 1.0));
+                base_clearcoat = base_clearcoat * (1.0 - cc_occlude);
+            }
         }"#;
 
 /// Bindings and helpers of the surface-detail variant.
@@ -145,6 +175,14 @@ struct SurfaceDetail {
     weather_slope_height: vec4<f32>,
     // `[noise_scale, noise_strength, roughness, cavity_bias]`.
     weather_noise_rough_cavity: vec4<f32>,
+    // Secondary height-contrasted PBR layer linear RGB (`xyz`) and coverage (`w`).
+    layer_color_coverage: vec4<f32>,
+    // `[roughness, metallic, blend_mode_id, blend_contrast]`.
+    layer_pbr_mode: vec4<f32>,
+    // `[slope_threshold, height_span, noise_scale, noise_strength]`.
+    layer_spatial: vec4<f32>,
+    // `[normal_flatten, wetness_boost, 0.0, 0.0]`.
+    layer_surface: vec4<f32>,
 };
 
 fn weather_hash3(p: vec3<f32>) -> f32 {
@@ -216,6 +254,73 @@ fn eval_surface_weathering(
 
     let raw_cov = clamp(slope_mask * height_mask * amount * (1.0 + crevice * 0.4), 0.0, 1.0);
     return smoothstep(0.05, 0.92, raw_cov);
+}
+
+fn layer_fbm3(p: vec3<f32>) -> f32 {
+    return weather_noise3(p) * 0.55
+        + weather_noise3(p * 2.13 + vec3<f32>(17.3, 9.1, 5.7)) * 0.30
+        + weather_noise3(p * 4.47 + vec3<f32>(3.9, 23.7, 11.3)) * 0.15;
+}
+
+fn eval_material_layer(
+    world_pos: vec3<f32>,
+    mapped_n: vec3<f32>,
+    geom_n: vec3<f32>,
+    tex_height: f32,
+    ao: f32,
+    vertex_mask: f32,
+) -> vec2<f32> {
+    let coverage = clamp(surface_detail.layer_color_coverage.w, 0.0, 1.0);
+    if (coverage <= 1e-4) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let mode_id = u32(surface_detail.layer_pbr_mode.z + 0.5);
+    let contrast = clamp(surface_detail.layer_pbr_mode.w, 0.0, 1.0);
+    let slope_th = surface_detail.layer_spatial.x;
+    let height_span = surface_detail.layer_spatial.y;
+    let noise_scale = surface_detail.layer_spatial.z;
+    let raw_noise_str = clamp(surface_detail.layer_spatial.w, 0.0, 1.0);
+
+    let noise_active = (noise_scale > 1e-4) && (raw_noise_str > 1e-4);
+    var fbm_val = 0.5;
+    var noise_str = 0.0;
+    if (noise_active) {
+        fbm_val = layer_fbm3(world_pos * noise_scale);
+        noise_str = raw_noise_str;
+    }
+    let noise_signed = (fbm_val - 0.5) * 2.0 * noise_str;
+    let h_base = clamp(min(tex_height, mix(1.0, clamp(ao, 0.0, 1.0), 0.65)), 0.0, 1.0);
+    let n_up = clamp(mix(geom_n.y, mapped_n.y, 0.60), -1.0, 1.0);
+
+    var w_raw = 0.0;
+    if (mode_id == 1u) {
+        let abs_span = max(abs(height_span), 0.02);
+        let hy = world_pos.y + noise_signed * abs_span * 0.40;
+        let s = smoothstep(slope_th - abs_span * 0.5, slope_th + abs_span * 0.5, hy);
+        w_raw = select(1.0 - s, s, height_span >= 0.0) * coverage;
+    } else if (mode_id == 2u) {
+        let th_c = clamp(slope_th, -1.0, 1.0);
+        let cavity = clamp((1.0 - h_base) * 0.85 + fbm_val * noise_str * 0.65, 0.0, 1.0);
+        let gate = smoothstep(th_c - 0.18, th_c + 0.18, n_up);
+        w_raw = clamp(cavity * gate * coverage * 1.35, 0.0, 1.0);
+    } else if (mode_id == 3u) {
+        let bias = clamp(slope_th, -1.0, 1.0);
+        let shifted = clamp(vertex_mask, 0.0, 1.0) + noise_signed * 0.35 - bias * 0.5;
+        w_raw = clamp(shifted, 0.0, 1.0) * coverage;
+    } else {
+        let th_s = clamp(slope_th, -1.0, 1.0);
+        let softness = mix(0.45, 0.04, contrast);
+        let sig = n_up + noise_signed * 0.45 + (1.0 - h_base) * 0.30;
+        w_raw = smoothstep(th_s - softness, th_s + softness, sig) * coverage;
+    }
+
+    let h_adv = ((0.5 - h_base) * 0.5 + (fbm_val - 0.5) * noise_str * 0.5) * contrast;
+    let biased = clamp(w_raw + h_adv * (4.0 * w_raw * (1.0 - w_raw)), 0.0, 1.0);
+    let half_w = max(0.5 * (1.0 - contrast * 0.94), 0.015);
+    let mask = smoothstep(0.5 - half_w, 0.5 + half_w, biased);
+    let fringe = clamp(max(mask, biased * 1.15), 0.0, 1.0);
+    let wet_add = clamp(fringe * clamp(surface_detail.layer_surface.y, 0.0, 1.0), 0.0, 1.0);
+    return vec2<f32>(mask, wet_add);
 }
 
 // Bound only by this shader variant, so the `@group(1)` material layout of every other

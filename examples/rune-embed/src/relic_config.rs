@@ -9,8 +9,9 @@ use relic_rune::prelude::*;
 
 use super::compute_gpu::Tier4ComputeGpu;
 use super::feature_host::{FeatureDynamicBounceHost, FeatureSplats};
+use super::profiler_hud::snapshot_from_gpu_stats;
 use super::quality::{self, DeviceProfile};
-use super::{AppState, RELIC_SLOT, snapshot_from_gpu_stats};
+use super::{AppState, RELIC_SLOT};
 
 /// The app's [`RelicConfig`].
 pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
@@ -123,13 +124,57 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
             }
 
             // Per-pass GPU timings cost nothing until the performance overlay asks for them.
-            let (device, queue) = (frame.device(), frame.queue());
+            let desired_timing = state.profiler.begin_frame(state.show_perf_overlay);
+            let effective_timing = frame.set_slot_gpu_timing_mode(RELIC_SLOT, desired_timing);
+            let device = frame.device();
             let slot = frame.pool_mut().viewport_mut(device, RELIC_SLOT);
-            slot.renderer_mut()
-                .set_gpu_timings(queue, state.show_perf_overlay);
             bounce_host
                 .borrow_mut()
                 .sync(state, slot.renderer_mut(), dt);
+
+            // In a single-frame headless `--ui-snap --perf` capture, pump two warmup encodes on
+            // the query ring (`Record -> Resolve+Map`) and poll before the final encode collects
+            // real GPU pass timestamps into `SlotPerfSnapshot`.
+            let headless_capture = state.headless_ui_snap || rune::is_headless();
+            let mut prev_stall = state.profiler.snapshot.last_stall;
+            if headless_capture
+                && state.show_perf_overlay
+                && effective_timing.is_enabled()
+                && state.profiler.snapshot.gpu_frame == 0
+                && let Some(px_size) = frame.slot_pixel_size(RELIC_SLOT)
+            {
+                let surface_format = frame.surface_format();
+                let active_scene = state.active_scene();
+                for _ in 0..2 {
+                    let (dev, q) = (frame.device(), frame.queue());
+                    let mut warm_enc =
+                        dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("relic-profiler-headless-timing-warm"),
+                        });
+                    frame
+                        .pool_mut()
+                        .set_slot_post_processing(RELIC_SLOT, postfx);
+                    frame.pool_mut().encode_slot(
+                        RELIC_SLOT,
+                        dev,
+                        q,
+                        &mut warm_enc,
+                        active_scene,
+                        &camera,
+                        px_size,
+                        surface_format,
+                    );
+                    q.submit([warm_enc.finish()]);
+                    if let Some(warm_perf) = frame.slot_perf(RELIC_SLOT, prev_stall) {
+                        prev_stall = warm_perf.last_stall;
+                    }
+                }
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "headless capture waits once for warmup timestamp map callback"
+                )]
+                let _ = frame.device().poll(wgpu::PollType::wait_indefinitely());
+            }
 
             // Particles and cloth take the scene's jittered camera, so they land where the scene
             // does while TAA (and upscaling) is on.
@@ -177,11 +222,22 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
                     state.render_stats = snapshot_from_gpu_stats(stats);
                 }
             }
-            let slot = frame.pool_mut().viewport(RELIC_SLOT);
-            state.gpu_timings = slot.and_then(|v| v.renderer().gpu_timings()).cloned();
-            if state.show_perf_overlay
-                || (state.scene == SceneKind::Tier3Studio && state.is_moving())
-            {
+            let moving = state.is_moving();
+            if let Some(perf) = frame.slot_perf(RELIC_SLOT, prev_stall) {
+                let (keep_animating, perf_invalidate) =
+                    state
+                        .profiler
+                        .finish_frame(state.show_perf_overlay, moving, perf);
+                if keep_animating && !headless_capture {
+                    frame.set_animating(true);
+                }
+                if headless_capture && state.show_perf_overlay {
+                    frame.invalidate_ui_immediate();
+                } else if perf_invalidate {
+                    frame.invalidate_ui();
+                }
+            }
+            if state.scene == SceneKind::Tier3Studio && moving {
                 frame.invalidate_ui();
             }
         })

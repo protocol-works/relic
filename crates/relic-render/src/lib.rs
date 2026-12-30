@@ -246,8 +246,9 @@ pub use relic_core::{
     MIN_IMPOSTOR_TILE_SIZE, OctahedralBlend, OctahedralImpostor, OctahedralImpostorEntry,
     OctahedralMode, OitMode, TextureStreamingConfig, TextureStreamingStats, VfxAlignment,
     VfxBlendMode, VfxColorCurve, VfxConfig, VfxEmitter, VfxEmitterEntry, VfxParticle, VfxSizeCurve,
-    cauchy_ior_rgb, desired_mip_level, hemi_oct_decode, hemi_oct_encode, impostor_cell_basis,
-    oct_decode, oct_encode, projected_aabb_instance_footprint_px, projected_texture_footprint_px,
+    WorldOrigin, cauchy_ior_rgb, desired_mip_level, hemi_oct_decode, hemi_oct_encode,
+    impostor_cell_basis, oct_decode, oct_encode, projected_aabb_instance_footprint_px,
+    projected_texture_footprint_px,
 };
 #[cfg(feature = "dust-motes")]
 pub use relic_core::{

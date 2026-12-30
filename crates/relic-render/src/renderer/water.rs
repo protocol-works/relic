@@ -161,7 +161,7 @@ pub(super) struct WaterFrame<'a> {
 
 /// World matrix of `entry` if it is shown and inside `frustum`.
 #[cfg(feature = "water")]
-fn in_view(scene: &Scene, entry: &WaterEntry, frustum: &Frustum) -> Option<Mat4> {
+fn in_view(scene: &Scene, worlds: &[Mat4], entry: &WaterEntry, frustum: &Frustum) -> Option<Mat4> {
     let graph = scene.graph();
     if !graph
         .world_visibility_slice()
@@ -171,8 +171,7 @@ fn in_view(scene: &Scene, entry: &WaterEntry, frustum: &Frustum) -> Option<Mat4>
     {
         return None;
     }
-    let world = graph
-        .world_matrices_slice()
+    let world = worlds
         .get(entry.node.index())
         .copied()
         .unwrap_or(Mat4::IDENTITY);
@@ -329,7 +328,7 @@ impl WaterState {
         device: &wgpu::Device,
         belt: &mut crate::upload::StagingBelt,
         encoder: &mut wgpu::CommandEncoder,
-        scene: &Scene,
+        (scene, worlds): (&Scene, &[Mat4]),
         frame: u64,
     ) {
         let mut any_sim = false;
@@ -362,7 +361,7 @@ impl WaterState {
                 .ripple_sims
                 .entry(*node)
                 .or_insert_with(|| sim_pass.create_sim(device, scene.id(), frame));
-            let world = scene.world_matrix(*node);
+            let world = worlds.get(node.index()).copied().unwrap_or(Mat4::IDENTITY);
             sim.advance(
                 belt,
                 encoder,
@@ -384,7 +383,7 @@ impl WaterState {
         &mut self,
         device: &wgpu::Device,
         uploader: &mut crate::upload::BufferUploader<'_>,
-        scene: &Scene,
+        (scene, worlds): (&Scene, &[Mat4]),
         camera: &Camera,
         main_view: bool,
         frame: WaterFrame<'_>,
@@ -432,8 +431,8 @@ impl WaterState {
                 views.sim_ripples = sim.current_view().clone();
                 inputs.ripples_sim = true;
             }
-            let mut uniforms =
-                WaterUniforms::new(entry, scene.world_matrix(*node), scene, camera, inputs);
+            let world = worlds.get(node.index()).copied().unwrap_or(Mat4::IDENTITY);
+            let mut uniforms = WaterUniforms::new(entry, world, scene, camera, inputs);
             if let Some(right_cam) = frame.right_camera {
                 uniforms = uniforms.with_right_eye(right_cam);
             }
@@ -511,7 +510,7 @@ impl WaterState {
         &mut self,
         _device: &wgpu::Device,
         _uploader: &mut crate::upload::BufferUploader<'_>,
-        _scene: &Scene,
+        _scene_and_worlds: (&Scene, &[glam::Mat4]),
         _camera: &Camera,
         _main_view: bool,
         _frame: WaterFrame<'_>,
@@ -559,7 +558,7 @@ impl Renderer {
             if self.offscreen.water.reflected.len() >= MAX_WATER_REFLECTIONS {
                 break;
             }
-            let Some(world) = in_view(scene, entry, &frustum) else {
+            let Some(world) = in_view(scene, self.scene_worlds(scene), entry, &frustum) else {
                 continue;
             };
             let point = world.transform_point3(Vec3::ZERO);
@@ -588,10 +587,9 @@ impl Renderer {
                 motion_threshold: entry.surface.cache_motion_threshold,
                 redraw_interval: entry.surface.redraw_interval,
             };
-            let scene_sig = policy.needs_scene_signature().then(|| {
-                self.offscreen
-                    .scene_reflection_signature(scene, hook_values)
-            });
+            let scene_sig = policy
+                .needs_scene_signature()
+                .then(|| self.scene_reflection_signature(scene, hook_values));
             let normalized_formats = TargetFormats {
                 samples: formats.samples.max(1),
                 ..formats
@@ -658,6 +656,7 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &Scene,
+        worlds: &[Mat4],
         camera: &Camera,
         capture: bool,
     ) -> bool {
@@ -673,7 +672,9 @@ impl Renderer {
         }
         let frustum = Frustum::from_camera(camera);
         for entry in scene.waters() {
-            if water.reflecting == Some(entry.node) || in_view(scene, entry, &frustum).is_none() {
+            if water.reflecting == Some(entry.node)
+                || in_view(scene, worlds, entry, &frustum).is_none()
+            {
                 continue;
             }
             let ripple_key =
@@ -741,6 +742,7 @@ impl Renderer {
         _device: &wgpu::Device,
         _queue: &wgpu::Queue,
         _scene: &Scene,
+        _worlds: &[glam::Mat4],
         _camera: &Camera,
         _capture: bool,
     ) -> bool {

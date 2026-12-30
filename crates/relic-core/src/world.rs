@@ -31,6 +31,7 @@ use crate::material::{
     StandardMaterial,
 };
 use crate::oit::OitMode;
+use crate::origin::WorldOrigin;
 use crate::raycast::{Collider, ColliderShape, RayHit, Raycaster};
 use crate::restir_di::RestirDiConfig;
 use crate::scene::stamp::Stamped;
@@ -172,6 +173,9 @@ pub struct Scene {
     pub box_bevel: f32,
     /// Animation time in seconds passed to animated shaders (such as ribbon pulses and custom WGSL).
     pub time: f32,
+    /// Double-precision (`f64`) floating-origin world coordinate anchor subtracted on the CPU in
+    /// `f64` before `f32` GPU matrix uploads (default [`WorldOrigin::ZERO`], zero cost when zero).
+    pub world_origin: WorldOrigin,
     /// Global wind field for GPU vertex-shader foliage sway (default calm: `strength == 0.0`).
     #[cfg(feature = "foliage-wind")]
     pub wind: WindConfig,
@@ -274,6 +278,7 @@ impl Scene {
             multi_scattering_ggx: true,
             box_bevel: 0.14,
             time: 0.0,
+            world_origin: WorldOrigin::ZERO,
             #[cfg(feature = "foliage-wind")]
             wind: WindConfig::default(),
             #[cfg(feature = "volumetric-clouds")]
@@ -509,10 +514,7 @@ impl Scene {
     }
 
     fn push_mesh_entry(&mut self, parent: Option<Group>, mesh: Mesh) -> NodeId {
-        let node = match parent {
-            Some(p) => self.graph.add_child(p, &mesh.name, mesh.transform),
-            None => self.graph.add_root(&mesh.name, mesh.transform),
-        };
+        let node = self.add_anchored_node(parent, &mesh.name, mesh.transform, mesh.world_origin);
         self.attach_mesh_on_node(node, mesh);
         node
     }
@@ -656,10 +658,7 @@ impl Scene {
 
     fn push_lod_entry(&mut self, parent: Option<Group>, lod: Lod) -> NodeId {
         self.note_added_material(&lod.material);
-        let node = match parent {
-            Some(p) => self.graph.add_child(p, &lod.name, lod.transform),
-            None => self.graph.add_root(&lod.name, lod.transform),
-        };
+        let node = self.add_anchored_node(parent, &lod.name, lod.transform, lod.world_origin);
         let idx = self.lods.len();
         self.lods.push(lod.into_entry(node));
         self.set_node_attachment(node, Some(NodeAttachment::Lod(idx)));

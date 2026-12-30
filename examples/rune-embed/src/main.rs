@@ -46,14 +46,13 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use relic_example_scenes::{
-    ALBEDO_TINTS, DEFAULT_TIER2_EXPOSURE, FRAME_HISTORY_LEN, FeatureDeck, FrameStats, Gesture,
-    LabPickInfo, LabToggle, MAX_LAB_LIGHTS, MAX_LAB_PARTICLES, MAX_TIER2_EXPOSURE,
-    MIN_TIER2_EXPOSURE, MaterialsStudio, PbrParam, RelicSculpture, RenderStatsSnapshot,
-    SHATTER_BITE, SceneGroup, SceneKind, TIER4_CLOTH_GRID, Tier1Lab, Tier2Lab, Tier3EnvPreset,
-    Tier3Studio, Tier4Arena, compute_particles_from_slider_frac, estimate_scene_shadow_tiles,
-    format_compact_u64, format_particle_count, particles_from_slider_frac,
-    slider_frac_from_compute_particles, slider_frac_from_particles, step_compute_particle_count,
-    step_light_count, step_particle_count,
+    ALBEDO_TINTS, DEFAULT_TIER2_EXPOSURE, FeatureDeck, FrameStats, Gesture, LabPickInfo, LabToggle,
+    MAX_LAB_LIGHTS, MAX_LAB_PARTICLES, MAX_TIER2_EXPOSURE, MIN_TIER2_EXPOSURE, MaterialsStudio,
+    PbrParam, RelicSculpture, RenderStatsSnapshot, SHATTER_BITE, SceneGroup, SceneKind,
+    TIER4_CLOTH_GRID, Tier1Lab, Tier2Lab, Tier3EnvPreset, Tier3Studio, Tier4Arena,
+    compute_particles_from_slider_frac, estimate_scene_shadow_tiles, format_particle_count,
+    particles_from_slider_frac, slider_frac_from_compute_particles, slider_frac_from_particles,
+    step_compute_particle_count, step_light_count, step_particle_count,
 };
 use relic_rune::prelude::*;
 use rune::tok::TextStyle;
@@ -63,6 +62,7 @@ mod compute_gpu;
 mod feature_host;
 mod feature_panel;
 mod hud;
+mod profiler_hud;
 mod quality;
 mod relic_config;
 mod scene_menu;
@@ -74,6 +74,8 @@ pub use hud::view;
 use hud::{HudLayout, HudPanel};
 use quality::{DeviceProfile, Quality, QualityPreset, QualitySettings};
 use relic_config::build_relic_config;
+#[cfg(test)]
+use snap::encode_png;
 use snap::run_headless_snap;
 
 const RELIC_SLOT: u32 = 1;
@@ -94,6 +96,8 @@ struct StartupConfig {
     particles: Option<usize>,
     postfx: Option<bool>,
     perf: bool,
+    perf_detailed: bool,
+    ui_snap: bool,
     fire_cannon: bool,
     quality: QualityChoice,
     panel: HudPanel,
@@ -232,29 +236,13 @@ const fn next_gizmo_mode(mode: GizmoMode) -> GizmoMode {
     }
 }
 
-fn snapshot_from_gpu_stats(s: RenderStats) -> RenderStatsSnapshot {
-    RenderStatsSnapshot {
-        draw_calls: s.draw_calls,
-        instances: s.instances,
-        culled_meshes: s.culled_meshes,
-        active_lods: s.active_lods,
-        triangles: s.triangles,
-        active_lights: s.active_lights,
-        shadow_tiles: s.shadow_tiles,
-        particles: s.particles,
-        sprites: s.sprites,
-        lines: s.lines,
-        cached_batches: s.cached_batches,
-        cached_textures: s.cached_textures,
-    }
-}
-
 pub struct AppState {
     scene: SceneKind,
     rig: SpringCamera,
     auto_orbit: bool,
     pan_mode: bool,
     show_perf_overlay: bool,
+    headless_ui_snap: bool,
     postfx_enabled: bool,
     postfx_config: PostProcessConfig,
     viewport_size: [f32; 2],
@@ -272,7 +260,7 @@ pub struct AppState {
     feature_ui: feature_panel::PanelState,
     frame_stats: FrameStats,
     render_stats: RenderStatsSnapshot,
-    gpu_timings: Option<GpuTimings>,
+    profiler: profiler_hud::ProfilerHudState,
     quality: Quality,
     panel: HudPanel,
     scene_filter: scene_menu::SceneFilter,
@@ -294,6 +282,7 @@ impl Default for AppState {
             auto_orbit: false,
             pan_mode: false,
             show_perf_overlay: false,
+            headless_ui_snap: false,
             postfx_enabled: scene_uses_postfx_by_default(scene),
             postfx_config: default_postfx_for_scene(scene),
             viewport_size: [1408.0, 768.0],
@@ -311,7 +300,7 @@ impl Default for AppState {
             feature_ui: feature_panel::PanelState::default(),
             frame_stats: FrameStats::new(),
             render_stats: RenderStatsSnapshot::default(),
-            gpu_timings: None,
+            profiler: profiler_hud::ProfilerHudState::new(),
             quality: Quality::default(),
             panel: HudPanel::default(),
             scene_filter: scene_menu::SceneFilter::default(),
@@ -350,6 +339,11 @@ impl AppState {
         if cfg.perf {
             self.show_perf_overlay = true;
         }
+        if cfg.perf_detailed {
+            self.show_perf_overlay = true;
+            self.profiler.set_detail(GpuTimingDetail::Detailed);
+        }
+        self.headless_ui_snap = cfg.ui_snap;
         if let Some(scene) = cfg.scene {
             self.set_scene(scene);
             let home = self.home_camera(scene);
@@ -2469,7 +2463,12 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Function(3) => {
-            s.show_perf_overlay = !s.show_perf_overlay;
+            if ev.mods.shift {
+                s.show_perf_overlay = true;
+                s.profiler.toggle_detail();
+            } else {
+                s.show_perf_overlay = !s.show_perf_overlay;
+            }
             true
         }
         Key::Escape if s.panel != HudPanel::Closed => {
@@ -2694,6 +2693,7 @@ struct CliArgs {
     particles: Option<usize>,
     postfx: Option<bool>,
     perf: bool,
+    perf_detailed: bool,
     fire_cannon: bool,
     quality: Option<QualityChoice>,
     panel: HudPanel,
@@ -2757,6 +2757,10 @@ fn parse_cli(argv: Vec<String>) -> Result<CliArgs, String> {
                 )?);
             }
             "--perf" => cli.perf = true,
+            "--perf-detailed" => {
+                cli.perf = true;
+                cli.perf_detailed = true;
+            }
             "--quality" => {
                 let value = it
                     .next()
@@ -2816,87 +2820,6 @@ fn parse_cli(argv: Vec<String>) -> Result<CliArgs, String> {
     Ok(cli)
 }
 
-/// CRC-32 (IEEE) over the concatenation of `parts`, as required by PNG chunks.
-fn crc32(parts: &[&[u8]]) -> u32 {
-    let mut table = [0_u32; 256];
-    for (n, slot) in table.iter_mut().enumerate() {
-        let mut c = n as u32;
-        for _ in 0..8 {
-            c = if c & 1 == 1 {
-                0xedb8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-        }
-        *slot = c;
-    }
-    let mut crc = 0xffff_ffff_u32;
-    for part in parts {
-        for &byte in *part {
-            crc = table[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
-        }
-    }
-    crc ^ 0xffff_ffff
-}
-
-/// Wraps `raw` in a zlib stream of uncompressed (stored) deflate blocks.
-fn zlib_stored(raw: &[u8]) -> Vec<u8> {
-    const BLOCK: usize = 65_535;
-    let mut out = Vec::with_capacity(raw.len() + raw.len() / BLOCK * 5 + 16);
-    out.extend_from_slice(&[0x78, 0x01]);
-    if raw.is_empty() {
-        out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
-    }
-    let mut blocks = raw.chunks(BLOCK).peekable();
-    while let Some(block) = blocks.next() {
-        out.push(u8::from(blocks.peek().is_none()));
-        let len = block.len() as u16;
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&(!len).to_le_bytes());
-        out.extend_from_slice(block);
-    }
-    let (mut a, mut b) = (1_u32, 0_u32);
-    for &byte in raw {
-        a = (a + u32::from(byte)) % 65_521;
-        b = (b + a) % 65_521;
-    }
-    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
-    out
-}
-
-/// Dependency-free 8-bit RGBA PNG encoder for `--snap` (tightly packed, top row first).
-fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
-    let row = width as usize * 4;
-    if row == 0 || rgba.len() != row * height as usize {
-        return Err(format!(
-            "expected {width}x{height} RGBA8 ({} bytes), got {}",
-            row * height as usize,
-            rgba.len()
-        ));
-    }
-    let mut raw = Vec::with_capacity((row + 1) * height as usize);
-    for line in rgba.chunks_exact(row) {
-        raw.push(0);
-        raw.extend_from_slice(line);
-    }
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-    for (tag, data) in [
-        (*b"IHDR", ihdr),
-        (*b"IDAT", zlib_stored(&raw)),
-        (*b"IEND", Vec::new()),
-    ] {
-        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        png.extend_from_slice(&tag);
-        png.extend_from_slice(&data);
-        png.extend_from_slice(&crc32(&[&tag, &data]).to_be_bytes());
-    }
-    Ok(png)
-}
-
 /// The quality a run starts on: what `--quality` (or the page's `?quality=`) asks for, else
 /// automatic for a plain interactive run, else the full look. A run that writes an image or
 /// drives Rune's tooling keeps the full look so its output does not depend on the machine.
@@ -2950,6 +2873,8 @@ fn main() {
         particles: cli.particles,
         postfx: cli.postfx,
         perf: cli.perf,
+        perf_detailed: cli.perf_detailed,
+        ui_snap: cli.ui_snap.is_some(),
         fire_cannon: cli.fire_cannon,
         quality: startup_quality(&cli),
         panel: cli.panel,
