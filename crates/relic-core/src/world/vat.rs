@@ -14,6 +14,9 @@ use crate::raycast::Aabb;
 use crate::scene::{NodeId, Transform};
 use crate::texture::{Texture2D, TextureId};
 
+use super::keyed::NodeAttachment;
+use super::{Group, Scene};
+
 /// Position data source driving a zero-compute [`VatMesh`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum VatSource {
@@ -463,5 +466,76 @@ impl VatMeshEntry {
                 control_grid_mesh_data(*cols, *rows, &positions)
             }
         }
+    }
+}
+
+impl Scene {
+    /// Adds a root zero-compute [`VatMesh`] and returns its [`NodeId`].
+    pub fn add_vat_mesh(&mut self, mesh: VatMesh) -> NodeId {
+        self.push_vat_mesh_entry(None, mesh)
+    }
+
+    /// Adds a zero-compute [`VatMesh`] as a child of `parent` and returns its [`NodeId`].
+    pub fn add_vat_mesh_to(&mut self, parent: Group, mesh: VatMesh) -> NodeId {
+        self.push_vat_mesh_entry(Some(parent), mesh)
+    }
+
+    fn push_vat_mesh_entry(&mut self, parent: Option<Group>, mesh: VatMesh) -> NodeId {
+        let node = match parent {
+            Some(p) => self.graph.add_child(p, &mesh.name, mesh.transform),
+            None => self.graph.add_root(&mesh.name, mesh.transform),
+        };
+        if mesh.outlined {
+            self.add_outlined_node(node);
+        }
+        let idx = self.vat_meshes.len();
+        self.vat_meshes.push(VatMeshEntry {
+            node,
+            source: mesh.source,
+            subdivision: mesh.subdivision.clamp(1, 4),
+            material: mesh.material,
+            double_sided: mesh.double_sided,
+            pickable: mesh.pickable,
+            cast_shadow: mesh.cast_shadow,
+            receive_shadow: mesh.receive_shadow,
+            frustum_culled: mesh.frustum_culled,
+            reflect_in_mirrors: mesh.reflect_in_mirrors,
+            outlined: mesh.outlined,
+            lightmap: mesh.lightmap,
+            lightmap_uvs: mesh.lightmap_uvs,
+        });
+        self.set_node_attachment(node, Some(NodeAttachment::VatMesh(idx)));
+        node
+    }
+
+    /// Registered zero-compute [`VatMeshEntry`] surfaces.
+    pub fn vat_meshes(&self) -> &[VatMeshEntry] {
+        &self.vat_meshes
+    }
+
+    /// Looks up the [`VatMeshEntry`] attached to `id` in `O(1)`.
+    pub fn vat_mesh(&self, id: NodeId) -> Option<&VatMeshEntry> {
+        match self.node_attachment(id) {
+            Some(NodeAttachment::VatMesh(i)) => self.vat_meshes.get(i),
+            _ => None,
+        }
+    }
+
+    /// Mutable access to the [`VatMeshEntry`] attached to `id` in `O(1)`.
+    pub fn vat_mesh_mut(&mut self, id: NodeId) -> Option<&mut VatMeshEntry> {
+        match self.node_attachment(id) {
+            Some(NodeAttachment::VatMesh(i)) => self.vat_meshes.get_mut(i),
+            _ => None,
+        }
+    }
+
+    /// Removes all [`VatMeshEntry`] attachments (preserving vector capacity).
+    pub fn clear_vat_meshes(&mut self) {
+        for v in &self.vat_meshes {
+            if let Some(slot) = self.node_attachments.get_mut(v.node.index()) {
+                *slot = None;
+            }
+        }
+        self.vat_meshes.clear();
     }
 }

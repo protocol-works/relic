@@ -346,6 +346,7 @@ fn create_layout_unchecked(device: &wgpu::Device, count: NonZeroU32) -> wgpu::Bi
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_table_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -365,6 +366,32 @@ fn build_table_bind_group(
             wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::TextureViewArray(&view_refs[..len]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn build_table_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    fallback_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    _slots: &[wgpu::TextureView],
+) -> wgpu::BindGroup {
+    // WebGPU does not expose `BindingResource::TextureViewArray` or
+    // `Features::TEXTURE_BINDING_ARRAY`, so `BindlessTextureTable::new` returns `None` on wasm32.
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("relic-bindless-textures-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(fallback_view),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
