@@ -32,6 +32,7 @@ mod meshlet_lod;
 mod neon_crt;
 mod pbr_papers;
 mod primitives;
+mod ragdoll_physics;
 mod rain_storm;
 mod reflections;
 mod restir_many_lights;
@@ -84,6 +85,7 @@ pub use meshlet_lod::MeshletLod;
 pub use neon_crt::NeonCrt;
 pub use pbr_papers::PbrPapers;
 pub use primitives::Primitives;
+pub use ragdoll_physics::{RagdollDemoMode, RagdollPhysics};
 pub use rain_storm::RainStorm;
 pub use reflections::Reflections;
 pub use restir_many_lights::RestirManyLights;
@@ -299,6 +301,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: CloudGodRaysSanctuary::INFO,
         build: || Box::new(CloudGodRaysSanctuary::new()),
+    },
+    FeatureEntry {
+        info: RagdollPhysics::INFO,
+        build: || Box::new(RagdollPhysics::new()),
     },
 ];
 

@@ -64,6 +64,7 @@ pub mod joints;
 pub mod kcc;
 mod manifold;
 pub mod query;
+pub mod ragdoll;
 pub mod solver;
 pub mod spring;
 pub mod world;
@@ -82,9 +83,13 @@ pub use controls::{
 pub use dynamic_bvh::{
     DEFAULT_FATTEN_MARGIN, DynamicAabbTree, DynamicBvh, DynamicBvhProxyId, DynamicBvhUpdate,
 };
-pub use joints::{DistanceJoint, HingeJoint, JointId};
+pub use joints::{ConeTwistJoint, DistanceJoint, HingeJoint, JointId};
 pub use kcc::KinematicCharacterController;
 pub use query::{CharacterMoveResult, PhysicsRayHit, SweepHit, WheelSuspensionSample};
+pub use ragdoll::{
+    FootGroundOutput, FootGroundSample, FootGroundSolver, HUMANOID_STANDING_PELVIS_HEIGHT,
+    HumanoidRagdollBone, Ragdoll, RagdollBone, RagdollBuilder, RagdollJointLimit, RagdollMode,
+};
 pub use solver::{POSITION_BETA, POSITION_SLOP};
 pub use spring::{SpringCamera, SpringValue, SpringVec3};
 pub use world::{ContactRefresh, PhysicsWorld};
