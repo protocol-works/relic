@@ -150,7 +150,11 @@ pub(super) fn build_light_space(
     (origin, right, up, proj * view)
 }
 
-pub(super) fn extract_scene_caustics(scene: &Scene, cfg: &CausticConfig) -> ExtractedCaustics {
+pub(super) fn extract_scene_caustics(
+    scene: &Scene,
+    worlds: &[Mat4],
+    cfg: &CausticConfig,
+) -> ExtractedCaustics {
     let mut emitters = [GpuCausticEmitter::zeroed(); MAX_CAUSTIC_EMITTERS];
     let mut emitter_count = 0_usize;
 
@@ -240,7 +244,6 @@ pub(super) fn extract_scene_caustics(scene: &Scene, cfg: &CausticConfig) -> Extr
     // 2. Auto-extract visible rectangular `Scene::waters()` surfaces as Gerstner water emitters.
     if cfg.include_scene_water {
         let graph = scene.graph();
-        let worlds = graph.world_matrices_slice();
         let visible = graph.world_visibility_slice();
         let water_ior_rgb = cfg.water_ior_rgb();
         for w in scene.waters() {
@@ -310,7 +313,6 @@ pub(super) fn extract_scene_caustics(scene: &Scene, cfg: &CausticConfig) -> Extr
     let mut receiver_count = 0_usize;
     let mut lowest_floor_y = cfg.receiver_plane_y;
     let graph = scene.graph();
-    let worlds = graph.world_matrices_slice();
     let visible = graph.world_visibility_slice();
     let domain_r = cfg.extent * 1.35;
 
@@ -402,7 +404,8 @@ mod tests {
         scene.add_mesh(Mesh::new(PlaneGeometry::new(6.0, 6.0), stone).with_xyz(7.0, 0.002, 0.0));
         scene.add_mesh(Mesh::new(BoxGeometry::new(1.0, 0.5, 1.0), stone).with_xyz(0.0, 0.25, 0.0));
 
-        let found = extract_scene_caustics(&scene, &CausticConfig::new());
+        let worlds = scene.graph().world_matrices();
+        let found = extract_scene_caustics(&scene, &worlds, &CausticConfig::new());
         assert_eq!(found.receiver_count, 3);
         let surface_at = |top: f32| {
             found.receivers[..3]

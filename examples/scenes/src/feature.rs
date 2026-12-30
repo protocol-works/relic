@@ -29,6 +29,7 @@ mod light_shafts;
 mod living_water;
 mod meshlet_instanced;
 mod meshlet_lod;
+mod multilayer_pbr;
 mod neon_crt;
 mod pbr_papers;
 mod primitives;
@@ -81,6 +82,7 @@ pub use light_shafts::LightShaftHall;
 pub use living_water::LivingWater;
 pub use meshlet_instanced::MeshletInstancedGarden;
 pub use meshlet_lod::MeshletLod;
+pub use multilayer_pbr::MultilayerPbrCourtyard;
 pub use neon_crt::NeonCrt;
 pub use pbr_papers::PbrPapers;
 pub use primitives::Primitives;
@@ -299,6 +301,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: CloudGodRaysSanctuary::INFO,
         build: || Box::new(CloudGodRaysSanctuary::new()),
+    },
+    FeatureEntry {
+        info: MultilayerPbrCourtyard::INFO,
+        build: || Box::new(MultilayerPbrCourtyard::new()),
     },
 ];
 
