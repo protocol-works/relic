@@ -1,195 +1,20 @@
 //! Flat, zero-steady-state-allocation [`LocalPose`], [`ModelPose`], [`BoneMask`], and
 //! [`RootMotionDelta`] buffers.
 
+mod mask;
+mod root_motion;
+
 use glam::{Mat4, Quat, Vec3};
 use relic_core::{MAX_SKIN_JOINTS, Scene, Skeleton, Transform};
+
+pub use mask::BoneMask;
+pub use root_motion::{RootMotionDelta, RootMotionMode};
 
 use crate::math::{
     decompose_mat4_to_transform, quat_slerp_shortest, safe_normalize_quat,
     swing_twist_decomposition,
 };
 use crate::rig::Rig;
-
-/// Per-bone blend-weight mask (`0.0..=1.0`) for partial-body layers (such as upper-body aim or reload).
-#[derive(Clone, Debug, PartialEq)]
-pub struct BoneMask {
-    weights: Vec<f32>,
-}
-
-impl BoneMask {
-    /// Creates a mask of `bone_count` entries initialized to `weight` (clamped to `0.0..=1.0`).
-    pub fn all(bone_count: usize, weight: f32) -> Self {
-        Self {
-            weights: vec![weight.clamp(0.0, 1.0); bone_count],
-        }
-    }
-
-    /// Creates an all-zero mask of `bone_count` bones.
-    pub fn zeros(bone_count: usize) -> Self {
-        Self::all(bone_count, 0.0)
-    }
-
-    /// Creates an all-one mask of `bone_count` bones.
-    pub fn ones(bone_count: usize) -> Self {
-        Self::all(bone_count, 1.0)
-    }
-
-    /// Builds a mask initialized to `default_weight` everywhere except `branch_root` and all of its
-    /// descendants in `rig`, which receive `branch_weight` in a single topological pass.
-    pub fn from_branch(
-        rig: &Rig,
-        branch_root: usize,
-        branch_weight: f32,
-        default_weight: f32,
-    ) -> Self {
-        let mut mask = Self::all(rig.bone_count(), default_weight);
-        mask.set_branch_weight(rig, branch_root, branch_weight);
-        mask
-    }
-
-    /// Number of bone weights stored.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.weights.len()
-    }
-
-    /// Whether the mask has zero entries.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.weights.is_empty()
-    }
-
-    /// Weight for `bone` (`0.0` if out of range).
-    #[inline]
-    pub fn weight(&self, bone: usize) -> f32 {
-        self.weights.get(bone).copied().unwrap_or(0.0)
-    }
-
-    /// Underlying per-bone weight slice.
-    #[inline]
-    pub fn weights(&self) -> &[f32] {
-        &self.weights
-    }
-
-    /// Sets `bone`'s blend weight (clamped to `0.0..=1.0`).
-    pub fn set_weight(&mut self, bone: usize, weight: f32) {
-        if let Some(slot) = self.weights.get_mut(bone) {
-            *slot = weight.clamp(0.0, 1.0);
-        }
-    }
-
-    /// Sets `weight` on `branch_root` and all of its descendants in `rig` in `O(bones)`.
-    pub fn set_branch_weight(&mut self, rig: &Rig, branch_root: usize, weight: f32) {
-        let n = rig.bone_count().min(self.weights.len());
-        if branch_root >= n {
-            return;
-        }
-        let w = weight.clamp(0.0, 1.0);
-        // Temporary bitset via sign-free stack/small vec; for <= 64 bones use a u64 bitmask!
-        if n <= 64 {
-            let mut in_branch = 1_u64 << branch_root;
-            self.weights[branch_root] = w;
-            for b in (branch_root + 1)..n {
-                if let Some(p) = rig.parent(b)
-                    && (in_branch & (1_u64 << p)) != 0
-                {
-                    in_branch |= 1_u64 << b;
-                    self.weights[b] = w;
-                }
-            }
-        } else {
-            self.weights[branch_root] = w;
-            for b in (branch_root + 1)..n {
-                if rig.is_ancestor(branch_root, b) {
-                    self.weights[b] = w;
-                }
-            }
-        }
-    }
-}
-
-/// How root-motion extraction separates character world locomotion from in-place skeletal pose.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum RootMotionMode {
-    /// Extracts horizontal `XZ` translation and `Y`-axis yaw, keeping vertical bounce and pitch/roll on the hips.
-    #[default]
-    PlanarXz,
-    /// Extracts full 3D translation and full 3D rotation from the root-motion bone.
-    Full3D,
-}
-
-/// Incremental character-space translation and rotation delta extracted from a root-motion bone.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RootMotionDelta {
-    /// Local-frame translation delta (relative to the character's previous orientation).
-    pub translation: Vec3,
-    /// Local-frame rotation delta (`prev_rot.conjugate() * cur_rot`).
-    pub rotation: Quat,
-}
-
-impl Default for RootMotionDelta {
-    fn default() -> Self {
-        Self::IDENTITY
-    }
-}
-
-impl RootMotionDelta {
-    /// Zero translation and identity rotation delta.
-    pub const IDENTITY: Self = Self {
-        translation: Vec3::ZERO,
-        rotation: Quat::IDENTITY,
-    };
-
-    /// Extracts the root-motion delta from `prev_root` to `cur_root` under `mode`.
-    pub fn extract_between(
-        prev_root: Transform,
-        cur_root: Transform,
-        mode: RootMotionMode,
-    ) -> Self {
-        match mode {
-            RootMotionMode::Full3D => {
-                let prev_inv = safe_normalize_quat(prev_root.rotation).conjugate();
-                let translation = prev_inv * (cur_root.position - prev_root.position);
-                let rotation = safe_normalize_quat(prev_inv * cur_root.rotation);
-                Self {
-                    translation,
-                    rotation,
-                }
-            }
-            RootMotionMode::PlanarXz => {
-                let (_, prev_yaw) = swing_twist_decomposition(prev_root.rotation, Vec3::Y);
-                let (_, cur_yaw) = swing_twist_decomposition(cur_root.rotation, Vec3::Y);
-                let prev_yaw_inv = prev_yaw.conjugate();
-                let world_xz = Vec3::new(
-                    cur_root.position.x - prev_root.position.x,
-                    0.0,
-                    cur_root.position.z - prev_root.position.z,
-                );
-                Self {
-                    translation: prev_yaw_inv * world_xz,
-                    rotation: safe_normalize_quat(prev_yaw_inv * cur_yaw),
-                }
-            }
-        }
-    }
-
-    /// Composes `self` followed by `next` in character space.
-    #[inline]
-    #[must_use]
-    pub fn then(self, next: Self) -> Self {
-        Self {
-            translation: self.translation + self.rotation * next.translation,
-            rotation: safe_normalize_quat(self.rotation * next.rotation),
-        }
-    }
-
-    /// Applies this delta to a character controller / root scene [`Transform`].
-    #[inline]
-    pub fn apply_to_transform(&self, character: &mut Transform) {
-        character.position += character.rotation * self.translation;
-        character.rotation = safe_normalize_quat(character.rotation * self.rotation);
-    }
-}
 
 /// Contiguous parent-relative [`Transform`] buffer aligned 1:1 with [`Rig`] bones.
 ///
