@@ -92,6 +92,7 @@ mod gltf_primitive;
 #[cfg(feature = "grass-blades")]
 pub mod grass;
 pub mod helpers;
+pub mod impostor;
 pub mod instanced;
 pub mod irradiance_volume;
 #[cfg(feature = "lens-flare")]
@@ -106,6 +107,7 @@ pub(crate) mod mesh_tests;
 #[cfg(feature = "meshlets")]
 pub mod meshlet;
 pub mod offscreen;
+pub mod oit;
 mod parallel;
 pub mod ply;
 pub mod png;
@@ -233,6 +235,13 @@ pub use grass::{
     MAX_GRASS_INTERACTORS, MIN_GRASS_AREA_SIZE,
 };
 pub use helpers::{BoxHelper, BvhHelper, LightHelper, SkeletonHelper};
+pub use impostor::{
+    DEFAULT_IMPOSTOR_GRID_SIZE, DEFAULT_IMPOSTOR_TILE_SIZE, ImpostorAtlas, ImpostorBakeConfig,
+    ImpostorBakePart, ImpostorInstance, MAX_IMPOSTOR_GRID_SIZE, MAX_IMPOSTOR_TILE_SIZE,
+    MIN_IMPOSTOR_GRID_SIZE, MIN_IMPOSTOR_TILE_SIZE, OctahedralBlend, OctahedralImpostor,
+    OctahedralImpostorEntry, OctahedralMode, hemi_oct_decode, hemi_oct_encode, impostor_cell_basis,
+    oct_decode, oct_encode,
+};
 pub use instanced::{InstanceBvh, InstanceDraw, InstancedMesh};
 pub use irradiance_volume::{AmbientCube, IrradianceVolume, MAX_IRRADIANCE_ATLAS_EXTENT};
 #[cfg(feature = "lens-flare")]
@@ -260,6 +269,7 @@ pub use offscreen::{
     CUBE_CAMERA_FACES, CubeCamera, CubeCameraId, Reflector, ReflectorEntry, RefreshPolicy,
     RenderTarget, RenderTargetId, ShadowMaterial, mirror_camera,
 };
+pub use oit::OitMode;
 pub use ply::{
     PlyAsset, PlyElement, PlyError, PlyFormat, PlyHeader, PlyLoadOptions, PlyProperty,
     PlyPropertyType, PlyScalarType, load_ply_from_path, parse_ply, parse_ply_header,

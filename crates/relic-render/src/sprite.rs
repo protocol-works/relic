@@ -5,6 +5,7 @@
 //! and alpha or additive blending with optional depth writes.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
@@ -297,6 +298,10 @@ pub struct SpritePass {
     /// Indexed by `[probe as usize][additive as usize][depth_write as usize]`, where `probe`
     /// is the shader variant that reads the scene's probe volume.
     pipelines: [[[wgpu::RenderPipeline; 2]; 2]; 2],
+    wboit_pipelines: [OnceLock<wgpu::RenderPipeline>; 2],
+    pipeline_layouts: [wgpu::PipelineLayout; 2],
+    formats: TargetFormats,
+    hook: Option<ColorHookBinding>,
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     instance_buf: wgpu::Buffer,
@@ -482,6 +487,10 @@ impl SpritePass {
 
         Self {
             pipelines,
+            wboit_pipelines: std::array::from_fn(|_| OnceLock::new()),
+            pipeline_layouts,
+            formats,
+            hook: hook.cloned(),
             vertex_buf,
             index_buf,
             instance_buf,
@@ -660,6 +669,62 @@ impl SpritePass {
         pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
         pass.draw_indexed(0..6, 0, start..end);
     }
+
+    /// Records non-additive billboard sprites into the WBOIT MRT accumulation pass.
+    pub(crate) fn draw_range_wboit(
+        &self,
+        device: &wgpu::Device,
+        pass: &mut wgpu::RenderPass<'_>,
+        range: Range<u32>,
+        texture_bg: Option<&wgpu::BindGroup>,
+        probe_lit: bool,
+    ) {
+        let start = range.start.min(self.count);
+        let end = range.end.min(self.count);
+        if start >= end {
+            return;
+        }
+        let probe = self.probe_light.applies(probe_lit);
+        let pipeline = self.wboit_pipelines[usize::from(probe)].get_or_init(|| {
+            let buffers = [
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<QuadVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &QUAD_ATTRS,
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<SpriteInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &SPRITE_INSTANCE_ATTRS,
+                }),
+            ];
+            let raw = sprite_wboit_raw_wgsl(probe);
+            crate::wboit::create_sprite_wboit_pipeline(
+                device,
+                &self.pipeline_layouts[usize::from(probe)],
+                &raw,
+                &buffers,
+                self.formats,
+                self.hook.as_ref(),
+            )
+        });
+        let tex_bg = texture_bg.unwrap_or(&self.white_bg);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.uniform_bg, &[]);
+        pass.set_bind_group(1, tex_bg, &[]);
+        if probe {
+            self.probe_light
+                .bind_for_draw(pass, PROBE_SHADER.group, probe_lit);
+        }
+        pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
+        pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+        pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..6, 0, start..end);
+    }
+}
+
+pub(crate) fn sprite_wboit_raw_wgsl(probe: bool) -> String {
+    probe_variant_wgsl(SPRITE_WGSL, probe, PROBE_SHADER)
 }
 
 fn create_texture_bg(
