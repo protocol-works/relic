@@ -107,7 +107,8 @@ kept_by_value!(
     SpriteEntry,
     ReflectorEntry,
     WaterEntry,
-    relic_core::DecalEntry
+    relic_core::DecalEntry,
+    relic_core::OctahedralImpostorEntry
 );
 #[cfg(feature = "meshlets")]
 kept_by_value!(relic_core::MeshletMeshEntry);
@@ -210,6 +211,7 @@ pub(super) struct ContentWatch {
     reflectors: Vec<ReflectorEntry>,
     waters: Vec<WaterEntry>,
     decals: Vec<relic_core::DecalEntry>,
+    impostors: Vec<relic_core::OctahedralImpostorEntry>,
     ribbons: Vec<RibbonCurve>,
     lines: Vec<LineEntry>,
     points: Vec<PointsEntry>,
@@ -252,6 +254,7 @@ impl ContentWatch {
         changed |= sync_entries(&mut self.reflectors, scene.reflectors());
         changed |= sync_entries(&mut self.waters, scene.waters());
         changed |= sync_entries(&mut self.decals, scene.decals());
+        changed |= sync_entries(&mut self.impostors, scene.impostors());
         changed |= sync_entries(&mut self.ribbons, scene.ribbons());
         changed |= sync_keys(
             &mut self.lines,
@@ -418,6 +421,9 @@ fn sync_other_placements(kept: &mut Vec<(NodeId, Mat4, bool)>, scene: &Scene) ->
         sync.push(e.node);
     }
     for e in scene.decals() {
+        sync.push(e.node);
+    }
+    for e in scene.impostors() {
         sync.push(e.node);
     }
     sync.finish()

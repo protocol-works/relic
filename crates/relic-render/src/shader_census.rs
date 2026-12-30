@@ -168,6 +168,9 @@ fn outdoor_surfaces() {
         crate::RestirDiPass::with_hook(device, formats, hook);
         #[cfg(feature = "water")]
         crate::SpectralCausticsPass::with_hook(device, formats, hook);
+        crate::ImpostorPass::with_hook(device, formats, 4, hook);
+        let shared = Arc::new(SharedMeshResources::new(device).rehooked(hook.cloned()));
+        crate::wboit::WboitState::new(device, shared, formats).compile_every_shader();
         let _ = (device, formats, hook);
     });
 }
