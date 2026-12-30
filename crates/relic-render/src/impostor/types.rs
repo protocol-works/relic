@@ -104,7 +104,7 @@ pub struct ImpostorUniforms {
     pub hemi_ground_env: [f32; 4],
     /// `rgb` = **linear** fog color, `w` = fog near distance.
     pub fog_color_near: [f32; 4],
-    /// `[fog_range, csm_slot_count, shadow_atlas_size, 0.0]`.
+    /// `[fog_range, csm_slot_count, shadow_atlas_size, nearest_cell_flag]`.
     pub fog_range_shadow: [f32; 4],
     /// Cascaded shadow-map view-space split distances.
     pub csm_splits: [f32; 4],
@@ -141,6 +141,9 @@ pub struct ImpostorDrawParams {
     pub hdr_output: bool,
     /// Direct-mode linear exposure multiplier (default `1.0`).
     pub direct_exposure: f32,
+    /// Whether 3-cell simplex barycentric view blending is active (`true`, default) rather than
+    /// nearest single-cell view selection (`false`).
+    pub blend_views: bool,
 }
 
 impl Default for ImpostorDrawParams {
@@ -159,6 +162,7 @@ impl Default for ImpostorDrawParams {
             fog: None,
             hdr_output: false,
             direct_exposure: 1.0,
+            blend_views: true,
         }
     }
 }
@@ -230,7 +234,7 @@ pub(crate) fn build_uniforms(
             fog_range,
             shadow_slot_count as f32,
             shadow_atlas_size.max(1.0),
-            0.0,
+            if params.blend_views { 0.0 } else { 1.0 },
         ],
         csm_splits,
         shadow_slots,

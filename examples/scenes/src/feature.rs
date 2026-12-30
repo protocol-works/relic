@@ -49,6 +49,7 @@ mod text;
 mod vbgi_atmosphere;
 mod velvet_strand;
 mod virtual_shadows;
+mod wboit_impostors;
 mod wet_reflections;
 
 use std::path::Path;
@@ -100,6 +101,7 @@ pub use text::Typography;
 pub use vbgi_atmosphere::VbgiAtmosphere;
 pub use velvet_strand::VelvetStrand;
 pub use virtual_shadows::VirtualShadowColonnade;
+pub use wboit_impostors::WboitImpostorPavilion;
 pub use wet_reflections::WetReflections;
 
 /// Static description of a feature scene, shown in menus and the info panel.
@@ -299,6 +301,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: CloudGodRaysSanctuary::INFO,
         build: || Box::new(CloudGodRaysSanctuary::new()),
+    },
+    FeatureEntry {
+        info: WboitImpostorPavilion::INFO,
+        build: || Box::new(WboitImpostorPavilion::new()),
     },
 ];
 
