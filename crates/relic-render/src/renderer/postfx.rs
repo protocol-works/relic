@@ -147,10 +147,23 @@ impl Renderer {
         self.begin_timed_frame(encoder, Some(composer));
         self.feed_color_hook(composer, scene);
         composer.ensure_output_size(device, output_target.width(), output_target.height());
+        let resolved_origin = self.resolve_render_origin(scene, camera);
+        let rel_camera = camera.relative_to(resolved_origin.0);
+        let origin_shifted = match self.floating_origin.last_composer_origin {
+            Some(prev_origin) if prev_origin != resolved_origin => {
+                composer.shift_taa_origin(prev_origin, resolved_origin);
+                true
+            }
+            _ => false,
+        };
+        self.floating_origin.last_composer_origin = Some(resolved_origin);
         // With TAA on, the scene and every stage that reads it see this frame's jittered camera;
-        // the selection outline, an overlay on the finished image, keeps the original one.
-        let jittered = composer.taa_jittered_camera(camera);
+        // the selection outline, an overlay on the finished image, keeps the unjittered relative one.
+        let jittered = composer.taa_jittered_camera(&rel_camera);
         self.begin_motion_frame(composer, scene.id());
+        if origin_shifted {
+            self.motion.reset_for_origin_shift();
+        }
         composer.note_taa_scene(scene);
         let cfg = *composer.config();
         let ssao_active = cfg.ssao.active();
@@ -170,6 +183,7 @@ impl Renderer {
             let (w, h) = composer.output_size();
             [w as f32, h as f32]
         });
+        self.floating_origin.outer_composer_origin = Some(resolved_origin);
         self.encode_into_with_custom_draws_inner(
             device,
             queue,
@@ -180,6 +194,7 @@ impl Renderer {
             |r| ssao_active || depth_reader || (outline_enabled && r.has_outlined_draws()),
             custom_draws,
         );
+        self.floating_origin.outer_composer_origin = None;
         self.hdr_output = prev_hdr;
         self.lit_frame.texture_lod_bias = 0.0;
         self.lit_frame.upscaled_output = None;
@@ -224,8 +239,14 @@ impl Renderer {
         }
         self.encode_ssr_surface_if_needed(composer, device, queue, encoder, &jittered);
 
-        let stamped =
-            self.encode_outline_mask_if_needed(composer, device, queue, encoder, scene, camera);
+        let stamped = self.encode_outline_mask_if_needed(
+            composer,
+            device,
+            queue,
+            encoder,
+            scene,
+            &rel_camera,
+        );
         let prev_outline = composer.config().outline.enabled;
         if prev_outline && !stamped {
             composer.config_mut().outline.enabled = false;

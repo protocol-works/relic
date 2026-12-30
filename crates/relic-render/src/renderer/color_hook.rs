@@ -157,6 +157,8 @@ impl Renderer {
         self.ribbons = None;
         self.decals
             .ensure_formats(device, formats, self.color_hook.as_ref());
+        self.vfx
+            .ensure_formats(device, formats, self.color_hook.as_ref());
     }
 
     /// Lets go of what only another colour hook needs: a pass that holds nothing but pipelines is
@@ -167,6 +169,7 @@ impl Renderer {
         self.atmosphere.drop_sky();
         self.offscreen.water.drop_pass();
         self.decals.drop_hooked();
+        self.vfx.drop_hooked();
         #[cfg(feature = "skinned")]
         if let Some(skinned_pass) = &mut self.skinned_pass {
             skinned_pass.set_shared(Arc::clone(self.mesh_shared.resources()));

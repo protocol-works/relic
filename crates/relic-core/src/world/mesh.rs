@@ -9,6 +9,7 @@ use crate::geometry::{Geometry, MeshData};
 use crate::lightmap::Lightmap;
 use crate::material::{ShaderMaterial, StandardMaterial};
 use crate::offscreen::CubeCameraId;
+use crate::origin::WorldOrigin;
 use crate::raycast::Aabb;
 use crate::scene::{NodeId, Transform};
 use crate::skin::{MorphTarget, evaluate_morph_vertices, morph_padding};
@@ -31,6 +32,9 @@ pub struct Mesh {
     pub morph_weights: Vec<f32>,
     /// Transform relative to parent group (or world root).
     pub transform: Transform,
+    /// Optional double-precision (`f64`) floating-origin world coordinate anchor (default
+    /// [`WorldOrigin::ZERO`], zero cost when zero; see [`Self::with_world_origin`]).
+    pub world_origin: WorldOrigin,
     /// Whether this mesh participates in [`crate::Scene::pick`] raycasting.
     pub pickable: bool,
     /// Whether this mesh casts shadows into the shadow atlas (default `true`).
@@ -59,6 +63,7 @@ impl Mesh {
             morph_targets: Arc::from([]),
             morph_weights: Vec::new(),
             transform: Transform::IDENTITY,
+            world_origin: WorldOrigin::ZERO,
             pickable: true,
             cast_shadow: true,
             receive_shadow: true,

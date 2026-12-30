@@ -215,15 +215,18 @@ impl OffscreenViews {
     }
 
     /// Lazily computes and memoizes the scene reflection signature for the current frame.
+    /// Lazily computes and memoizes the scene reflection signature for the current frame.
     #[cfg(any(feature = "reflector", feature = "water"))]
     pub(super) fn scene_reflection_signature(
         &mut self,
         scene: &Scene,
+        worlds: &[glam::Mat4],
+        render_origin: glam::DVec3,
         hook_values: Option<&ColorHookValues>,
     ) -> u64 {
-        *self
-            .frame_scene_sig
-            .get_or_insert_with(|| scene_reflection_signature(scene, hook_values))
+        *self.frame_scene_sig.get_or_insert_with(|| {
+            scene_reflection_signature(scene, worlds, render_origin, hook_values)
+        })
     }
 
     /// Whether a mesh lit by `probe` is left out of the view being drawn. `probe` is a handle
@@ -508,6 +511,23 @@ impl Renderer {
         self.render_water_reflections(device, queue, scene, camera, frame);
     }
 
+    /// Computes (or returns the memoized per-frame) reflection signature of `scene`.
+    #[cfg(any(feature = "reflector", feature = "water"))]
+    pub(super) fn scene_reflection_signature(
+        &mut self,
+        scene: &Scene,
+        hook_values: Option<&ColorHookValues>,
+    ) -> u64 {
+        let worlds = if self.floating_origin.has_shifted_worlds_for(scene) {
+            self.floating_origin.rel_worlds.as_slice()
+        } else {
+            scene.graph().world_matrices_slice()
+        };
+        let ro = self.floating_origin.active_origin.0;
+        self.offscreen
+            .scene_reflection_signature(scene, worlds, ro, hook_values)
+    }
+
     /// Draws `scene` from `camera` into `target` with this renderer and submits it. `grab` is
     /// the view's own refraction pyramid, swapped in so views of other sizes do not resize the
     /// main one. `after` records what must follow the view in the same submission.
@@ -561,6 +581,10 @@ impl Renderer {
         self.offscreen.pass = Some(pass);
         self.textures.hide_target(hide_target);
 
+        let saved_origin = self.save_floating_origin_view_state();
+        if !pass.mirror {
+            self.floating_origin.camera_already_relative = false;
+        }
         let mut encoder = view_encoder(device);
         self.encode_into_with_custom_draws_inner(
             device,
@@ -579,6 +603,7 @@ impl Renderer {
 
         self.textures.hide_target(None);
         self.offscreen.pass = None;
+        self.restore_floating_origin_view_state(saved_origin, false);
         self.offscreen.count(self.stats);
         #[cfg(feature = "compute")]
         if swap_offscreen_clusters {
@@ -831,6 +856,8 @@ impl Renderer {
                     pr.set_color_hook(self.color_hook().cloned());
                     pr.set_hdr_output(true);
                     pr.set_light_culling(self.light_culling);
+                    pr.floating_origin.explicit_origin = self.floating_origin.explicit_origin;
+                    pr.floating_origin.camera_relative = self.floating_origin.camera_relative;
                     for face in 0..6_u32 {
                         let ibl_cache = self.ibl_cache();
                         let baker = self.offscreen.probe_baker.as_ref();
@@ -942,7 +969,6 @@ impl Renderer {
 
         let hook_values = self.active_hook_values(scene);
         let visible_nodes = scene.graph().world_visibility_slice();
-        let worlds = scene.graph().world_matrices_slice();
         for entry in scene.reflectors() {
             if self.offscreen.mirror_draws.len() >= MAX_REFLECTORS {
                 break;
@@ -954,10 +980,7 @@ impl Renderer {
             {
                 continue;
             }
-            let world = worlds
-                .get(entry.node.index())
-                .copied()
-                .unwrap_or(glam::Mat4::IDENTITY);
+            let world = self.scene_world_matrix(scene, entry.node);
             let half = Vec3::new(entry.size.x * 0.5, 0.0, entry.size.y * 0.5);
             if !frustum.intersects_aabb(&transform_aabb(Aabb::new(-half, half), world)) {
                 continue;
@@ -990,10 +1013,9 @@ impl Renderer {
                 motion_threshold: entry.cache_motion_threshold,
                 redraw_interval: entry.redraw_interval,
             };
-            let scene_sig = policy.needs_scene_signature().then(|| {
-                self.offscreen
-                    .scene_reflection_signature(scene, hook_values)
-            });
+            let scene_sig = policy
+                .needs_scene_signature()
+                .then(|| self.scene_reflection_signature(scene, hook_values));
             let key = ReflectionKey {
                 scene: scene.id(),
                 mirrored,

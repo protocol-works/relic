@@ -11,16 +11,20 @@ description = "Zero-copy Relic 3D + Rune Compositor<S> integration example"
 # without inheriting Rune's [patch.crates-io] overrides.
 [workspace]
 
+[features]
+default = []
+perf-trace = ["relic/perf-trace", "relic-rune/perf-trace"]
+
 [dependencies]
 relic = { path = "../../crates/relic", features = ["compute", "wide-lines", "postfx-cinematic", "foliage-wind", "water-caustics", "water-ripples", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps", "grass-blades", "lens-flare", "aerial-perspective", "pbr-dispersion", "pbr-sss", "weather-rain", "dynamic-bounce", "dust-motes", "pbr-strand", "meshlets", "volumetric-fog", "dynamic-gi", "virtual-shadows", "anim", "character"] }
 relic-example-scenes = { path = "../scenes", features = ["wide-lines", "foliage-wind", "water-caustics", "water-ripples", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps", "grass-blades", "lens-flare", "aerial-perspective", "pbr-dispersion", "pbr-sss", "weather-rain", "dynamic-bounce", "dust-motes", "pbr-strand", "meshlets", "volumetric-fog", "dynamic-gi", "virtual-shadows", "anim", "character"] }
 relic-rune = { path = "../../crates/relic-rune", features = ["tooling", "water-ripples", "xr", "volumetric-clouds", "audio-reactive", "terrain-clipmaps", "grass-blades", "lens-flare", "aerial-perspective", "pbr-dispersion", "pbr-sss", "weather-rain", "dynamic-bounce", "dust-motes", "pbr-strand", "meshlets", "volumetric-fog", "dynamic-gi", "virtual-shadows"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "7bc69618bff491f039cac3c5cf192943996d7526", features = ["tooling"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "a8adf10fc24ec0cec4586598bafffa6cbf0d5dd6", features = ["tooling"] }
 
 # Native Open / Save panels are desktop-only: Rune rejects `native-file-dialog` on wasm32, where the
 # feature scenes' import / export buttons report "no dialog" instead.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "7bc69618bff491f039cac3c5cf192943996d7526", features = ["native-file-dialog"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "a8adf10fc24ec0cec4586598bafffa6cbf0d5dd6", features = ["native-file-dialog"] }
 
 # The browser has no font files to read: the page hands the lettering font to the app as bytes.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

@@ -1,0 +1,6 @@
+## Wave 34A — Metal & Vulkan Subgroup Acceleration (`enable subgroups;`)
+
+- **`relic-render` (`supported_subgroup_features`, `GpuContextOptions::with_subgroups`):**
+  - Re-enabled `supported_subgroup_features(adapter)` (`adapter.features() & SUBGROUP_FEATURES`) now that `rune-wgsl` and `rune-gpu` support WGSL `enable subgroups;` and `wgpu::Features::SUBGROUP` natively on Apple Metal (`metal::simd_or`) and Vulkan 1.1+ (`OpGroupNonUniformBitwiseOr`). `GpuContext::headless()` and `GpuContextOptions::default()` continue to request `wgpu::Features::empty()`.
+  - Updated `wgsl_enable_directives_for_target` so `enable subgroups;` is emitted whenever `caps.subgroups` is active across all targets (native `rune-wgsl` and browser WebGPU `wasm32`), removing the legacy `naga#5555` target guard.
+  - Added cross-backend `rune-wgsl` compilation coverage (`WgslCapabilities::SUBGROUPS` -> MSL & SPIR-V 1.3) for all clustered forward PBR shader profiles (`f32` and `f16`) and headless Metal GPU parity tests (`tests/subgroups.rs`, bit-exact `max_channel_diff = 0` for `f32+subgroups` vs `Features::empty()`, `63.2 dB` PSNR for `f16+subgroups`, `10.41 ms` median / `10.98 ms` p90 on the `2560×1440` `4×` MSAA 128-light PBR benchmark).
