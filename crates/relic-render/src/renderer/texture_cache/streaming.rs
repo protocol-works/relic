@@ -66,7 +66,10 @@ pub(super) struct StreamEntry {
     pub(super) resident_skip: u32,
     pub(super) desired_skip: u32,
     pub(super) demanded_footprint_px: f32,
-    pub(super) first_uploaded_frame: u64,
+    /// Frame on which the texture's current continuous visibility streak at its resident tier
+    /// began. Promotions wait for `sight_frame < frame` so both initial sightings and camera-cut
+    /// re-sightings after off-camera demotion draw immediately from the resident tail.
+    pub(super) sight_frame: u64,
     pub(super) last_demanded_frame: u64,
     pub(super) kind: StreamTexKind,
 }
@@ -239,7 +242,7 @@ impl TextureCache {
                 resident_skip: tail_skip,
                 desired_skip: tail_skip,
                 demanded_footprint_px: 0.0,
-                first_uploaded_frame: frame,
+                sight_frame: frame,
                 last_demanded_frame: 0,
                 kind,
             },
@@ -274,6 +277,10 @@ impl TextureCache {
             footprint_px.max(0.0)
         };
         if entry.last_demanded_frame != frame {
+            if entry.last_demanded_frame == 0 || frame > entry.last_demanded_frame.saturating_add(1)
+            {
+                entry.sight_frame = frame;
+            }
             entry.last_demanded_frame = frame;
             entry.demanded_footprint_px = sanitized;
         } else if sanitized > entry.demanded_footprint_px {
@@ -293,6 +300,7 @@ impl TextureCache {
         queue: &wgpu::Queue,
         scene: &Scene,
         key: u64,
+        frame: u64,
     ) -> Option<(u64, u64)> {
         let entry = *self.stream_entries.get(&key)?;
         if entry.resident_skip >= entry.tail_skip || self.kept.holds(key) {
@@ -342,6 +350,7 @@ impl TextureCache {
         self.insert(key, new_gpu, pending, old_last_used);
         if let Some(se) = self.stream_entries.get_mut(&key) {
             se.resident_skip = se.tail_skip;
+            se.sight_frame = frame;
         }
         Some((old_bytes, new_bytes))
     }
@@ -432,7 +441,7 @@ impl TextureCache {
                     break;
                 }
                 if let Some((old_b, new_b)) =
-                    self.demote_entry_to_tail(device, queue, scene, cand.key)
+                    self.demote_entry_to_tail(device, queue, scene, cand.key, frame)
                 {
                     resident_bytes = resident_bytes.saturating_sub(old_b).saturating_add(new_b);
                     demoted_this_frame = demoted_this_frame.saturating_add(1);
@@ -441,7 +450,7 @@ impl TextureCache {
             }
         }
 
-        // Phase 2: Promote visible textures (`first_uploaded_frame < frame`) in screen-footprint
+        // Phase 2: Promote visible textures (`sight_frame < frame`) in screen-footprint
         // priority order up to `max_upload_bytes_per_frame` and `vram_budget_bytes`.
         if upload_budget > 0 {
             let mut promotions: Vec<PromoteCandidate> = self
@@ -449,7 +458,7 @@ impl TextureCache {
                 .iter()
                 .filter_map(|(&key, entry)| {
                     if entry.last_demanded_frame == frame
-                        && entry.first_uploaded_frame < frame
+                        && entry.sight_frame < frame
                         && entry.desired_skip < entry.resident_skip
                         && self.map.contains_key(&key)
                         && find_scene_texture(scene, entry).is_some_and(Texture2D::has_pixels)
@@ -542,7 +551,7 @@ impl TextureCache {
                                 break;
                             }
                             if let Some((old_b, new_b)) =
-                                self.demote_entry_to_tail(device, queue, scene, cold.key)
+                                self.demote_entry_to_tail(device, queue, scene, cold.key, frame)
                             {
                                 resident_bytes =
                                     resident_bytes.saturating_sub(old_b).saturating_add(new_b);

@@ -53,6 +53,15 @@ fn center_pixel(rgba: &[u8], w: u32, h: u32) -> [u8; 4] {
     [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
 }
 
+/// Checks that `channel` (`0 = R`, `1 = G`, `2 = B`) clearly dominates after AgX display
+/// tone-mapping (which intentionally introduces ~`70..105` inset crosstalk into off-channels).
+fn is_dominant_primary(px: [u8; 4], channel: usize) -> bool {
+    let dom = px[channel];
+    let c1 = px[(channel + 1) % 3];
+    let c2 = px[(channel + 2) % 3];
+    dom > 200 && dom > c1.saturating_add(80) && dom > c2.saturating_add(80)
+}
+
 #[test]
 fn config_builders_and_mip_math_are_deterministic_and_default_off() {
     let default_cfg = TextureStreamingConfig::default();
@@ -108,11 +117,12 @@ fn default_disabled_streaming_uploads_full_resolution_immediately_on_frame_one()
     scene.add_mesh(Mesh::new(
         BoxGeometry::new(4.0, 4.0, 0.2),
         StandardMaterial::emissive_hex(0xffffff, 1.5)
+            .with_roughness(1.0)
             .with_albedo_map(tex)
             .with_emissive_map(tex),
     ));
     let cam = PerspectiveCamera::new(60.0_f32.to_radians(), 1.0, 0.1, 50.0)
-        .look_at(Vec3::new(0.0, 0.0, 1.5), Vec3::ZERO)
+        .look_at(Vec3::new(0.0, 0.0, 0.45), Vec3::ZERO)
         .into_camera();
 
     renderer.render(&gpu.device, &gpu.queue, &scene, &cam, &target);
@@ -122,7 +132,7 @@ fn default_disabled_streaming_uploads_full_resolution_immediately_on_frame_one()
         64,
     );
     assert!(
-        px[1] > 200 && px[0] < 20 && px[2] < 20,
+        is_dominant_primary(px, 1),
         "default (disabled) streaming must sample full-res green level 0 on frame 1, got {px:?}"
     );
     let full_bytes: u64 = (0..full_mip_level_count(512, 512))
@@ -168,12 +178,13 @@ fn first_sight_uploads_tail_then_incrementally_promotes_mips_on_still_camera() {
     scene.add_mesh(Mesh::new(
         BoxGeometry::new(4.0, 4.0, 0.2),
         StandardMaterial::emissive_hex(0xffffff, 1.5)
+            .with_roughness(1.0)
             .with_albedo_map(tex)
             .with_emissive_map(tex),
     ));
-    // Close enough that `128x128` render target sees ~1:8 magnification (sampling resident mip 0).
+    // Close enough that `64x64` render target magnifies `512x512` (`lod = 0`, sampling resident mip 0).
     let cam = PerspectiveCamera::new(60.0_f32.to_radians(), 1.0, 0.1, 50.0)
-        .look_at(Vec3::new(0.0, 0.0, 0.6), Vec3::ZERO)
+        .look_at(Vec3::new(0.0, 0.0, 0.45), Vec3::ZERO)
         .into_camera();
 
     let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -191,7 +202,7 @@ fn first_sight_uploads_tail_then_incrementally_promotes_mips_on_still_camera() {
         h,
     );
     assert!(
-        px1[0] > 200 && px1[1] < 25 && px1[2] < 25,
+        is_dominant_primary(px1, 0),
         "frame 1 must sample 128x128 tail (Red), got {px1:?}"
     );
 
@@ -209,7 +220,7 @@ fn first_sight_uploads_tail_then_incrementally_promotes_mips_on_still_camera() {
         h,
     );
     assert!(
-        px2[2] > 200 && px2[0] < 25 && px2[1] < 25,
+        is_dominant_primary(px2, 2),
         "frame 2 must sample newly promoted 256x256 mip (Blue), got {px2:?}"
     );
 
@@ -226,7 +237,7 @@ fn first_sight_uploads_tail_then_incrementally_promotes_mips_on_still_camera() {
         h,
     );
     assert!(
-        px3[1] > 200 && px3[0] < 25 && px3[2] < 25,
+        is_dominant_primary(px3, 1),
         "frame 3 must sample full-resolution 512x512 mip (Green), got {px3:?}"
     );
 
@@ -354,6 +365,7 @@ fn vram_budget_deterministically_demotes_cold_textures_and_evicts_past_idle_hori
         Mesh::new(
             BoxGeometry::new(4.0, 4.0, 0.2),
             StandardMaterial::emissive_hex(0xffffff, 1.5)
+                .with_roughness(1.0)
                 .with_albedo_map(tex_a)
                 .with_emissive_map(tex_a),
         )
@@ -363,6 +375,7 @@ fn vram_budget_deterministically_demotes_cold_textures_and_evicts_past_idle_hori
         Mesh::new(
             BoxGeometry::new(4.0, 4.0, 0.2),
             StandardMaterial::emissive_hex(0xffffff, 1.5)
+                .with_roughness(1.0)
                 .with_albedo_map(tex_b)
                 .with_emissive_map(tex_b),
         )
@@ -370,13 +383,13 @@ fn vram_budget_deterministically_demotes_cold_textures_and_evicts_past_idle_hori
     );
 
     let cam_a = PerspectiveCamera::new(60.0_f32.to_radians(), 1.0, 0.1, 50.0)
-        .look_at(Vec3::new(-20.0, 0.0, 0.6), Vec3::new(-20.0, 0.0, 0.0))
+        .look_at(Vec3::new(-20.0, 0.0, 0.45), Vec3::new(-20.0, 0.0, 0.0))
         .into_camera();
     let cam_b = PerspectiveCamera::new(60.0_f32.to_radians(), 1.0, 0.1, 50.0)
-        .look_at(Vec3::new(20.0, 0.0, 0.6), Vec3::new(20.0, 0.0, 0.0))
+        .look_at(Vec3::new(20.0, 0.0, 0.45), Vec3::new(20.0, 0.0, 0.0))
         .into_camera();
     let cam_empty = PerspectiveCamera::new(60.0_f32.to_radians(), 1.0, 0.1, 50.0)
-        .look_at(Vec3::new(0.0, 100.0, 0.0), Vec3::new(0.0, 200.0, 0.0))
+        .look_at(Vec3::new(0.0, 100.0, 0.0), Vec3::new(0.0, 100.0, -10.0))
         .into_camera();
 
     let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -390,7 +403,10 @@ fn vram_budget_deterministically_demotes_cold_textures_and_evicts_past_idle_hori
         w,
         h,
     );
-    assert!(px_a[1] > 200, "A should be Green (512x512): {px_a:?}");
+    assert!(
+        is_dominant_primary(px_a, 1),
+        "A should be Green (512x512): {px_a:?}"
+    );
 
     // 2. Cut to B: frame 3 uploads B's tail (`1,398,100 + 87,380 <= 2,000,000`);
     //    frame 4 promotes B to `512 x 512` AND demotes cold A back to its `128 x 128` tail!
@@ -411,7 +427,10 @@ fn vram_budget_deterministically_demotes_cold_textures_and_evicts_past_idle_hori
         w,
         h,
     );
-    assert!(px_b[1] > 200, "B should be Green (512x512): {px_b:?}");
+    assert!(
+        is_dominant_primary(px_b, 1),
+        "B should be Green (512x512): {px_b:?}"
+    );
 
     // 3. Look back at A for 1 frame (before A's 3-frame eviction horizon expires!):
     //    A's GPU-copied `128 x 128` tail renders immediately (Red), then promotes on next frame.
@@ -424,17 +443,33 @@ fn vram_budget_deterministically_demotes_cold_textures_and_evicts_past_idle_hori
         h,
     );
     assert!(
-        px_a_tail[0] > 200 && px_a_tail[1] < 25,
+        is_dominant_primary(px_a_tail, 0),
         "demoted A must render immediately from its GPU-copied 128x128 tail (Red), got {px_a_tail:?}"
     );
+    assert_eq!(renderer.texture_streaming_stats().pending_promotions, 1);
 
-    // 4. Dynamically tighten `vram_budget_bytes` in place to `500_000` B: cold/hot high-res B
+    //    Next frame on A promotes A back to `512 x 512` (Green) and demotes cold B to its tail.
+    renderer.render(&gpu.device, &gpu.queue, &scene, &cam_a, &target);
+    let px_a_repromoted = center_pixel(
+        &target
+            .read_rgba(&gpu.device, &gpu.queue)
+            .expect("read A repromoted"),
+        w,
+        h,
+    );
+    assert!(
+        is_dominant_primary(px_a_repromoted, 1),
+        "A must re-promote to 512x512 (Green) on second frame back in view, got {px_a_repromoted:?}"
+    );
+
+    // 4. Dynamically tighten `vram_budget_bytes` in place to `300_000` B (fits two `87,380` B
+    //    tails = `174,760` B, below the `436,904` B needed for `256 x 256` + tail): high-res A
     //    immediately demotes back to its `128 x 128` tail without dropping cached tails.
-    renderer.set_texture_streaming(renderer.texture_streaming().with_vram_budget_bytes(500_000));
+    renderer.set_texture_streaming(renderer.texture_streaming().with_vram_budget_bytes(300_000));
     renderer.render(&gpu.device, &gpu.queue, &scene, &cam_a, &target);
     let stight = renderer.texture_streaming_stats();
     assert_eq!(stight.demoted_this_frame, 1);
-    assert!(stight.resident_bytes <= 500_000);
+    assert!(stight.resident_bytes <= 300_000);
     assert_eq!(stight.tail_only_textures, 2);
 
     // 5. Look at empty sky past `evict_after_frames = 3`: all unused textures evict to 0 bytes.
