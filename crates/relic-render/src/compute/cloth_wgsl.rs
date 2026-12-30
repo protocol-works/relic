@@ -3,8 +3,11 @@
 
 #[path = "cloth_wgsl_fused.rs"]
 mod cloth_wgsl_fused;
+#[path = "cloth_wgsl_pack.rs"]
+mod cloth_wgsl_pack;
 
-pub(super) use cloth_wgsl_fused::{CLOTH_FINALIZE_PACK_WGSL, CLOTH_TILED_WGSL};
+pub(super) use cloth_wgsl_fused::CLOTH_TILED_WGSL;
+pub(super) use cloth_wgsl_pack::CLOTH_FINALIZE_PACK_WGSL;
 
 pub(super) const CLOTH_COMPUTE_BINDINGS_WGSL: &str = r#"
 struct ClothSimNode {

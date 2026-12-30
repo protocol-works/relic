@@ -1,85 +1,81 @@
-//! Hierarchical Transmittance (Hi-T) occlusion culling & stream compaction for
-//! [`super::SplatMesh`] (`--features compute`).
+//! Pure-compute 8-slice EWA Screen Transmittance (Hi-T) occlusion culling & `u32` index stream
+//! compaction for [`super::SplatMesh`] (`--features compute`).
 //!
-//! Processes the back-to-front sorted `ProjectedSplat` buffer in 8 front-to-back depth slices
-//! using a shared `2048 × 1024` `R16Float` `neg_log_T` target (`-ln(T) = ∑ -ln(1 - α)`) and a
-//! 4×4 `min`-mip pyramid (`2048×1024` → `512×256` → `128×64` → `32×16`):
-//! 1. Each front slice rasterizes surviving splats into mip 0 with 1× additive blending.
-//! 2. Three fullscreen 4×4 `min`-reduction passes build mips 2, 4, and 6.
-//! 3. An O(1) compute pass tests each splat in the next slice at the tightest populated mip level
-//!    covering its screen-space AABB; if every covered texel already has `-ln(T) >= -ln(1/256)`,
-//!    the splat is marked occluded (`z = 2.0`).
-//! 4. A 3-pass parallel stream compaction packs surviving `ProjectedSplat` records into a dense
-//!    instance buffer and updates the compacted `DrawIndirectArgs`.
+//! Processes `order_buf` in 8 front-to-back depth slices inside a single `ComputePass` (zero
+//! render passes, zero `splat_data` texture gathers!), reading the 8-byte SLC-resident EWA
+//! `footprints` buffer packed sequentially during `cull_key_hist0` and accumulating conservative
+//! fixed-point `-ln(T)` into a `512 × 256` (`512 KB`) atomic buffer.
 
 use bytemuck::{Pod, Zeroable};
-use wgpu::util::DeviceExt;
 
 use super::gpu_project_wgsl::{
     COMPACT_COUNT_WGSL, COMPACT_PREFIX_WGSL, COMPACT_SCATTER_WGSL, HI_T_ACCUM_WGSL, HI_T_CULL_WGSL,
-    HI_T_DOWN2_WGSL,
 };
+use super::gpu_sort::HI_T_MIN_SPLATS;
 use crate::context::supports_compute;
 
 const WORKGROUP_SIZE: u32 = 256;
-/// Byte size of one `ProjectedSplat` instance record (`vec4<f32>` × 2 + `vec4<u32>`).
-pub(super) const PROJECTED_STRIDE: u64 = 48;
-/// Number of front-to-back depth slices.
-const NUM_SLICES: u32 = 4;
-/// Dynamic uniform stride (256 bytes satisfies `downlevel_defaults()`).
+const SLICE_PCTS: [(u32, u32); 10] = [
+    (0, 4),
+    (4, 9),
+    (9, 16),
+    (16, 25),
+    (25, 36),
+    (36, 49),
+    (49, 64),
+    (64, 80),
+    (80, 91),
+    (91, 100),
+];
+const NUM_SLICES: usize = SLICE_PCTS.len();
 const SLICE_UNIFORM_STRIDE: u32 = 256;
-/// Fixed Hi-T pyramid base resolution (256 KB `R16Float`, fits in Apple Silicon SLC/L2).
-const HI_T_W: u32 = 512;
-const HI_T_H: u32 = 256;
-/// Mip levels allocated (`0..4`: `512×256` down to `64×32`).
-const HI_T_MIPS: u32 = 4;
+const HI_T_MAX_W: u32 = 512;
+const HI_T_MAX_H: u32 = 256;
+const HI_T_CELLS: u64 = (HI_T_MAX_W * HI_T_MAX_H) as u64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct SliceUniform {
-    slice_index: u32,
-    num_slices: u32,
-    hi_t_w: u32,
-    hi_t_h: u32,
+    params: [u32; 4],
 }
 
-/// Per-mesh buffers and bind groups for Hi-T culling and stream compaction.
+/// Per-mesh buffers and bind groups for pure-compute Hi-T culling and `u32` compaction.
 #[derive(Debug)]
 pub(super) struct MeshCull {
-    compacted_buf: wgpu::Buffer,
+    flags_buf: wgpu::Buffer,
+    compacted_order_buf: wgpu::Buffer,
     accum_bg: wgpu::BindGroup,
     cull_bg: wgpu::BindGroup,
     compact_count_bg: wgpu::BindGroup,
     compact_prefix_bg: wgpu::BindGroup,
-    compact_scatter_bg: wgpu::BindGroup,
+    compact_scatter_bg0: wgpu::BindGroup,
+    compact_scatter_bg1: wgpu::BindGroup,
 }
 
 impl MeshCull {
-    /// Dense compacted `ProjectedSplat` instance buffer (48 bytes/splat).
+    /// Dense compacted `u32` splat index buffer (4 bytes/splat).
     #[inline]
     pub(super) fn compacted_buffer(&self) -> &wgpu::Buffer {
-        &self.compacted_buf
+        &self.compacted_order_buf
     }
 }
 
-/// Shared Hi-T `R16Float` pyramid and compaction pipelines owned by [`super::SplatPass`].
+/// Shared pure-compute Hi-T buffer and pipelines owned by [`super::SplatPass`].
 #[derive(Debug)]
 pub(super) struct CullPipeline {
     accum_bgl: wgpu::BindGroupLayout,
     cull_bgl: wgpu::BindGroupLayout,
     compact_count_bgl: wgpu::BindGroupLayout,
     compact_prefix_bgl: wgpu::BindGroupLayout,
-    compact_scatter_bgl: wgpu::BindGroupLayout,
-    accum_pipeline: wgpu::RenderPipeline,
-    down_pipeline: wgpu::RenderPipeline,
+    compact_scatter_bgl0: wgpu::BindGroupLayout,
+    compact_scatter_bgl1: wgpu::BindGroupLayout,
+    accum_pipeline: wgpu::ComputePipeline,
     cull_pipeline: wgpu::ComputePipeline,
     compact_count_pipeline: wgpu::ComputePipeline,
     compact_prefix_pipeline: wgpu::ComputePipeline,
     compact_scatter_pipeline: wgpu::ComputePipeline,
+    hi_t_buf: wgpu::Buffer,
     slice_buf: wgpu::Buffer,
-    mip_views: Vec<wgpu::TextureView>,
-    full_view: wgpu::TextureView,
-    down_bgs: Vec<wgpu::BindGroup>,
     max_splats: u32,
 }
 
@@ -89,39 +85,21 @@ impl CullPipeline {
         if !supports_compute(device)
             || limits.max_compute_workgroup_size_x < WORKGROUP_SIZE
             || limits.max_compute_invocations_per_workgroup < WORKGROUP_SIZE
-            || limits.max_texture_dimension_2d < HI_T_W
+            || limits.max_storage_buffers_per_shader_stage < 4
         {
             return None;
         }
 
-        let hi_t_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("relic-splat-hi-t"),
-            size: wgpu::Extent3d {
-                width: HI_T_W,
-                height: HI_T_H,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: HI_T_MIPS,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R16Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+        let hi_t_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-splat-hi-t-buf"),
+            size: (HI_T_CELLS + 4) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-        let mip_views: Vec<wgpu::TextureView> = (0..HI_T_MIPS)
-            .map(|mip| {
-                hi_t_tex.create_view(&wgpu::TextureViewDescriptor {
-                    base_mip_level: mip,
-                    mip_level_count: Some(1),
-                    ..Default::default()
-                })
-            })
-            .collect();
-        let full_view = hi_t_tex.create_view(&Default::default());
 
-        let dyn_slice_entry = |visibility| wgpu::BindGroupLayoutEntry {
+        let dyn_slice_entry = wgpu::BindGroupLayoutEntry {
             binding: 0,
-            visibility,
+            visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: true,
@@ -129,9 +107,9 @@ impl CullPipeline {
             },
             count: None,
         };
-        let storage = |binding, visibility, read_only| wgpu::BindGroupLayoutEntry {
+        let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
             binding,
-            visibility,
+            visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only },
                 has_dynamic_offset: false,
@@ -139,130 +117,11 @@ impl CullPipeline {
             },
             count: None,
         };
-        let float_tex = |binding, visibility| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
 
-        let accum_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-splat-hit-accum-bgl"),
-            entries: &[
-                dyn_slice_entry(wgpu::ShaderStages::VERTEX),
-                storage(1, wgpu::ShaderStages::VERTEX, true),
-                storage(2, wgpu::ShaderStages::VERTEX, true),
-            ],
-        });
-        let accum_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-splat-hit-accum-pl"),
-            bind_group_layouts: &[Some(&accum_bgl)],
-            immediate_size: 0,
-        });
-        let accum_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-splat-hit-accum-shader"),
-            source: wgpu::ShaderSource::Wgsl(HI_T_ACCUM_WGSL.into()),
-        });
-        let accum_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("relic-splat-hit-accum-pipeline"),
-            layout: Some(&accum_pl),
-            vertex: wgpu::VertexState {
-                module: &accum_shader,
-                entry_point: Some("vs_hit_accum"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 8,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2],
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &accum_shader,
-                entry_point: Some("fs_hit_accum"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::R16Float,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent::OVER,
-                    }),
-                    write_mask: wgpu::ColorWrites::RED,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let down_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-splat-hit-down-bgl"),
-            entries: &[float_tex(0, wgpu::ShaderStages::FRAGMENT)],
-        });
-        let down_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-splat-hit-down-pl"),
-            bind_group_layouts: &[Some(&down_bgl)],
-            immediate_size: 0,
-        });
-        let down_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-splat-hit-down-shader"),
-            source: wgpu::ShaderSource::Wgsl(HI_T_DOWN2_WGSL.into()),
-        });
-        let down_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("relic-splat-hit-down-pipeline"),
-            layout: Some(&down_pl),
-            vertex: wgpu::VertexState {
-                module: &down_shader,
-                entry_point: Some("vs_down"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &down_shader,
-                entry_point: Some("fs_down"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::R16Float,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::RED,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let down_bgs: Vec<wgpu::BindGroup> = (0..(HI_T_MIPS - 1) as usize)
-            .map(|src_mip| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("relic-splat-hit-down-bg"),
-                    layout: &down_bgl,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&mip_views[src_mip]),
-                    }],
-                })
-            })
-            .collect();
-
-        let make_compute = |label, wgsl: &str, entry, bgl: &wgpu::BindGroupLayout| {
+        let make_compute = |label, wgsl: &str, entry, bgls: &[Option<&wgpu::BindGroupLayout>]| {
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[Some(bgl)],
+                bind_group_layouts: bgls,
                 immediate_size: 0,
             });
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -279,108 +138,111 @@ impl CullPipeline {
             })
         };
 
+        let accum_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-splat-hit-accum-bgl"),
+            entries: &[
+                dyn_slice_entry,
+                storage(1, true),
+                storage(2, true),
+                storage(3, true),
+                storage(4, false),
+            ],
+        });
+        let accum_pipeline = make_compute(
+            "relic-splat-hit-accum",
+            HI_T_ACCUM_WGSL,
+            "accum_slice",
+            &[Some(&accum_bgl)],
+        );
+
         let cull_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-splat-hit-cull-bgl"),
             entries: &[
-                dyn_slice_entry(wgpu::ShaderStages::COMPUTE),
-                storage(1, wgpu::ShaderStages::COMPUTE, true),
-                storage(2, wgpu::ShaderStages::COMPUTE, false),
-                float_tex(3, wgpu::ShaderStages::COMPUTE),
+                dyn_slice_entry,
+                storage(1, true),
+                storage(2, true),
+                storage(3, true),
+                storage(4, false),
             ],
         });
         let cull_pipeline = make_compute(
             "relic-splat-hit-cull",
             HI_T_CULL_WGSL,
             "cull_slice",
-            &cull_bgl,
+            &[Some(&cull_bgl)],
         );
 
         let compact_count_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-splat-compact-count-bgl"),
-            entries: &[
-                storage(0, wgpu::ShaderStages::COMPUTE, true),
-                storage(1, wgpu::ShaderStages::COMPUTE, true),
-                storage(2, wgpu::ShaderStages::COMPUTE, false),
-            ],
+            entries: &[storage(0, true), storage(1, true), storage(2, false)],
         });
         let compact_count_pipeline = make_compute(
             "relic-splat-compact-count",
             COMPACT_COUNT_WGSL,
             "compact_count",
-            &compact_count_bgl,
+            &[Some(&compact_count_bgl)],
         );
 
         let compact_prefix_bgl =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("relic-splat-compact-prefix-bgl"),
-                entries: &[
-                    storage(0, wgpu::ShaderStages::COMPUTE, false),
-                    storage(1, wgpu::ShaderStages::COMPUTE, false),
-                ],
+                entries: &[storage(0, false), storage(1, false)],
             });
         let compact_prefix_pipeline = make_compute(
             "relic-splat-compact-prefix",
             COMPACT_PREFIX_WGSL,
             "compact_prefix",
-            &compact_prefix_bgl,
+            &[Some(&compact_prefix_bgl)],
         );
 
-        let compact_scatter_bgl =
+        let compact_scatter_bgl0 =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("relic-splat-compact-scatter-bgl"),
+                label: Some("relic-splat-compact-scatter-bgl0"),
                 entries: &[
-                    storage(0, wgpu::ShaderStages::COMPUTE, true),
-                    storage(1, wgpu::ShaderStages::COMPUTE, true),
-                    storage(2, wgpu::ShaderStages::COMPUTE, true),
-                    storage(3, wgpu::ShaderStages::COMPUTE, false),
+                    storage(0, true),
+                    storage(1, true),
+                    storage(2, true),
+                    storage(3, false),
                 ],
+            });
+        let compact_scatter_bgl1 =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("relic-splat-compact-scatter-bgl1"),
+                entries: &[storage(0, true)],
             });
         let compact_scatter_pipeline = make_compute(
             "relic-splat-compact-scatter",
             COMPACT_SCATTER_WGSL,
             "compact_scatter",
-            &compact_scatter_bgl,
+            &[Some(&compact_scatter_bgl0), Some(&compact_scatter_bgl1)],
         );
 
-        let mut slice_bytes = vec![0u8; (NUM_SLICES * SLICE_UNIFORM_STRIDE) as usize];
-        for s in 0..NUM_SLICES {
-            let u = SliceUniform {
-                slice_index: s,
-                num_slices: NUM_SLICES,
-                hi_t_w: HI_T_W,
-                hi_t_h: HI_T_H,
-            };
-            let start = (s * SLICE_UNIFORM_STRIDE) as usize;
-            let bytes = bytemuck::bytes_of(&u);
-            slice_bytes[start..start + bytes.len()].copy_from_slice(bytes);
-        }
-        let slice_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let slice_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-splat-hit-slices"),
-            contents: &slice_bytes,
-            usage: wgpu::BufferUsages::UNIFORM,
+            size: u64::from(NUM_SLICES as u32 * SLICE_UNIFORM_STRIDE),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
 
         let max_by_dispatch = limits
             .max_compute_workgroups_per_dimension
             .saturating_mul(WORKGROUP_SIZE);
-        let max_by_binding = (limits.max_storage_buffer_binding_size / PROJECTED_STRIDE)
-            .min(u64::from(u32::MAX)) as u32;
+        let max_by_binding =
+            (limits.max_storage_buffer_binding_size / 8).min(u64::from(u32::MAX)) as u32;
         Some(Self {
             accum_bgl,
             cull_bgl,
             compact_count_bgl,
             compact_prefix_bgl,
-            compact_scatter_bgl,
+            compact_scatter_bgl0,
+            compact_scatter_bgl1,
             accum_pipeline,
-            down_pipeline,
             cull_pipeline,
             compact_count_pipeline,
             compact_prefix_pipeline,
             compact_scatter_pipeline,
+            hi_t_buf,
             slice_buf,
-            mip_views,
-            full_view,
-            down_bgs,
             max_splats: max_by_dispatch.min(max_by_binding),
         })
     }
@@ -389,16 +251,23 @@ impl CullPipeline {
         &self,
         device: &wgpu::Device,
         block_sums_buf: &wgpu::Buffer,
-        projected_buf: &wgpu::Buffer,
+        order_buf: &wgpu::Buffer,
+        footprints_buf: &wgpu::Buffer,
         count: u32,
     ) -> Option<MeshCull> {
-        if count < 4_096 || count > self.max_splats {
+        if count < HI_T_MIN_SPLATS || count > self.max_splats {
             return None;
         }
         let num_wgs = count.div_ceil(WORKGROUP_SIZE);
-        let compacted_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("relic-splat-compacted"),
-            size: u64::from(count) * PROJECTED_STRIDE,
+        let flags_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-splat-hit-flags"),
+            size: u64::from(count) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let compacted_order_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-splat-compacted-order"),
+            size: u64::from(count) * 4,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
             mapped_at_creation: false,
         });
@@ -423,11 +292,19 @@ impl CullPipeline {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: block_sums_buf.as_entire_binding(),
+                    resource: order_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: projected_buf.as_entire_binding(),
+                    resource: footprints_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: flags_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.hi_t_buf.as_entire_binding(),
                 },
             ],
         });
@@ -441,15 +318,19 @@ impl CullPipeline {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: block_sums_buf.as_entire_binding(),
+                    resource: order_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: projected_buf.as_entire_binding(),
+                    resource: footprints_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.full_view),
+                    resource: self.hi_t_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: flags_buf.as_entire_binding(),
                 },
             ],
         });
@@ -463,7 +344,7 @@ impl CullPipeline {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: projected_buf.as_entire_binding(),
+                    resource: flags_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -485,9 +366,9 @@ impl CullPipeline {
                 },
             ],
         });
-        let compact_scatter_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("relic-splat-compact-scatter-bg"),
-            layout: &self.compact_scatter_bgl,
+        let compact_scatter_bg0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-splat-compact-scatter-bg0"),
+            layout: &self.compact_scatter_bgl0,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -495,124 +376,100 @@ impl CullPipeline {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: projected_buf.as_entire_binding(),
+                    resource: order_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wg_counts_buf.as_entire_binding(),
+                    resource: flags_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: compacted_buf.as_entire_binding(),
+                    resource: compacted_order_buf.as_entire_binding(),
                 },
             ],
         });
+        let compact_scatter_bg1 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-splat-compact-scatter-bg1"),
+            layout: &self.compact_scatter_bgl1,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wg_counts_buf.as_entire_binding(),
+            }],
+        });
         Some(MeshCull {
-            compacted_buf,
+            flags_buf,
+            compacted_order_buf,
             accum_bg,
             cull_bg,
             compact_count_bg,
             compact_prefix_bg,
-            compact_scatter_bg,
+            compact_scatter_bg0,
+            compact_scatter_bg1,
         })
     }
 
     pub(super) fn encode(
         &self,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        quad_buf: &wgpu::Buffer,
+        block_sums_buf: &wgpu::Buffer,
         mesh: &MeshCull,
         count: u32,
+        viewport: [f32; 2],
     ) {
-        let slice_len = count.div_ceil(NUM_SLICES);
-        let groups = slice_len.div_ceil(WORKGROUP_SIZE);
+        let hi_w = (viewport[0].max(1.0).floor() as u32).min(HI_T_MAX_W);
+        let hi_h = (viewport[1].max(1.0).floor() as u32).min(HI_T_MAX_H);
+        let downsampled =
+            u32::from((hi_w as f32) < viewport[0] * 0.99 || (hi_h as f32) < viewport[1] * 0.99);
+        let hi_h_flags = hi_h | (downsampled << 16);
+        let mut slice_bytes = [0u8; NUM_SLICES * SLICE_UNIFORM_STRIDE as usize];
+        for (s, &(p0, p1)) in SLICE_PCTS.iter().enumerate() {
+            let u = SliceUniform {
+                params: [p0, p1, hi_w, hi_h_flags],
+            };
+            let start = s * SLICE_UNIFORM_STRIDE as usize;
+            let bytes = bytemuck::bytes_of(&u);
+            slice_bytes[start..start + bytes.len()].copy_from_slice(bytes);
+        }
+        queue.write_buffer(&self.slice_buf, 0, &slice_bytes);
 
-        for s in 0..NUM_SLICES {
-            let dyn_offset = s * SLICE_UNIFORM_STRIDE;
-            if s > 0 {
-                // 1. Rebuild 2x2 min-mip pyramid (mips 1..=5).
-                for mip in 0..(HI_T_MIPS - 1) as usize {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("relic-splat-hit-down"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &self.mip_views[mip + 1],
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(&self.down_pipeline);
-                    pass.set_bind_group(0, &self.down_bgs[mip], &[]);
-                    pass.draw(0..3, 0..1);
-                }
-                // 2. O(1) conservative occlusion cull for slice `s`.
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("relic-splat-hit-cull"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.cull_pipeline);
-                cpass.set_bind_group(0, &mesh.cull_bg, &[dyn_offset]);
+        encoder.clear_buffer(&self.hi_t_buf, 0, Some(HI_T_CELLS * 4));
+        encoder.clear_buffer(&mesh.flags_buf, 0, None);
+        encoder.copy_buffer_to_buffer(block_sums_buf, 4, &self.hi_t_buf, HI_T_CELLS * 4, 4);
+
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("relic-splat-hi-t-cull-and-compact"),
+            timestamp_writes: None,
+        });
+
+        for (s, &(p0, p1)) in SLICE_PCTS.iter().enumerate() {
+            let dyn_offset = (s as u32) * SLICE_UNIFORM_STRIDE;
+            let slice_cap = (u64::from(count) * u64::from(p1 - p0)).div_ceil(100) as u32 + 2;
+            let groups = slice_cap.div_ceil(WORKGROUP_SIZE);
+
+            cpass.set_pipeline(&self.cull_pipeline);
+            cpass.set_bind_group(0, &mesh.cull_bg, &[dyn_offset]);
+            cpass.dispatch_workgroups(groups, 1, 1);
+
+            if s + 1 < NUM_SLICES {
+                cpass.set_pipeline(&self.accum_pipeline);
+                cpass.set_bind_group(0, &mesh.accum_bg, &[dyn_offset]);
                 cpass.dispatch_workgroups(groups, 1, 1);
             }
-            if s + 1 < NUM_SLICES {
-                // 3. Accumulate surviving splats of slice `s` into mip 0 (1x R16Float additive).
-                let load = if s == 0 {
-                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                } else {
-                    wgpu::LoadOp::Load
-                };
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("relic-splat-hit-accum"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.mip_views[0],
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.accum_pipeline);
-                pass.set_bind_group(0, &mesh.accum_bg, &[dyn_offset]);
-                pass.set_vertex_buffer(0, quad_buf.slice(..));
-                pass.draw(0..6, 0..slice_len);
-            }
         }
 
-        // 4. Compact surviving splats into `compacted_buf` and update `INDIRECT_COMPACT_OFFSET`.
         let all_groups = count.div_ceil(WORKGROUP_SIZE);
-        for (pipeline, bg, g) in [
-            (
-                &self.compact_count_pipeline,
-                &mesh.compact_count_bg,
-                all_groups,
-            ),
-            (&self.compact_prefix_pipeline, &mesh.compact_prefix_bg, 1),
-            (
-                &self.compact_scatter_pipeline,
-                &mesh.compact_scatter_bg,
-                all_groups,
-            ),
-        ] {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("relic-splat-compact"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(pipeline);
-            cpass.set_bind_group(0, bg, &[]);
-            cpass.dispatch_workgroups(g, 1, 1);
-        }
+        cpass.set_pipeline(&self.compact_count_pipeline);
+        cpass.set_bind_group(0, &mesh.compact_count_bg, &[]);
+        cpass.dispatch_workgroups(all_groups, 1, 1);
+
+        cpass.set_pipeline(&self.compact_prefix_pipeline);
+        cpass.set_bind_group(0, &mesh.compact_prefix_bg, &[]);
+        cpass.dispatch_workgroups(1, 1, 1);
+
+        cpass.set_pipeline(&self.compact_scatter_pipeline);
+        cpass.set_bind_group(0, &mesh.compact_scatter_bg0, &[]);
+        cpass.set_bind_group(1, &mesh.compact_scatter_bg1, &[]);
+        cpass.dispatch_workgroups(all_groups, 1, 1);
     }
 }

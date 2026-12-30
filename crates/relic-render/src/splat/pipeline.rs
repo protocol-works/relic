@@ -171,24 +171,30 @@ pub(super) fn create_pipeline(
     (pipeline, shader, layout)
 }
 
-/// Render pipeline for compute pre-projected splats (`vs_projected` + `fs_main`, zero bind groups).
-#[cfg(feature = "compute")]
-pub(super) fn create_projected_pipeline(
+/// Lazily-built `1× R8Unorm` TAA reactive mask pipeline for [`super::SplatPass::draw_taa_mask`].
+pub(super) fn create_taa_mask_pipeline(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
-    formats: TargetFormats,
+    layout: &wgpu::PipelineLayout,
 ) -> wgpu::RenderPipeline {
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("relic-splat-projected-pl"),
-        bind_group_layouts: &[],
-        immediate_size: 0,
-    });
+    let max_blend = wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Max,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Max,
+        },
+    };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("relic-splat-projected-pipeline"),
-        layout: Some(&layout),
+        label: Some("relic-splat-taa-mask-pipeline"),
+        layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("vs_projected"),
+            entry_point: Some("vs_main"),
             compilation_options: Default::default(),
             buffers: &[
                 Some(wgpu::VertexBufferLayout {
@@ -197,28 +203,29 @@ pub(super) fn create_projected_pipeline(
                     attributes: &wgpu::vertex_attr_array![0 => Float32x2],
                 }),
                 Some(wgpu::VertexBufferLayout {
-                    array_stride: super::gpu_project::PROJECTED_STRIDE,
+                    array_stride: 4,
                     step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![1 => Float32x4, 2 => Float32x4, 3 => Uint32x4],
+                    attributes: &wgpu::vertex_attr_array![1 => Uint32],
                 }),
             ],
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs_main"),
+            entry_point: Some("fs_taa_mask"),
             compilation_options: Default::default(),
-            targets: &color_target(
-                formats.color,
-                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-            ),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: crate::post::TAA_REACTIVE_MASK_FORMAT,
+                blend: Some(max_blend),
+                write_mask: wgpu::ColorWrites::RED,
+            })],
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleStrip,
             cull_mode: None,
             ..Default::default()
         },
-        depth_stencil: formats.depth_state(false, wgpu::CompareFunction::LessEqual),
-        multisample: formats.multisample(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
         cache: None,
     })

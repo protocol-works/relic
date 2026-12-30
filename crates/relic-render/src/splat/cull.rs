@@ -495,3 +495,62 @@ pub(super) fn classify_aabb_frustum(
     }
     (any_depth_ok || clip_mask != 0, clip_mask)
 }
+
+#[cfg(feature = "compute")]
+pub(super) fn gpu_sort_cache_key(
+    view_model: &Mat4,
+    proj: &Mat4,
+    depth_row: Vec4,
+    viewport: [f32; 2],
+    min_op_bits: u32,
+    frustum_cull: bool,
+) -> [u32; 8] {
+    let [x, y, z, w] = depth_row.to_array().map(f32::to_bits);
+    let mut words = [0u32; 36];
+    for (i, f) in view_model.to_cols_array().into_iter().enumerate() {
+        words[i] = f.to_bits();
+    }
+    for (i, f) in proj.to_cols_array().into_iter().enumerate() {
+        words[16 + i] = f.to_bits();
+    }
+    words[32] = viewport[0].to_bits();
+    words[33] = viewport[1].to_bits();
+    words[34] = min_op_bits;
+    words[35] = u32::from(frustum_cull);
+    let h = hash_u32_slice(&words);
+    [
+        x,
+        y,
+        z,
+        w,
+        h as u32,
+        (h >> 32) as u32,
+        min_op_bits,
+        u32::from(frustum_cull),
+    ]
+}
+
+pub(super) fn cpu_sort_cache_key(
+    clip_from_model: &Mat4,
+    depth_row: Vec4,
+    viewport: [f32; 2],
+    min_op_bits: u32,
+    frustum_cull: bool,
+    all_inside: bool,
+    any_visible: bool,
+) -> [u32; 8] {
+    let [x, y, z, _] = depth_row.to_array().map(f32::to_bits);
+    if frustum_cull && !all_inside {
+        let mut words = [0u32; 19];
+        for (i, f) in clip_from_model.to_cols_array().into_iter().enumerate() {
+            words[i] = f.to_bits();
+        }
+        words[16] = viewport[0].min(viewport[1]).to_bits();
+        words[17] = min_op_bits;
+        words[18] = u32::from(any_visible);
+        let h = hash_u32_slice(&words);
+        [x, y, z, 1, h as u32, (h >> 32) as u32, min_op_bits, 0]
+    } else {
+        [x, y, z, 0, min_op_bits, 0, 0, 0]
+    }
+}
