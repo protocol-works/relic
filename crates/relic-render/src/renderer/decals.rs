@@ -300,6 +300,18 @@ impl Renderer {
             let nrm_key = self
                 .textures
                 .resolve(device, queue, scene, entry.normal_map, frame);
+            if self.textures.streaming().enabled {
+                let (c, r) = relic_core::bounding_sphere_of_aabb(world_aabb);
+                let fp = relic_core::projected_texture_footprint_px(
+                    camera,
+                    c,
+                    r,
+                    self.effective_viewport_height_px(),
+                );
+                for key in [tex_key, nrm_key].into_iter().flatten() {
+                    self.textures.record_demand(key, fp, frame);
+                }
+            }
             self.decals.draws.push((entry.node, tex_key, nrm_key));
         }
 

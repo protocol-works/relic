@@ -1182,14 +1182,15 @@ pub(crate) fn solve_contacts_position_iteration(
     }
 }
 
-/// Wakes any sleeping dynamic body reachable via active contacts or joints from an awake dynamic
-/// body or a moving kinematic body in a single Union-Find pass reusing scratch storage.
-/// Returns `true` if at least one sleeping body was woken.
+/// Wakes any sleeping dynamic body reachable via active contacts, persistent sleeping-island
+/// contacts, or joints from an awake dynamic body or a moving kinematic body in a single
+/// Union-Find pass reusing scratch storage. Returns `true` if at least one sleeping body was woken.
 pub(crate) fn propagate_wake_across_links_with_scratch(
     slot_count: usize,
     non_static_slots: &[u32],
     contact_pairs: &[(RigidBodyId, RigidBodyId)],
     joint_pairs: &[(RigidBodyId, RigidBodyId)],
+    sleeping_links: impl Iterator<Item = (RigidBodyId, RigidBodyId)>,
     arena: &mut impl BodyArenaAccess,
     parent: &mut Vec<usize>,
     is_dynamic: &mut Vec<bool>,
@@ -1202,18 +1203,31 @@ pub(crate) fn propagate_wake_across_links_with_scratch(
         return false;
     }
 
-    let mut any_sleeping_dynamic = false;
-    for &slot_idx in non_static_slots {
-        let i = slot_idx as usize;
-        if let Some(b) = arena.get_slot_body(i)
-            && b.body_type == BodyType::Dynamic
-            && b.sleeping
-        {
-            any_sleeping_dynamic = true;
+    // Fast O(|contacts| + |joints|) cut-edge precheck: a sleeping body or sleeping island can ONLY
+    // wake during a substep if at least one active contact or joint connects an awake/moving body
+    // to a sleeping dynamic body. Avoiding Union-Find setup and `warm_cache` iteration when no cut
+    // edge exists keeps large sleeping worlds completely untouched.
+    let is_wake_source = |b: &crate::body::RigidBody| match b.body_type {
+        BodyType::Dynamic => !b.sleeping,
+        BodyType::Kinematic => {
+            b.linear_velocity.length_squared() > 1e-10
+                || b.angular_velocity.length_squared() > 1e-10
+        }
+        BodyType::Static => false,
+    };
+    let mut has_wake_cut_edge = false;
+    for &(a, b) in contact_pairs.iter().chain(joint_pairs.iter()) {
+        let (Some(ba), Some(bb)) = (arena.get_body(a), arena.get_body(b)) else {
+            continue;
+        };
+        let a_sleeper = ba.body_type == BodyType::Dynamic && ba.sleeping;
+        let b_sleeper = bb.body_type == BodyType::Dynamic && bb.sleeping;
+        if (a_sleeper && is_wake_source(bb)) || (b_sleeper && is_wake_source(ba)) {
+            has_wake_cut_edge = true;
             break;
         }
     }
-    if !any_sleeping_dynamic {
+    if !has_wake_cut_edge {
         return false;
     }
 
@@ -1247,7 +1261,12 @@ pub(crate) fn propagate_wake_across_links_with_scratch(
     parent.clear();
     parent.extend(0..slot_count);
 
-    for &(a, b) in contact_pairs.iter().chain(joint_pairs.iter()) {
+    for (a, b) in contact_pairs
+        .iter()
+        .copied()
+        .chain(joint_pairs.iter().copied())
+        .chain(sleeping_links)
+    {
         if arena.get_body(a).is_none() || arena.get_body(b).is_none() {
             continue;
         }
@@ -1292,9 +1311,10 @@ pub(crate) fn propagate_wake_across_links_with_scratch(
 }
 
 /// Deterministic Union-Find connected-island sleep evaluation reusing scratch buffers.
+/// Returns `true` if at least one dynamic body transitioned to sleeping.
 pub(crate) fn update_island_sleeping_with_scratch(
     slot_count: usize,
-    non_static_slots: &[u32],
+    active_non_static_slots: &[u32],
     contact_pairs: &[(RigidBodyId, RigidBodyId)],
     joint_pairs: &[(RigidBodyId, RigidBodyId)],
     h: f32,
@@ -1302,13 +1322,13 @@ pub(crate) fn update_island_sleeping_with_scratch(
     parent: &mut Vec<usize>,
     is_awake_dynamic: &mut Vec<bool>,
     island_can_sleep: &mut Vec<bool>,
-) {
-    if slot_count == 0 || non_static_slots.is_empty() {
-        return;
+) -> bool {
+    if slot_count == 0 || active_non_static_slots.is_empty() {
+        return false;
     }
 
     let mut any_ready_to_sleep = false;
-    for &slot_idx in non_static_slots {
+    for &slot_idx in active_non_static_slots {
         let i = slot_idx as usize;
         if let Some(b) = arena.get_slot_body_mut(i)
             && b.body_type == BodyType::Dynamic
@@ -1328,14 +1348,14 @@ pub(crate) fn update_island_sleeping_with_scratch(
         }
     }
     if !any_ready_to_sleep {
-        return;
+        return false;
     }
 
     is_awake_dynamic.clear();
     is_awake_dynamic.resize(slot_count, false);
     island_can_sleep.clear();
     island_can_sleep.resize(slot_count, true);
-    for &slot_idx in non_static_slots {
+    for &slot_idx in active_non_static_slots {
         let i = slot_idx as usize;
         if let Some(b) = arena.get_slot_body(i)
             && b.body_type == BodyType::Dynamic
@@ -1369,7 +1389,7 @@ pub(crate) fn update_island_sleeping_with_scratch(
         }
     }
 
-    for &slot_idx in non_static_slots {
+    for &slot_idx in active_non_static_slots {
         let i = slot_idx as usize;
         if is_awake_dynamic[i] {
             let root = uf_find(parent, i);
@@ -1379,7 +1399,8 @@ pub(crate) fn update_island_sleeping_with_scratch(
         }
     }
 
-    for &slot_idx in non_static_slots {
+    let mut slept_any = false;
+    for &slot_idx in active_non_static_slots {
         let i = slot_idx as usize;
         if is_awake_dynamic[i] {
             let root = uf_find(parent, i);
@@ -1389,9 +1410,11 @@ pub(crate) fn update_island_sleeping_with_scratch(
                 b.sleeping = true;
                 b.linear_velocity = Vec3::ZERO;
                 b.angular_velocity = Vec3::ZERO;
+                slept_any = true;
             }
         }
     }
+    slept_any
 }
 
 #[inline]

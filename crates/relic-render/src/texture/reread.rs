@@ -80,18 +80,38 @@ impl GpuTexture2D {
         source: &wgpu::Texture,
         levels: u32,
     ) {
+        self.encode_copy_mip_range(encoder, source, 0, 0, levels);
+    }
+
+    /// Copies `level_count` mip levels from `source` (`src_base_level..`) into `self`
+    /// (`dst_base_level..`) on the GPU without reading back to CPU memory.
+    pub(crate) fn encode_copy_mip_range(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Texture,
+        src_base_level: u32,
+        dst_base_level: u32,
+        level_count: u32,
+    ) {
         let (block_w, block_h) = self.format.block_dimensions();
-        for level in 0..levels.min(self.mip_level_count) {
-            let (width, height) = mip_extent(self.width, self.height, level);
-            let at = |texture| wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: level,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            };
+        let max_levels = self.mip_level_count.saturating_sub(dst_base_level);
+        for offset in 0..level_count.min(max_levels) {
+            let src_level = src_base_level + offset;
+            let dst_level = dst_base_level + offset;
+            let (width, height) = mip_extent(self.width, self.height, dst_level);
             encoder.copy_texture_to_texture(
-                at(source),
-                at(&self.texture),
+                wgpu::TexelCopyTextureInfo {
+                    texture: source,
+                    mip_level: src_level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level: dst_level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
                 wgpu::Extent3d {
                     width: width.next_multiple_of(block_w),
                     height: height.next_multiple_of(block_h),
@@ -99,5 +119,72 @@ impl GpuTexture2D {
                 },
             );
         }
+    }
+
+    /// Allocates an empty GPU texture holding only the coarser tail levels `skip_levels..` of
+    /// `self` (ready to be populated on the GPU via [`Self::encode_copy_mip_range`]).
+    ///
+    /// Returns `None` when `self` has no mip levels at or past `skip_levels`, or when `self` is
+    /// block-compressed and the demoted base extent is not a multiple of the format's block size.
+    pub(crate) fn allocate_demoted_tail(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        skip_levels: u32,
+    ) -> Option<Self> {
+        if skip_levels == 0 || self.mip_level_count <= skip_levels {
+            return None;
+        }
+        let (width, height) = mip_extent(self.width, self.height, skip_levels);
+        let (block_w, block_h) = self.format.block_dimensions();
+        if !width.is_multiple_of(block_w) || !height.is_multiple_of(block_h) {
+            return None;
+        }
+        let mip_level_count = self.mip_level_count - skip_levels;
+        let desc = GpuTextureDesc {
+            label: Some(label),
+            width,
+            height,
+            srgb: self.srgb,
+            wrap: self.wrap,
+            filter: self.filter,
+            mip_level_count,
+            anisotropy: self.anisotropy,
+        };
+        if self.compressed.is_none() {
+            return Some(
+                Self::allocate_uninitialized(device, desc)
+                    .with_supplied_levels(self.supplied_levels),
+            );
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: desc.label,
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.format,
+            usage: self.texture.usage(),
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: desc.label,
+            ..Default::default()
+        });
+        let (sampler, anisotropy) = create_sampler(device, &desc);
+        Some(Self {
+            width,
+            height,
+            mip_level_count,
+            anisotropy,
+            texture,
+            view,
+            sampler,
+            ..*self
+        })
     }
 }

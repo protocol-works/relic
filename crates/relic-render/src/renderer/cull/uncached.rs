@@ -46,7 +46,7 @@ impl Renderer {
         worlds: &[Mat4],
         visible_nodes: &[bool],
         camera_frustum: &Frustum,
-        (eye, forward, has_outlines, collect_shadow_casters, frame): (Vec3, Vec3, bool, bool, u64),
+        (camera, has_outlines, collect_shadow_casters, frame): (&Camera, bool, bool, u64),
         entry_index: usize,
         (batch_cache, parent_cache): (&mut BatchLookupCache, &mut Option<(NodeId, Option<Vec3>)>),
         (mat_cache, mat_cache_mru, mat_cache_next): (
@@ -100,7 +100,7 @@ impl Renderer {
             queue,
             scene,
             worlds,
-            (eye, forward, has_outlines, collect_shadow_casters, frame),
+            (camera, has_outlines, collect_shadow_casters, frame),
             UncachedMeshCandidate {
                 entry_index,
                 entry,
@@ -143,7 +143,6 @@ impl Renderer {
         let meshes = scene.meshes();
         let scene_id = scene.id();
         let eye = camera.eye;
-        let forward = camera.forward();
         let has_outlines = !scene.outlined_nodes().is_empty();
         let visible_nodes = scene.graph().world_visibility_slice();
 
@@ -271,7 +270,7 @@ impl Renderer {
                     queue,
                     scene,
                     worlds,
-                    (eye, forward, has_outlines, collect_shadow_casters, frame),
+                    (camera, has_outlines, collect_shadow_casters, frame),
                     UncachedMeshCandidate {
                         entry_index,
                         entry,
@@ -305,7 +304,7 @@ impl Renderer {
         queue: &wgpu::Queue,
         scene: &Scene,
         worlds: &[Mat4],
-        (eye, forward, has_outlines, collect_shadow_casters, frame): (Vec3, Vec3, bool, bool, u64),
+        (camera, has_outlines, collect_shadow_casters, frame): (&Camera, bool, bool, u64),
         cand: UncachedMeshCandidate<'_>,
         (batch_cache, parent_cache): (&mut BatchLookupCache, &mut Option<(NodeId, Option<Vec3>)>),
         (mat_cache, mat_cache_mru, mat_cache_next): (
@@ -317,6 +316,8 @@ impl Renderer {
         caster_bounds: &mut Bounds,
         plane_bounds: &mut Bounds,
     ) {
+        let eye = camera.eye;
+        let forward = camera.forward();
         let UncachedMeshCandidate {
             entry_index,
             entry,
@@ -386,6 +387,21 @@ impl Renderer {
             let mut tex = NO_SHADER_TEXTURES;
             for (tex_slot, id) in tex.iter_mut().zip(shader.textures) {
                 *tex_slot = self.textures.resolve(device, queue, scene, id, frame);
+            }
+            if self.textures.streaming().enabled {
+                let fp = if entry.frustum_culled && has_aabb {
+                    relic_core::projected_texture_footprint_px(
+                        camera,
+                        center,
+                        half.length(),
+                        self.effective_viewport_height_px(),
+                    )
+                } else {
+                    f32::INFINITY
+                };
+                for key in tex.into_iter().flatten() {
+                    self.textures.record_demand(key, fp, frame);
+                }
             }
             let item = ShaderItem {
                 key,
@@ -558,6 +574,19 @@ impl Renderer {
             )
         };
 
+        if self.textures.streaming().enabled && tex != NO_TEXTURES {
+            let fp = if entry.frustum_culled && has_aabb {
+                relic_core::projected_texture_footprint_px(
+                    camera,
+                    center,
+                    half.length(),
+                    self.effective_viewport_height_px(),
+                )
+            } else {
+                f32::INFINITY
+            };
+            self.record_mat_tex_demand(tex, fp, frame);
+        }
         let depth = (center - eye).dot(forward);
         let outlined = has_outlines && draw::is_node_outlined(scene, entry.node);
         let item = MeshItem {

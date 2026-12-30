@@ -4,10 +4,8 @@
 use glam::Vec3;
 
 use super::{ContactRefresh, PhysicsWorld};
-use crate::body::{RigidBodyId, normalize_quat_safe};
-use crate::broadphase::{
-    BROADPHASE_AABB_MARGIN, BroadphaseProxy, sweep_and_prune_with_static_cache,
-};
+use crate::body::{BodyType, RigidBodyId, normalize_quat_safe};
+use crate::broadphase::MovedBroadphaseFilter;
 use crate::collide::{ShapeQueryRef, collide_shapes_prenormalized_into};
 use crate::solver::POSITION_SLOP;
 
@@ -47,7 +45,7 @@ impl super::PhysicsScratch {
     #[inline]
     fn manifolds_clear_prep(&mut self, scope: DetectScope) {
         if scope == DetectScope::AllPairs {
-            for &slot_idx in &self.non_static_slots {
+            for &slot_idx in &self.active_non_static_slots {
                 self.travel[slot_idx as usize] = 0.0;
             }
         }
@@ -67,13 +65,17 @@ impl PhysicsWorld {
     /// Whether this substep needs a [`DetectScope::MovedBodies`] pass.
     pub(super) fn any_body_needs_contact_refresh(&self) -> bool {
         self.contact_refresh == ContactRefresh::MovedBodies
-            && self.scratch.non_static_slots.iter().any(|&slot_idx| {
-                Self::needs_contact_refresh(
-                    &self.scratch.travel,
-                    &self.scratch.expected_travel,
-                    slot_idx as usize,
-                )
-            })
+            && self
+                .scratch
+                .active_non_static_slots
+                .iter()
+                .any(|&slot_idx| {
+                    Self::needs_contact_refresh(
+                        &self.scratch.travel,
+                        &self.scratch.expected_travel,
+                        slot_idx as usize,
+                    )
+                })
     }
 
     /// Adds `distance` to how far body slot `index` has travelled since its contacts were last
@@ -91,7 +93,7 @@ impl PhysicsWorld {
         self.scratch.manifolds_clear_prep(scope);
         let is_moved_scope = scope == DetectScope::MovedBodies;
         if is_moved_scope {
-            for &slot_idx in &self.scratch.non_static_slots {
+            for &slot_idx in &self.scratch.active_non_static_slots {
                 let i = slot_idx as usize;
                 self.scratch.body_moved[i] = Self::needs_contact_refresh(
                     &self.scratch.travel,
@@ -101,38 +103,49 @@ impl PhysicsWorld {
             }
         }
 
-        // Build broadphase proxies only for non-static bodies; static bodies live in
-        // `self.scratch.static_cache` and are swept directly in sorted SoA form.
-        self.scratch.proxies.clear();
-        self.scratch
-            .proxies
-            .reserve(self.scratch.non_static_slots.len());
-        let margin = Vec3::splat(BROADPHASE_AABB_MARGIN);
-        for &slot_idx in &self.scratch.non_static_slots {
-            let i = slot_idx as usize;
-            let entry = &mut self.slots[i];
-            let Some(slot) = &mut entry.slot else {
-                continue;
-            };
-            self.scratch.norm_rots[i] = normalize_quat_safe(slot.body.rotation);
-            let mut aabb = slot.world_aabb();
-            let pos = slot.body.position;
-            let reach = (aabb.max - pos).abs().max((pos - aabb.min).abs());
-            self.scratch.bound_radius[i] = reach.length();
-            aabb.min -= margin;
-            aabb.max += margin;
-            self.scratch.proxies.push(BroadphaseProxy {
-                id: RigidBodyId::from_parts(slot_idx, entry.generation),
-                body_type: slot.body.body_type,
-                sleeping: slot.body.sleeping,
-                aabb,
-            });
-        }
+        // Incremental DynamicBvh + SAH StaticBvh broadphase: iterates only active (awake dynamic
+        // and kinematic) slots; sleeping dynamic bodies remain untouched in place in `dynamic_tree`.
+        let slots = &mut self.slots;
+        let norm_rots = &mut self.scratch.norm_rots;
+        let bound_radius = &mut self.scratch.bound_radius;
+        let active_slots = &self.scratch.active_non_static_slots;
+        let substep_dt = self.scratch.current_substep_dt;
+        let moved_filter = is_moved_scope.then_some(MovedBroadphaseFilter {
+            moved_mask: self.scratch.body_moved.as_slice(),
+            prev_contacts: self.scratch.contact_pairs.as_slice(),
+        });
 
-        sweep_and_prune_with_static_cache(
-            &self.scratch.proxies,
-            &mut self.scratch.static_cache,
-            &mut self.scratch.broadphase_soa,
+        self.scratch.bvh_broadphase.update_and_generate_pairs(
+            active_slots,
+            |slot_idx, was_cached_sleeping| {
+                let i = slot_idx as usize;
+                let entry = &mut slots[i];
+                let slot = entry.slot.as_mut()?;
+                let id = RigidBodyId::from_parts(slot_idx, entry.generation);
+                let body_type = slot.body.body_type;
+                let sleeping = slot.body.sleeping;
+
+                if was_cached_sleeping
+                    && body_type == BodyType::Dynamic
+                    && sleeping
+                    && let Some(cached_aabb) = slot.cached_unpadded_aabb()
+                {
+                    return Some((id, body_type, true, cached_aabb, Vec3::ZERO, false));
+                }
+
+                norm_rots[i] = normalize_quat_safe(slot.body.rotation);
+                let aabb = slot.world_aabb();
+                let pos = slot.body.position;
+                let reach = (aabb.max - pos).abs().max((pos - aabb.min).abs());
+                bound_radius[i] = reach.length();
+                let disp = if body_type == BodyType::Dynamic && sleeping {
+                    Vec3::ZERO
+                } else {
+                    slot.body.linear_velocity * (substep_dt * 6.0)
+                };
+                Some((id, body_type, sleeping, aabb, disp, true))
+            },
+            moved_filter,
             &mut self.scratch.candidate_pairs,
         );
 
@@ -250,7 +263,7 @@ impl PhysicsWorld {
 
         // Every pair of a moved body was just detected, so its travel starts over.
         if is_moved_scope {
-            for &slot_idx in &self.scratch.non_static_slots {
+            for &slot_idx in &self.scratch.active_non_static_slots {
                 let i = slot_idx as usize;
                 if self.scratch.body_moved[i] {
                     self.scratch.travel[i] = 0.0;
