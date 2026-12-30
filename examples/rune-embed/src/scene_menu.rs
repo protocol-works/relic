@@ -94,9 +94,8 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
             | "restir-many-lights" | "cloud-godrays" => SceneCategory::Lighting,
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
             | "grass-meadow" | "dispersion-decals" | "subsurface-sss" | "velvet-strand"
-            | "surface-weathering" | "spectral-materials" | "spectral-caustics" => {
-                SceneCategory::Materials
-            }
+            | "surface-weathering" | "spectral-materials" | "spectral-caustics"
+            | "vfx-particles" => SceneCategory::Materials,
             "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod"
             | "meshlet-lod" | "meshlet-instanced" => SceneCategory::Geometry,
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
@@ -142,6 +141,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "velvet-strand" => "Dual-lobe anisotropic strand & velvet fuzz",
             "surface-weathering" => "Procedural snow, moss, dust & bronze patina",
             "spectral-caustics" => "GPU spectral photon-splatted rainbow caustics",
+            "vfx-particles" => "Flipbook fire, Beer-Lambert lit smoke & sparks",
             "neon-crt" => "Emissive ribbons & CRT phosphor pass",
             "primitives" => "Parametric solids & smooth normals",
             "geometry" => "Extrusions, lathes & spline sweeps",
@@ -200,6 +200,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "velvet-strand",
             "surface-weathering",
             "spectral-caustics",
+            "vfx-particles",
             "neon-crt",
         ],
         SceneCategory::Geometry => &[
@@ -702,7 +703,7 @@ mod tests {
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 15);
-        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 12);
+        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 13);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 8);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 8);
     }
