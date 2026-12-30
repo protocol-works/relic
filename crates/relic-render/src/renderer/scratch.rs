@@ -478,6 +478,8 @@ pub(super) struct CachedMaterialSlot {
     pub(super) is_alpha_masked: bool,
     pub(super) resolved: Option<CachedResolvedMat>,
     pub(super) last_touched_view: u64,
+    pub(super) max_footprint_px: f32,
+    pub(super) demand_view: u64,
 }
 
 /// Per-entry [`InstanceData`] lifecycle state inside [`MeshPrepCache`].
@@ -574,6 +576,8 @@ impl MeshPrepCache {
             is_alpha_masked: material.is_alpha_masked(),
             resolved: None,
             last_touched_view: 0,
+            max_footprint_px: 0.0,
+            demand_view: 0,
         });
         self.entries[ei].mat_slot = slot;
         slot

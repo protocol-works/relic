@@ -198,6 +198,9 @@ impl Renderer {
         self.hdr_output = prev_hdr;
         self.lit_frame.texture_lod_bias = 0.0;
         self.lit_frame.upscaled_output = None;
+        if self.textures.streaming_changed_this_frame() {
+            composer.note_taa_content_changed();
+        }
         let t_post_encode = super::stats::FrameClock::start();
         self.feed_light_shafts(composer);
         self.feed_froxel_fog(composer);

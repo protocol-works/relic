@@ -680,6 +680,9 @@ impl Renderer {
             let ripple_key =
                 self.textures
                     .resolve(device, queue, scene, entry.surface.normal_map, frame);
+            if let Some(key) = ripple_key {
+                self.textures.record_demand(key, f32::INFINITY, frame);
+            }
             water.draws.push((entry.node, ripple_key));
             water.behind_glass |= entry.surface.behind_glass;
         }

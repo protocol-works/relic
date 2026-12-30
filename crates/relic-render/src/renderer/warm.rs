@@ -335,6 +335,7 @@ impl Renderer {
         tracker.compiled_pipelines += compiled;
         tracker.pending_extra_pipelines += remaining;
 
+        self.textures.refresh_live_streaming_counts();
         self.textures.submit_pending_mips(device, queue);
         tracker.finish()
     }

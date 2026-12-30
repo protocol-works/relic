@@ -14,6 +14,9 @@ use crate::shadow::GpuShadowSlot;
 /// photons land at exact 3D pedestal, plinth, step, and pool-bed elevations.
 pub const MAX_CAUSTIC_RECEIVERS: usize = 24;
 
+/// Receivers whose tops differ by no more than this many metres count as one surface.
+const LEVEL_TOPS: f32 = 0.01;
+
 /// GPU-packed 112-byte representation of one refractive [`relic_core::CausticEmitter`] or
 /// [`relic_core::Water`].
 #[repr(C)]
@@ -45,7 +48,8 @@ const _: () = assert!(std::mem::size_of::<GpuCausticEmitter>() == 112);
 pub struct GpuCausticReceiver {
     /// `xyz` = world AABB min; `w` = `1.0` when active.
     pub min_active: [f32; 4],
-    /// `xyz` = world AABB max; `w` = top surface `Y` normal weight.
+    /// `xyz` = world AABB max; `w` = number of the surface its top lies in: receivers whose tops
+    /// are level share one, so a floor made of several meshes counts as one surface.
     pub max_pad: [f32; 4],
 }
 
@@ -352,9 +356,13 @@ pub(super) fn extract_scene_caustics(
         // Pad degenerate zero-thickness planes (`PlaneGeometry` has `min.y == max.y`) by 2 cm below
         // so ray-AABB slab tests always register clean top hits.
         let min_y = aabb.min.y.min(aabb.max.y - 0.02);
+        let surface = receivers[..receiver_count]
+            .iter()
+            .find(|r| (r.max_pad[1] - aabb.max.y).abs() <= LEVEL_TOPS)
+            .map_or(receiver_count as f32, |r| r.max_pad[3]);
         receivers[receiver_count] = GpuCausticReceiver {
             min_active: [aabb.min.x, min_y, aabb.min.z, 1.0],
-            max_pad: [aabb.max.x, aabb.max.y, aabb.max.z, 0.0],
+            max_pad: [aabb.max.x, aabb.max.y, aabb.max.z, surface],
         };
         receiver_count += 1;
     }
@@ -379,5 +387,35 @@ pub(super) fn extract_scene_caustics(
         lowest_floor_y,
         sky_up,
         sky_ground,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relic_core::{BoxGeometry, Mesh, PlaneGeometry, StandardMaterial};
+
+    #[test]
+    fn receivers_with_level_tops_share_one_surface() {
+        let mut scene = Scene::new();
+        let stone = StandardMaterial::new([0.7; 3], 0.0, 0.8);
+        // A floor of two meshes, laid a hair apart, with a step on it.
+        scene.add_mesh(Mesh::new(PlaneGeometry::new(8.0, 8.0), stone));
+        scene.add_mesh(Mesh::new(PlaneGeometry::new(6.0, 6.0), stone).with_xyz(7.0, 0.002, 0.0));
+        scene.add_mesh(Mesh::new(BoxGeometry::new(1.0, 0.5, 1.0), stone).with_xyz(0.0, 0.25, 0.0));
+
+        let found = extract_scene_caustics(&scene, &CausticConfig::new());
+        assert_eq!(found.receiver_count, 3);
+        let surface_at = |top: f32| {
+            found.receivers[..3]
+                .iter()
+                .filter(|r| (r.max_pad[1] - top).abs() < 0.01)
+                .map(|r| r.max_pad[3])
+                .collect::<Vec<_>>()
+        };
+        let floor = surface_at(0.0);
+        assert_eq!(floor.len(), 2);
+        assert!((floor[0] - floor[1]).abs() < 0.5);
+        assert!((floor[0] - surface_at(0.5)[0]).abs() > 0.5);
     }
 }

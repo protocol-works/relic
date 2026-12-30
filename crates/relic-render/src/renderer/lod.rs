@@ -109,6 +109,21 @@ impl Renderer {
             }
 
             let tex = self.resolve_material_textures(device, queue, scene, material, frame);
+            if self.textures.streaming().enabled && tex != NO_TEXTURES {
+                let fp = match world_aabb.filter(|_| lod.frustum_culled) {
+                    Some(wb) => {
+                        let (c, r) = relic_core::bounding_sphere_of_aabb(wb);
+                        relic_core::projected_texture_footprint_px(
+                            camera,
+                            c,
+                            r,
+                            self.effective_viewport_height_px(),
+                        )
+                    }
+                    None => f32::INFINITY,
+                };
+                self.record_mat_tex_demand(tex, fp, frame);
+            }
             let alpha_masked = material.is_alpha_masked();
             let center = world_aabb.map_or(world_pos, |b| (b.min + b.max) * 0.5);
             let depth = (center - eye).dot(forward);

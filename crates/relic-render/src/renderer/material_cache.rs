@@ -106,6 +106,12 @@ impl MaterialBindCache {
         self.slots.get(idx)?.as_ref()?.key.maps[0]
     }
 
+    #[inline]
+    pub(super) fn mat_key(&self, id: MatTexId) -> Option<&MatTexKey> {
+        let idx = id.slot_index()?;
+        Some(&self.slots.get(idx)?.as_ref()?.key)
+    }
+
     #[cfg(any(feature = "skinned", feature = "vat"))]
     #[inline]
     pub(super) fn is_lightmapped(&self, id: MatTexId) -> bool {
@@ -445,6 +451,18 @@ impl MatTexKey {
         self.maps.contains(&Some(STAND_IN))
     }
 
+    /// Whether any texture slot in this `@group(1)` key references one of `changed_keys`.
+    #[inline]
+    fn references_any(&self, changed_keys: &[u64]) -> bool {
+        self.maps.iter().flatten().any(|k| changed_keys.contains(k))
+            || self
+                .lightmap
+                .is_some_and(|(k, _)| changed_keys.contains(&k))
+            || self
+                .lightmap_direction
+                .is_some_and(|k| changed_keys.contains(&k))
+    }
+
     /// Whether the bind group samples a lightmap texture, and so needs lightmap UVs.
     #[cfg(any(feature = "skinned", feature = "vat"))]
     pub(super) fn is_lightmapped(&self) -> bool {
@@ -679,6 +697,114 @@ impl Renderer {
         });
         let off = lightmap_off.map(|p| LightmapBinding::new(&defaults.white_linear, p));
         defaults.create_lightmapped_material_bind_group(device, sampler, maps, lightmap.or(off))
+    }
+
+    /// Effective output viewport height in pixels (using the reconstructed output height when TAA
+    /// upscaling is active).
+    #[inline]
+    pub(super) fn effective_viewport_height_px(&self) -> f32 {
+        self.lit_frame
+            .upscaled_output
+            .map_or(self.viewport[1], |[_, h]| h)
+            .max(1.0)
+    }
+
+    /// Records screen-space texel demand (`footprint_px`) for every 2D texture bound by `id`
+    /// (`albedo`, `normal`, `roughness`, `emissive`, `ao`, `lightmap`, `lightmap_direction`, and
+    /// `detail`). Zero-cost when mip streaming is disabled or `id` is untextured.
+    #[inline]
+    pub(super) fn record_mat_tex_demand(&mut self, id: MatTexId, footprint_px: f32, frame: u64) {
+        if !self.textures.streaming().enabled || id == NO_TEXTURES {
+            return;
+        }
+        let Some(&key) = self.material_bgs.mat_key(id) else {
+            return;
+        };
+        for tex_key in key.maps.into_iter().flatten() {
+            self.textures.record_demand(tex_key, footprint_px, frame);
+        }
+        if let Some((lm_key, _)) = key.lightmap {
+            self.textures.record_demand(lm_key, footprint_px, frame);
+        }
+        if let Some(dir_key) = key.lightmap_direction {
+            self.textures.record_demand(dir_key, footprint_px, frame);
+        }
+        if let Some(detail_tex) = key.detail.and_then(|d| d.texture) {
+            self.textures.record_demand(detail_tex, footprint_px, frame);
+        }
+    }
+
+    /// Rebuilds `@group(1)`, `@group(2)`, sprite, and point bind groups in place for every cached
+    /// texture in `changed_keys` whose GPU view/sampler was replaced by mip promotion or demotion,
+    /// preserving all existing [`MatTexId`] handles while bumping bind-group generations.
+    pub(super) fn refresh_streamed_texture_bindings(
+        &mut self,
+        device: &wgpu::Device,
+        changed_keys: &[u64],
+    ) {
+        if changed_keys.is_empty() {
+            return;
+        }
+        let resources = self.mesh_shared.resources();
+        let mut refreshed_detail = false;
+        for (&detail_key, group) in &mut self.surface_details.groups {
+            if detail_key
+                .texture
+                .is_some_and(|k| changed_keys.contains(&k))
+            {
+                let binding = SurfaceDetailBinding {
+                    detail: self.textures.get(detail_key.texture),
+                    placeholder: &resources.defaults.white_linear,
+                    params: &group.params,
+                };
+                group.bind_group =
+                    create_surface_detail_bind_group(device, &resources.detail_bgl, binding);
+                refreshed_detail = true;
+            }
+        }
+        if refreshed_detail {
+            self.surface_details.generation = self.surface_details.generation.wrapping_add(1);
+        }
+
+        let keys_to_rebuild: Vec<(usize, MatTexKey)> = self
+            .material_bgs
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot_opt)| {
+                let slot = slot_opt.as_ref()?;
+                slot.key
+                    .references_any(changed_keys)
+                    .then_some((idx, slot.key))
+            })
+            .collect();
+        if !keys_to_rebuild.is_empty() {
+            for (idx, key) in keys_to_rebuild {
+                let new_bg = self.build_material_bind_group(device, &key);
+                if let Some(Some(slot)) = self.material_bgs.slots.get_mut(idx) {
+                    slot.bind_group = new_bg;
+                }
+            }
+            self.material_bg_generation = self.material_bg_generation.wrapping_add(1);
+        }
+
+        for &key in changed_keys {
+            if let Some(cached) = self.sprite_bgs.get_mut(&key)
+                && let Some(tex) = self.textures.get(Some(key))
+                && let Some(sprites) = &self.sprites
+            {
+                cached.value = sprites.bind_texture(device, tex.view(), tex.sampler());
+            }
+            if let Some(cached) = self.points_bgs.get_mut(&key)
+                && let Some(tex) = self.textures.get(Some(key))
+                && let Some(points) = &self.points
+            {
+                cached.value = points.bind_texture(device, tex.view(), tex.sampler());
+            }
+        }
+
+        self.lit_frame.invalidate_gobo_keys(changed_keys);
+        self.shadow_cache.invalidate();
     }
 
     /// Places `instance` in its `lightmap` and gives the batch `batch_id` the lightmap UV stream
