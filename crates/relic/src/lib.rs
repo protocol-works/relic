@@ -441,12 +441,13 @@ pub mod prelude {
     pub use relic_physics::{
         ArcballControls, ArcballDrag, BodyType, CachedTriangle, CharacterController,
         CharacterControllerConfig, CharacterMoveInput, CharacterMoveResult, ColliderMaterial,
-        ContactManifold, ContactPoint, ContactRefresh, DistanceJoint, FlyControls, FlyInput,
-        HingeJoint, JointId, MAX_MANIFOLD_POINTS, MapControls, MapDrag, POSITION_BETA,
-        POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld, PointerButton, PointerEvent,
-        RigidBody, RigidBodyId, SpringCamera, SpringValue, SpringVec3, SweepHit, TriBvhNode,
-        TriMeshBvh, WheelSuspensionSample, arcball_point, closest_point_on_triangle,
-        closest_points_segment_segment, collide_bodies, collide_shapes,
+        ContactManifold, ContactPoint, ContactRefresh, DEFAULT_FATTEN_MARGIN, DistanceJoint,
+        DynamicAabbTree, DynamicBvh, DynamicBvhProxyId, DynamicBvhUpdate, FlyControls, FlyInput,
+        HingeJoint, JointId, KinematicCharacterController, MAX_MANIFOLD_POINTS, MapControls,
+        MapDrag, POSITION_BETA, POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld,
+        PointerButton, PointerEvent, RigidBody, RigidBodyId, SpringCamera, SpringValue, SpringVec3,
+        SweepHit, TriBvhNode, TriMeshBvh, WheelSuspensionSample, arcball_point,
+        closest_point_on_triangle, closest_points_segment_segment, collide_bodies, collide_shapes,
     };
     #[cfg(feature = "weather-rain")]
     pub use relic_render::RainConfig;
