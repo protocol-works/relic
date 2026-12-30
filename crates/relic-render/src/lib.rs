@@ -66,12 +66,6 @@ pub mod compute;
 pub mod context;
 #[cfg(feature = "decals")]
 pub mod decal;
-#[cfg(any(
-    feature = "water",
-    feature = "decals",
-    feature = "dust-motes",
-    feature = "dynamic-gi"
-))]
 mod depth_copy;
 #[cfg(feature = "dust-motes")]
 pub mod dust_motes;
@@ -115,6 +109,7 @@ pub mod timing;
 mod upload;
 #[cfg(feature = "vat")]
 pub mod vat;
+pub mod vfx;
 #[cfg(feature = "virtual-shadows")]
 pub mod virtual_shadows;
 #[cfg(feature = "water")]
@@ -237,8 +232,10 @@ pub use relic_core::{
 pub use relic_core::{
     CAUSTIC_INV_LAMBDA_UM2, CAUSTIC_WAVELENGTH_NM, CausticConfig, CausticEmitter,
     CausticEmitterShape, DEFAULT_CAUSTIC_MAP_RESOLUTION, DEFAULT_CAUSTIC_PHOTON_GRID,
-    MAX_CAUSTIC_EMITTERS, MAX_CAUSTIC_MAP_RESOLUTION, MAX_CAUSTIC_PHOTON_GRID,
-    MIN_CAUSTIC_MAP_RESOLUTION, MIN_CAUSTIC_PHOTON_GRID, cauchy_ior_rgb,
+    FlipbookAtlas, MAX_CAUSTIC_EMITTERS, MAX_CAUSTIC_MAP_RESOLUTION, MAX_CAUSTIC_PHOTON_GRID,
+    MAX_VFX_CURVE_KEYS, MAX_VFX_PARTICLES, MIN_CAUSTIC_MAP_RESOLUTION, MIN_CAUSTIC_PHOTON_GRID,
+    VfxAlignment, VfxBlendMode, VfxColorCurve, VfxConfig, VfxEmitter, VfxEmitterEntry, VfxParticle,
+    VfxSizeCurve, cauchy_ior_rgb,
 };
 #[cfg(feature = "dust-motes")]
 pub use relic_core::{
@@ -330,6 +327,7 @@ pub use timing::{
 pub use upload::{DEFAULT_STAGING_BELT_CHUNK_SIZE, StagingBelt};
 #[cfg(feature = "vat")]
 pub use vat::{GpuVatCarrierVertex, VatCarrierKey, VatEvalMode, VatMeshPass, VatUniforms};
+pub use vfx::{VfxInstance, VfxPass, VfxUniforms};
 #[cfg(feature = "virtual-shadows")]
 pub use virtual_shadows::{
     GpuVsmClipmap, MAX_VSM_TOTAL_VIRTUAL_PAGES, VSM_PAGE_RENDERED_THIS_FRAME_BIT,

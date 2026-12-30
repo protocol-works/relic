@@ -171,3 +171,10 @@ fn splat_shaders_compile_to_msl_spv_and_hlsl() {
         check_wgsl_all_backends(label, &src);
     }
 }
+
+#[test]
+fn vfx_shaders_compile_to_msl_spv_and_hlsl() {
+    for (label, src) in crate::vfx::cross_backend_wgsl_sources() {
+        check_wgsl_all_backends(label, src);
+    }
+}
