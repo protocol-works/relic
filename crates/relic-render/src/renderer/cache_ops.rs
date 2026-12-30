@@ -80,6 +80,8 @@ impl Renderer {
         if let Some(caustics) = &mut self.spectral_caustics {
             caustics.clear_frame();
         }
+        self.impostor_draws.clear();
+        self.impostor_instance_count = 0;
         self.points_draws.clear();
         self.line_verts.clear();
         self.sprite_instances.clear();
@@ -382,6 +384,13 @@ impl Renderer {
         {
             self.transmission_grab = None;
         }
+        if let Some(wboit) = &mut self.wboit
+            && wboit.targets.is_some()
+            && !fresh(wboit.last_used_frame)
+        {
+            wboit.targets = None;
+        }
+        self.impostor_atlases.retain(|_, a| fresh(a.last_used));
         if let Some(ibl_cache) = self.ibl_cache.get_mut() {
             ibl_cache.evict_stale(frame, EVICT_AFTER_FRAMES);
         }

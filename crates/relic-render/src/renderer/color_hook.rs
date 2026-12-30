@@ -151,6 +151,10 @@ impl Renderer {
         if let Some(caustics) = &mut self.spectral_caustics {
             caustics.ensure_formats(device, formats);
         }
+        if let Some(impostors) = &mut self.impostors {
+            impostors.ensure_formats(device, formats);
+        }
+        self.wboit = None;
         if self.points.take().is_some() {
             self.points_bgs.clear();
         }
@@ -200,6 +204,9 @@ impl Renderer {
         {
             self.spectral_caustics = None;
         }
+        self.impostors = None;
+        self.impostor_atlases.clear();
+        self.wboit = None;
     }
 }
 

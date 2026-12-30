@@ -158,6 +158,25 @@ impl SharedMeshResources {
         self.hook.as_ref().map(|hook| hook.shader(0))
     }
 
+    #[inline]
+    pub(crate) fn lean_untextured_pipeline_layout(&self) -> &wgpu::PipelineLayout {
+        &self.lean_untextured_layout
+    }
+
+    #[inline]
+    pub(crate) fn standard_pipeline_layout(&self) -> &wgpu::PipelineLayout {
+        &self.layout
+    }
+
+    #[inline]
+    pub(crate) fn pipeline_layout_for_detail(&self, detail: bool) -> &wgpu::PipelineLayout {
+        if detail {
+            &self.detail_layout
+        } else {
+            &self.layout
+        }
+    }
+
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         Self::with_statics(Arc::new(SharedMeshStatics::new(device)), None)
     }

@@ -62,6 +62,11 @@ impl<'a, 'e, E: MeshDrawEncoder<'a>> TrackedMeshEncoder<'a, 'e, E> {
         *mesh_state = ActiveMeshDrawState::default();
         self.inner
     }
+
+    #[inline]
+    pub(super) fn into_inner(self) -> &'e mut E {
+        self.inner
+    }
 }
 
 impl<'a, E: MeshDrawEncoder<'a>> MeshDrawEncoder<'a> for TrackedMeshEncoder<'a, '_, E> {

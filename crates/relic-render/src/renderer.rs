@@ -317,6 +317,12 @@ pub struct Renderer {
     restir_di: Option<crate::restir_di::RestirDiPass>,
     #[cfg(feature = "water")]
     spectral_caustics: Option<crate::caustics::SpectralCausticsPass>,
+    oit_mode: relic_core::OitMode,
+    wboit: Option<crate::wboit::WboitState>,
+    impostors: Option<crate::impostor::ImpostorPass>,
+    impostor_atlases: FastHashMap<(u64, u64), Cached<crate::impostor::GpuImpostorAtlas>>,
+    impostor_draws: Vec<wboit_impostor::ImpostorDraw>,
+    impostor_instance_count: u32,
     points_draws: Vec<PrimDraw>,
     line_verts: Vec<LineVertex>,
     sprite_instances: Vec<SpriteInstance>,
@@ -484,6 +490,12 @@ impl Renderer {
             restir_di: None,
             #[cfg(feature = "water")]
             spectral_caustics: None,
+            oit_mode: relic_core::OitMode::Sorted,
+            wboit: None,
+            impostors: None,
+            impostor_atlases: FastHashMap::default(),
+            impostor_draws: Vec::new(),
+            impostor_instance_count: 0,
             points_draws: Vec::new(),
             line_verts: Vec::new(),
             sprite_instances: Vec::new(),
@@ -971,6 +983,17 @@ impl Renderer {
         self.prepare_terrain(device, queue, scene, camera, &lighting);
         #[cfg(feature = "grass-blades")]
         self.prepare_grass(device, queue, scene, camera, &lighting);
+        self.prepare_impostors(
+            device,
+            queue,
+            scene,
+            worlds,
+            visible_nodes,
+            &camera_frustum,
+            camera,
+            &lighting,
+            frame,
+        );
         #[cfg(feature = "dust-motes")]
         self.prepare_dust_motes(
             device,
@@ -1169,12 +1192,14 @@ impl Renderer {
                 false
             }
         };
+        let wboit_active = self.wboit_active_for(scene);
         if self.scene_capture.any()
             || self.decals.has_draws()
             || has_dust_motes
             || has_dynamic_gi
             || has_restir_di
             || has_caustics
+            || wboit_active
         {
             {
                 let ts = self.pass_timestamps("scene opaque");
@@ -1240,7 +1265,24 @@ impl Renderer {
                     grab.capture_target_levels(device, queue, encoder, target, mips, timer);
                 }
             }
-            {
+            if wboit_active {
+                if self.has_pre_wboit_transparent_work(water_first) {
+                    let ts = self.pass_timestamps("scene transmissive");
+                    let mut pass = target.begin_load_pass(encoder, true, true, ts);
+                    self.draw_pre_wboit_phase(&mut pass, water_first);
+                }
+                self.encode_wboit_accum_pass(device, encoder, target);
+                let ts = self.pass_timestamps("scene transparent");
+                let mut pass = target.begin_load_pass(encoder, false, keep_depth, ts);
+                self.draw_wboit_resolve_and_remainder(&mut pass, target.has_depth());
+                #[cfg(feature = "dynamic-gi")]
+                if self.offscreen.pass.is_none()
+                    && let Some(dynamic_gi) = &self.dynamic_gi
+                {
+                    dynamic_gi.draw_debug_probes(&mut pass);
+                }
+                custom_draws(self, &mut pass);
+            } else {
                 let ts = self.pass_timestamps("scene transparent");
                 let mut pass = target.begin_load_pass(encoder, false, keep_depth, ts);
                 if water_first {
@@ -1363,6 +1405,7 @@ mod warm;
 mod warm_hook;
 mod warm_pipelines;
 mod water;
+mod wboit_impostor;
 mod wireframe;
 
 pub use opaque::{GpuOcclusionConfig, GpuOcclusionStats};
