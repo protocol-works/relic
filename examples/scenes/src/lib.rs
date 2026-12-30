@@ -43,14 +43,14 @@ pub mod tier4_arena;
 
 pub use catalog::{SceneGroup, SceneShortcut};
 pub use feature::{
-    AerialGtso, AntiAliasing, AreaLights, AudioPulse, CameraRigs, CharacterArchetype, CharacterLab,
-    CharacterRig, Control, ControlInput, ControlKind, CrowdScenario, Detail, DustMotesAtrium,
-    DynamicBounce, FEATURES, FeatureCinematic, FeatureDeck, FeatureDynamicBounce, FeatureEntry,
-    FeatureFroxelFog, FeatureId, FeatureInfo, FeatureLensFlare, FeatureRain, FeatureScene,
-    FeatureSsao, FeatureSsr, FeatureStereo, FeatureStereoMode, FeatureSubsurface,
-    FeatureToneMapping, FeatureVbgi, FileExport, FineDetail, FroxelFogHall, GaussianSplats,
-    Gesture, GltfRoundTrip, GrassMeadow, HostSetup, LightShaftHall, LightShafts, LivingWater,
-    MeshletLod, MultilayerPbrCourtyard, NavMeshCrowd, NeonCrt, PbrPapers, Primitives,
+    AerialGtso, AntiAliasing, AreaLights, AudioPulse, BiomeScatterVista, CameraRigs,
+    CharacterArchetype, CharacterLab, CharacterRig, Control, ControlInput, ControlKind,
+    CrowdScenario, Detail, DustMotesAtrium, DynamicBounce, FEATURES, FeatureCinematic, FeatureDeck,
+    FeatureDynamicBounce, FeatureEntry, FeatureFroxelFog, FeatureId, FeatureInfo, FeatureLensFlare,
+    FeatureRain, FeatureScene, FeatureSsao, FeatureSsr, FeatureStereo, FeatureStereoMode,
+    FeatureSubsurface, FeatureToneMapping, FeatureVbgi, FileExport, FineDetail, FroxelFogHall,
+    GaussianSplats, Gesture, GltfRoundTrip, GrassMeadow, HostSetup, LightShaftHall, LightShafts,
+    LivingWater, MeshletLod, MultilayerPbrCourtyard, NavMeshCrowd, NeonCrt, PbrPapers, Primitives,
     ProceduralGeometry, RainStorm, Readout, RigKind, SkyClouds, SplatLayer, StereoXr,
     SubsurfaceSss, SurfaceDetail, SynthPattern, TerrainCdlod, Typography, VbgiAtmosphere,
     VfxParticlesCourtyard, VirtualShadowColonnade, WetReflections, find_system_font,

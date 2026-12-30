@@ -11,6 +11,7 @@ mod area_lights;
 mod audio_pulse;
 mod baked_light;
 mod batching;
+mod biome_scatter;
 mod camera_rigs;
 mod character_lab;
 mod character_rig;
@@ -66,6 +67,7 @@ pub use area_lights::AreaLights;
 pub use audio_pulse::{AudioPulse, SynthPattern};
 pub use baked_light::BakedLight;
 pub use batching::Batching;
+pub use biome_scatter::BiomeScatterVista;
 pub use camera_rigs::{CameraRigs, RigKind};
 pub use character_lab::{CharacterArchetype, CharacterLab};
 pub use character_rig::CharacterRig;
@@ -317,6 +319,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: VfxParticlesCourtyard::INFO,
         build: || Box::new(VfxParticlesCourtyard::new()),
+    },
+    FeatureEntry {
+        info: BiomeScatterVista::INFO,
+        build: || Box::new(BiomeScatterVista::new()),
     },
 ];
 
