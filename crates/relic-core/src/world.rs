@@ -55,6 +55,7 @@ pub type Group = NodeId;
 
 mod bounds;
 mod decal;
+mod deformable;
 mod identity;
 mod instanced;
 mod keyed;
@@ -213,6 +214,8 @@ pub struct Scene {
     pub caustics: Option<CausticConfig>,
     /// Registered refractive glass spheres, biconvex lenses, prisms, and water caustic emitters.
     pub(crate) caustic_emitters: Vec<CausticEmitter>,
+    /// Optional interactive deformable snow, wet-sand, or soft-mud ground surface field.
+    pub deformable_surface: Option<crate::deformable::DeformableSurfaceField>,
     /// Transparency compositing mode (`Sorted` default or `WeightedBlended` WBOIT).
     pub oit_mode: OitMode,
 }
@@ -302,6 +305,7 @@ impl Scene {
             restir_di: None,
             caustics: None,
             caustic_emitters: Vec::new(),
+            deformable_surface: None,
             oit_mode: OitMode::Sorted,
         }
     }

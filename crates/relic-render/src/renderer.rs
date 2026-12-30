@@ -305,6 +305,7 @@ pub struct Renderer {
     wide_lines: crate::wide_lines::WideLinesState,
     #[cfg(feature = "terrain-clipmaps")]
     terrain: Option<crate::terrain::TerrainPass>,
+    deformable: Option<crate::deformable::DeformableSurfacePass>,
     #[cfg(feature = "grass-blades")]
     grass: Option<crate::grass::GrassPass>,
     #[cfg(feature = "dust-motes")]
@@ -474,6 +475,7 @@ impl Renderer {
             wide_lines: crate::wide_lines::WideLinesState::default(),
             #[cfg(feature = "terrain-clipmaps")]
             terrain: None,
+            deformable: None,
             #[cfg(feature = "grass-blades")]
             grass: None,
             #[cfg(feature = "dust-motes")]
@@ -1024,6 +1026,7 @@ impl Renderer {
 
         #[cfg(feature = "terrain-clipmaps")]
         self.prepare_terrain(device, queue, scene, camera, &lighting);
+        self.prepare_deformable_surface(device, queue, scene, camera, &lighting);
         #[cfg(feature = "grass-blades")]
         self.prepare_grass(device, queue, scene, camera, &lighting);
         self.prepare_impostors(
@@ -1406,6 +1409,7 @@ mod caustics;
 mod color_hook;
 mod cull;
 mod decals;
+mod deformable;
 mod draw;
 mod draw_lists;
 #[cfg(feature = "dynamic-gi")]

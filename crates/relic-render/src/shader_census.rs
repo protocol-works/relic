@@ -160,6 +160,7 @@ fn outdoor_surfaces() {
         }
         #[cfg(feature = "terrain-clipmaps")]
         crate::TerrainPass::with_hook(device, formats, hook);
+        crate::DeformableSurfacePass::with_hook(device, formats, hook);
         #[cfg(feature = "grass-blades")]
         crate::GrassPass::with_hook(device, formats, hook);
         #[cfg(feature = "dust-motes")]

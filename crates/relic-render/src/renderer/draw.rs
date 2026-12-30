@@ -678,6 +678,9 @@ impl Renderer {
         if let Some(terrain) = &self.terrain {
             terrain.draw(pass);
         }
+        if let Some(deformable) = &self.deformable {
+            deformable.draw(pass);
+        }
         #[cfg(feature = "grass-blades")]
         if let Some(grass) = &self.grass {
             grass.draw(pass);

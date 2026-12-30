@@ -151,6 +151,9 @@ impl<'a> FootprintLedger<'a> {
         for entry in scene.vfx_emitters() {
             sum.primitives += entry.emitter.heap_bytes();
         }
+        if let Some(surface) = &scene.deformable_surface {
+            sum.primitives += surface.heap_bytes();
+        }
         if let Some(volume) = &scene.irradiance_volume {
             sum.probes += volume.heap_bytes();
         }
