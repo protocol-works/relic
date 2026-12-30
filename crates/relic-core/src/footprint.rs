@@ -148,6 +148,9 @@ impl<'a> FootprintLedger<'a> {
             sum.primitives +=
                 vec_bytes(&points.positions) + vec_bytes(&points.colors) + vec_bytes(&points.sizes);
         }
+        for entry in scene.vfx_emitters() {
+            sum.primitives += entry.emitter.heap_bytes();
+        }
         if let Some(volume) = &scene.irradiance_volume {
             sum.probes += volume.heap_bytes();
         }

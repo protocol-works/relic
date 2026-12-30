@@ -128,6 +128,7 @@ fn points_lines_sprites_and_ribbons() {
         }
         LinePass::with_hook(device, formats, 2, hook);
         SpritePass::with_hook(device, formats, 1, hook);
+        crate::VfxPass::with_hook(device, formats, 1, hook);
         RibbonPass::with_hook(device, &CameraBinding::new(device), formats, 1, hook);
         #[cfg(feature = "wide-lines")]
         crate::WideLinePass::with_hook(device, formats, 1, hook);

@@ -61,6 +61,9 @@ impl Renderer {
         if units.take(!scene.decals().is_empty() && !self.decals.is_warm(formats)) {
             self.decals.ensure_pass(device, formats, hook);
         }
+        if units.take(!scene.vfx_emitters().is_empty() && !self.vfx.is_warm(formats)) {
+            self.vfx.warm(device, formats, hook);
+        }
         #[cfg(feature = "reflector")]
         if units.take(!scene.reflectors().is_empty() && !self.offscreen.is_mirror_pass_warm()) {
             self.offscreen.warm_mirror_pass(device, formats, hook);
@@ -199,6 +202,9 @@ mod tests {
         #[cfg(not(feature = "wide-lines"))]
         scene.add_lines(LineSegments::new(&[[a, c]], [1.0; 4]));
         scene.add_decal(Decal::new(map).with_size(1.0, 1.0, 1.0));
+        scene.add_vfx_emitter(relic_core::VfxEmitter::new(
+            relic_core::VfxConfig::sparks().with_burst_count(4),
+        ));
         scene.add_reflector(Reflector::new(1.0, 1.0).with_position(Vec3::new(0.0, 0.1, 2.0)));
         #[cfg(feature = "vat")]
         {

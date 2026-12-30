@@ -1,6 +1,7 @@
-//! Rig-indexed [`PoseClip`], [`BoneTrack`], deterministic wrap-safe [`AnimEvent`] timeline
-//! firing, and conversion from [`relic_core::AnimationClip`].
+//! Rig-indexed [`PoseClip`], [`BoneTrack`], deterministic wrap-safe [`AnimEvent`] /
+//! [`EventTrack`] timeline firing, and conversion from [`relic_core::AnimationClip`].
 
+mod event_track;
 mod root_motion;
 mod sync;
 
@@ -11,38 +12,11 @@ use relic_core::{
     AnimationClip, Interpolation, LoopMode, NodeId, Skeleton, TrackTarget, TrackValues,
 };
 
+pub use event_track::{AnimEvent, EventTrack};
+
 use crate::math::{quat_slerp_shortest, safe_normalize_quat};
 use crate::pose::LocalPose;
 use crate::rig::Rig;
-
-/// Deterministic timeline marker fired when clip playback crosses [`Self::time`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct AnimEvent {
-    /// Timestamp in seconds within `[0.0, clip.duration]`.
-    pub time: f32,
-    /// Event identifier (such as `"footstep_l"`, `"footstep_r"`, or `"release_arrow"`).
-    pub name: String,
-    /// Optional application-defined integer tag.
-    pub payload: u32,
-}
-
-impl AnimEvent {
-    /// Creates a timeline event at `time` seconds (`>= 0.0`) with `payload = 0`.
-    pub fn new(time: f32, name: impl Into<String>) -> Self {
-        Self {
-            time: if time.is_finite() { time.max(0.0) } else { 0.0 },
-            name: name.into(),
-            payload: 0,
-        }
-    }
-
-    /// Attaches an integer payload to this event.
-    #[must_use]
-    pub const fn with_payload(mut self, payload: u32) -> Self {
-        self.payload = payload;
-        self
-    }
-}
 
 /// Keyframe channels driving a single bone in a [`Rig`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -149,7 +123,7 @@ pub struct PoseClip {
     /// Total clip duration in seconds (`>= 0.0`).
     pub duration: f32,
     tracks: Vec<BoneTrack>,
-    events: Vec<AnimEvent>,
+    event_track: EventTrack,
     sync: Vec<f32>,
     travel: Vec3,
 }
@@ -165,7 +139,7 @@ impl PoseClip {
                 0.0
             },
             tracks: Vec::new(),
-            events: Vec::new(),
+            event_track: EventTrack::new(),
             sync: Vec::new(),
             travel: Vec3::ZERO,
         }
@@ -182,7 +156,7 @@ impl PoseClip {
             name: name.into(),
             duration,
             tracks,
-            events: Vec::new(),
+            event_track: EventTrack::new(),
             sync: Vec::new(),
             travel: Vec3::ZERO,
         }
@@ -247,7 +221,7 @@ impl PoseClip {
             name: clip.name.clone(),
             duration,
             tracks,
-            events: Vec::new(),
+            event_track: EventTrack::new(),
             sync: Vec::new(),
             travel: Vec3::ZERO,
         }
@@ -296,8 +270,7 @@ impl PoseClip {
 
     /// Inserts a timeline [`AnimEvent`], keeping [`Self::events`] stably sorted by timestamp.
     pub fn add_event(&mut self, event: AnimEvent) {
-        self.events.push(event);
-        self.events.sort_by(|a, b| a.time.total_cmp(&b.time));
+        self.event_track.add_event(event);
     }
 
     /// Builder helper attaching an [`AnimEvent`].
@@ -305,6 +278,25 @@ impl PoseClip {
     pub fn with_event(mut self, event: AnimEvent) -> Self {
         self.add_event(event);
         self
+    }
+
+    /// Replaces the clip's [`EventTrack`].
+    #[must_use]
+    pub fn with_event_track(mut self, event_track: EventTrack) -> Self {
+        self.event_track = event_track;
+        self
+    }
+
+    /// Deterministic [`EventTrack`] attached to this clip.
+    #[inline]
+    pub const fn event_track(&self) -> &EventTrack {
+        &self.event_track
+    }
+
+    /// Mutable access to the clip's [`EventTrack`].
+    #[inline]
+    pub const fn event_track_mut(&mut self) -> &mut EventTrack {
+        &mut self.event_track
     }
 
     /// Registered bone tracks sorted by bone index.
@@ -316,7 +308,7 @@ impl PoseClip {
     /// Sorted timeline events attached to this clip.
     #[inline]
     pub fn events(&self) -> &[AnimEvent] {
-        &self.events
+        self.event_track.events()
     }
 
     /// Maps an arbitrary playback cursor `time` into `[0.0, duration]` according to `loop_mode`.
@@ -370,89 +362,20 @@ impl PoseClip {
         loop_mode: LoopMode,
         out: &mut Vec<&'a AnimEvent>,
     ) {
-        if self.events.is_empty() || !prev_t.is_finite() || !cur_t.is_finite() {
-            return;
-        }
-        if (cur_t - prev_t).abs() <= 1e-8 {
-            return;
-        }
-        if self.duration <= 1e-8 {
-            return;
-        }
-
-        match loop_mode {
-            LoopMode::Once => {
-                if cur_t < prev_t {
-                    return;
-                }
-                let lo = prev_t.max(0.0);
-                let hi = cur_t.min(self.duration);
-                if lo >= self.duration {
-                    return;
-                }
-                let include_end = prev_t < self.duration && cur_t >= self.duration;
-                self.push_events_in_span(lo, hi, include_end, out);
-            }
-            LoopMode::Loop => {
-                // Case 1: caller already wrapped cursor into `[0, duration)` (`0 <= cur_t < prev_t <= duration`).
-                if prev_t >= 0.0 && prev_t <= self.duration && cur_t >= 0.0 && cur_t < prev_t {
-                    self.push_events_in_span(prev_t, self.duration, true, out);
-                    self.push_events_in_span(0.0, cur_t, false, out);
-                    return;
-                }
-                if cur_t < prev_t {
-                    return;
-                }
-                // Case 2: monotonic advancing `cur_t > prev_t` (may cross 0, 1, or N loop boundaries).
-                let span = cur_t - prev_t;
-                let p = prev_t.rem_euclid(self.duration);
-                if p + span < self.duration {
-                    self.push_events_in_span(p, p + span, false, out);
-                } else {
-                    self.push_events_in_span(p, self.duration, true, out);
-                    let remaining = (p + span) - self.duration;
-                    let full_loops = (remaining / self.duration).floor() as usize;
-                    for _ in 0..full_loops {
-                        self.push_events_in_span(0.0, self.duration, true, out);
-                    }
-                    let tail = remaining - (full_loops as f32) * self.duration;
-                    if tail > 1e-8 {
-                        self.push_events_in_span(0.0, tail, false, out);
-                    }
-                }
-            }
-            LoopMode::PingPong => {
-                if cur_t > prev_t {
-                    let lo = self.map_time(prev_t, LoopMode::PingPong);
-                    let hi = self.map_time(cur_t, LoopMode::PingPong);
-                    let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-                    self.push_events_in_span(a, b, false, out);
-                }
-            }
-        }
+        self.event_track
+            .collect_events(prev_t, cur_t, self.duration, loop_mode, out);
     }
 
-    fn push_events_in_span<'a>(
-        &'a self,
-        lo: f32,
-        hi: f32,
-        include_hi: bool,
-        out: &mut Vec<&'a AnimEvent>,
+    /// Collects owned clones of all [`AnimEvent`]s firing on `[prev_t, cur_t)` into `out`.
+    pub fn collect_events_owned(
+        &self,
+        prev_t: f32,
+        cur_t: f32,
+        loop_mode: LoopMode,
+        out: &mut Vec<AnimEvent>,
     ) {
-        let start = self.events.partition_point(|e| e.time < lo);
-        for ev in &self.events[start..] {
-            if include_hi {
-                if ev.time <= hi {
-                    out.push(ev);
-                } else {
-                    break;
-                }
-            } else if ev.time < hi {
-                out.push(ev);
-            } else {
-                break;
-            }
-        }
+        self.event_track
+            .collect_events_owned(prev_t, cur_t, self.duration, loop_mode, out);
     }
 }
 

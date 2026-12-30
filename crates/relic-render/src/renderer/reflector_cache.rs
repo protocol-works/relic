@@ -202,6 +202,8 @@ impl ReflectionCacheState {
 /// reflection caching.
 pub(super) fn scene_reflection_signature(
     scene: &Scene,
+    worlds: &[glam::Mat4],
+    render_origin: glam::DVec3,
     hook_values: Option<&ColorHookValues>,
 ) -> u64 {
     let mut h = DeterministicHasher::default();
@@ -266,7 +268,7 @@ pub(super) fn scene_reflection_signature(
     }
     h.mix_u64(scene.point_lights().len() as u64);
     for l in scene.point_lights() {
-        h.write_f32_slice(&l.position.to_array());
+        h.write_f32_slice(&l.relative_position(render_origin).to_array());
         h.write_f32_slice(&l.color);
         h.write_f32_norm(l.intensity);
         h.write_f32_norm(l.range);
@@ -275,7 +277,7 @@ pub(super) fn scene_reflection_signature(
     {
         h.mix_u64(scene.dynamic_bounce_lights().len() as u64);
         for l in scene.dynamic_bounce_lights() {
-            h.write_f32_slice(&l.position.to_array());
+            h.write_f32_slice(&l.relative_position(render_origin).to_array());
             h.write_f32_slice(&l.color);
             h.write_f32_norm(l.intensity);
             h.write_f32_norm(l.range);
@@ -283,7 +285,7 @@ pub(super) fn scene_reflection_signature(
     }
     h.mix_u64(scene.spot_lights().len() as u64);
     for l in scene.spot_lights() {
-        h.write_f32_slice(&l.position.to_array());
+        h.write_f32_slice(&l.relative_position(render_origin).to_array());
         h.write_f32_slice(&l.direction.to_array());
         h.write_f32_slice(&l.color);
         h.write_f32_norm(l.intensity);
@@ -319,7 +321,6 @@ pub(super) fn scene_reflection_signature(
         h.write_f32_norm(l.radius);
     }
 
-    let worlds = scene.graph().world_matrices_slice();
     let vis_slice = scene.graph().world_visibility_slice();
     let vis_of = |node: NodeId| vis_slice.get(node.index()).copied().unwrap_or(false);
     let world_of = |node: NodeId| {
@@ -687,6 +688,15 @@ mod tests {
         }
     }
 
+    fn sig_default(scene: &Scene, hook_values: Option<&ColorHookValues>) -> u64 {
+        scene_reflection_signature(
+            scene,
+            scene.graph().world_matrices_slice(),
+            glam::DVec3::ZERO,
+            hook_values,
+        )
+    }
+
     #[test]
     fn scene_signature_ignores_time_but_detects_mesh_motion() {
         let mut scene = Scene::new();
@@ -694,21 +704,20 @@ mod tests {
             Mesh::new(BoxGeometry::new(1.0, 1.0, 1.0), StandardMaterial::default())
                 .with_transform(Transform::from_xyz(0.0, 1.0, 0.0)),
         );
-        let sig0 = scene_reflection_signature(&scene, None);
+        let sig0 = sig_default(&scene, None);
         scene.time = 12.5;
-        assert_eq!(scene_reflection_signature(&scene, None), sig0);
+        assert_eq!(sig_default(&scene, None), sig0);
 
         if let Some(t) = scene.transform_mut(box_node) {
             t.position = Vec3::new(1.0, 1.0, 0.0);
         }
-        assert_ne!(scene_reflection_signature(&scene, None), sig0);
+        assert_ne!(sig_default(&scene, None), sig0);
     }
     #[test]
     fn scene_signature_sees_the_values_a_hook_reads_and_the_clear_colour() {
         let mut scene = Scene::new();
-        let signature = |values: Option<ColorHookValues>| {
-            scene_reflection_signature(&Scene::new(), values.as_ref())
-        };
+        let signature =
+            |values: Option<ColorHookValues>| sig_default(&Scene::new(), values.as_ref());
         let values = [
             None,
             Some(ColorHookValues::EMPTY),
@@ -721,10 +730,10 @@ mod tests {
                 assert_eq!(signature(*a) == signature(*b), i == j, "{a:?} and {b:?}");
             }
         }
-        let plain = scene_reflection_signature(&scene, None);
+        let plain = sig_default(&scene, None);
         scene.set_color_hook_values(Some(ColorHookValues::EMPTY));
-        assert_eq!(scene_reflection_signature(&scene, None), plain, "no hook");
+        assert_eq!(sig_default(&scene, None), plain, "no hook");
         scene.set_clear_color(Some([0.0; 3]));
-        assert_ne!(scene_reflection_signature(&scene, None), plain);
+        assert_ne!(sig_default(&scene, None), plain);
     }
 }

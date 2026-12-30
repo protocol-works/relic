@@ -179,7 +179,7 @@ fn transform_srs_bits_eq(a: &Transform, b: &Transform) -> bool {
 /// generation counter before being recycled for future nodes whose parent precedes the freed index.
 #[derive(Debug)]
 pub struct SceneGraph {
-    slots: Vec<Option<SceneNode>>,
+    pub(crate) slots: Vec<Option<SceneNode>>,
     generations: Vec<u32>,
     child_counts: Vec<u32>,
     first_child: Vec<u32>,
@@ -193,6 +193,9 @@ pub struct SceneGraph {
     version: u64,
     /// Names the nodes, their parents and local transforms: see [`Self::placement_stamp`].
     stamp: stamp::Stamp,
+    /// Lazily populated double-precision (`f64`) per-node world anchors (empty until any node sets
+    /// a non-zero [`crate::WorldOrigin`]).
+    pub(crate) node_origins: Vec<glam::DVec3>,
     dirty_roots: Vec<u32>,
     full_dirty: bool,
     dirty_vis_roots: Vec<u32>,
@@ -221,6 +224,7 @@ impl Default for SceneGraph {
             max_generation: 0,
             version: 0,
             stamp: stamp::Stamp::default(),
+            node_origins: Vec::new(),
             dirty_roots: Vec::new(),
             full_dirty: true,
             dirty_vis_roots: Vec::new(),
@@ -259,6 +263,7 @@ impl Clone for SceneGraph {
             max_generation: self.max_generation,
             version: self.version,
             stamp: self.stamp.clone(),
+            node_origins: self.node_origins.clone(),
             dirty_roots: Vec::new(),
             full_dirty,
             dirty_vis_roots: Vec::new(),
@@ -393,7 +398,7 @@ impl SceneGraph {
     }
 
     #[inline]
-    fn mark_node_dirty(&mut self, idx: usize, invalidate_vis: bool, log_for_tlas: bool) {
+    pub(crate) fn mark_node_dirty(&mut self, idx: usize, invalidate_vis: bool, log_for_tlas: bool) {
         self.stamp.touch();
         self.version = self.version.wrapping_add(1);
         if invalidate_vis {
@@ -491,6 +496,7 @@ impl SceneGraph {
     /// Removes every node, invalidating all [`NodeId`]s (including future reuse of slot `0`).
     pub fn clear(&mut self) {
         self.slots.clear();
+        self.node_origins.clear();
         self.child_counts.clear();
         self.first_child.clear();
         self.last_child.clear();
@@ -536,6 +542,9 @@ impl SceneGraph {
             self.free_slots.remove(&reuse_idx);
             if let Some(slot) = self.slots.get_mut(reuse_idx) {
                 *slot = Some(node);
+                if let Some(orig) = self.node_origins.get_mut(reuse_idx) {
+                    *orig = glam::DVec3::ZERO;
+                }
                 self.child_counts[reuse_idx] = 0;
                 self.first_child[reuse_idx] = NONE_SLOT;
                 self.last_child[reuse_idx] = NONE_SLOT;
@@ -555,6 +564,10 @@ impl SceneGraph {
         }
         let idx = self.slots.len();
         self.slots.push(Some(node));
+        if !self.node_origins.is_empty() {
+            self.node_origins
+                .resize(self.slots.len(), glam::DVec3::ZERO);
+        }
         self.child_counts.push(0);
         self.first_child.push(NONE_SLOT);
         self.last_child.push(NONE_SLOT);
@@ -728,6 +741,9 @@ impl SceneGraph {
         let Some(removed) = self.slots.get_mut(idx).and_then(Option::take) else {
             return false;
         };
+        if let Some(orig) = self.node_origins.get_mut(idx) {
+            *orig = glam::DVec3::ZERO;
+        }
         if let Some(gen_slot) = self.generations.get_mut(idx) {
             *gen_slot = gen_slot.wrapping_add(1);
             if *gen_slot > self.max_generation {
@@ -756,6 +772,9 @@ impl SceneGraph {
         while self.slots.last().is_some_and(Option::is_none) {
             let popped_idx = self.slots.len() - 1;
             self.slots.pop();
+            if self.node_origins.len() > self.slots.len() {
+                self.node_origins.truncate(self.slots.len());
+            }
             self.child_counts.pop();
             self.first_child.pop();
             self.last_child.pop();
@@ -1045,7 +1064,13 @@ impl SceneGraph {
         let Some(node) = self.slots.get(id.index()).and_then(Option::as_ref) else {
             return Mat4::IDENTITY;
         };
-        let local = node.transform.local_matrix();
+        let mut local = node.transform.local_matrix();
+        if let Some(&anchor) = self.node_origins.get(id.index())
+            && anchor != glam::DVec3::ZERO
+        {
+            let pos = (anchor + node.transform.position.as_dvec3()).as_vec3();
+            local.w_axis = pos.extend(1.0);
+        }
         match node.parent {
             // Parents always have smaller indices, so this recursion terminates.
             Some(p) if p.index() < id.index() => self.world_matrix(p) * local,
@@ -1083,10 +1108,21 @@ impl SceneGraph {
     }
 
     #[inline]
-    fn compute_slot_world(slots: &[Option<SceneNode>], worlds: &[Mat4], idx: usize) -> Mat4 {
+    fn compute_slot_world(
+        slots: &[Option<SceneNode>],
+        node_origins: &[glam::DVec3],
+        worlds: &[Mat4],
+        idx: usize,
+    ) -> Mat4 {
         match slots.get(idx).and_then(Option::as_ref) {
             Some(node) => {
-                let local = node.transform.local_matrix();
+                let mut local = node.transform.local_matrix();
+                if let Some(&anchor) = node_origins.get(idx)
+                    && anchor != glam::DVec3::ZERO
+                {
+                    let pos = (anchor + node.transform.position.as_dvec3()).as_vec3();
+                    local.w_axis = pos.extend(1.0);
+                }
                 match node.parent.and_then(|p| worlds.get(p.index())) {
                     Some(parent) if *parent == Mat4::IDENTITY => local,
                     Some(parent)
@@ -1113,7 +1149,7 @@ impl SceneGraph {
         if root >= out.len() {
             return;
         }
-        out[root] = Self::compute_slot_world(&self.slots, out, root);
+        out[root] = Self::compute_slot_world(&self.slots, &self.node_origins, out, root);
         let first = self.first_child.get(root).copied().unwrap_or(NONE_SLOT);
         if first == NONE_SLOT {
             return;
@@ -1143,7 +1179,8 @@ impl SceneGraph {
                 }
             }
             if cur_idx < out.len() {
-                out[cur_idx] = Self::compute_slot_world(&self.slots, out, cur_idx);
+                out[cur_idx] =
+                    Self::compute_slot_world(&self.slots, &self.node_origins, out, cur_idx);
                 on_visit(cur);
             }
             let kid = self.first_child.get(cur_idx).copied().unwrap_or(NONE_SLOT);
@@ -1236,7 +1273,7 @@ impl SceneGraph {
         out.clear();
         out.reserve(self.slots.len());
         for i in 0..self.slots.len() {
-            let world = Self::compute_slot_world(&self.slots, &out, i);
+            let world = Self::compute_slot_world(&self.slots, &self.node_origins, &out, i);
             out.push(world);
         }
         out

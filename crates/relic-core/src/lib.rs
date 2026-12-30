@@ -109,6 +109,7 @@ pub(crate) mod mesh_tests;
 pub mod meshlet;
 pub mod offscreen;
 pub mod oit;
+pub mod origin;
 mod parallel;
 pub mod ply;
 pub mod png;
@@ -127,6 +128,7 @@ pub mod sweep;
 pub mod terrain;
 pub mod text;
 pub mod texture;
+pub mod vfx;
 pub mod view;
 #[cfg(feature = "virtual-shadows")]
 pub mod virtual_shadows;
@@ -260,9 +262,10 @@ pub use lod::{Lod, LodEntry, LodLevel, LodSelection, LodThreshold, projected_scr
 pub use material::StrandParams;
 pub use material::{
     AmbientLight, BlendMode, DEFAULT_ALPHA_MIP_SCALE, DETAIL_NEUTRAL, DetailMap, DirectionalLight,
-    Fog, HemisphereLight, MAX_PARALLAX_STEPS, Material, MeshPhysicalMaterial, PARALLAX_MIN_COS,
-    Parallax, PhysicalMaterial, PointLight, ShaderMaterial, SpotLight, StandardMaterial,
-    SurfaceWeathering, blend_detail_normal, decode_detail_normal, detail_albedo_factor,
+    Fog, HemisphereLight, LayerBlendMode, MAX_PARALLAX_STEPS, Material, MaterialLayer,
+    MaterialLayerBlend, MeshPhysicalMaterial, PARALLAX_MIN_COS, Parallax, PhysicalMaterial,
+    PointLight, ShaderMaterial, SpotLight, StandardMaterial, SurfaceWeathering,
+    blend_detail_normal, decode_detail_normal, detail_albedo_factor,
 };
 pub use mesh_opt::{FORSYTH_CACHE_SIZE, compute_acmr, optimize_vertex_cache_indices};
 #[cfg(feature = "meshlets")]
@@ -278,6 +281,7 @@ pub use offscreen::{
     RenderTarget, RenderTargetId, ShadowMaterial, mirror_camera,
 };
 pub use oit::OitMode;
+pub use origin::WorldOrigin;
 pub use ply::{
     PlyAsset, PlyElement, PlyError, PlyFormat, PlyHeader, PlyLoadOptions, PlyProperty,
     PlyPropertyType, PlyScalarType, load_ply_from_path, parse_ply, parse_ply_header,
@@ -330,6 +334,10 @@ pub use texture::{
     TextureLife, TextureStreamingConfig, TextureStreamingStats, TextureWrap, desired_mip_level,
     full_mip_level_count, mip_extent, projected_aabb_instance_footprint_px,
     projected_texture_footprint_px,
+};
+pub use vfx::{
+    FlipbookAtlas, MAX_VFX_CURVE_KEYS, MAX_VFX_PARTICLES, VfxAlignment, VfxBlendMode,
+    VfxColorCurve, VfxConfig, VfxEmitter, VfxEmitterEntry, VfxParticle, VfxSizeCurve,
 };
 pub use view::{
     BackgroundClickHandler, CameraView, Cx3d, HitEvent, HitHandler, HoverChangeHandler, Key3d,

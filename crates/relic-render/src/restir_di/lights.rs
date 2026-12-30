@@ -61,7 +61,7 @@ impl RestirSceneExtractor {
     /// opaque shadow-casting scene occluders.
     pub(crate) fn extract(
         &mut self,
-        scene: &Scene,
+        (scene, worlds, render_origin): (&Scene, &[Mat4], glam::DVec3),
         dynamic_bounce_lights: &[relic_core::PointLight],
         include_emissive_meshes: bool,
         build_bvh: bool,
@@ -78,11 +78,12 @@ impl RestirSceneExtractor {
             if self.lights.len() >= MAX_RESTIR_DI_LIGHTS {
                 break;
             }
+            let spot_pos = spot.relative_position(render_origin);
             if spot.cast_shadow
                 || spot.gobo.is_some()
                 || spot.intensity <= 0.0
                 || !spot.intensity.is_finite()
-                || !spot.position.is_finite()
+                || !spot_pos.is_finite()
                 || !spot.direction.is_finite()
             {
                 continue;
@@ -117,9 +118,9 @@ impl RestirSceneExtractor {
             };
             self.powers
                 .push((luma * cone_solid * range_boost).max(1e-5));
-            self.explicit_positions.push((spot.position, 0.25));
+            self.explicit_positions.push((spot_pos, 0.25));
             self.lights.push(GpuRestirLight {
-                pos_range: [spot.position.x, spot.position.y, spot.position.z, range],
+                pos_range: [spot_pos.x, spot_pos.y, spot_pos.z, range],
                 color_pdf: [rad[0], rad[1], rad[2], 0.0],
                 dir_cos_outer: [axis.x, axis.y, axis.z, cos_outer],
                 alias_prob: 1.0,
@@ -139,10 +140,11 @@ impl RestirSceneExtractor {
             if self.lights.len() >= MAX_RESTIR_DI_LIGHTS {
                 break;
             }
+            let pt_pos = pt.relative_position(render_origin);
             if pt.cast_shadow
                 || pt.intensity <= 0.0
                 || !pt.intensity.is_finite()
-                || !pt.position.is_finite()
+                || !pt_pos.is_finite()
             {
                 continue;
             }
@@ -168,9 +170,9 @@ impl RestirSceneExtractor {
                 12.0
             };
             self.powers.push((luma * range_boost).max(1e-5));
-            self.explicit_positions.push((pt.position, 0.25));
+            self.explicit_positions.push((pt_pos, 0.25));
             self.lights.push(GpuRestirLight {
-                pos_range: [pt.position.x, pt.position.y, pt.position.z, range],
+                pos_range: [pt_pos.x, pt_pos.y, pt_pos.z, range],
                 color_pdf: [rad[0], rad[1], rad[2], 0.0],
                 dir_cos_outer: [0.0, -1.0, 0.0, -2.0],
                 alias_prob: 1.0,
@@ -185,7 +187,7 @@ impl RestirSceneExtractor {
         self.occluders.clear();
         self.bvh_nodes.clear();
         if include_emissive_meshes || build_bvh {
-            self.extract_geometry(scene, include_emissive_meshes, build_bvh);
+            self.extract_geometry(scene, worlds, include_emissive_meshes, build_bvh);
         }
 
         // 4. Populate Vose alias table across all extracted lights in O(N).
@@ -204,8 +206,13 @@ impl RestirSceneExtractor {
         }
     }
 
-    fn extract_geometry(&mut self, scene: &Scene, include_emissive: bool, build_bvh: bool) {
-        let worlds = scene.graph().world_matrices_slice();
+    fn extract_geometry(
+        &mut self,
+        scene: &Scene,
+        worlds: &[Mat4],
+        include_emissive: bool,
+        build_bvh: bool,
+    ) {
         let visible = scene.graph().world_visibility_slice();
 
         for entry in scene.meshes() {

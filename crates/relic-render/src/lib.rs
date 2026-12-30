@@ -66,12 +66,6 @@ pub mod compute;
 pub mod context;
 #[cfg(feature = "decals")]
 pub mod decal;
-#[cfg(any(
-    feature = "water",
-    feature = "decals",
-    feature = "dust-motes",
-    feature = "dynamic-gi"
-))]
 mod depth_copy;
 #[cfg(feature = "dust-motes")]
 pub mod dust_motes;
@@ -116,6 +110,7 @@ pub mod timing;
 mod upload;
 #[cfg(feature = "vat")]
 pub mod vat;
+pub mod vfx;
 #[cfg(feature = "virtual-shadows")]
 pub mod virtual_shadows;
 #[cfg(feature = "water")]
@@ -244,12 +239,14 @@ pub use relic_core::{
     CausticEmitterShape, DEFAULT_CAUSTIC_MAP_RESOLUTION, DEFAULT_CAUSTIC_PHOTON_GRID,
     DEFAULT_IMPOSTOR_GRID_SIZE, DEFAULT_IMPOSTOR_TILE_SIZE, DEFAULT_STREAMING_EVICT_AFTER_FRAMES,
     DEFAULT_STREAMING_MIN_RESIDENT_DIM, DEFAULT_STREAMING_UPLOAD_BUDGET_BYTES,
-    DEFAULT_STREAMING_VRAM_BUDGET_BYTES, ImpostorAtlas, ImpostorBakeConfig, ImpostorBakePart,
-    ImpostorInstance, MAX_CAUSTIC_EMITTERS, MAX_CAUSTIC_MAP_RESOLUTION, MAX_CAUSTIC_PHOTON_GRID,
-    MAX_IMPOSTOR_GRID_SIZE, MAX_IMPOSTOR_TILE_SIZE, MIN_CAUSTIC_MAP_RESOLUTION,
-    MIN_CAUSTIC_PHOTON_GRID, MIN_IMPOSTOR_GRID_SIZE, MIN_IMPOSTOR_TILE_SIZE, OctahedralBlend,
-    OctahedralImpostor, OctahedralImpostorEntry, OctahedralMode, OitMode, TextureStreamingConfig,
-    TextureStreamingStats, cauchy_ior_rgb, desired_mip_level, hemi_oct_decode, hemi_oct_encode,
+    DEFAULT_STREAMING_VRAM_BUDGET_BYTES, FlipbookAtlas, ImpostorAtlas, ImpostorBakeConfig,
+    ImpostorBakePart, ImpostorInstance, MAX_CAUSTIC_EMITTERS, MAX_CAUSTIC_MAP_RESOLUTION,
+    MAX_CAUSTIC_PHOTON_GRID, MAX_IMPOSTOR_GRID_SIZE, MAX_IMPOSTOR_TILE_SIZE, MAX_VFX_CURVE_KEYS,
+    MAX_VFX_PARTICLES, MIN_CAUSTIC_MAP_RESOLUTION, MIN_CAUSTIC_PHOTON_GRID, MIN_IMPOSTOR_GRID_SIZE,
+    MIN_IMPOSTOR_TILE_SIZE, OctahedralBlend, OctahedralImpostor, OctahedralImpostorEntry,
+    OctahedralMode, OitMode, TextureStreamingConfig, TextureStreamingStats, VfxAlignment,
+    VfxBlendMode, VfxColorCurve, VfxConfig, VfxEmitter, VfxEmitterEntry, VfxParticle, VfxSizeCurve,
+    WorldOrigin, cauchy_ior_rgb, desired_mip_level, hemi_oct_decode, hemi_oct_encode,
     impostor_cell_basis, oct_decode, oct_encode, projected_aabb_instance_footprint_px,
     projected_texture_footprint_px,
 };
@@ -343,6 +340,7 @@ pub use timing::{
 pub use upload::{DEFAULT_STAGING_BELT_CHUNK_SIZE, StagingBelt};
 #[cfg(feature = "vat")]
 pub use vat::{GpuVatCarrierVertex, VatCarrierKey, VatEvalMode, VatMeshPass, VatUniforms};
+pub use vfx::{VfxInstance, VfxPass, VfxUniforms};
 #[cfg(feature = "virtual-shadows")]
 pub use virtual_shadows::{
     GpuVsmClipmap, MAX_VSM_TOTAL_VIRTUAL_PAGES, VSM_PAGE_RENDERED_THIS_FRAME_BIT,

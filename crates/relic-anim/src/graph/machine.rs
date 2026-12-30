@@ -6,10 +6,11 @@ use relic_core::LoopMode;
 use relic_core::math::smoothstep;
 
 use super::entry::{EntryTable, Place};
+use super::machine_blackboard::BlackboardBindings;
 use super::mix::{Played, Travel};
 use super::root::RootBlend;
 use super::source::{Player, Stage};
-use super::{AnimParams, AnimStateSource, Entry, Transition, TransitionKind};
+use super::{AnimParams, AnimStateSource, AnimTransition, Entry, Transition, TransitionKind};
 use crate::clip::{AnimEvent, PoseClip};
 use crate::dead_blend::DeadBlender;
 use crate::humanoid::HumanoidRig;
@@ -79,6 +80,7 @@ type Step = (Option<Played>, Travel);
 struct Request {
     target: usize,
     how: Transition,
+    handoff_half_life: Option<f32>,
 }
 
 /// Plays one state at a time and blends into the next one.
@@ -86,11 +88,15 @@ struct Request {
 /// A transition always starts from the motion that was shown last. So it may interrupt another
 /// one, and of several requests between two steps only the last one counts.
 #[derive(Clone, Debug)]
-pub struct AnimStateMachine<S> {
+pub struct AnimStateMachine<S = usize> {
     states: Vec<State<S>>,
     auto_finish_rules: Vec<AutoFinishRule<S>>,
+    pub(super) data_transitions: Vec<AnimTransition<S>>,
     phase: Phase,
     request: Option<Request>,
+    pub(super) state_elapsed: f32,
+    pub(super) locked_priority: Option<i32>,
+    pub(super) param_bindings: BlackboardBindings,
     inertializer: Inertializer,
     dead_blender: DeadBlender,
     prev_output: LocalPose,
@@ -117,8 +123,12 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
                 player: Player::new(initial_source),
             }],
             auto_finish_rules: Vec::new(),
+            data_transitions: Vec::new(),
             phase: Phase::Steady { state: 0 },
             request: None,
+            state_elapsed: 0.0,
+            locked_priority: None,
+            param_bindings: BlackboardBindings::default(),
             inertializer: Inertializer::new(rig.bone_count(), DEFAULT_INERTIAL_HALF_LIFE),
             dead_blender: DeadBlender::new(),
             prev_output: bind.clone(),
@@ -185,6 +195,18 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
         self.travel.delta()
     }
 
+    /// Configured root-motion extraction mode, if enabled.
+    #[inline]
+    pub const fn root_motion_mode(&self) -> Option<RootMotionMode> {
+        self.root_mode
+    }
+
+    /// Seconds elapsed since entering the current active state.
+    #[inline]
+    pub const fn state_elapsed(&self) -> f32 {
+        self.state_elapsed
+    }
+
     /// Appends the events of the last step to `out`. Of several clips that are blended, only those
     /// of the one that counts most fire, so a step is heard once.
     pub fn collect_events<'a>(&self, clips: &'a [PoseClip], out: &mut Vec<&'a AnimEvent>) {
@@ -192,6 +214,15 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
             && let Some(clip) = clips.get(played.what.clip)
         {
             clip.collect_events(played.from, played.to, played.what.mode, out);
+        }
+    }
+
+    /// Appends owned clones of the events fired during the last step to `out`.
+    pub fn collect_events_owned(&self, clips: &[PoseClip], out: &mut Vec<AnimEvent>) {
+        if let Some(played) = self.played
+            && let Some(clip) = clips.get(played.what.clip)
+        {
+            clip.collect_events_owned(played.from, played.to, played.what.mode, out);
         }
     }
 
@@ -260,6 +291,15 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
     ///
     /// Returns `false` if `next` is unregistered or already the current state.
     pub fn transition_to(&mut self, next: S, how: impl Into<Transition>) -> bool {
+        self.request_transition(next, how.into(), None)
+    }
+
+    pub(super) fn request_transition(
+        &mut self,
+        next: S,
+        how: Transition,
+        handoff_half_life: Option<f32>,
+    ) -> bool {
         let Some(target) = self.states.iter().position(|s| s.id == next) else {
             return false;
         };
@@ -269,7 +309,8 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
         // Back to the state on screen before anything has changed: there is nothing to do.
         self.request = (target != self.phase.state()).then_some(Request {
             target,
-            how: how.into(),
+            how,
+            handoff_half_life,
         });
         true
     }
@@ -299,10 +340,17 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
             Some(step) => step,
             None => self.play(dt, stage, out),
         };
+        self.state_elapsed += dt;
         self.played = played;
         self.travel = self.root_blend.apply(dt, travel);
         self.inertializer.update_and_apply(dt, out);
         self.dead_blender.update_and_apply(dt, out);
+        if let Some(mode) = self.root_mode {
+            out.lock_root_motion_bone(rig, mode);
+        }
+        if !self.is_transitioning() {
+            self.locked_priority = None;
+        }
         self.remember(dt, out);
         self.prev_params = params;
     }
@@ -318,7 +366,9 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
         let Request {
             target,
             how: Transition { kind, entry },
+            handoff_half_life,
         } = request;
+        self.state_elapsed = 0.0;
         if self.states[target].player.is_empty() {
             if matches!(self.phase, Phase::Crossfading { .. }) {
                 let shown =
@@ -344,12 +394,12 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
         let velocity = self.travel.scaled(1.0 / self.prev_dt.max(1e-6));
         let kind = match kind {
             _ if !self.has_history => TransitionKind::Immediate,
-            // Two clips can crossfade, a third one takes over from what is shown.
+            // Two clips can crossfade, a third one takes over from what is shown via spring inertialization.
             TransitionKind::Crossfade { duration }
                 if matches!(self.phase, Phase::Crossfading { .. }) =>
             {
                 TransitionKind::Inertialized {
-                    half_life: (0.5 * duration).max(0.03),
+                    half_life: handoff_half_life.unwrap_or_else(|| (0.5 * duration).max(0.03)),
                 }
             }
             kind => kind,
@@ -512,7 +562,12 @@ impl<S: Copy + Eq> AnimStateMachine<S> {
         }
         out.blend_lerp(coming, t);
         let [(_, old), (_, new)] = steps;
-        (steps[order[0]].0, old.lerp(new, t))
+        let active_played = if in_step {
+            steps[order[0]].0
+        } else {
+            steps[1].0
+        };
+        (active_played, old.lerp(new, t))
     }
 
     fn remember(&mut self, dt: f32, out: &LocalPose) {

@@ -72,6 +72,12 @@ fn core_pbr_and_depth_shaders_compile_to_msl_spv_and_hlsl() {
         ),
     );
     check_wgsl_all_backends(
+        "mesh/coated_detail_f32",
+        &crate::mesh::lean_wgsl::coated::build_coated_surface_mesh_wgsl_with(
+            true, false, true, f32_caps,
+        ),
+    );
+    check_wgsl_all_backends(
         "mesh/coated_detail_f16",
         &crate::mesh::lean_wgsl::coated::build_coated_surface_mesh_wgsl_with(
             true, false, true, f16_caps,
@@ -114,6 +120,9 @@ fn core_pbr_and_depth_shaders_compile_to_msl_spv_and_hlsl() {
 #[test]
 fn ibl_skybox_and_auxiliary_shaders_compile_to_msl_spv_and_hlsl() {
     for (label, src) in crate::ibl::cross_backend_wgsl_sources() {
+        check_wgsl_all_backends(label, &src);
+    }
+    for (label, src) in crate::post::ssr_surface_wgsl_sources() {
         check_wgsl_all_backends(label, &src);
     }
 
@@ -177,5 +186,12 @@ fn compute_shaders_compile_to_msl_spv_and_hlsl() {
 fn splat_shaders_compile_to_msl_spv_and_hlsl() {
     for (label, src) in crate::splat::cross_backend_wgsl_sources() {
         check_wgsl_all_backends(label, &src);
+    }
+}
+
+#[test]
+fn vfx_shaders_compile_to_msl_spv_and_hlsl() {
+    for (label, src) in crate::vfx::cross_backend_wgsl_sources() {
+        check_wgsl_all_backends(label, src);
     }
 }

@@ -831,6 +831,7 @@ impl Renderer {
         {
             ribbons.draw(pass, &self.camera_binding);
         }
+        self.vfx.draw(pass);
         #[cfg(feature = "dust-motes")]
         if let Some(dust_motes) = &self.dust_motes {
             dust_motes.draw(pass);
