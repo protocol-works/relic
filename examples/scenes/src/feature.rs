@@ -30,6 +30,7 @@ mod living_water;
 mod meshlet_instanced;
 mod meshlet_lod;
 mod multilayer_pbr;
+mod navmesh_crowd;
 mod neon_crt;
 mod pbr_papers;
 mod primitives;
@@ -83,6 +84,7 @@ pub use living_water::LivingWater;
 pub use meshlet_instanced::MeshletInstancedGarden;
 pub use meshlet_lod::MeshletLod;
 pub use multilayer_pbr::MultilayerPbrCourtyard;
+pub use navmesh_crowd::{CrowdScenario, NavMeshCrowd};
 pub use neon_crt::NeonCrt;
 pub use pbr_papers::PbrPapers;
 pub use primitives::Primitives;
@@ -305,6 +307,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: MultilayerPbrCourtyard::INFO,
         build: || Box::new(MultilayerPbrCourtyard::new()),
+    },
+    FeatureEntry {
+        info: NavMeshCrowd::INFO,
+        build: || Box::new(NavMeshCrowd::new()),
     },
 ];
 
