@@ -279,6 +279,7 @@ impl Renderer {
                     .resolve(device, queue, scene, entry.material.texture, frame);
                 if let Some(key) = t {
                     self.ensure_prim_bind_group(device, key, false, frame);
+                    self.textures.record_demand(key, f32::INFINITY, frame);
                 }
                 t
             } else {

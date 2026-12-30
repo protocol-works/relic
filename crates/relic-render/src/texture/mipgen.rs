@@ -360,6 +360,41 @@ impl MipGenerator {
         self.encode_from(device, encoder, texture, format, 1, mip_level_count, false);
     }
 
+    /// Encodes tangent-space normal-map mip-level generation (unpacking, area-averaging, and
+    /// re-normalizing vectors while averaging alpha linearly) for levels `1..mip_level_count` of
+    /// an `Rgba8Unorm` normal map.
+    pub(crate) fn encode_normal_mips(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        mip_level_count: u32,
+    ) {
+        if mip_level_count <= 1 {
+            return;
+        }
+        let level_view = |level: u32| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("relic-mipgen-normal-level"),
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })
+        };
+        for level in 1..mip_level_count {
+            let src = level_view(level - 1);
+            let dst = level_view(level);
+            self.encode_step(
+                device,
+                encoder,
+                &src,
+                &dst,
+                wgpu::TextureFormat::Rgba8Unorm,
+                true,
+            );
+        }
+    }
+
     fn encode_from(
         &self,
         device: &wgpu::Device,

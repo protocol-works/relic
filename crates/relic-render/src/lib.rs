@@ -237,8 +237,12 @@ pub use relic_core::{
 pub use relic_core::{
     CAUSTIC_INV_LAMBDA_UM2, CAUSTIC_WAVELENGTH_NM, CausticConfig, CausticEmitter,
     CausticEmitterShape, DEFAULT_CAUSTIC_MAP_RESOLUTION, DEFAULT_CAUSTIC_PHOTON_GRID,
+    DEFAULT_STREAMING_EVICT_AFTER_FRAMES, DEFAULT_STREAMING_MIN_RESIDENT_DIM,
+    DEFAULT_STREAMING_UPLOAD_BUDGET_BYTES, DEFAULT_STREAMING_VRAM_BUDGET_BYTES,
     MAX_CAUSTIC_EMITTERS, MAX_CAUSTIC_MAP_RESOLUTION, MAX_CAUSTIC_PHOTON_GRID,
-    MIN_CAUSTIC_MAP_RESOLUTION, MIN_CAUSTIC_PHOTON_GRID, cauchy_ior_rgb,
+    MIN_CAUSTIC_MAP_RESOLUTION, MIN_CAUSTIC_PHOTON_GRID, TextureStreamingConfig,
+    TextureStreamingStats, cauchy_ior_rgb, desired_mip_level, projected_aabb_instance_footprint_px,
+    projected_texture_footprint_px,
 };
 #[cfg(feature = "dust-motes")]
 pub use relic_core::{
