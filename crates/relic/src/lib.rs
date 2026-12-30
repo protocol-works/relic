@@ -431,11 +431,14 @@ pub mod prelude {
     pub use relic_physics::{
         ArcballControls, ArcballDrag, BodyType, CachedTriangle, CharacterController,
         CharacterControllerConfig, CharacterMoveInput, CharacterMoveResult, ColliderMaterial,
-        ContactManifold, ContactPoint, ContactRefresh, DistanceJoint, FlyControls, FlyInput,
-        HingeJoint, JointId, MAX_MANIFOLD_POINTS, MapControls, MapDrag, POSITION_BETA,
-        POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld, PointerButton, PointerEvent,
-        RigidBody, RigidBodyId, SpringCamera, SpringValue, SpringVec3, SweepHit, TriBvhNode,
-        TriMeshBvh, WheelSuspensionSample, arcball_point, closest_point_on_triangle,
+        ContactManifold, ContactPoint, ContactRefresh, CrowdAgent, CrowdAgentConfig, CrowdAgentId,
+        CrowdAgentState, CrowdObstacleSegment, CrowdSimulator, DistanceJoint, FlyControls,
+        FlyInput, HingeJoint, JointId, MAX_MANIFOLD_POINTS, MapControls, MapDrag, NavMesh,
+        NavMeshBuilder, NavMeshConfig, NavNearestPoint, NavPath, NavPoly, NavPolyId, NavRayHit,
+        NavWaypointKind, OffMeshLink, OffMeshLinkId, POSITION_BETA, POSITION_SLOP, PhysicsRayHit,
+        PhysicsShape, PhysicsWorld, PointerButton, PointerEvent, RigidBody, RigidBodyId,
+        SpringCamera, SpringValue, SpringVec3, SweepHit, TriBvhNode, TriMeshBvh,
+        WheelSuspensionSample, arcball_point, closest_point_on_triangle,
         closest_points_segment_segment, collide_bodies, collide_shapes,
     };
     #[cfg(feature = "weather-rain")]
@@ -646,5 +649,29 @@ mod compute_prelude_tests {
         let _fn_ptr: fn(&wgpu::Device) -> bool = supports_compute;
         let _sys_opt: Option<GpuParticleSystem> = None;
         let _cloth_opt: Option<GpuSpringCloth> = None;
+    }
+}
+
+#[cfg(all(test, feature = "physics"))]
+mod physics_nav_prelude_tests {
+    use crate::prelude::*;
+
+    #[test]
+    fn prelude_reexports_navmesh_and_crowd_types() {
+        let floor = plane_mesh(10.0, 10.0);
+        let navmesh = NavMeshBuilder::with_config(NavMeshConfig::default())
+            .with_mesh(&floor)
+            .with_off_mesh_link(OffMeshLink::new(Vec3::ZERO, Vec3::X))
+            .build();
+        let path: NavPath = navmesh
+            .find_path(Vec3::new(-2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0))
+            .expect("path");
+        assert!(!path.is_empty());
+
+        let mut crowd = CrowdSimulator::new();
+        let id: CrowdAgentId = crowd.add_agent(Vec3::ZERO, CrowdAgentConfig::default());
+        crowd.set_agent_path(id, path);
+        crowd.step(1.0 / 60.0);
+        assert_eq!(crowd.agent_count(), 1);
     }
 }

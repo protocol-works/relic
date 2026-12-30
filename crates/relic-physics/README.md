@@ -12,5 +12,8 @@ argument. Depends on `glam` and `relic-core`, with `#![forbid(unsafe_code)]`.
   orbit, pan and zoom controller.
 - **Camera rigs:** `MapControls` (ground-plane pan and cursor-anchored zoom), `ArcballControls`
   (free rotation with no pole), and `FlyControls`, all driven by plain pointer and axis input.
+- **Navigation and crowd AI (`nav`):** `NavMeshBuilder` / `NavMesh` walkable slope extraction with
+  BVH `nearest_point` and `raycast_navmesh`, A* + funnel string-pulling (`NavPath`) with
+  `OffMeshLink` hops, and `CrowdSimulator` RVO2 / ORCA multi-agent local avoidance.
 
 See [ARCHITECTURE.md](../../ARCHITECTURE.md#physics-and-compute). Licensed under MIT OR Apache-2.0.

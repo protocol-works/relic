@@ -15,6 +15,10 @@
 //! * [`SpringCamera`] — smooth damped orbit, pan, and zoom camera controller.
 //! * [`MapControls`] / [`ArcballControls`] / [`FlyControls`] — ground-plane map, free-rotation
 //!   arcball, and free-flight camera rigs ([`controls`]).
+//! * [`NavMesh`] & [`CrowdSimulator`] — walkable triangle-soup / [`relic_core::MeshData`] navmesh
+//!   baking with `O(log N)` BVH nearest-point & surface raycasting, A* + Simple Stupid Funnel
+//!   string-pulling ([`NavPath`]) with [`OffMeshLink`] support, and RVO2 / ORCA multi-agent crowd
+//!   avoidance ([`nav`]).
 //!
 //! Everything here is a pure function of the `dt` inputs you feed it: no clocks, no global RNG.
 //!
@@ -58,6 +62,7 @@ pub mod collide;
 pub mod controls;
 pub mod joints;
 mod manifold;
+pub mod nav;
 pub mod query;
 pub mod solver;
 pub mod spring;
@@ -75,6 +80,11 @@ pub use controls::{
     PointerEvent, arcball_point,
 };
 pub use joints::{DistanceJoint, HingeJoint, JointId};
+pub use nav::{
+    CrowdAgent, CrowdAgentConfig, CrowdAgentId, CrowdAgentState, CrowdObstacleSegment,
+    CrowdSimulator, NavMesh, NavMeshBuilder, NavMeshConfig, NavNearestPoint, NavPath, NavPoly,
+    NavPolyId, NavRayHit, NavWaypointKind, OffMeshLink, OffMeshLinkId,
+};
 pub use query::{CharacterMoveResult, PhysicsRayHit, SweepHit, WheelSuspensionSample};
 pub use solver::{POSITION_BETA, POSITION_SLOP};
 pub use spring::{SpringCamera, SpringValue, SpringVec3};
