@@ -406,6 +406,9 @@ pub struct RigidBody {
     pub can_sleep: bool,
     /// Whether this body is currently sleeping (`false` by default).
     pub sleeping: bool,
+    /// Whether Continuous Collision Detection (CCD) time-of-impact sweeping is enabled for this
+    /// body (`false` by default) to prevent high-speed tunneling through thin colliders.
+    pub ccd: bool,
     /// Optional [`relic_core::Scene`] node synchronized by [`crate::PhysicsWorld::sync_to_scene`].
     pub scene_node: Option<NodeId>,
 
@@ -445,6 +448,7 @@ impl RigidBody {
             gravity_scale: 1.0,
             can_sleep: body_type == BodyType::Dynamic,
             sleeping: false,
+            ccd: false,
             scene_node: None,
             mass,
             inv_mass,
@@ -562,6 +566,15 @@ impl RigidBody {
             self.sleeping = false;
             self.sleep_timer = 0.0;
         }
+        self
+    }
+
+    /// Enables or disables Continuous Collision Detection (CCD) time-of-impact advancement so
+    /// high-speed projectiles or fast-falling bodies never tunnel through thin walls or floors.
+    #[inline]
+    #[must_use]
+    pub const fn with_ccd(mut self, ccd: bool) -> Self {
+        self.ccd = ccd;
         self
     }
 
