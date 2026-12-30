@@ -7,7 +7,7 @@ use super::shaders::{
     AO_BENT_BLUR_FORMAT, AO_RAW_FORMAT, BENT_RAW_FORMAT, SSAO_BENT_BLUR_BODY_WGSL,
     SSAO_BENT_BODY_WGSL, SSAO_BENT_TEMPORAL_BODY_WGSL,
 };
-use super::stage::{depth_entry, fullscreen_pipeline, fullscreen_shader, sampler_entry};
+use super::stage::{depth_entry, fullscreen_pipeline_cached, fullscreen_shader, sampler_entry};
 use crate::context::{color_target, uniform_entry};
 use crate::texture::sampled_texture_entry;
 
@@ -87,7 +87,11 @@ pub(super) struct SsaoBentPipelines {
 }
 
 impl SsaoBentPipelines {
-    pub(super) fn new(device: &wgpu::Device, multisampled: bool) -> Self {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        multisampled: bool,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let trace_shader = fullscreen_shader(
             device,
             "relic-ssao-bent-trace-shader",
@@ -189,34 +193,37 @@ impl SsaoBentPipelines {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
 
         Self {
             ssao_pipeline,
-            blur_h_pipeline: fullscreen_pipeline(
+            blur_h_pipeline: fullscreen_pipeline_cached(
                 device,
                 "relic-ssao-bent-blur-h-pipeline",
                 &blur_h_bgl,
                 &blur_shader,
                 "fs_ssao_blur_h_bent",
                 AO_BENT_BLUR_FORMAT,
+                cache,
             ),
-            blur_v_pipeline: fullscreen_pipeline(
+            blur_v_pipeline: fullscreen_pipeline_cached(
                 device,
                 "relic-ssao-bent-blur-v-pipeline",
                 &blur_v_bgl,
                 &blur_shader,
                 "fs_ssao_blur_v_bent",
                 AO_BENT_BLUR_FORMAT,
+                cache,
             ),
-            temporal_pipeline: fullscreen_pipeline(
+            temporal_pipeline: fullscreen_pipeline_cached(
                 device,
                 "relic-ssao-bent-temporal-pipeline",
                 &temporal_bgl,
                 &temporal_shader,
                 "fs_ssao_temporal_bent",
                 AO_BENT_BLUR_FORMAT,
+                cache,
             ),
             ssao_bgl,
             blur_h_bgl,

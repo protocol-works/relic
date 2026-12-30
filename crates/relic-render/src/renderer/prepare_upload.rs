@@ -557,8 +557,10 @@ impl Renderer {
             crate::upload::BufferUploader::new(&mut self.staging_belt, encoder, queue);
         let formats = self.formats;
         let multiview_mask = self.multiview_mask;
+        let cache = self.pipeline_cache.as_wgpu();
         let shader_pass = self.shader_pass.get_or_insert_with(|| {
             ShaderPass::with_hook(device, formats, multiview_mask, self.color_hook.as_ref())
+                .with_pipeline_cache(cache)
         });
         shader_pass.ensure_formats_with_multiview(formats, multiview_mask);
         #[cfg(feature = "audio-reactive")]

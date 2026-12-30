@@ -17,7 +17,7 @@ use super::shaders::{
 };
 use super::{
     EffectComposer, FXAA_INTERMEDIATE_FORMAT, OUTLINE_MASK_FORMAT, OutlineMaskPipeline,
-    create_2d_attachment, create_fullscreen_pipeline,
+    create_2d_attachment, create_fullscreen_pipeline_cached,
 };
 use crate::context::{DEPTH_FORMAT, uniform_entry};
 use crate::texture::sampled_texture_entry;
@@ -83,6 +83,7 @@ pub(super) struct OutlineOverlayUniforms {
 
 #[derive(Debug)]
 pub(super) struct OutlineOverlayPipelines {
+    cache: Option<wgpu::PipelineCache>,
     pub(super) shader: wgpu::ShaderModule,
     pub(super) bgl: wgpu::BindGroupLayout,
     pub(super) pl: wgpu::PipelineLayout,
@@ -92,7 +93,11 @@ pub(super) struct OutlineOverlayPipelines {
 }
 
 impl OutlineOverlayPipelines {
-    pub(super) fn new(device: &wgpu::Device, multisampled_scene_depth: bool) -> Self {
+    pub(super) fn new_with_cache(
+        device: &wgpu::Device,
+        multisampled_scene_depth: bool,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let depth_decl = if multisampled_scene_depth {
             SSAO_DEPTH_MSAA_DECL
         } else {
@@ -119,7 +124,7 @@ impl OutlineOverlayPipelines {
             bind_group_layouts: &[Some(&span_bgl)],
             immediate_size: 0,
         });
-        let span_pipeline = create_fullscreen_pipeline(
+        let span_pipeline = create_fullscreen_pipeline_cached(
             device,
             "relic-outline-span-pipeline",
             &span_pl,
@@ -127,6 +132,7 @@ impl OutlineOverlayPipelines {
             "fs_outline_span",
             OUTLINE_SPAN_FORMAT,
             None,
+            cache,
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-outline-overlay-shader"),
@@ -167,7 +173,7 @@ impl OutlineOverlayPipelines {
         let mut pipelines = HashMap::new();
         pipelines.insert(
             FXAA_INTERMEDIATE_FORMAT,
-            create_fullscreen_pipeline(
+            create_fullscreen_pipeline_cached(
                 device,
                 "relic-outline-overlay-pipeline",
                 &pl,
@@ -175,9 +181,11 @@ impl OutlineOverlayPipelines {
                 "fs_outline",
                 FXAA_INTERMEDIATE_FORMAT,
                 Some(wgpu::BlendState::ALPHA_BLENDING),
+                cache,
             ),
         );
         Self {
+            cache: cache.cloned(),
             shader,
             bgl,
             pl,
@@ -185,6 +193,10 @@ impl OutlineOverlayPipelines {
             span_bgl,
             span_pipeline,
         }
+    }
+
+    pub(super) fn set_cache(&mut self, cache: Option<&wgpu::PipelineCache>) {
+        self.cache = cache.cloned();
     }
 
     pub(super) fn has_format(&self, format: wgpu::TextureFormat) -> bool {
@@ -196,7 +208,7 @@ impl OutlineOverlayPipelines {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
-        create_fullscreen_pipeline(
+        create_fullscreen_pipeline_cached(
             device,
             "relic-outline-overlay-pipeline",
             &self.pl,
@@ -204,6 +216,7 @@ impl OutlineOverlayPipelines {
             "fs_outline",
             format,
             Some(wgpu::BlendState::ALPHA_BLENDING),
+            self.cache.as_ref(),
         )
     }
 
@@ -500,12 +513,14 @@ impl EffectComposer {
         &mut self,
         device: &wgpu::Device,
     ) -> &mut OutlineOverlayPipelines {
+        let cache = self.pipeline_cache.as_ref();
         if self.hdr_target.samples() > 1 {
             self.outline_msaa
-                .get_or_insert_with(|| OutlineOverlayPipelines::new(device, true))
+                .get_or_insert_with(|| OutlineOverlayPipelines::new_with_cache(device, true, cache))
         } else {
-            self.outline_1x
-                .get_or_insert_with(|| OutlineOverlayPipelines::new(device, false))
+            self.outline_1x.get_or_insert_with(|| {
+                OutlineOverlayPipelines::new_with_cache(device, false, cache)
+            })
         }
     }
 
@@ -515,7 +530,7 @@ impl EffectComposer {
     pub fn prepare_outline_mask(&mut self, device: &wgpu::Device) {
         let _ = self
             .outline_mask_pipeline
-            .get_or_init(|| OutlineMaskPipeline::new(device));
+            .get_or_init(|| OutlineMaskPipeline::with_cache(device, self.pipeline_cache.as_ref()));
         if self.attachments.outline.is_some() {
             return;
         }

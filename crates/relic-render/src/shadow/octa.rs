@@ -214,6 +214,7 @@ pub(crate) fn create_octa_shadow_resources(
     buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
     cutout_buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
     depth_stencil: Option<wgpu::DepthStencilState>,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> OctaShadowResources {
     let octa_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("relic-shadow-octa-shader"),
@@ -266,7 +267,7 @@ pub(crate) fn create_octa_shadow_resources(
             alpha_to_coverage_enabled: false,
         },
         multiview_mask: None,
-        cache: None,
+        cache,
     });
 
     let cutout_pipelines = std::array::from_fn(|ds_idx| {
@@ -303,7 +304,7 @@ pub(crate) fn create_octa_shadow_resources(
                 alpha_to_coverage_enabled: false,
             },
             multiview_mask: None,
-            cache: None,
+            cache,
         })
     });
 

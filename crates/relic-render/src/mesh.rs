@@ -690,9 +690,21 @@ impl InstancedMeshPass {
         mesh: &MeshData,
         capacity: usize,
     ) -> Self {
+        Self::with_cache(device, formats, mesh, capacity, None)
+    }
+
+    /// Builds an instanced pass over `mesh` for `formats` with room for `capacity` instances,
+    /// forwarding an optional driver [`wgpu::PipelineCache`] to all lazily compiled mesh pipelines.
+    pub fn with_cache(
+        device: &wgpu::Device,
+        formats: TargetFormats,
+        mesh: &MeshData,
+        capacity: usize,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         Self::with_shared(
             device,
-            Arc::new(SharedMeshPipelines::new(device, formats)),
+            Arc::new(SharedMeshPipelines::new_with_cache(device, formats, cache)),
             mesh,
             capacity,
         )

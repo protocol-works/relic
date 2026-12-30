@@ -411,6 +411,7 @@ struct PreparedDraw {
 #[derive(Debug)]
 pub struct ShaderPass {
     hook: Option<ColorHookBinding>,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     formats: TargetFormats,
     multiview_mask: Option<NonZeroU32>,
     scene_buffer: wgpu::Buffer,
@@ -584,6 +585,7 @@ impl ShaderPass {
 
         Self {
             hook: hook.cloned(),
+            pipeline_cache: None,
             formats,
             multiview_mask,
             scene_buffer,
@@ -603,6 +605,28 @@ impl ShaderPass {
             model_pool: Vec::new(),
             prepared: Vec::new(),
         }
+    }
+
+    /// Attaches an optional driver [`wgpu::PipelineCache`] forwarded to every custom-WGSL render
+    /// pipeline compiled by this pass.
+    #[inline]
+    #[must_use]
+    pub fn with_pipeline_cache(mut self, cache: Option<&wgpu::PipelineCache>) -> Self {
+        self.pipeline_cache = cache.cloned();
+        self
+    }
+
+    /// Updates or clears (`None`) the driver [`wgpu::PipelineCache`] used for future custom-WGSL
+    /// pipeline compilations on this pass.
+    #[inline]
+    pub fn set_pipeline_cache(&mut self, cache: Option<&wgpu::PipelineCache>) {
+        self.pipeline_cache = cache.cloned();
+    }
+
+    /// Optional driver [`wgpu::PipelineCache`] attached to this pass.
+    #[inline]
+    pub fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.pipeline_cache.as_ref()
     }
 
     /// Takes over another colour hook in place: uploaded meshes stay, every shader is compiled
@@ -984,7 +1008,7 @@ impl ShaderPass {
                 depth_stencil: self.formats.depth_state(key.depth_write, compare),
                 multisample: self.formats.multisample(),
                 multiview_mask: self.multiview_mask,
-                cache: None,
+                cache: self.pipeline_cache.as_ref(),
             },
         );
         self.pipelines.insert(
