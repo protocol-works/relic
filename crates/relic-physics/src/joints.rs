@@ -3,12 +3,13 @@
 
 use glam::{Mat3, Mat3A, Quat, Vec2, Vec3, Vec3A};
 
-use crate::body::{RigidBodyId, normalize_quat_safe};
+use crate::body::{RigidBodyId, normalize_quat_safe, world_inv_inertia_prenorm};
 use crate::collide::any_perpendicular_unit;
-use crate::solver::{SolverMass, SolverPosBody};
 
+mod position;
 mod velocity;
 
+pub(crate) use position::PreparedPositionJoints;
 pub(crate) use velocity::PreparedJoints;
 
 /// Stable generational handle identifying a joint added to a [`crate::PhysicsWorld`].
@@ -274,6 +275,7 @@ pub(crate) enum StoredJoint {
         ref_perp_a1: Vec3,
         ref_perp_a2: Vec3,
         ref_perp_b1: Vec3,
+        limit_tan_window: Option<(f32, f32)>,
     },
 }
 
@@ -291,11 +293,18 @@ impl StoredJoint {
         let ref_perp_a1 = (qa.conjugate() * world_perp).normalize_or(Vec3::X);
         let ref_perp_a2 = axis_a_local.cross(ref_perp_a1).normalize_or(Vec3::Z);
         let ref_perp_b1 = (qb.conjugate() * world_perp).normalize_or(Vec3::X);
+        let limit_tan_window = spec.limits.and_then(|(lo, hi)| {
+            let inner_lo = lo + 2e-4;
+            let inner_hi = hi - 2e-4;
+            (inner_lo > -1.5 && inner_hi < 1.5 && inner_lo < inner_hi)
+                .then(|| (inner_lo.tan(), inner_hi.tan()))
+        });
         Self::Hinge {
             spec,
             ref_perp_a1,
             ref_perp_a2,
             ref_perp_b1,
+            limit_tan_window,
         }
     }
 
@@ -323,28 +332,11 @@ fn world_inv_inertia_joint(rot: Quat, local_inv_inertia: Vec3) -> Mat3 {
     {
         return Mat3::from_diagonal(local_inv_inertia);
     }
-    let r = Mat3::from_quat(rot);
-    let rx = r.x_axis;
-    let ry = r.y_axis;
-    let rz = r.z_axis;
-    let sx = rx * local_inv_inertia.x;
-    let sy = ry * local_inv_inertia.y;
-    let sz = rz * local_inv_inertia.z;
-    let m00 = sx.x * rx.x + sy.x * ry.x + sz.x * rz.x;
-    let m01 = sx.x * rx.y + sy.x * ry.y + sz.x * rz.y;
-    let m02 = sx.x * rx.z + sy.x * ry.z + sz.x * rz.z;
-    let m11 = sx.y * rx.y + sy.y * ry.y + sz.y * rz.y;
-    let m12 = sx.y * rx.z + sy.y * ry.z + sz.y * rz.z;
-    let m22 = sx.z * rx.z + sy.z * ry.z + sz.z * rz.z;
-    Mat3::from_cols(
-        Vec3::new(m00, m01, m02),
-        Vec3::new(m01, m11, m12),
-        Vec3::new(m02, m12, m22),
-    )
+    world_inv_inertia_prenorm(rot, local_inv_inertia)
 }
 
 #[inline]
-fn cached_joint_inv_inertia(
+pub(super) fn cached_joint_inv_inertia(
     inv_m: f32,
     rot: Quat,
     local_inv_inertia: Vec3,
@@ -363,301 +355,6 @@ fn cached_joint_inv_inertia(
     }
 }
 
-/// Compact per-substep joint record for the nonlinear position solver operating directly on flat
-/// [`SolverPosBody`] poses and the shared [`Mat3`] world inverse-inertia cache.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PreparedPositionJoint {
-    slot_a: u32,
-    slot_b: u32,
-    inv_ma: f32,
-    inv_mb: f32,
-    kind: PositionJointKind,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum PositionJointKind {
-    Distance {
-        local_anchor_a: Vec3,
-        local_anchor_b: Vec3,
-        min_distance: f32,
-        max_distance: f32,
-    },
-    Hinge {
-        local_anchor_a: Vec3,
-        local_axis_a: Vec3,
-        local_anchor_b: Vec3,
-        local_axis_b: Vec3,
-        limits: Option<(f32, f32)>,
-        ref_perp_a1: Vec3,
-        ref_perp_a2: Vec3,
-        ref_perp_b1: Vec3,
-    },
-}
-
-impl PreparedPositionJoint {
-    /// Builds a position-solver joint from `joint` and precomputed solver masses, returning `None`
-    /// when neither body can move or the joint is a compliant spring.
-    #[inline]
-    pub(crate) fn new(joint: &StoredJoint, ma: &SolverMass, mb: &SolverMass) -> Option<Self> {
-        let (a, b) = joint.bodies();
-        let slot_a = a.index();
-        let slot_b = b.index();
-        if slot_a == slot_b {
-            return None;
-        }
-        let inv_ma = ma.inv_mass;
-        let inv_mb = mb.inv_mass;
-        if inv_ma + inv_mb <= 0.0 {
-            return None;
-        }
-        let kind = match joint {
-            StoredJoint::Distance { spec } => {
-                if spec.stiffness > 0.0 {
-                    return None;
-                }
-                PositionJointKind::Distance {
-                    local_anchor_a: spec.local_anchor_a,
-                    local_anchor_b: spec.local_anchor_b,
-                    min_distance: spec.min_distance,
-                    max_distance: spec.max_distance,
-                }
-            }
-            StoredJoint::Hinge {
-                spec,
-                ref_perp_a1,
-                ref_perp_a2,
-                ref_perp_b1,
-            } => PositionJointKind::Hinge {
-                local_anchor_a: spec.local_anchor_a,
-                local_axis_a: spec.local_axis_a,
-                local_anchor_b: spec.local_anchor_b,
-                local_axis_b: spec.local_axis_b,
-                limits: spec.limits,
-                ref_perp_a1: *ref_perp_a1,
-                ref_perp_a2: *ref_perp_a2,
-                ref_perp_b1: *ref_perp_b1,
-            },
-        };
-        Some(Self {
-            slot_a: slot_a as u32,
-            slot_b: slot_b as u32,
-            inv_ma,
-            inv_mb,
-            kind,
-        })
-    }
-
-    #[inline]
-    pub(crate) fn solve(
-        &self,
-        pos_bodies: &mut [SolverPosBody],
-        inertia_cache: &mut [(Quat, Mat3)],
-    ) {
-        let ia = self.slot_a as usize;
-        let ib = self.slot_b as usize;
-        if ia >= pos_bodies.len() || ib >= pos_bodies.len() {
-            return;
-        }
-        let pa = pos_bodies[ia];
-        let pb = pos_bodies[ib];
-        let mut pos_a = pa.position;
-        let mut rot_a = pa.rotation;
-        let mut pos_b = pb.position;
-        let mut rot_b = pb.rotation;
-
-        match self.kind {
-            PositionJointKind::Distance {
-                local_anchor_a,
-                local_anchor_b,
-                min_distance,
-                max_distance,
-            } => {
-                let ra = rot_a * local_anchor_a;
-                let rb = rot_b * local_anchor_b;
-                let d = (pos_b + rb) - (pos_a + ra);
-                let dist = d.length();
-                let c = if dist < min_distance {
-                    dist - min_distance
-                } else if dist > max_distance {
-                    dist - max_distance
-                } else {
-                    return;
-                };
-
-                let inv_ia = cached_joint_inv_inertia(
-                    self.inv_ma,
-                    rot_a,
-                    pa.local_inv_inertia,
-                    &mut inertia_cache[ia],
-                );
-                let inv_ib = cached_joint_inv_inertia(
-                    self.inv_mb,
-                    rot_b,
-                    pb.local_inv_inertia,
-                    &mut inertia_cache[ib],
-                );
-                let u = if dist > 1e-6 { d / dist } else { Vec3::Y };
-                let k =
-                    effective_inv_mass_along(self.inv_ma, inv_ia, ra, self.inv_mb, inv_ib, rb, u);
-                if k <= 1e-12 {
-                    return;
-                }
-                let corr = (-0.65 * c).clamp(-0.25, 0.25) / k;
-                let p = u * corr;
-                apply_position_impulse_raw(
-                    &mut pos_a,
-                    &mut rot_a,
-                    self.inv_ma,
-                    inv_ia,
-                    ra,
-                    &mut pos_b,
-                    &mut rot_b,
-                    self.inv_mb,
-                    inv_ib,
-                    rb,
-                    p,
-                );
-            }
-            PositionJointKind::Hinge {
-                local_anchor_a,
-                local_axis_a,
-                local_anchor_b,
-                local_axis_b,
-                limits,
-                ref_perp_a1,
-                ref_perp_a2,
-                ref_perp_b1,
-            } => {
-                // 1. 2-DOF hinge axis alignment (`b1 -> a1`). Both `rot` and `local_axis` are unit.
-                let a1 = rot_a * local_axis_a;
-                let b1 = rot_b * local_axis_b;
-                let cross = a1.cross(b1);
-                if cross.length_squared() > 1e-10 {
-                    let inv_ia = cached_joint_inv_inertia(
-                        self.inv_ma,
-                        rot_a,
-                        pa.local_inv_inertia,
-                        &mut inertia_cache[ia],
-                    );
-                    let inv_ib = cached_joint_inv_inertia(
-                        self.inv_mb,
-                        rot_b,
-                        pb.local_inv_inertia,
-                        &mut inertia_cache[ib],
-                    );
-                    let sum_inv_i = inv_ia + inv_ib;
-                    let t1 = any_perpendicular_unit(a1);
-                    let t2 = a1.cross(t1).normalize_or(Vec3::Z);
-                    let err2 = Vec2::new(cross.dot(t1), cross.dot(t2));
-                    let k11 = t1.dot(sum_inv_i * t1);
-                    let k12 = t1.dot(sum_inv_i * t2);
-                    let k22 = t2.dot(sum_inv_i * t2);
-                    let lam2 = Symmetric2::new(k11, k12, k22).solve(-0.75 * err2);
-                    let p_ang = t1 * lam2.x + t2 * lam2.y;
-                    if self.inv_ma > 0.0 {
-                        rot_a = integrate_quat_delta(rot_a, -(inv_ia * p_ang));
-                    }
-                    if self.inv_mb > 0.0 {
-                        rot_b = integrate_quat_delta(rot_b, inv_ib * p_ang);
-                    }
-                }
-
-                // 2. Twist angle limit position projection.
-                if let Some((lo, hi)) = limits {
-                    let angle =
-                        hinge_twist_angle(rot_a, rot_b, ref_perp_a1, ref_perp_a2, ref_perp_b1);
-                    let angle_err = if angle < lo {
-                        angle - lo
-                    } else if angle > hi {
-                        angle - hi
-                    } else {
-                        0.0
-                    };
-                    if angle_err.abs() > 1e-4 {
-                        let a1 = rot_a * local_axis_a;
-                        let inv_ia = cached_joint_inv_inertia(
-                            self.inv_ma,
-                            rot_a,
-                            pa.local_inv_inertia,
-                            &mut inertia_cache[ia],
-                        );
-                        let inv_ib = cached_joint_inv_inertia(
-                            self.inv_mb,
-                            rot_b,
-                            pb.local_inv_inertia,
-                            &mut inertia_cache[ib],
-                        );
-                        let k_ax = a1.dot((inv_ia + inv_ib) * a1);
-                        if k_ax > 1e-12 {
-                            let p = a1 * ((-0.65 * angle_err).clamp(-0.35, 0.35) / k_ax);
-                            if self.inv_ma > 0.0 {
-                                rot_a = integrate_quat_delta(rot_a, -(inv_ia * p));
-                            }
-                            if self.inv_mb > 0.0 {
-                                rot_b = integrate_quat_delta(rot_b, inv_ib * p);
-                            }
-                        }
-                    }
-                }
-
-                // 3. 3-DOF anchor position projection (`wb -> wa`) solved last so any rotation
-                // change above keeps the world pivot anchors tightly coincident.
-                let ra = rot_a * local_anchor_a;
-                let rb = rot_b * local_anchor_b;
-                let err_pos = (pos_b + rb) - (pos_a + ra);
-                if err_pos.length_squared() > 1e-12 {
-                    let inv_ia = cached_joint_inv_inertia(
-                        self.inv_ma,
-                        rot_a,
-                        pa.local_inv_inertia,
-                        &mut inertia_cache[ia],
-                    );
-                    let inv_ib = cached_joint_inv_inertia(
-                        self.inv_mb,
-                        rot_b,
-                        pb.local_inv_inertia,
-                        &mut inertia_cache[ib],
-                    );
-                    let target = (-0.8 * err_pos).clamp(Vec3::splat(-0.35), Vec3::splat(0.35));
-                    let p_pos = solve_point_to_point_sym3(
-                        self.inv_ma,
-                        inv_ia,
-                        ra,
-                        self.inv_mb,
-                        inv_ib,
-                        rb,
-                        target,
-                    );
-                    apply_position_impulse_raw(
-                        &mut pos_a,
-                        &mut rot_a,
-                        self.inv_ma,
-                        inv_ia,
-                        ra,
-                        &mut pos_b,
-                        &mut rot_b,
-                        self.inv_mb,
-                        inv_ib,
-                        rb,
-                        p_pos,
-                    );
-                }
-            }
-        }
-
-        if pos_a != pa.position || rot_a != pa.rotation {
-            pos_bodies[ia].position = pos_a;
-            pos_bodies[ia].rotation = rot_a;
-            pos_bodies[ia].epoch = pa.epoch.wrapping_add(1);
-        }
-        if pos_b != pb.position || rot_b != pb.rotation {
-            pos_bodies[ib].position = pos_b;
-            pos_bodies[ib].rotation = rot_b;
-            pos_bodies[ib].epoch = pb.epoch.wrapping_add(1);
-        }
-    }
-}
-
 #[inline]
 pub(crate) fn integrate_quat_delta(q: Quat, delta_angle_world: Vec3) -> Quat {
     let dq = Quat::from_xyzw(
@@ -669,6 +366,7 @@ pub(crate) fn integrate_quat_delta(q: Quat, delta_angle_world: Vec3) -> Quat {
     normalize_quat_safe(q + dq * 0.5)
 }
 
+#[cfg(test)]
 #[inline]
 fn hinge_twist_angle(
     rot_a: Quat,
@@ -681,6 +379,31 @@ fn hinge_twist_angle(
     let u_a2 = rot_a * ref_perp_a2;
     let u_b1 = rot_b * ref_perp_b1;
     u_b1.dot(u_a2).atan2(u_b1.dot(u_a1))
+}
+
+/// Checks whether the current hinge twist lies strictly inside `tan_window` (`(lo + 2e-4, hi - 2e-4)`
+/// on `(-1.5, 1.5)`) without calling `atan2`, returning `Ok(())` when safely inside and
+/// `Err(exact_atan2_angle)` otherwise.
+#[inline]
+pub(super) fn hinge_twist_inside_window(
+    rot_a: Quat,
+    rot_b: Quat,
+    refs: [Vec3; 3],
+    tan_window: Option<(f32, f32)>,
+) -> Result<(), f32> {
+    let u_a1 = rot_a * refs[0];
+    let u_a2 = rot_a * refs[1];
+    let u_b1 = rot_b * refs[2];
+    let cos_x = u_b1.dot(u_a1);
+    let sin_y = u_b1.dot(u_a2);
+    if let Some((tan_lo, tan_hi)) = tan_window
+        && cos_x > 1e-6
+        && sin_y > cos_x * tan_lo
+        && sin_y < cos_x * tan_hi
+    {
+        return Ok(());
+    }
+    Err(sin_y.atan2(cos_x))
 }
 
 #[inline]
@@ -698,11 +421,11 @@ fn effective_inv_mass_along(
     inv_ma + inv_mb + rna.dot(inv_ia * rna) + rnb.dot(inv_ib * rnb)
 }
 
-/// Computes the 3x3 point-to-point effective inverse-mass matrix `K` together with the pre-multiplied
-/// `I_a⁻¹ [r_a]×` and `I_b⁻¹ [r_b]×` angular response matrices (reusing the exact same intermediate
-/// column products).
+/// Computes the symmetric 3×3 point-to-point effective inverse-mass matrix `K` inverted into a
+/// NEON-aligned [`Mat3A`] via 6 symmetric cofactors, together with the pre-multiplied
+/// `I_a⁻¹ [r_a]×` and `I_b⁻¹ [r_b]×` angular response matrices.
 #[inline]
-pub(crate) fn point_to_point_mass_and_responses(
+pub(super) fn point_to_point_inv_and_responses(
     inv_ma: f32,
     inv_ia: Mat3A,
     ra: Vec3A,
@@ -732,13 +455,35 @@ pub(crate) fn point_to_point_mass_and_responses(
     let c0 = Vec3A::new(diag, 0.0, 0.0) + (ia_c0.cross(ra) + ib_c0.cross(rb));
     let c1 = Vec3A::new(0.0, diag, 0.0) + (ia_c1.cross(ra) + ib_c1.cross(rb));
     let c2 = Vec3A::new(0.0, 0.0, diag) + (ia_c2.cross(ra) + ib_c2.cross(rb));
+
+    let (a, d, e) = (c0.x, c0.y, c0.z);
+    let (b, f, c) = (c1.y, c1.z, c2.z);
+    let k00 = b * c - f * f;
+    let k01 = e * f - d * c;
+    let k02 = d * f - b * e;
+    let det = a * k00 + d * k01 + e * k02;
+    let inv_k = if det.is_finite() && det.abs() > 1e-10 {
+        let inv_det = 1.0 / det;
+        let k11 = a * c - e * e;
+        let k12 = d * e - a * f;
+        let k22 = a * b - d * d;
+        Mat3A::from_cols(
+            Vec3A::new(k00, k01, k02) * inv_det,
+            Vec3A::new(k01, k11, k12) * inv_det,
+            Vec3A::new(k02, k12, k22) * inv_det,
+        )
+    } else {
+        let inv = |diag_i: f32| if diag_i > 1e-10 { 1.0 / diag_i } else { 0.0 };
+        Mat3A::from_diagonal(Vec3::new(inv(a), inv(b), inv(c)))
+    };
     (
-        Mat3A::from_cols(c0, c1, c2),
+        inv_k,
         Mat3A::from_cols(ia_c0, ia_c1, ia_c2),
         Mat3A::from_cols(ib_c0, ib_c1, ib_c2),
     )
 }
 
+/// Computes the 3x3 point-to-point effective inverse-mass matrix `K` (test helper).
 #[cfg(test)]
 #[inline]
 fn point_to_point_mass_matrix(
@@ -749,15 +494,20 @@ fn point_to_point_mass_matrix(
     inv_ib: Mat3,
     rb: Vec3,
 ) -> Mat3 {
-    let (k, _, _) = point_to_point_mass_and_responses(
-        inv_ma,
-        Mat3A::from(inv_ia),
-        Vec3A::from(ra),
-        inv_mb,
-        Mat3A::from(inv_ib),
-        Vec3A::from(rb),
-    );
-    Mat3::from(k)
+    let diag = inv_ma + inv_mb;
+    let mut k = [diag, 0.0, 0.0, diag, 0.0, diag];
+    if inv_ma > 0.0 {
+        add_skew_inertia(inv_ia, ra, &mut k);
+    }
+    if inv_mb > 0.0 {
+        add_skew_inertia(inv_ib, rb, &mut k);
+    }
+    let [m00, m01, m02, m11, m12, m22] = k;
+    Mat3::from_cols(
+        Vec3::new(m00, m01, m02),
+        Vec3::new(m01, m11, m12),
+        Vec3::new(m02, m12, m22),
+    )
 }
 
 /// Accumulates the 6 unique upper-triangular entries of `[r]×ᵀ I [r]×` for a symmetric `I`.
@@ -863,19 +613,6 @@ impl Symmetric2Inv {
                 m22: if k22 > 1e-10 { 1.0 / k22 } else { 0.0 },
             }
         }
-    }
-}
-
-/// Branchless pre-inverted 3x3 linear solver (`inv_k * rhs`), falling back to diagonal inverse
-/// when singular.
-#[inline]
-fn invert_linear3_3a(k: Mat3A) -> Mat3A {
-    let det = k.determinant();
-    if det.is_finite() && det.abs() > 1e-10 {
-        k.inverse()
-    } else {
-        let inv = |d: f32| if d > 1e-10 { 1.0 / d } else { 0.0 };
-        Mat3A::from_diagonal(Vec3::new(inv(k.x_axis.x), inv(k.y_axis.y), inv(k.z_axis.z)))
     }
 }
 

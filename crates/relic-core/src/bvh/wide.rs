@@ -10,7 +10,7 @@
 //! is reported can depend on the order leaves are visited, which differs between the trees, and
 //! the reported distance can then differ by floating-point rounding.
 
-use glam::{Vec2, Vec3, Vec4};
+use glam::{Vec2, Vec3, Vec3A, Vec4};
 
 use super::{
     BARY_EPS, BvhNode, BvhTraverseStats, DET_EPS, LeafTri, SLAB_PAD_EPS, aabb_half_area,
@@ -33,8 +33,9 @@ const LEAF_FIRST_MASK: u32 = (1 << LEAF_FIRST_BITS) - 1;
 const MAX_PACKED_LEAF_TRIS: usize = 1 << (31 - LEAF_FIRST_BITS);
 /// Deepest binary tree that is collapsed; a deeper one keeps the binary traversal.
 pub(super) const MAX_COLLAPSE_DEPTH: u32 = 24;
-/// Maximum simultaneous deferred siblings on the stack (at most `WIDTH - 1` pushed per wide level).
-const STACK_CAP: usize = (WIDTH - 1) * MAX_COLLAPSE_DEPTH as usize + WIDTH;
+/// Compact inline traversal stack capacity covering normal collapsed trees without zeroing 608 B
+/// on every ray; deeper pathological pushes spill into a zero-alloc-until-needed overflow `Vec`.
+const INLINE_STACK_CAP: usize = 16;
 
 /// Four child AABBs in SoA layout (`112` bytes: 6 `Vec4`s loaded in 3 SIMD pair loads + 4 `u32`s).
 /// Each axis stores `[min, max]` so traversal can index directly by ray-direction sign without
@@ -50,12 +51,13 @@ pub(super) struct WideNode {
 }
 
 /// Four leaf triangles stored one coordinate per SIMD lane (`144` bytes = `9` `Vec4` registers).
+/// `e1` and `e2` occupy the first two cache lines so backfacing packets early-out before loading `a`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub(super) struct TriPacket {
-    a: [Vec4; 3],
     e1: [Vec4; 3],
     e2: [Vec4; 3],
+    a: [Vec4; 3],
 }
 
 /// Cold per-lane surface attributes read only on an exact distance tie or once for the winning hit.
@@ -98,6 +100,28 @@ fn sort2_asc(a: &mut StackEntry, b: &mut StackEntry) {
     }
 }
 
+#[inline(always)]
+fn pop_valid_entry(
+    stack: &[StackEntry; INLINE_STACK_CAP],
+    sp: &mut usize,
+    overflow: &mut Vec<StackEntry>,
+    best_t: f32,
+) -> Option<u32> {
+    loop {
+        let entry = if let Some(top) = overflow.pop() {
+            top
+        } else if *sp > 0 {
+            *sp -= 1;
+            stack[*sp]
+        } else {
+            return None;
+        };
+        if entry.t_enter < best_t {
+            return Some(entry.child);
+        }
+    }
+}
+
 impl TriPacket {
     fn from_tris(tris: &[LeafTri], meta_out: &mut Vec<TriHitMeta>) -> Self {
         let column = |pick: fn(&LeafTri) -> f32| {
@@ -113,9 +137,9 @@ impl TriPacket {
             }));
         }
         Self {
-            a: [column(|t| t.a.x), column(|t| t.a.y), column(|t| t.a.z)],
             e1: [column(|t| t.e1.x), column(|t| t.e1.y), column(|t| t.e1.z)],
             e2: [column(|t| t.e2.x), column(|t| t.e2.y), column(|t| t.e2.z)],
+            a: [column(|t| t.a.x), column(|t| t.a.y), column(|t| t.a.z)],
         }
     }
 }
@@ -338,18 +362,23 @@ fn fill(
 }
 
 /// Nearest-first 4-wide SIMD traversal of `tree` for a ray with finite `origin * inv_dir`.
+#[inline]
 pub(super) fn traverse<const TRACK_STATS: bool>(
     tree: &WideTree,
     ray: &Ray,
-    inv_dir: Vec3,
-    neg_o_inv: Vec3,
+    inv_dir: Vec3A,
+    neg_o_inv: Vec3A,
     max_t: f32,
     cull_backfaces: bool,
     flip_winding: bool,
     stats: &mut BvhTraverseStats,
 ) -> Option<TriangleHit> {
+    let oct = usize::from(inv_dir.x < 0.0)
+        | (usize::from(inv_dir.y < 0.0) << 1)
+        | (usize::from(inv_dir.z < 0.0) << 2);
     if cull_backfaces {
-        traverse_closest::<true, TRACK_STATS>(
+        dispatch_octant::<true, TRACK_STATS>(
+            oct,
             tree,
             ray,
             inv_dir,
@@ -359,16 +388,58 @@ pub(super) fn traverse<const TRACK_STATS: bool>(
             stats,
         )
     } else {
-        traverse_closest::<false, TRACK_STATS>(tree, ray, inv_dir, neg_o_inv, max_t, false, stats)
+        dispatch_octant::<false, TRACK_STATS>(
+            oct, tree, ray, inv_dir, neg_o_inv, max_t, false, stats,
+        )
+    }
+}
+
+#[inline]
+fn dispatch_octant<const CULL_BACKFACES: bool, const TRACK_STATS: bool>(
+    oct: usize,
+    tree: &WideTree,
+    ray: &Ray,
+    inv_dir: Vec3A,
+    neg_o_inv: Vec3A,
+    max_t: f32,
+    flipped: bool,
+    stats: &mut BvhTraverseStats,
+) -> Option<TriangleHit> {
+    match oct & 7 {
+        0 => traverse_closest::<CULL_BACKFACES, TRACK_STATS, 0>(
+            tree, ray, inv_dir, neg_o_inv, max_t, flipped, stats,
+        ),
+        1 => traverse_closest::<CULL_BACKFACES, TRACK_STATS, 1>(
+            tree, ray, inv_dir, neg_o_inv, max_t, flipped, stats,
+        ),
+        2 => traverse_closest::<CULL_BACKFACES, TRACK_STATS, 2>(
+            tree, ray, inv_dir, neg_o_inv, max_t, flipped, stats,
+        ),
+        3 => traverse_closest::<CULL_BACKFACES, TRACK_STATS, 3>(
+            tree, ray, inv_dir, neg_o_inv, max_t, flipped, stats,
+        ),
+        4 => traverse_closest::<CULL_BACKFACES, TRACK_STATS, 4>(
+            tree, ray, inv_dir, neg_o_inv, max_t, flipped, stats,
+        ),
+        5 => traverse_closest::<CULL_BACKFACES, TRACK_STATS, 5>(
+            tree, ray, inv_dir, neg_o_inv, max_t, flipped, stats,
+        ),
+        6 => traverse_closest::<CULL_BACKFACES, TRACK_STATS, 6>(
+            tree, ray, inv_dir, neg_o_inv, max_t, flipped, stats,
+        ),
+        _ => traverse_closest::<CULL_BACKFACES, TRACK_STATS, 7>(
+            tree, ray, inv_dir, neg_o_inv, max_t, flipped, stats,
+        ),
     }
 }
 
 /// Early-exit 4-wide SIMD occlusion traversal returning `true` on the first hit with `t < max_t`.
+#[inline]
 pub(super) fn traverse_any(
     tree: &WideTree,
     ray: &Ray,
-    inv_dir: Vec3,
-    neg_o_inv: Vec3,
+    inv_dir: Vec3A,
+    neg_o_inv: Vec3A,
     max_t: f32,
     cull_backfaces: bool,
 ) -> bool {
@@ -379,15 +450,19 @@ pub(super) fn traverse_any(
     }
 }
 
-fn traverse_closest<const CULL_BACKFACES: bool, const TRACK_STATS: bool>(
+fn traverse_closest<const CULL_BACKFACES: bool, const TRACK_STATS: bool, const OCT: usize>(
     tree: &WideTree,
     ray: &Ray,
-    inv_dir: Vec3,
-    neg_o_inv: Vec3,
+    inv_dir: Vec3A,
+    neg_o_inv: Vec3A,
     max_t: f32,
     flipped: bool,
     stats: &mut BvhTraverseStats,
 ) -> Option<TriangleHit> {
+    let sx = OCT & 1;
+    let sy = (OCT >> 1) & 1;
+    let sz = (OCT >> 2) & 1;
+
     let nodes = tree.nodes.as_slice();
     let packets = tree.packets.as_slice();
     let dir = ray.dir;
@@ -413,19 +488,28 @@ fn traverse_closest<const CULL_BACKFACES: bool, const TRACK_STATS: bool>(
     let bary_lo = Vec4::splat(-BARY_EPS);
     let bary_hi = Vec4::splat(1.0 + BARY_EPS);
 
-    let sx = usize::from(inv_dir.x < 0.0);
-    let sy = usize::from(inv_dir.y < 0.0);
-    let sz = usize::from(inv_dir.z < 0.0);
-
     let mut best_t = max_t;
     let mut best_t_v = Vec4::splat(max_t);
     let mut best_raw_u = 0.0_f32;
     let mut best_raw_v = 0.0_f32;
     let mut best_slot = u32::MAX;
 
-    let mut stack = [StackEntry::ZERO; STACK_CAP];
+    let mut stack = [StackEntry::ZERO; INLINE_STACK_CAP];
     let mut sp = 0_usize;
+    let mut overflow: Vec<StackEntry> = Vec::new();
     let mut cur_child = 0_u32;
+
+    macro_rules! push_entry {
+        ($entry:expr) => {{
+            let e = $entry;
+            if sp < INLINE_STACK_CAP {
+                stack[sp] = e;
+                sp += 1;
+            } else {
+                overflow.push(e);
+            }
+        }};
+    }
 
     'traverse: loop {
         while (cur_child & LEAF_BIT) == 0 {
@@ -449,17 +533,11 @@ fn traverse_closest<const CULL_BACKFACES: bool, const TRACK_STATS: bool>(
             let mask = hit.bitmask();
 
             if mask == 0 {
-                loop {
-                    if sp == 0 {
-                        break 'traverse;
-                    }
-                    sp -= 1;
-                    let entry = stack[sp];
-                    if entry.t_enter < best_t {
-                        cur_child = entry.child;
-                        continue 'traverse;
-                    }
-                }
+                let Some(next) = pop_valid_entry(&stack, &mut sp, &mut overflow, best_t) else {
+                    break 'traverse;
+                };
+                cur_child = next;
+                continue 'traverse;
             }
 
             let m1 = mask & (mask - 1);
@@ -476,13 +554,10 @@ fn traverse_closest<const CULL_BACKFACES: bool, const TRACK_STATS: bool>(
                 let (c0, n0) = (node.child[l0], near_arr[l0]);
                 let (c1, n1) = (node.child[l1], near_arr[l1]);
                 let (near_c, far_c, far_t) = if n0 <= n1 { (c0, c1, n1) } else { (c1, c0, n0) };
-                if sp < stack.len() {
-                    stack[sp] = StackEntry {
-                        child: far_c,
-                        t_enter: far_t,
-                    };
-                    sp += 1;
-                }
+                push_entry!(StackEntry {
+                    child: far_c,
+                    t_enter: far_t,
+                });
                 cur_child = near_c;
                 continue;
             }
@@ -506,11 +581,8 @@ fn traverse_closest<const CULL_BACKFACES: bool, const TRACK_STATS: bool>(
                 sort2_asc(&mut e0, &mut e1);
                 sort2_asc(&mut e1, &mut e2);
                 sort2_asc(&mut e0, &mut e1);
-                if sp + 2 <= stack.len() {
-                    stack[sp] = e2;
-                    stack[sp + 1] = e1;
-                    sp += 2;
-                }
+                push_entry!(e2);
+                push_entry!(e1);
                 cur_child = e0.child;
                 continue;
             }
@@ -536,23 +608,20 @@ fn traverse_closest<const CULL_BACKFACES: bool, const TRACK_STATS: bool>(
             sort2_asc(&mut e0, &mut e2);
             sort2_asc(&mut e1, &mut e3);
             sort2_asc(&mut e1, &mut e2);
-            if sp + 3 <= stack.len() {
-                stack[sp] = e3;
-                stack[sp + 1] = e2;
-                stack[sp + 2] = e1;
-                sp += 3;
-            }
+            push_entry!(e3);
+            push_entry!(e2);
+            push_entry!(e1);
             cur_child = e0.child;
         }
 
         let raw = cur_child & !LEAF_BIT;
         let first_packet = (raw & LEAF_FIRST_MASK) as usize;
-        let tri_count = (raw >> LEAF_FIRST_BITS) + 1;
+        let tri_minus_one = raw >> LEAF_FIRST_BITS;
         if TRACK_STATS {
-            stats.triangles_tested += tri_count;
+            stats.triangles_tested += tri_minus_one + 1;
         }
 
-        if tri_count <= WIDTH as u32 {
+        if (tri_minus_one as usize) < WIDTH {
             if let Some(packet) = packets.get(first_packet) {
                 test_packet::<CULL_BACKFACES>(
                     packet,
@@ -572,7 +641,7 @@ fn traverse_closest<const CULL_BACKFACES: bool, const TRACK_STATS: bool>(
                 );
             }
         } else {
-            let packet_count = (tri_count as usize).div_ceil(WIDTH);
+            let packet_count = ((tri_minus_one as usize) + 1).div_ceil(WIDTH);
             if let Some(leaf_packets) = packets.get(first_packet..first_packet + packet_count) {
                 for (offset, packet) in leaf_packets.iter().enumerate() {
                     test_packet::<CULL_BACKFACES>(
@@ -595,17 +664,10 @@ fn traverse_closest<const CULL_BACKFACES: bool, const TRACK_STATS: bool>(
             }
         }
 
-        loop {
-            if sp == 0 {
-                break 'traverse;
-            }
-            sp -= 1;
-            let entry = stack[sp];
-            if entry.t_enter < best_t {
-                cur_child = entry.child;
-                break;
-            }
-        }
+        let Some(next) = pop_valid_entry(&stack, &mut sp, &mut overflow, best_t) else {
+            break 'traverse;
+        };
+        cur_child = next;
     }
 
     if best_slot == u32::MAX {
@@ -662,6 +724,15 @@ fn test_packet<const CULL_BACKFACES: bool>(
     };
     let pvec = cross(dir4, e2);
     let det = dot(e1, pvec);
+    let det_ok = if CULL_BACKFACES {
+        let ok = det.cmpgt(det_eps);
+        if ok.bitmask() == 0 {
+            return;
+        }
+        ok
+    } else {
+        det.abs().cmpgt(det_eps)
+    };
     let tvec = [
         origin4[0] - packet.a[0],
         origin4[1] - packet.a[1],
@@ -678,7 +749,7 @@ fn test_packet<const CULL_BACKFACES: bool>(
 
     let lo = pos_det * bary_lo;
     let hi = pos_det * bary_hi;
-    let u_ok = pos_det.cmpgt(det_eps) & u_num.cmpge(lo) & u_num.cmple(hi);
+    let u_ok = det_ok & u_num.cmpge(lo) & u_num.cmple(hi);
     if u_ok.bitmask() == 0 {
         return;
     }

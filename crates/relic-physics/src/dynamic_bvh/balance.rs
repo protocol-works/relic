@@ -528,14 +528,27 @@ impl DynamicBvh {
                 }
                 let l = n.left;
                 let r = n.right_or_proxy;
+                let nl = &self.nodes[l as usize];
+                let nr = &self.nodes[r as usize];
+                let lr_over = (nl.min.cmple(nr.max) & nl.max.cmpge(nr.min)).all();
                 if sp + 3 <= stack.len() {
-                    stack[sp] = (r, r);
-                    stack[sp + 1] = (l, r);
-                    stack[sp + 2] = (l, l);
-                    sp += 3;
+                    if !nr.is_leaf() {
+                        stack[sp] = (r, r);
+                        sp += 1;
+                    }
+                    if lr_over {
+                        stack[sp] = (l, r);
+                        sp += 1;
+                    }
+                    if !nl.is_leaf() {
+                        stack[sp] = (l, l);
+                        sp += 1;
+                    }
                 } else {
                     self.query_self_deep(l, l, &mut visit_pair);
-                    self.query_self_deep(l, r, &mut visit_pair);
+                    if lr_over {
+                        self.query_self_deep(l, r, &mut visit_pair);
+                    }
                     self.query_self_deep(r, r, &mut visit_pair);
                 }
                 continue;
@@ -643,6 +656,12 @@ impl DynamicBvh {
                 }
             }
         }
+    }
+
+    #[inline]
+    pub(crate) fn raw_node_overlaps(&self, node_idx: u32, qmin: Vec3A, qmax: Vec3A) -> bool {
+        let n = &self.nodes[node_idx as usize];
+        (n.min.cmple(qmax) & n.max.cmpge(qmin)).all()
     }
 
     #[inline]

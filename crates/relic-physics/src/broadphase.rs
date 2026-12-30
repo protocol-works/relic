@@ -39,6 +39,15 @@ struct StaticBvhNode {
     count: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ActiveBroadphaseQuery {
+    slot: u32,
+    id: RigidBodyId,
+    is_dynamic: bool,
+    tmin: Vec3A,
+    tmax: Vec3A,
+}
+
 /// Persistent broadphase state combining a [`DynamicBvh`] over dynamic/kinematic bodies with a
 /// flat SIMD-aligned 12-bin SAH BVH over localized static geometry (plus a tiny `wide_statics`
 /// table for arena-wide floors/walls).
@@ -47,7 +56,7 @@ pub(crate) struct WorldDynamicBroadphase {
     pub(crate) dynamic_tree: DynamicBvh,
     slot_proxies: Vec<Option<(DynamicBvhProxyId, RigidBodyId, BodyType, bool)>>,
     static_slot_bounds: Vec<Option<(RigidBodyId, Vec3A, Vec3A)>>,
-    active_slots: Vec<u32>,
+    active_queries: Vec<ActiveBroadphaseQuery>,
     bulk_items: Vec<(Aabb, u32)>,
     bulk_proxies: Vec<DynamicBvhProxyId>,
     static_raw_inputs: Vec<(RigidBodyId, Aabb)>,
@@ -66,7 +75,7 @@ impl Default for WorldDynamicBroadphase {
             dynamic_tree: DynamicBvh::with_fatten_margin(0.05),
             slot_proxies: Vec::new(),
             static_slot_bounds: Vec::new(),
-            active_slots: Vec::new(),
+            active_queries: Vec::new(),
             bulk_items: Vec::new(),
             bulk_proxies: Vec::new(),
             static_raw_inputs: Vec::new(),
@@ -211,7 +220,7 @@ impl WorldDynamicBroadphase {
     ) {
         out_pairs.clear();
         self.ensure_static_bvh_built();
-        self.active_slots.clear();
+        self.active_queries.clear();
 
         let margin = Vec3::splat(BROADPHASE_AABB_MARGIN);
         let mut max_raw = self.max_raw_id;
@@ -236,6 +245,10 @@ impl WorldDynamicBroadphase {
                 BodyType::Kinematic => true,
                 BodyType::Static => false,
             };
+            let tight = Aabb {
+                min: unpadded.min - margin,
+                max: unpadded.max + margin,
+            };
 
             if let Some(Some((proxy, prev_id, prev_type, prev_sleeping))) =
                 self.slot_proxies.get_mut(i)
@@ -245,20 +258,12 @@ impl WorldDynamicBroadphase {
                 *prev_type = body_type;
                 *prev_sleeping = sleeping;
                 if is_active || !was_sleeping || needs_tree_sync {
-                    let tight = Aabb {
-                        min: unpadded.min - margin,
-                        max: unpadded.max + margin,
-                    };
                     let _ = self.dynamic_tree.update(*proxy, tight, disp);
                 }
             } else {
                 if i >= self.slot_proxies.len() {
                     self.slot_proxies.resize(i + 1, None);
                 }
-                let tight = Aabb {
-                    min: unpadded.min - margin,
-                    max: unpadded.max + margin,
-                };
                 let proxy = self
                     .dynamic_tree
                     .insert_with_displacement(tight, disp, slot_idx);
@@ -266,14 +271,40 @@ impl WorldDynamicBroadphase {
             }
 
             if is_active && moved_mask.is_none_or(|mask| mask.get(i).copied().unwrap_or(false)) {
-                self.active_slots.push(slot_idx);
+                self.active_queries.push(ActiveBroadphaseQuery {
+                    slot: slot_idx,
+                    id,
+                    is_dynamic: body_type == BodyType::Dynamic,
+                    tmin: Vec3A::from(tight.min),
+                    tmax: Vec3A::from(tight.max),
+                });
             }
         }
 
         let has_statics = !self.static_nodes.is_empty() || !self.wide_statics.is_empty();
-        let active_len = self.active_slots.len();
+        let active_len = self.active_queries.len();
         let total_dyn = self.dynamic_tree.proxy_count();
         let use_dual_tree = active_len >= 64 && active_len.saturating_mul(3) >= total_dyn;
+
+        // Emit arena-wide static pairs (`floor`, perimeter walls) first in ascending `(w.id, q.id)`
+        // order so floor-dominated candidate pair lists start with a long pre-sorted run.
+        let mut sorted_prefix_len = 0_usize;
+        if has_statics && !self.wide_statics.is_empty() {
+            for w in &self.wide_statics {
+                let wmin = w.min;
+                let wmax = w.max;
+                let wid = w.id;
+                for q in &self.active_queries {
+                    if q.is_dynamic && (wmin.cmple(q.tmax) & wmax.cmpge(q.tmin)).all() {
+                        let pair = if q.id < wid { (q.id, wid) } else { (wid, q.id) };
+                        out_pairs.push(pair);
+                    }
+                }
+            }
+            if self.wide_statics.len() == 1 && self.wide_statics[0].id.raw() == 0 {
+                sorted_prefix_len = out_pairs.len();
+            }
+        }
 
         if use_dual_tree {
             // 1. Coherent dual-tree self-overlap across `dynamic_tree` (`O(N + K)`).
@@ -314,41 +345,18 @@ impl WorldDynamicBroadphase {
                     out_pairs.push(pair);
                 });
 
-            // 2. Active Dynamic vs `wide_statics` + Dual-Tree `dynamic_tree` vs `static_nodes`.
-            if has_statics {
-                if !self.wide_statics.is_empty() {
-                    for idx in 0..active_len {
-                        let slot_a = self.active_slots[idx] as usize;
-                        let Some((proxy_a, id_a, type_a, _)) = self.slot_proxies[slot_a] else {
-                            continue;
-                        };
-                        if type_a != BodyType::Dynamic {
-                            continue;
-                        }
-                        let (amin, amax) =
-                            self.dynamic_tree.tight_bounds_by_raw_index(proxy_a.index());
-                        for w in &self.wide_statics {
-                            if (w.min.cmple(amax) & w.max.cmpge(amin)).all() {
-                                let pair = if id_a < w.id {
-                                    (id_a, w.id)
-                                } else {
-                                    (w.id, id_a)
-                                };
-                                out_pairs.push(pair);
-                            }
-                        }
-                    }
-                }
+            // 2. Dual-Tree `dynamic_tree` vs `static_nodes`.
+            if !self.static_nodes.is_empty() {
                 self.query_dual_dynamic_vs_static_bvh(moved_mask, out_pairs);
             }
         } else {
+            let has_static_bvh = !self.static_nodes.is_empty();
             for idx in 0..active_len {
-                let slot_a = self.active_slots[idx] as usize;
-                let Some((proxy_a, id_a, type_a, _)) = self.slot_proxies[slot_a] else {
-                    continue;
-                };
-                let a_is_dyn = type_a == BodyType::Dynamic;
-                let (amin, amax) = self.dynamic_tree.tight_bounds_by_raw_index(proxy_a.index());
+                let q = self.active_queries[idx];
+                let slot_a = q.slot as usize;
+                let id_a = q.id;
+                let a_is_dyn = q.is_dynamic;
+                let (amin, amax) = (q.tmin, q.tmax);
 
                 // 1. Query Dynamic/Kinematic tree (`O(log N_dyn)`).
                 self.dynamic_tree
@@ -383,18 +391,8 @@ impl WorldDynamicBroadphase {
                         out_pairs.push(pair);
                     });
 
-                // 2. Active Dynamic vs Static (`Kinematic` vs `Static` never collides).
-                if a_is_dyn && has_statics {
-                    for w in &self.wide_statics {
-                        if (w.min.cmple(amax) & w.max.cmpge(amin)).all() {
-                            let pair = if id_a < w.id {
-                                (id_a, w.id)
-                            } else {
-                                (w.id, id_a)
-                            };
-                            out_pairs.push(pair);
-                        }
-                    }
+                // 2. Active Dynamic vs localized Static BVH (`Kinematic` vs `Static` never collides).
+                if a_is_dyn && has_static_bvh {
                     self.query_static_bvh(amin, amax, |stat_id| {
                         let pair = if id_a < stat_id {
                             (id_a, stat_id)
@@ -434,7 +432,25 @@ impl WorldDynamicBroadphase {
             }
         }
 
-        sort_pairs_by_slot_indices(out_pairs, max_raw, &mut self.counts, &mut self.pair_scratch);
+        if sorted_prefix_len == out_pairs.len() {
+            return;
+        }
+        let sort_slice = if sorted_prefix_len > 0 {
+            let pivot = out_pairs[sorted_prefix_len - 1];
+            if out_pairs[sorted_prefix_len..].iter().all(|&p| p >= pivot) {
+                &mut out_pairs[sorted_prefix_len..]
+            } else {
+                out_pairs.as_mut_slice()
+            }
+        } else {
+            out_pairs.as_mut_slice()
+        };
+        sort_pairs_by_slot_indices(
+            sort_slice,
+            max_raw,
+            &mut self.counts,
+            &mut self.pair_scratch,
+        );
     }
 
     #[inline]

@@ -316,34 +316,71 @@ impl WorldDynamicBroadphase {
                     self.query_static_subtree(s_idx, tmin, tmax, id_a, out_pairs);
                 }
                 (Some((dl, dr)), true) => {
+                    let r_over = self.dynamic_tree.raw_node_overlaps(dr, sn.min, sn.max);
+                    let l_over = self.dynamic_tree.raw_node_overlaps(dl, sn.min, sn.max);
                     if sp + 2 <= stack.len() {
-                        stack[sp] = (dr, s_idx);
-                        stack[sp + 1] = (dl, s_idx);
-                        sp += 2;
+                        if r_over {
+                            stack[sp] = (dr, s_idx);
+                            sp += 1;
+                        }
+                        if l_over {
+                            stack[sp] = (dl, s_idx);
+                            sp += 1;
+                        }
                     } else {
-                        self.query_dual_deep(dl, s_idx, moved_mask, out_pairs);
-                        self.query_dual_deep(dr, s_idx, moved_mask, out_pairs);
+                        if l_over {
+                            self.query_dual_deep(dl, s_idx, moved_mask, out_pairs);
+                        }
+                        if r_over {
+                            self.query_dual_deep(dr, s_idx, moved_mask, out_pairs);
+                        }
                     }
                 }
                 (Some((dl, dr)), false) => {
                     let sl = s_idx + 1;
                     let sr = sn.right_or_first;
                     if half_area_3a(dmin, dmax) >= half_area_3a(sn.min, sn.max) {
+                        let r_over = self.dynamic_tree.raw_node_overlaps(dr, sn.min, sn.max);
+                        let l_over = self.dynamic_tree.raw_node_overlaps(dl, sn.min, sn.max);
                         if sp + 2 <= stack.len() {
-                            stack[sp] = (dr, s_idx);
-                            stack[sp + 1] = (dl, s_idx);
-                            sp += 2;
+                            if r_over {
+                                stack[sp] = (dr, s_idx);
+                                sp += 1;
+                            }
+                            if l_over {
+                                stack[sp] = (dl, s_idx);
+                                sp += 1;
+                            }
                         } else {
-                            self.query_dual_deep(dl, s_idx, moved_mask, out_pairs);
-                            self.query_dual_deep(dr, s_idx, moved_mask, out_pairs);
+                            if l_over {
+                                self.query_dual_deep(dl, s_idx, moved_mask, out_pairs);
+                            }
+                            if r_over {
+                                self.query_dual_deep(dr, s_idx, moved_mask, out_pairs);
+                            }
                         }
-                    } else if sp + 2 <= stack.len() {
-                        stack[sp] = (d_idx, sr);
-                        stack[sp + 1] = (d_idx, sl);
-                        sp += 2;
                     } else {
-                        self.query_dual_deep(d_idx, sl, moved_mask, out_pairs);
-                        self.query_dual_deep(d_idx, sr, moved_mask, out_pairs);
+                        let sn_r = &self.static_nodes[sr as usize];
+                        let sn_l = &self.static_nodes[sl as usize];
+                        let r_over = (dmin.cmple(sn_r.max) & dmax.cmpge(sn_r.min)).all();
+                        let l_over = (dmin.cmple(sn_l.max) & dmax.cmpge(sn_l.min)).all();
+                        if sp + 2 <= stack.len() {
+                            if r_over {
+                                stack[sp] = (d_idx, sr);
+                                sp += 1;
+                            }
+                            if l_over {
+                                stack[sp] = (d_idx, sl);
+                                sp += 1;
+                            }
+                        } else {
+                            if l_over {
+                                self.query_dual_deep(d_idx, sl, moved_mask, out_pairs);
+                            }
+                            if r_over {
+                                self.query_dual_deep(d_idx, sr, moved_mask, out_pairs);
+                            }
+                        }
                     }
                 }
             }

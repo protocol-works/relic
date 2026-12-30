@@ -27,7 +27,8 @@ use relic_core::Aabb;
 use super::batch_arena::BatchId;
 use super::material_cache::MatTexId;
 use super::scratch::{
-    CachedGeoSlot, CachedResolvedMat, PrepareScratch, VisibleCaster, materialize_cached_instance,
+    CachedGeoSlot, CachedResolvedMat, PrepareScratch, REF_CAST_SHADOW, REF_FRUSTUM_CULLED,
+    REF_OUTLINED, REF_SLOT_OVERFLOW, VisibleCaster, materialize_cached_instance,
 };
 use super::{MeshDraw, Renderer};
 use crate::mesh::MeshPipelineKey;
@@ -263,14 +264,63 @@ pub struct GpuOcclusionStats {
 /// Bit 31 tag distinguishing `scratch.opaque` indices from `scratch.opaque_cached` indices.
 const OPAQUE_UNCACHED_TAG: u32 = 0x8000_0000;
 
-/// Stable 2-pass 11-bit LSD counting sort (`O(N)`) when all keys share bits `22..64`.
-fn radix_sort_22bit(items: &mut [(u64, u32)], alt: &mut Vec<(u64, u32)>) {
+/// Stable 2-pass 11-bit LSD counting sort (`O(N)`) when all keys share bits `22..64`,
+/// collapsing to 0 or 1 pass via `std::mem::swap` whenever either 11-bit digit is invariant.
+fn radix_sort_22bit(items: &mut Vec<(u64, u32)>, alt: &mut Vec<(u64, u32)>, or_diff: u64) {
     const RADIX_BITS: usize = 11;
     const BUCKETS: usize = 1 << RADIX_BITS;
     const MASK: usize = BUCKETS - 1;
 
+    let need_p0 = (or_diff as usize & MASK) != 0;
+    let need_p1 = ((or_diff as usize >> RADIX_BITS) & MASK) != 0;
+    if !need_p0 && !need_p1 {
+        return;
+    }
+
     let len = items.len();
     alt.resize(len, (0, 0));
+
+    if need_p0 && !need_p1 {
+        let mut counts0 = [0_u32; BUCKETS];
+        for &(k, _) in items.iter() {
+            counts0[(k as usize) & MASK] += 1;
+        }
+        let mut sum0 = 0_u32;
+        for c in &mut counts0 {
+            let cur = *c;
+            *c = sum0;
+            sum0 += cur;
+        }
+        for &pair in items.iter() {
+            let b0 = (pair.0 as usize) & MASK;
+            let dst = counts0[b0] as usize;
+            counts0[b0] = dst as u32 + 1;
+            alt[dst] = pair;
+        }
+        std::mem::swap(items, alt);
+        return;
+    }
+
+    if !need_p0 && need_p1 {
+        let mut counts1 = [0_u32; BUCKETS];
+        for &(k, _) in items.iter() {
+            counts1[((k as usize) >> RADIX_BITS) & MASK] += 1;
+        }
+        let mut sum1 = 0_u32;
+        for c in &mut counts1 {
+            let cur = *c;
+            *c = sum1;
+            sum1 += cur;
+        }
+        for &pair in items.iter() {
+            let b1 = ((pair.0 as usize) >> RADIX_BITS) & MASK;
+            let dst = counts1[b1] as usize;
+            counts1[b1] = dst as u32 + 1;
+            alt[dst] = pair;
+        }
+        std::mem::swap(items, alt);
+        return;
+    }
 
     let mut counts0 = [0_u32; BUCKETS];
     let mut counts1 = [0_u32; BUCKETS];
@@ -486,21 +536,29 @@ fn build_and_sort_untextured_order(scratch: &mut PrepareScratch, samples: u32) {
         let mat_slots = &scratch.mesh_cache.mat_slots;
         let mut cached_mat: Option<(u32, u64)> = None;
         for (i, cref) in scratch.opaque_cached.iter().enumerate() {
-            let meta = entries[cref.entry_idx as usize];
+            let (mat_slot, cast_shadow) = if (cref.flags & REF_SLOT_OVERFLOW) == 0 {
+                (
+                    u32::from(cref.mat_slot),
+                    (cref.flags & REF_CAST_SHADOW) != 0,
+                )
+            } else {
+                let meta = entries[cref.entry_idx as usize];
+                (meta.mat_slot, meta.cast_shadow())
+            };
             let prefix = match cached_mat {
-                Some((slot, p)) if slot == meta.mat_slot => p,
+                Some((slot, p)) if slot == mat_slot => p,
                 _ => {
-                    let Some(res) = mat_slots[meta.mat_slot as usize].resolved else {
+                    let Some(res) = mat_slots[mat_slot as usize].resolved else {
                         continue;
                     };
                     let p = untextured_mat_key_prefix(&res, samples);
-                    cached_mat = Some((meta.mat_slot, p));
+                    cached_mat = Some((mat_slot, p));
                     p
                 }
             };
             let key = prefix
                 | ((u64::from(cref.batch_order) & 0x03ff_ffff) << 19)
-                | (u64::from(!meta.cast_shadow()) << 16)
+                | (u64::from(!cast_shadow) << 16)
                 | u64::from(cref.depth_bucket);
             let fk = *first_key.get_or_insert(key);
             or_diff |= key ^ fk;
@@ -525,6 +583,7 @@ fn build_and_sort_untextured_order(scratch: &mut PrepareScratch, samples: u32) {
         radix_sort_22bit(
             &mut scratch.opaque_order_fast,
             &mut scratch.opaque_order_fast_alt,
+            or_diff,
         );
     } else {
         scratch.opaque_order_fast.sort_unstable_by_key(|&(k, _)| k);
@@ -540,21 +599,29 @@ fn build_and_sort_textured_order(scratch: &mut PrepareScratch, samples: u32) {
         let mat_slots = &scratch.mesh_cache.mat_slots;
         let mut cached_mat: Option<(u32, u64, u64)> = None;
         for (i, cref) in scratch.opaque_cached.iter().enumerate() {
-            let meta = entries[cref.entry_idx as usize];
+            let (mat_slot, cast_shadow) = if (cref.flags & REF_SLOT_OVERFLOW) == 0 {
+                (
+                    u32::from(cref.mat_slot),
+                    (cref.flags & REF_CAST_SHADOW) != 0,
+                )
+            } else {
+                let meta = entries[cref.entry_idx as usize];
+                (meta.mat_slot, meta.cast_shadow())
+            };
             let (hi, lo_flags) = match cached_mat {
-                Some((slot, h, lf)) if slot == meta.mat_slot => (h, lf),
+                Some((slot, h, lf)) if slot == mat_slot => (h, lf),
                 _ => {
-                    let Some(res) = mat_slots[meta.mat_slot as usize].resolved else {
+                    let Some(res) = mat_slots[mat_slot as usize].resolved else {
                         continue;
                     };
                     let (h, lf) = textured_mat_key_parts(&res, samples);
-                    cached_mat = Some((meta.mat_slot, h, lf));
+                    cached_mat = Some((mat_slot, h, lf));
                     (h, lf)
                 }
             };
             let lo = ((u64::from(cref.batch_order) & 0x1fff_ffff) << 19)
                 | lo_flags
-                | (u64::from(!meta.cast_shadow()) << 16)
+                | (u64::from(!cast_shadow) << 16)
                 | u64::from(cref.depth_bucket);
             scratch.opaque_order_tex.push((hi, lo, i as u32));
         }
@@ -580,6 +647,7 @@ struct OpaqueEmitState<'a> {
     batches: &'a mut super::batch_arena::BatchArena,
     motion: &'a mut super::motion::MotionHistory,
     track_motion: bool,
+    use_vis_payload: bool,
     outline_mesh_draws: &'a mut Vec<(BatchId, std::ops::Range<u32>)>,
     opaque_draws: &'a mut Vec<MeshDraw>,
     samples: u32,
@@ -599,17 +667,21 @@ impl OpaqueEmitState<'_> {
     fn emit_cached(&mut self, scratch: &mut PrepareScratch, idx: usize) {
         let cref = scratch.opaque_cached[idx];
         let ei = cref.entry_idx as usize;
-        let meta = scratch.mesh_cache.entries[ei];
-        let slots = (meta.geo_slot, meta.mat_slot);
+        let overflow = (cref.flags & REF_SLOT_OVERFLOW) != 0;
+        let slots = if !overflow {
+            (u32::from(cref.geo_slot), u32::from(cref.mat_slot))
+        } else {
+            let meta = scratch.mesh_cache.entries[ei];
+            (meta.geo_slot, meta.mat_slot)
+        };
         let run = match &mut self.run {
             Some(run) if run.slots == slots => run,
             slot_opt => {
                 if let Some(prev) = slot_opt.as_mut() {
                     prev.flush_into(self.opaque_draws);
                 }
-                let geo = &scratch.mesh_cache.geo_slots[meta.geo_slot as usize];
-                let Some(res) = scratch.mesh_cache.mat_slots[meta.mat_slot as usize].resolved
-                else {
+                let geo = &scratch.mesh_cache.geo_slots[slots.0 as usize];
+                let Some(res) = scratch.mesh_cache.mat_slots[slots.1 as usize].resolved else {
                     *slot_opt = None;
                     return;
                 };
@@ -620,47 +692,70 @@ impl OpaqueEmitState<'_> {
         let Some(batch) = self.batches.get_id_mut(batch_id) else {
             return;
         };
-        let cx = scratch.mesh_cache.cx[ei];
-        let cy = scratch.mesh_cache.cy[ei];
-        let cz = scratch.mesh_cache.cz[ei];
-        let pos = if run.origin_centered {
-            [cx, cy, cz]
+
+        let (center_arr, half, inst) = if self.use_vis_payload {
+            let payload = &scratch.opaque_vis_payload[idx];
+            let pos = if run.origin_centered {
+                payload.center
+            } else {
+                let node = scratch.mesh_cache.entries[ei].node;
+                scratch
+                    .mesh_cache
+                    .graph_worlds
+                    .get(node.index())
+                    .map_or([0.0; 3], |w| w.w_axis.truncate().to_array())
+            };
+            (
+                payload.center,
+                Vec3::from_array(payload.half),
+                materialize_cached_instance(&run.res, pos, &payload.trs),
+            )
         } else {
-            scratch
-                .mesh_cache
-                .graph_worlds
-                .get(meta.node.index())
-                .map_or([0.0; 3], |w| w.w_axis.truncate().to_array())
-        };
-        let start = batch.instances.len() as u32;
-        batch.instances.push(materialize_cached_instance(
-            &run.res,
-            pos,
-            &scratch.mesh_cache.trs[ei],
-        ));
-        if self.track_motion {
-            self.motion.record(
-                run.draw.key,
-                start,
-                meta.node,
-                &batch.instances[start as usize],
+            let c_arr = [
+                scratch.mesh_cache.cx[ei],
+                scratch.mesh_cache.cy[ei],
+                scratch.mesh_cache.cz[ei],
+            ];
+            let pos = if run.origin_centered {
+                c_arr
+            } else {
+                let node = scratch.mesh_cache.entries[ei].node;
+                scratch
+                    .mesh_cache
+                    .graph_worlds
+                    .get(node.index())
+                    .map_or([0.0; 3], |w| w.w_axis.truncate().to_array())
+            };
+            let h = Vec3::new(
+                scratch.mesh_cache.hx[ei],
+                scratch.mesh_cache.hy[ei],
+                scratch.mesh_cache.hz[ei],
             );
+            (
+                c_arr,
+                h,
+                materialize_cached_instance(&run.res, pos, &scratch.mesh_cache.trs[ei]),
+            )
+        };
+
+        let start = batch.instances.len() as u32;
+        batch.instances.push(inst);
+        if self.track_motion {
+            let node = scratch.mesh_cache.entries[ei].node;
+            self.motion
+                .record(run.draw.key, start, node, &batch.instances[start as usize]);
         }
-        if cref.outlined {
+        if (cref.flags & REF_OUTLINED) != 0 {
             Renderer::push_outline_mesh_draw(self.outline_mesh_draws, batch_id, start);
         }
-        let bounded = meta.is_frustum_culled();
-        let center = Vec3::new(cx, cy, cz);
-        let half = Vec3::new(
-            scratch.mesh_cache.hx[ei],
-            scratch.mesh_cache.hy[ei],
-            scratch.mesh_cache.hz[ei],
-        );
-        if self.collect_shadow_casters && meta.cast_shadow() {
+        let bounded = (cref.flags & REF_FRUSTUM_CULLED) != 0;
+        let center = Vec3::from_array(center_arr);
+        if self.collect_shadow_casters && (cref.flags & REF_CAST_SHADOW) != 0 {
             scratch.visible_casters.push(VisibleCaster {
                 batch_id,
                 batch_order: cref.batch_order,
                 inst_idx: start,
+                cache_entry_idx: cref.entry_idx,
                 cutout: run.cutout,
                 bounded,
                 center,
@@ -708,6 +803,7 @@ impl OpaqueEmitState<'_> {
                 batch_id: item.batch_id,
                 batch_order: item.batch_order as u32,
                 inst_idx: start,
+                cache_entry_idx: u32::MAX,
                 cutout: item
                     .alpha_masked
                     .then_some((item.tex, item.pipeline.double_sided)),
@@ -821,10 +917,12 @@ impl Renderer {
             };
             scratch.visible_casters.reserve(total);
         }
+        let use_vis_payload = scratch.opaque_vis_payload.len() == scratch.opaque_cached.len();
         let mut emit = OpaqueEmitState {
             batches: &mut self.batches,
             motion: &mut self.motion,
             track_motion,
+            use_vis_payload,
             outline_mesh_draws: &mut self.outline_mesh_draws,
             opaque_draws: &mut self.opaque_draws,
             samples,
@@ -891,8 +989,27 @@ mod tests {
         expected.sort_by_key(|&(k, _)| k);
 
         let mut alt = Vec::new();
-        radix_sort_22bit(&mut items, &mut alt);
+        let fk = items[0].0;
+        let or_diff = items.iter().fold(0_u64, |acc, &(k, _)| acc | (k ^ fk));
+        radix_sort_22bit(&mut items, &mut alt, or_diff);
         assert_eq!(items, expected);
+
+        // Also test single-pass low-11-bit-only and high-11-bit-only shortcuts.
+        for shift in [0_u32, 11] {
+            let mut single: Vec<(u64, u32)> = (0..256_u32)
+                .map(|i| {
+                    let h = relic_core::math::hash(i as i32, 19);
+                    let digit = (((h * 2048.0) as u64) & 0x7ff) << shift;
+                    (hi_prefix | digit, i)
+                })
+                .collect();
+            let mut exp_single = single.clone();
+            exp_single.sort_by_key(|&(k, _)| k);
+            let fk_s = single[0].0;
+            let diff_s = single.iter().fold(0_u64, |acc, &(k, _)| acc | (k ^ fk_s));
+            radix_sort_22bit(&mut single, &mut alt, diff_s);
+            assert_eq!(single, exp_single);
+        }
     }
 
     #[test]

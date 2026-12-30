@@ -769,6 +769,20 @@ impl Scene {
         self.graph.set_trs_if_changed(id, position, rotation, scale)
     }
 
+    /// Updates `id`'s local `(position, rotation)` in one slot lookup, invalidating cached world
+    /// matrices only when at least one component bit differs and preserving cached visibility.
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_pose_if_changed(
+        &mut self,
+        id: NodeId,
+        position: Vec3,
+        rotation: glam::Quat,
+    ) -> bool {
+        self.graph
+            .set_trs_if_changed(id, Some(position), Some(rotation), None)
+    }
+
     /// Sets `id`'s local visibility flag (hiding or showing its whole subtree).
     pub fn set_visible(&mut self, id: NodeId, visible: bool) -> bool {
         self.graph.set_visible(id, visible)
