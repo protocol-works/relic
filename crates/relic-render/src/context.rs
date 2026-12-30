@@ -201,6 +201,49 @@ pub fn supports_pipeline_cache(device: &wgpu::Device) -> bool {
     device.features().contains(PIPELINE_CACHE_FEATURES)
 }
 
+/// Optional [`wgpu::Features`] flags enabling fixed-size WGSL
+/// `binding_array<texture_2d<f32>, N>` bindless texture tables with dynamic / non-uniform
+/// per-draw and per-fragment indexing (`NonUniformResourceIndex` on DX12,
+/// `SPV_EXT_descriptor_indexing` on Vulkan, Tier 2 argument buffers on Metal 3).
+pub const BINDLESS_TEXTURE_FEATURES: wgpu::Features = wgpu::Features::TEXTURE_BINDING_ARRAY
+    .union(wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
+
+/// Returns the subset of [`BINDLESS_TEXTURE_FEATURES`] supported by `adapter` (always masked by
+/// `adapter.features()`).
+#[inline]
+pub fn supported_bindless_texture_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & BINDLESS_TEXTURE_FEATURES
+}
+
+/// Returns `true` when `device` was created with [`BINDLESS_TEXTURE_FEATURES`] enabled, allowing
+/// [`crate::BindlessTextureTable`] and [`crate::BindlessMeshPass`].
+#[inline]
+pub fn supports_bindless_textures(device: &wgpu::Device) -> bool {
+    device.features().contains(BINDLESS_TEXTURE_FEATURES)
+}
+
+/// Optional [`wgpu::Features`] flag enabling GPU-driven draw counts via
+/// `RenderPass::multi_draw_indirect_count` and `RenderPass::multi_draw_indexed_indirect_count`
+/// (`VK_KHR_draw_indirect_count` / D3D12 `ExecuteIndirect` with count buffer).
+pub const MULTI_DRAW_INDIRECT_COUNT_FEATURES: wgpu::Features =
+    wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
+
+/// Returns [`MULTI_DRAW_INDIRECT_COUNT_FEATURES`] if `adapter` supports GPU-driven indirect draw
+/// counts, or [`wgpu::Features::empty()`] otherwise.
+#[inline]
+pub fn supported_multi_draw_indirect_count_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & MULTI_DRAW_INDIRECT_COUNT_FEATURES
+}
+
+/// Returns `true` when `device` was created with [`MULTI_DRAW_INDIRECT_COUNT_FEATURES`] enabled,
+/// allowing `RenderPass::multi_draw_indexed_indirect_count`.
+#[inline]
+pub fn supports_multi_draw_indirect_count(device: &wgpu::Device) -> bool {
+    device
+        .features()
+        .contains(MULTI_DRAW_INDIRECT_COUNT_FEATURES)
+}
+
 /// Errors raised by `relic-render`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderError {
@@ -263,6 +306,8 @@ pub struct GpuContextOptions {
     subgroups: bool,
     multiview: bool,
     pipeline_cache: bool,
+    bindless_textures: bool,
+    multi_draw_indirect_count: bool,
 }
 
 impl GpuContextOptions {
@@ -414,6 +459,47 @@ impl GpuContextOptions {
         self.pipeline_cache
     }
 
+    /// Enables fixed-size `binding_array<texture_2d<f32>, N>` bindless texture tables and
+    /// non-uniform sampled-texture array indexing ([`BINDLESS_TEXTURE_FEATURES`]) when the adapter
+    /// offers them, allowing [`crate::BindlessTextureTable`] and [`crate::BindlessMeshPass`].
+    ///
+    /// Nothing is required of the adapter: one without descriptor indexing or Tier 2 argument
+    /// buffers yields a device without the features and [`supports_bindless_textures`] reports
+    /// `false`.
+    #[inline]
+    #[must_use]
+    pub fn with_bindless_textures(mut self, bindless_textures: bool) -> Self {
+        self.bindless_textures = bindless_textures;
+        self
+    }
+
+    /// Whether bindless texture arrays are requested ([`Self::with_bindless_textures`]).
+    #[inline]
+    pub fn bindless_textures(&self) -> bool {
+        self.bindless_textures
+    }
+
+    /// Enables GPU-driven multi-draw indirect count ([`MULTI_DRAW_INDIRECT_COUNT_FEATURES`]) when
+    /// the adapter offers it, allowing [`crate::BindlessMeshPass`] to issue
+    /// `RenderPass::multi_draw_indexed_indirect_count`.
+    ///
+    /// Nothing is required of the adapter: one without draw-indirect-count (such as Metal) yields
+    /// a device without the feature and falls back cleanly to
+    /// `RenderPass::multi_draw_indexed_indirect`.
+    #[inline]
+    #[must_use]
+    pub fn with_multi_draw_indirect_count(mut self, multi_draw_indirect_count: bool) -> Self {
+        self.multi_draw_indirect_count = multi_draw_indirect_count;
+        self
+    }
+
+    /// Whether GPU-driven multi-draw indirect count is requested
+    /// ([`Self::with_multi_draw_indirect_count`]).
+    #[inline]
+    pub fn multi_draw_indirect_count(&self) -> bool {
+        self.multi_draw_indirect_count
+    }
+
     /// The optional features these options ask of `adapter`, masked to what it offers.
     fn features(&self, adapter: &wgpu::Adapter) -> wgpu::Features {
         let mut features = wgpu::Features::empty();
@@ -437,6 +523,12 @@ impl GpuContextOptions {
         }
         if self.pipeline_cache {
             features |= supported_pipeline_cache_features(adapter);
+        }
+        if self.bindless_textures {
+            features |= supported_bindless_texture_features(adapter);
+        }
+        if self.multi_draw_indirect_count {
+            features |= supported_multi_draw_indirect_count_features(adapter);
         }
         features
     }
@@ -780,5 +872,13 @@ mod tests {
         let both = compute.with_texture_compression(true);
         assert_eq!(both.with_compute(false), compressed);
         assert_eq!(both.with_texture_compression(false), compute);
+
+        let bindless = none.with_bindless_textures(true);
+        assert!(bindless.bindless_textures() && !bindless.multi_draw_indirect_count());
+        assert_eq!(bindless.with_bindless_textures(false), none);
+
+        let mdi_count = none.with_multi_draw_indirect_count(true);
+        assert!(mdi_count.multi_draw_indirect_count() && !mdi_count.bindless_textures());
+        assert_eq!(mdi_count.with_multi_draw_indirect_count(false), none);
     }
 }
