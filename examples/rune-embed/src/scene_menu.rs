@@ -100,7 +100,9 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
             "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod"
             | "meshlet-lod" | "meshlet-instanced" => SceneCategory::Geometry,
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
-            | "stereo-xr" | "character-rig" | "character-lab" => SceneCategory::Systems,
+            | "stereo-xr" | "character-rig" | "character-lab" | "spatial-audio" => {
+                SceneCategory::Systems
+            }
             _ => SceneCategory::Systems,
         },
     }
@@ -159,6 +161,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "stereo-xr" => "Side-by-side & anaglyph XR stereo",
             "character-rig" => "IK, inertialization, spring cape & DQS skinning",
             "character-lab" => "Procedural SDF creatures, geodesic bind & IK",
+            "spatial-audio" => "Binaural ITD/ILD, BVH occlusion & reverb",
             _ => id.info().summary,
         },
     }
@@ -221,6 +224,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "stereo-xr",
             "character-rig",
             "character-lab",
+            "spatial-audio",
         ],
     };
     let mut out = Vec::with_capacity(ordered_ids.len());
@@ -704,7 +708,7 @@ mod tests {
         assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 15);
         assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 12);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 8);
-        assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 8);
+        assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 9);
     }
 
     #[test]

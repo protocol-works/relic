@@ -16,6 +16,7 @@
 //! | [`core`] | `relic-core` — keyed `Scene`, `NodeMut`, `SceneHost` / `Cx3d` (`.init_with` + `.sync_with` + `prune_scope`), `Mesh`, `VatMesh`, `GeometryVideo`, `SkinnedMesh`, `InstancedMesh`, `BatchedMesh`, `Lod`, `Bvh`, `Frustum`, `Curve` / `Shape2D` / `ExtrudeGeometry` / `TubeGeometry` / `LatheGeometry`, `Font` / `TextGeometry` / `SdfFontAtlas`, `AnimationMixer`, OBJ/glTF/GLB/`.hdr` loaders, `StandardMaterial` / `PhysicalMaterial`, `EnvironmentMap`, `TransformControls`, `DecalGeometry`, debug helpers, UI anchors, `ShaderMaterial`, `Texture2D`, lights, `Sprite`, `LineSegments`, `Points`, cameras, `Raycaster` | no |
 //! | [`physics`] | `relic-physics` — deterministic `PhysicsWorld` (`RigidBody`, `PhysicsShape`, `DistanceJoint`, `HingeJoint`, raycast/sweep/character/vehicle queries), 1D/3D damped springs, `SpringCamera`, and the `MapControls` / `ArcballControls` / `FlyControls` camera rigs | no |
 //! | `anim` | `relic-anim` (opt-in `feature = "anim"`) — topological `Rig`, `LocalPose` / `ModelPose`, `PoseClip` + `AnimEvent`, critically-damped `Inertializer`, `AnimStateMachine` + `BlendSpace1D` / `BlendSpace2D`, Two-Bone / FABRIK / Look-At IK, stride & orientation warping, `SpringBoneChain`, and `MotionDatabase` motion matching | no |
+//! | `audio` | `relic-audio` (opt-in `feature = "audio"`) — deterministic 3D `AudioWorld`, `AudioClip`, `AudioListener`, `AudioSource`, binaural Woodworth ITD + head-shadow ILD panning, Doppler pitch shift, BVH-raycasted acoustic occlusion, `ReverbZone` / `ReverbPreset` stereo feedback reverb, and zero-allocation `mix_stereo` | no |
 //! | [`render`] | `relic-render` — `Renderer`, `RenderStats`, `EmbeddedViewport`, `ViewportPool`, `IblCache` / `SkyboxPass` / `TransmissionGrabChain`, `EffectComposer` (+ `OutlineConfig`), `VatMeshPass`, `SkinnedMeshPass`, `InstancedMeshPass`, 16-tile CSM/omnidirectional `ShadowAtlas`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `SplatPass` (3D Gaussian splats), `RibbonPass`, `OffscreenTarget`, `BlitPass`, and opt-in `compute` (`GpuParticleSystem`, `GpuSpringCloth`) | yes |
 //!
 //! Most programs only need the [`prelude`]:
@@ -284,6 +285,11 @@
 /// and motion matching (the `relic-anim` crate; requires the `anim` cargo feature).
 #[cfg(feature = "anim")]
 pub use relic_anim as anim;
+/// Deterministic 3D spatial audio engine: binaural ITD/ILD panning, Doppler, BVH acoustic
+/// occlusion, reverb zones, and zero-allocation stereo mixing (the `relic-audio` crate; requires
+/// the `audio` cargo feature).
+#[cfg(feature = "audio")]
+pub use relic_audio as audio;
 /// Procedural SDF character & creature synthesis, Dual Surface Nets, Geodesic Voxel Binding skin
 /// weights, and morphology-agnostic IK locomotion (the `relic-character` crate; requires the
 /// `character` cargo feature).
@@ -327,6 +333,13 @@ pub mod prelude {
         TwoBoneIkConfig, apply_orientation_warp, apply_stride_warp, apply_twist_bone,
         apply_twist_chain, audit_clip, audit_clip_with_thresholds, audit_transitions,
         search_best_frame, solve_fabrik, solve_look_at_chain, solve_two_bone_ik,
+    };
+    #[cfg(feature = "audio")]
+    pub use relic_audio::{
+        AttenuationModel, AudioClip, AudioListener, AudioMixStats, AudioSource, AudioSourceId,
+        AudioWorld, DEFAULT_SAMPLE_RATE, DEFAULT_SPEED_OF_SOUND, HEAD_RADIUS_METERS,
+        MAX_ITD_SECONDS, OcclusionRay, PlaybackState, ReverbParams, ReverbPreset, ReverbShape,
+        ReverbZone, ReverbZoneId,
     };
     #[cfg(feature = "character")]
     pub use relic_character::{
@@ -680,5 +693,35 @@ mod compute_prelude_tests {
         let _fn_ptr: fn(&wgpu::Device) -> bool = supports_compute;
         let _sys_opt: Option<GpuParticleSystem> = None;
         let _cloth_opt: Option<GpuSpringCloth> = None;
+    }
+}
+
+#[cfg(all(test, feature = "audio"))]
+mod audio_prelude_tests {
+    use crate::prelude::*;
+
+    #[test]
+    fn prelude_reexports_spatial_audio_types() {
+        let mut world = AudioWorld::new();
+        world.set_listener(AudioListener::new());
+        let zone = world.add_reverb_zone(ReverbZone::box_centered(
+            Vec3::ZERO,
+            Vec3::splat(6.0),
+            ReverbPreset::Cathedral,
+        ));
+        let clip = AudioClip::sine_tone(440.0, 0.05, DEFAULT_SAMPLE_RATE);
+        let src = world.add_source(
+            AudioSource::new(clip)
+                .with_xyz(-2.0, 0.0, -2.0)
+                .with_attenuation(AttenuationModel::InverseDistance),
+        );
+        let mut buf = [0.0_f32; 128];
+        world.mix_stereo(DEFAULT_SAMPLE_RATE, &mut buf);
+        assert_eq!(world.stats().active_zone, Some(zone));
+        assert!(world.stats().left_rms > world.stats().right_rms);
+        assert_eq!(
+            world.source(src).expect("src").state,
+            PlaybackState::Playing
+        );
     }
 }
