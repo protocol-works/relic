@@ -306,10 +306,12 @@ impl Renderer {
         for i in 0..self.opaque_reuse.materials.len() {
             let used = self.opaque_reuse.materials[i];
             let ms = &mut cache.mat_slots[used.slot as usize];
+            let saved_fp = ms.max_footprint_px;
             let now = self.touch_cached_mat_slot(device, queue, scene, ms, view_gen, frame);
             if (now.tex, now.pipeline, now.profile) != (used.tex, used.pipeline, used.profile) {
                 return false;
             }
+            self.record_mat_tex_demand(now.tex, saved_fp, frame);
         }
         if reordered {
             // Meshes prepared outside the cache touched their batches in between when recorded.

@@ -533,9 +533,8 @@ impl Renderer {
         queue: &wgpu::Queue,
         scene: &Scene,
         worlds: &[Mat4],
+        camera: &relic_core::Camera,
         camera_frustum: &Frustum,
-        eye: glam::Vec3,
-        forward: glam::Vec3,
         collect_shadow_casters: bool,
         is_node_outlined: impl Fn(NodeId) -> bool,
         frame: u64,
@@ -545,6 +544,8 @@ impl Renderer {
         sorted: &mut Vec<SortedItem>,
         caster_bounds: &mut Bounds,
     ) {
+        let eye = camera.eye;
+        let forward = camera.forward();
         let view_depth = |p: glam::Vec3| (p - eye).dot(forward);
         let mirror_pass = self.offscreen.is_mirror_pass();
         let max_draw_distance = self.offscreen.max_draw_distance();
@@ -656,6 +657,21 @@ impl Renderer {
             };
             let (material, lightmap) = (&entry.material, entry.lightmap);
             let tex = self.resolve_mesh_textures(device, queue, scene, material, lightmap, frame);
+            if self.textures.streaming().enabled && tex != super::material_cache::NO_TEXTURES {
+                let fp = match world_aabb.filter(|_| entry.frustum_culled) {
+                    Some(wb) => {
+                        let (c, r) = relic_core::bounding_sphere_of_aabb(wb);
+                        relic_core::projected_texture_footprint_px(
+                            camera,
+                            c,
+                            r,
+                            self.effective_viewport_height_px(),
+                        )
+                    }
+                    None => f32::INFINITY,
+                };
+                self.record_mat_tex_demand(tex, fp, frame);
+            }
             let lightmap = lightmap.filter(|_| self.material_bgs.is_lightmapped(tex));
             let (world_scale, world_rot, world_pos) = world.to_scale_rotation_translation();
             let eval_mode = select_vat_eval_mode(

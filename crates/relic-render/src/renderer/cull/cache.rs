@@ -157,6 +157,8 @@ fn intern_mat_slot(
         is_alpha_masked: material.is_alpha_masked(),
         resolved: None,
         last_touched_view: 0,
+        max_footprint_px: 0.0,
+        demand_view: 0,
     });
     bucket.push(slot);
     slot

@@ -51,6 +51,13 @@ pub(super) struct LitFrameState {
     pub(super) dynamic_bounce_lights: Vec<relic_core::PointLight>,
 }
 
+impl LitFrameState {
+    #[inline]
+    pub(super) fn invalidate_gobo_keys(&mut self, changed_keys: &[u64]) {
+        self.gobo.invalidate_keys(changed_keys);
+    }
+}
+
 /// A shadow slot assignment collected while building lights.
 #[derive(Clone, Copy, Debug)]
 struct ShadowAssignment {

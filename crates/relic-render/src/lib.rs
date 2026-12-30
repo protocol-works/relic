@@ -242,13 +242,16 @@ pub use relic_core::{
 pub use relic_core::{
     CAUSTIC_INV_LAMBDA_UM2, CAUSTIC_WAVELENGTH_NM, CausticConfig, CausticEmitter,
     CausticEmitterShape, DEFAULT_CAUSTIC_MAP_RESOLUTION, DEFAULT_CAUSTIC_PHOTON_GRID,
-    DEFAULT_IMPOSTOR_GRID_SIZE, DEFAULT_IMPOSTOR_TILE_SIZE, ImpostorAtlas, ImpostorBakeConfig,
-    ImpostorBakePart, ImpostorInstance, MAX_CAUSTIC_EMITTERS, MAX_CAUSTIC_MAP_RESOLUTION,
-    MAX_CAUSTIC_PHOTON_GRID, MAX_IMPOSTOR_GRID_SIZE, MAX_IMPOSTOR_TILE_SIZE,
-    MIN_CAUSTIC_MAP_RESOLUTION, MIN_CAUSTIC_PHOTON_GRID, MIN_IMPOSTOR_GRID_SIZE,
-    MIN_IMPOSTOR_TILE_SIZE, OctahedralBlend, OctahedralImpostor, OctahedralImpostorEntry,
-    OctahedralMode, OitMode, cauchy_ior_rgb, hemi_oct_decode, hemi_oct_encode, impostor_cell_basis,
-    oct_decode, oct_encode,
+    DEFAULT_IMPOSTOR_GRID_SIZE, DEFAULT_IMPOSTOR_TILE_SIZE, DEFAULT_STREAMING_EVICT_AFTER_FRAMES,
+    DEFAULT_STREAMING_MIN_RESIDENT_DIM, DEFAULT_STREAMING_UPLOAD_BUDGET_BYTES,
+    DEFAULT_STREAMING_VRAM_BUDGET_BYTES, ImpostorAtlas, ImpostorBakeConfig, ImpostorBakePart,
+    ImpostorInstance, MAX_CAUSTIC_EMITTERS, MAX_CAUSTIC_MAP_RESOLUTION, MAX_CAUSTIC_PHOTON_GRID,
+    MAX_IMPOSTOR_GRID_SIZE, MAX_IMPOSTOR_TILE_SIZE, MIN_CAUSTIC_MAP_RESOLUTION,
+    MIN_CAUSTIC_PHOTON_GRID, MIN_IMPOSTOR_GRID_SIZE, MIN_IMPOSTOR_TILE_SIZE, OctahedralBlend,
+    OctahedralImpostor, OctahedralImpostorEntry, OctahedralMode, OitMode, TextureStreamingConfig,
+    TextureStreamingStats, cauchy_ior_rgb, desired_mip_level, hemi_oct_decode, hemi_oct_encode,
+    impostor_cell_basis, oct_decode, oct_encode, projected_aabb_instance_footprint_px,
+    projected_texture_footprint_px,
 };
 #[cfg(feature = "dust-motes")]
 pub use relic_core::{
