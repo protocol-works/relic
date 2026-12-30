@@ -144,6 +144,15 @@ pub(super) struct GoboAtlasCache {
 }
 
 impl GoboAtlasCache {
+    /// Forces a multi-gobo atlas re-blit if any cached gobo texture is in `changed_keys`.
+    pub(super) fn invalidate_keys(&mut self, changed_keys: &[u64]) {
+        if let Some(atlas) = &mut self.atlas
+            && atlas.cached_keys.iter().any(|k| changed_keys.contains(k))
+        {
+            atlas.cached_keys.clear();
+        }
+    }
+
     /// Resolves `pending` gobo requests into uniform slots (`gobos`, `light_gobo_slots`) and an
     /// optional `@group(0)` texture binding (`None` when no gobo is active).
     pub(super) fn resolve(

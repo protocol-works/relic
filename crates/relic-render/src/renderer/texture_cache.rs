@@ -6,12 +6,16 @@
 use std::sync::OnceLock;
 
 use glam::Vec3;
-use relic_core::{Scene, Texture2D, TextureFilter, TextureId, full_mip_level_count, mip_extent};
+use relic_core::{
+    Scene, Texture2D, TextureFilter, TextureId, TextureStreamingConfig, TextureStreamingStats,
+    full_mip_level_count, mip_extent,
+};
 
 use super::{Cached, FastHashMap, Renderer};
 use crate::texture::{GpuTexture2D, GpuTextureDesc, MipGenerator};
 
 mod kept;
+mod streaming;
 
 pub use kept::KeptTextures;
 pub(super) use kept::STAND_IN;
@@ -71,12 +75,23 @@ impl TextureBudget {
 enum PendingUpload {
     /// Base level `0` is already uploaded; generate mip levels `1..`.
     MipsOnly,
+    /// Base level `0` of a tangent-space normal map is uploaded; generate re-normalized mip levels
+    /// `1..`.
+    NormalMips,
     /// Full-resolution level `0` was uploaded to `staging`; downsample `skip_levels` halvings into
     /// the capped persistent texture's level `0`, then generate its remaining mips.
     Downsample {
         staging: wgpu::Texture,
         skip_levels: u32,
         normal_map: bool,
+    },
+    /// Copy `level_count` mip levels from `source` (`src_base_level..`) into the destination
+    /// texture (`dst_base_level..`) on the GPU.
+    CopyMipRange {
+        source: wgpu::Texture,
+        src_base_level: u32,
+        dst_base_level: u32,
+        level_count: u32,
     },
     /// Copy the first `levels` levels from `source`, which holds the same texels with the other
     /// sRGB flag, then generate the rest.
@@ -95,6 +110,7 @@ impl PendingUpload {
         let (levels, srgb) = (gpu.mip_level_count(), gpu.format().is_srgb());
         match self {
             Self::MipsOnly => mips.encode_mips(device, encoder, gpu.texture(), levels, srgb),
+            Self::NormalMips => mips.encode_normal_mips(device, encoder, gpu.texture(), levels),
             Self::Downsample {
                 staging,
                 skip_levels,
@@ -107,6 +123,20 @@ impl PendingUpload {
                     skip_levels,
                     gpu,
                     normal_map,
+                );
+            }
+            Self::CopyMipRange {
+                source,
+                src_base_level,
+                dst_base_level,
+                level_count,
+            } => {
+                gpu.encode_copy_mip_range(
+                    encoder,
+                    &source,
+                    src_base_level,
+                    dst_base_level,
+                    level_count,
                 );
             }
             Self::Reread {
@@ -156,6 +186,10 @@ pub(super) struct TextureCache {
     /// Keys in `map` that still need GPU downsampling and/or mip-chain generation encoded.
     pending_mips: Vec<PendingMipWork>,
     budget: TextureBudget,
+    streaming: TextureStreamingConfig,
+    stream_entries: FastHashMap<u64, streaming::StreamEntry>,
+    streaming_stats: TextureStreamingStats,
+    streaming_changed_this_frame: bool,
     targets: FastHashMap<u64, GpuTexture2D>,
     bound_targets: FastHashMap<TextureId, u64>,
     hidden_target: Option<u64>,
@@ -181,7 +215,9 @@ impl TextureCache {
         let kept = &self.kept;
         self.map.retain(|key, _| kept.holds(*key));
         self.linear_copies.retain(|_, copy| kept.holds(*copy));
+        self.stream_entries.retain(|key, _| kept.holds(*key));
         self.pending_mips.clear();
+        self.refresh_live_streaming_counts();
         true
     }
 
@@ -267,6 +303,25 @@ impl TextureCache {
         if !tex.has_pixels() {
             return Some(self.resolve_released(device, queue, tex, false, frame));
         }
+        if self.streaming.enabled {
+            let kind = if normal_map {
+                streaming::StreamTexKind::Normal
+            } else {
+                streaming::StreamTexKind::Standard
+            };
+            self.upload_initial_stream_entry(
+                device,
+                queue,
+                id,
+                tex,
+                key,
+                kind,
+                "relic-scene-texture",
+                frame,
+            );
+            self.kept.found(key);
+            return Some(key);
+        }
         let (gpu, pending) = upload_with_budget_deferred(
             &self.mips,
             device,
@@ -283,6 +338,7 @@ impl TextureCache {
 
     /// Takes a new upload in, with the work it still needs.
     fn insert(&mut self, key: u64, gpu: GpuTexture2D, pending: Option<PendingUpload>, frame: u64) {
+        self.pending_mips.retain(|item| item.key != key);
         self.map.insert(key, Cached::new(gpu, frame));
         if let Some(work) = pending {
             self.pending_mips.push(PendingMipWork { key, work });
@@ -313,6 +369,29 @@ impl TextureCache {
         }
         if !tex.has_pixels() {
             return Some(self.resolve_released(device, queue, tex, true, frame));
+        }
+        if self.streaming.enabled {
+            let copy = if tex.has_cpu_mipmaps() {
+                tex.clone()
+                    .with_mip_levels(std::iter::empty::<Vec<u8>>())
+                    .with_srgb(false)
+                    .content_id()
+            } else {
+                tex.clone().with_srgb(false).content_id()
+            };
+            self.upload_initial_stream_entry(
+                device,
+                queue,
+                id,
+                tex,
+                copy,
+                streaming::StreamTexKind::LinearOverride,
+                "relic-scene-texture-linear",
+                frame,
+            );
+            self.kept.found(key);
+            self.linear_copies.insert(key, copy);
+            return Some(copy);
         }
         let linear = tex.clone().with_srgb(false);
         let copy = linear.content_id();
@@ -371,6 +450,9 @@ impl TextureCache {
             .retain(|key, t| fresh(t.last_used) || kept.holds(*key));
         let map = &self.map;
         self.linear_copies.retain(|_, copy| map.contains_key(copy));
+        self.stream_entries.retain(|key, _| map.contains_key(key));
+        self.pending_mips.retain(|item| map.contains_key(&item.key));
+        self.refresh_live_streaming_counts();
     }
 
     /// Uploads `texture` as a GPU texture the caller keeps, with its mip chain.
@@ -838,7 +920,7 @@ impl Renderer {
     }
 
     /// Drops every bind group made from the cached textures, after some of them were replaced.
-    fn forget_texture_bindings(&mut self) {
+    pub(super) fn forget_texture_bindings(&mut self) {
         self.material_bgs.clear();
         self.material_bg_generation = self.material_bg_generation.wrapping_add(1);
         self.lightmaps.evict(&self.material_bgs);
