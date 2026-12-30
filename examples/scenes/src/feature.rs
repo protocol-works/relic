@@ -14,6 +14,7 @@ mod batching;
 mod camera_rigs;
 mod character_lab;
 mod character_rig;
+mod cine_sequencer;
 mod cloud_godrays;
 mod dispersion_decals;
 mod dust_motes;
@@ -68,6 +69,7 @@ pub use batching::Batching;
 pub use camera_rigs::{CameraRigs, RigKind};
 pub use character_lab::{CharacterArchetype, CharacterLab};
 pub use character_rig::CharacterRig;
+pub use cine_sequencer::{CineSequencerScene, CineViewMode};
 pub use cloud_godrays::CloudGodRaysSanctuary;
 pub use dispersion_decals::DispersionDecals;
 pub use dust_motes::DustMotesAtrium;
@@ -311,6 +313,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: NavMeshCrowd::INFO,
         build: || Box::new(NavMeshCrowd::new()),
+    },
+    FeatureEntry {
+        info: CineSequencerScene::INFO,
+        build: || Box::new(CineSequencerScene::new()),
     },
 ];
 
@@ -743,6 +749,20 @@ pub struct FeatureSsr {
     pub temporal: bool,
 }
 
+/// Physical thin-lens depth-of-field bokeh settings a feature scene asks its host to apply (see
+/// [`FeatureScene::bokeh`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureBokeh {
+    /// Focus plane distance in world units (meters).
+    pub focus_distance: f32,
+    /// Lens focal length in millimeters.
+    pub focal_length_mm: f32,
+    /// Lens aperture f-number (`f/N`; smaller values blur more).
+    pub aperture_fstop: f32,
+    /// Maximum blur radius as a fraction of viewport height.
+    pub max_blur: f32,
+}
+
 /// Opt-in screen-space anamorphic lens flare & chromatic ghosts settings a feature scene asks
 /// its host to apply (see [`FeatureScene::lens_flare`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1015,6 +1035,11 @@ pub trait FeatureScene {
 
     /// Screen-space reflection parameters the host should apply right now, if any.
     fn ssr(&self) -> Option<FeatureSsr> {
+        None
+    }
+
+    /// Physical thin-lens depth-of-field bokeh parameters the host should apply right now, if any.
+    fn bokeh(&self) -> Option<FeatureBokeh> {
         None
     }
 

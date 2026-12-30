@@ -353,16 +353,18 @@ pub mod prelude {
         AnimationClip, AnimationMixer, ArcLengthTable, AssetError, AtmosphereConfig,
         BackgroundClickHandler, BakeSettings, BatchedMesh, BatchedMeshEntry, Bevel, BlendMode,
         BoxGeometry, BoxHelper, Bvh, BvhHelper, BvhStats, BvhTraverseStats, CAUSTIC_INV_LAMBDA_UM2,
-        CAUSTIC_WAVELENGTH_NM, Camera, CameraView, CapsuleGeometry, CatmullRomCurve,
-        CatmullRomCurve2, CatmullRomCurve3, CatmullRomKind, CausticConfig, CausticEmitter,
-        CausticEmitterShape, ClipId, Collider, ColliderShape, ColorHookValues, CompressedFamily,
-        CompressedFormat, CompressedTexture, ConeGeometry, CubeCamera, CubeCameraId,
-        CubicBezierCurve, CubicBezierCurve2, CubicBezierCurve3, CubicKeyframes, CubicMorphValues,
-        Curve, Curve2, Curve3, CurveFrames, CurvePath, CurvePath2, CurvePath3, CurvePoint, Cx3d,
-        CylinderGeometry, DEFAULT_ALPHA_MIP_SCALE, DEFAULT_ARC_DIVISIONS,
-        DEFAULT_CAUSTIC_MAP_RESOLUTION, DEFAULT_CAUSTIC_PHOTON_GRID, DEFAULT_CREASE_ANGLE,
-        DEFAULT_CURVE_SEGMENTS, DEFAULT_DECAL_NORMAL_OFFSET, DEFAULT_IMPOSTOR_GRID_SIZE,
-        DEFAULT_IMPOSTOR_TILE_SIZE, DEFAULT_STREAMING_EVICT_AFTER_FRAMES,
+        CAUSTIC_WAVELENGTH_NM, Camera, CameraShake, CameraShakeSample, CameraView, CapsuleGeometry,
+        CatmullRomCurve, CatmullRomCurve2, CatmullRomCurve3, CatmullRomKind, CausticConfig,
+        CausticEmitter, CausticEmitterShape, CineEvent, CineKeyframe, CinePlayback, CinePose,
+        CineSequencer, CineShot, CineStepOutput, ClipId, Collider, ColliderShape, ColorHookValues,
+        CompressedFamily, CompressedFormat, CompressedTexture, ConeGeometry, CubeCamera,
+        CubeCameraId, CubicBezierCurve, CubicBezierCurve2, CubicBezierCurve3, CubicKeyframes,
+        CubicMorphValues, Curve, Curve2, Curve3, CurveFrames, CurvePath, CurvePath2, CurvePath3,
+        CurvePoint, Cx3d, CylinderGeometry, DEFAULT_ALPHA_MIP_SCALE, DEFAULT_ARC_DIVISIONS,
+        DEFAULT_CAUSTIC_MAP_RESOLUTION, DEFAULT_CAUSTIC_PHOTON_GRID, DEFAULT_CINE_F_STOP,
+        DEFAULT_CINE_FOV_RAD, DEFAULT_CREASE_ANGLE, DEFAULT_CURVE_SEGMENTS,
+        DEFAULT_DECAL_NORMAL_OFFSET, DEFAULT_IMPOSTOR_GRID_SIZE, DEFAULT_IMPOSTOR_TILE_SIZE,
+        DEFAULT_SHAKE_DECAY_RATE, DEFAULT_SHAKE_FREQUENCY_HZ, DEFAULT_STREAMING_EVICT_AFTER_FRAMES,
         DEFAULT_STREAMING_MIN_RESIDENT_DIM, DEFAULT_STREAMING_UPLOAD_BUDGET_BYTES,
         DEFAULT_STREAMING_VRAM_BUDGET_BYTES, DEFAULT_TEXT_CURVE_SEGMENTS, DEFAULT_XR_FAR,
         DEFAULT_XR_IPD_METERS, DEFAULT_XR_NEAR, Decal, DecalEntry, DecalGeometry, DecalMode,
@@ -400,28 +402,29 @@ pub mod prelude {
         SphereGeometry, SplatDepthSorter, SplatTransparencyMode, SpotLight, Sprite, SpriteEntry,
         StandardMaterial, SurfaceWeathering, SweepOptions, TextAlign, TextGeometry, TextGlyph,
         TextLayout, TextMesh, TextOptions, Texture2D, TextureFilter, TextureId,
-        TextureStreamingConfig, TextureStreamingStats, TextureWrap, TorusGeometry, TrackTarget,
-        TrackValues, Transform, TransformControls, TriangleHit, TubeAreaLight, TubeGeometry,
-        TubeOptions, UnwrapOptions, VatMesh, VatMeshEntry, VatSource, Vertex, Water, WaterCourse,
-        WaterEntry, WaterSection, WaterSurface, WaveLayer, WorldOrigin, XrButtons,
+        TextureStreamingConfig, TextureStreamingStats, TextureWrap, TimeDilationKey, TorusGeometry,
+        TrackTarget, TrackValues, Transform, TransformControls, TriangleHit, TubeAreaLight,
+        TubeGeometry, TubeOptions, UnwrapOptions, VatMesh, VatMeshEntry, VatSource, Vertex, Water,
+        WaterCourse, WaterEntry, WaterSection, WaterSurface, WaveLayer, WorldOrigin, XrButtons,
         XrControllerState, XrEye, XrFov, XrHand, XrPose, XrStereoViews, XrView,
         bake_irradiance_volume, bake_lightmaps, bake_scene_lightmaps, bounding_sphere_of_aabb,
         box_mesh, capsule_mesh, cauchy_ior_rgb, cone_mesh, cubemap_face_direction, cylinder_mesh,
         dct2_orthonormal, decal_mesh, decode_png, desired_mip_level, encode_png,
-        evaluate_morph_vertices, extrude_along_mesh, extrude_mesh, full_mip_level_count,
-        generate_lightmap_uvs, hemi_oct_decode, hemi_oct_encode, idct2_orthonormal,
-        impostor_cell_basis, lathe_mesh, load_font_from_path, load_glb_from_path,
-        load_glb_from_path_with_options, load_gltf_from_path, load_gltf_from_path_with_options,
-        load_hdr_from_path, load_obj_from_path, load_ply_from_path, load_splats_from_path,
-        mip_extent, mirror_camera, normalize_skin_weights, oct_decode, oct_encode,
-        pack_vat_position_texture, parse_glb, parse_glb_with_options, parse_gltf,
-        parse_gltf_with_options, parse_gltf_with_resolver, parse_hdr, parse_mtl, parse_obj,
-        parse_obj_with_mtl, parse_ply, parse_ply_header, parse_ply_splats, parse_ply_with_options,
-        parse_splat, plane_mesh, projected_aabb_instance_footprint_px,
-        projected_texture_footprint_px, raycast_aabb, raycast_aabb_distance, raycast_sphere,
-        raycast_triangle, sdf_text_mesh, shape_mesh, sphere_mesh, text_mesh, torus_mesh,
-        transform_aabb, triangulate_polygon, tube_mesh, unpack_vat_position_texture,
-        unwrap_lightmap_uvs, vat_carrier_mesh, write_glb, write_hdr, write_obj,
+        evaluate_morph_vertices, extrude_along_mesh, extrude_mesh, frustum_line_segments,
+        full_mip_level_count, generate_lightmap_uvs, hemi_oct_decode, hemi_oct_encode,
+        idct2_orthonormal, impostor_cell_basis, lathe_mesh, load_font_from_path,
+        load_glb_from_path, load_glb_from_path_with_options, load_gltf_from_path,
+        load_gltf_from_path_with_options, load_hdr_from_path, load_obj_from_path,
+        load_ply_from_path, load_splats_from_path, mip_extent, mirror_camera,
+        normalize_skin_weights, oct_decode, oct_encode, pack_vat_position_texture, parse_glb,
+        parse_glb_with_options, parse_gltf, parse_gltf_with_options, parse_gltf_with_resolver,
+        parse_hdr, parse_mtl, parse_obj, parse_obj_with_mtl, parse_ply, parse_ply_header,
+        parse_ply_splats, parse_ply_with_options, parse_splat, plane_mesh,
+        projected_aabb_instance_footprint_px, projected_texture_footprint_px, raycast_aabb,
+        raycast_aabb_distance, raycast_sphere, raycast_triangle, sdf_text_mesh, shape_mesh,
+        sphere_mesh, text_mesh, torus_mesh, transform_aabb, triangulate_polygon, tube_mesh,
+        unpack_vat_position_texture, unwrap_lightmap_uvs, vat_carrier_mesh, write_glb, write_hdr,
+        write_obj,
     };
     #[cfg(feature = "dynamic-bounce")]
     pub use relic_core::{
@@ -707,5 +710,34 @@ mod physics_nav_prelude_tests {
         crowd.set_agent_path(id, path);
         crowd.step(1.0 / 60.0);
         assert_eq!(crowd.agent_count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod sequencer_prelude_tests {
+    use crate::prelude::*;
+
+    #[test]
+    fn prelude_reexports_cine_sequencer_types() {
+        let shot = CineShot::new(
+            "intro",
+            0.0,
+            2.0,
+            CatmullRomCurve3::new(vec![Vec3::new(0.0, 2.0, 5.0), Vec3::new(2.0, 1.5, 4.0)]),
+            CatmullRomCurve3::new(vec![Vec3::ZERO, Vec3::Y]),
+        )
+        .with_fov_keyframes([CineKeyframe::new(0.0, DEFAULT_CINE_FOV_RAD)]);
+        let mut seq = CineSequencer::new()
+            .with_shot(shot)
+            .with_time_dilation(TimeDilationKey::new(0.0, 1.0))
+            .with_event(CineEvent::new("go", 0.0))
+            .with_shake(CameraShake::new());
+        seq.play();
+        assert!(matches!(seq.playback(), CinePlayback::Playing { .. }));
+        let out: CineStepOutput = seq.step(0.5);
+        assert_eq!(out.active_shot, Some(0));
+        let mut cam = PerspectiveCamera::new(0.8, 1.77, 0.1, 20.0);
+        seq.apply_to_camera(&mut cam);
+        assert!(!frustum_line_segments(&cam).vertices.is_empty());
     }
 }

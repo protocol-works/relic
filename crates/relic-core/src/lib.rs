@@ -117,6 +117,7 @@ pub mod rain;
 pub mod raycast;
 pub mod restir_di;
 pub mod scene;
+pub mod sequencer;
 pub mod shape;
 pub mod skin;
 pub mod splat;
@@ -292,6 +293,11 @@ pub use restir_di::{
     MIN_RESTIR_SPATIAL_TAPS, RestirDiConfig,
 };
 pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
+pub use sequencer::{
+    CameraShake, CameraShakeSample, CineEvent, CineKeyframe, CinePlayback, CinePose, CineSequencer,
+    CineShot, CineStepOutput, DEFAULT_CINE_F_STOP, DEFAULT_CINE_FOV_RAD, DEFAULT_SHAKE_DECAY_RATE,
+    DEFAULT_SHAKE_FREQUENCY_HZ, TimeDilationKey, frustum_line_segments,
+};
 pub use shape::{
     DEFAULT_CURVE_SEGMENTS, FillRule, MAX_CURVE_SEGMENTS, Path2D, Shape2D, ShapeGeometry,
     ShapePoints, shape_mesh, triangulate_polygon,

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use relic_example_scenes::{
-    AntiAliasing, ControlInput, ControlKind, Detail, FeatureCinematic, FeatureDeck,
+    AntiAliasing, ControlInput, ControlKind, Detail, FeatureBokeh, FeatureCinematic, FeatureDeck,
     FeatureDynamicBounce, FeatureFroxelFog, FeatureId, FeatureLensFlare, FeatureRain, FeatureScene,
     FeatureSsao, FeatureSsr, FeatureStereoMode, FeatureSubsurface, FeatureToneMapping, FeatureVbgi,
     Gesture, HostSetup, LightShafts, SceneKind,
@@ -202,6 +202,21 @@ fn with_ssr(config: PostProcessConfig, ssr: Option<FeatureSsr>) -> PostProcessCo
             .with_max_distance(ssr.max_distance)
             .with_max_roughness(ssr.max_roughness)
             .with_temporal(ssr.temporal),
+    )
+}
+
+/// `config` with the physical thin-lens depth-of-field bokeh a feature scene asks for.
+fn with_bokeh(config: PostProcessConfig, bokeh: Option<FeatureBokeh>) -> PostProcessConfig {
+    let Some(b) = bokeh else {
+        return config;
+    };
+    config.with_bokeh(
+        BokehConfig::new()
+            .with_enabled(b.max_blur > 0.0)
+            .with_focus_distance(b.focus_distance)
+            .with_focal_length(b.focal_length_mm)
+            .with_aperture_fstop(b.aperture_fstop)
+            .with_max_blur(b.max_blur),
     )
 }
 
@@ -441,6 +456,7 @@ impl AppState {
                 let config = with_lens_flare(config, scene.lens_flare());
                 let config = with_subsurface(config, scene.subsurface());
                 let config = with_rain(config, scene.rain());
+                let config = with_bokeh(config, scene.bokeh());
                 with_ssr(config, scene.ssr())
             }
             _ => config,
