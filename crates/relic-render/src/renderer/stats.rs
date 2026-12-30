@@ -253,6 +253,9 @@ impl Renderer {
         if let Some(restir_di) = &mut self.restir_di {
             restir_di.release_transient_targets();
         }
+        if let Some(sdf_shadows) = &mut self.sdf_shadows {
+            sdf_shadows.release_transient_targets();
+        }
         self.vfx.release_transient_targets();
         #[cfg(feature = "water")]
         if let Some(caustics) = &mut self.spectral_caustics {
@@ -372,6 +375,7 @@ impl Renderer {
                 .as_ref()
                 .map_or(0, crate::shader_pass::ShaderPass::cached_pipeline_count)
             + usize::from(self.shadow_pass.is_some())
+            + usize::from(self.sdf_shadows.is_some())
             + vsm_pipelines
             + usize::from(self.skybox.is_some())
             + self.atmosphere.compiled_pipeline_count()
@@ -652,6 +656,9 @@ impl Renderer {
         }
         if let Some(restir_di) = &self.restir_di {
             tally.add_uniform_pass(restir_di.draw_count(), restir_di.triangle_count());
+        }
+        if let Some(sdf_shadows) = &self.sdf_shadows {
+            tally.add_uniform_pass(sdf_shadows.draw_count(), sdf_shadows.triangle_count());
         }
         #[cfg(feature = "water")]
         if let Some(caustics) = &self.spectral_caustics {

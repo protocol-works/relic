@@ -118,6 +118,7 @@ pub mod rain;
 pub mod raycast;
 pub mod restir_di;
 pub mod scene;
+pub mod sdf_volume;
 pub mod shape;
 pub mod skin;
 pub mod splat;
@@ -176,7 +177,10 @@ pub use bundle::{
     MAX_BUNDLE_NAME_LEN, MeshEncoding, MeshSectionInfo, MeshletSummary, TextureSectionInfo,
     crc32_checksum, fnv1a_64,
 };
-pub use bvh::{Bvh, BvhStats, BvhTraverseStats, raycast_aabb_distance};
+pub use bvh::{
+    Bvh, BvhStats, BvhTraverseStats, closest_point_on_triangle, point_aabb_distance_sq,
+    raycast_aabb_distance,
+};
 pub use camera::{Camera, OrthographicCamera, PerspectiveCamera, Projection, Ray};
 pub use caustics::{
     CAUSTIC_INV_LAMBDA_UM2, CAUSTIC_WAVELENGTH_NM, CausticConfig, CausticEmitter,
@@ -301,6 +305,12 @@ pub use restir_di::{
     MIN_RESTIR_SPATIAL_TAPS, RestirDiConfig,
 };
 pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
+pub use sdf_volume::{
+    DEFAULT_DFAO_STEPS, DEFAULT_GLOBAL_SDF_RESOLUTION, DEFAULT_SDF_TRACE_STEPS, GlobalSdfConfig,
+    GlobalSdfPrimitive, GlobalSdfVolume, MAX_GLOBAL_SDF_RESOLUTION, MAX_SDF_TRACE_STEPS,
+    MIN_GLOBAL_SDF_RESOLUTION, MIN_SDF_TRACE_STEPS, SdfPrimitive, SdfPrimitiveShape,
+    decode_sdf_f16, encode_sdf_f16, extract_scene_sdf_primitives,
+};
 pub use shape::{
     DEFAULT_CURVE_SEGMENTS, FillRule, MAX_CURVE_SEGMENTS, Path2D, Shape2D, ShapeGeometry,
     ShapePoints, shape_mesh, triangulate_polygon,

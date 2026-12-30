@@ -37,6 +37,7 @@ mod primitives;
 mod rain_storm;
 mod reflections;
 mod restir_many_lights;
+mod sdf_shadows;
 mod sky_clouds;
 mod spectral_caustics;
 mod spectral_materials;
@@ -92,6 +93,7 @@ pub use primitives::Primitives;
 pub use rain_storm::RainStorm;
 pub use reflections::Reflections;
 pub use restir_many_lights::RestirManyLights;
+pub use sdf_shadows::SdfShadowsPavilion;
 pub use sky_clouds::SkyClouds;
 pub use spectral_caustics::SpectralCausticsAtelier;
 pub use spectral_materials::SpectralMaterials;
@@ -317,6 +319,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: VfxParticlesCourtyard::INFO,
         build: || Box::new(VfxParticlesCourtyard::new()),
+    },
+    FeatureEntry {
+        info: SdfShadowsPavilion::INFO,
+        build: || Box::new(SdfShadowsPavilion::new()),
     },
 ];
 

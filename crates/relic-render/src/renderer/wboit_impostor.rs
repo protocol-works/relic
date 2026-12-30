@@ -103,6 +103,7 @@ impl Renderer {
             !self.transmissive_draws.is_empty()
         } else {
             let has_over_opaque = self.decals.has_draws()
+                || self.has_active_sdf_shadows()
                 || (self.offscreen.pass.is_none()
                     && !self.scene_capture.any()
                     && self

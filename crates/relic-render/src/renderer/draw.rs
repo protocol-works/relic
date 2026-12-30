@@ -711,6 +711,11 @@ impl Renderer {
         {
             restir_di.draw_resolve(pass);
         }
+        if self.offscreen.pass.is_none()
+            && let Some(sdf_shadows) = &self.sdf_shadows
+        {
+            sdf_shadows.draw(pass);
+        }
         self.decals.draw(pass);
         #[cfg(feature = "dynamic-gi")]
         if self.offscreen.pass.is_none()

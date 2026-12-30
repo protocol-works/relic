@@ -314,6 +314,7 @@ pub struct Renderer {
     #[cfg(feature = "dynamic-gi")]
     dynamic_gi: Option<crate::dynamic_gi::DynamicGiPass>,
     restir_di: Option<crate::restir_di::RestirDiPass>,
+    sdf_shadows: Option<crate::SdfShadowsPass>,
     #[cfg(feature = "water")]
     spectral_caustics: Option<crate::caustics::SpectralCausticsPass>,
     oit_mode: relic_core::OitMode,
@@ -483,6 +484,7 @@ impl Renderer {
             #[cfg(feature = "dynamic-gi")]
             dynamic_gi: None,
             restir_di: None,
+            sdf_shadows: None,
             #[cfg(feature = "water")]
             spectral_caustics: None,
             oit_mode: relic_core::OitMode::Sorted,
@@ -1061,6 +1063,7 @@ impl Renderer {
             && let Some(size) = target_size
         {
             self.prepare_restir_di(device, queue, scene, worlds, camera, size);
+            self.prepare_sdf_shadows(device, queue, scene, camera, size);
             #[cfg(feature = "water")]
             self.prepare_spectral_caustics(device, scene, worlds, camera, &lighting, size);
         }
@@ -1243,12 +1246,14 @@ impl Renderer {
             }
         };
         let wboit_active = self.wboit_active_for(scene);
+        let has_sdf_shadows = self.has_active_sdf_shadows();
         if self.scene_capture.any()
             || self.decals.has_draws()
             || self.vfx.needs_depth_copy()
             || has_dust_motes
             || has_dynamic_gi
             || has_restir_di
+            || has_sdf_shadows
             || has_caustics
             || wboit_active
         {
@@ -1293,6 +1298,9 @@ impl Renderer {
             }
             self.offscreen.water.capture_depth(device, encoder, target);
             self.decals.capture_depth(device, encoder, target);
+            if let Some(sdf) = &mut self.sdf_shadows {
+                sdf.capture_depth(device, encoder, target);
+            }
             self.vfx.capture_depth(device, encoder, target);
             #[cfg(feature = "dust-motes")]
             if let Some(dust_motes) = &mut self.dust_motes {
@@ -1438,6 +1446,7 @@ mod prims;
 mod reflector_cache;
 mod restir_di;
 mod scratch;
+mod sdf_shadows;
 mod shadow_cache;
 mod shadow_casters;
 #[cfg(feature = "skinned")]

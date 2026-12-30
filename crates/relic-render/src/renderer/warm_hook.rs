@@ -102,6 +102,15 @@ impl Renderer {
                 device, formats, hook,
             ));
         }
+        if units.take(
+            self.sdf_shadows.is_none()
+                && scene
+                    .global_sdf
+                    .as_ref()
+                    .is_some_and(|v| v.config.sanitized().active()),
+        ) {
+            self.sdf_shadows = Some(crate::SdfShadowsPass::with_hook(device, formats, hook));
+        }
         #[cfg(feature = "water")]
         if units.take(self.spectral_caustics.is_none() && scene.caustics_active()) {
             self.spectral_caustics = Some(crate::caustics::SpectralCausticsPass::with_hook(

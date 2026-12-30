@@ -13,8 +13,11 @@ use crate::geometry::{MeshData, Vertex};
 use crate::raycast::{Aabb, TriangleHit};
 
 mod binary;
+mod closest;
 mod sah;
 mod wide;
+
+pub use closest::{closest_point_on_triangle, point_aabb_distance_sq};
 
 use binary::{LeafTester, RaySlabPrecomp};
 
