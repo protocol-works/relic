@@ -25,7 +25,9 @@ impl PoseClip {
 
     /// Movement of the root-motion bone from `prev_time` to `cur_time`.
     ///
-    /// In a clip that loops, a `cur_time` before `prev_time` means that the end has been passed.
+    /// In a clip that loops, both pre-wrapped cursors (`0 <= cur_time < prev_time <= duration`)
+    /// and monotonically advancing cursors (`cur_time > prev_time`, crossing one or multiple loop
+    /// boundaries) accumulate seamlessly without backward snaps.
     pub fn root_motion_between(
         &self,
         rig: &Rig,
@@ -34,6 +36,9 @@ impl PoseClip {
         loop_mode: LoopMode,
         mode: RootMotionMode,
     ) -> RootMotionDelta {
+        if !prev_time.is_finite() || !cur_time.is_finite() {
+            return RootMotionDelta::IDENTITY;
+        }
         let Some(root) = rig.root_motion_bone() else {
             return RootMotionDelta::IDENTITY;
         };
@@ -42,14 +47,33 @@ impl PoseClip {
             RootMotionDelta::extract_between(from, to, mode)
         };
         if loop_mode == LoopMode::Loop && self.duration > 1e-6 {
-            let [from, to] = [prev_time, cur_time].map(|t| t.rem_euclid(self.duration));
-            let passed_end = if cur_time > prev_time {
-                cur_time - prev_time >= self.duration - 1e-6 || to < from
-            } else {
-                cur_time >= 0.0 && prev_time <= self.duration && cur_time < prev_time
-            };
-            if passed_end {
-                return between(from, self.duration).then(between(0.0, to));
+            if prev_time >= 0.0
+                && prev_time <= self.duration
+                && cur_time >= 0.0
+                && cur_time < prev_time
+            {
+                return between(prev_time, self.duration).then(between(0.0, cur_time));
+            }
+            if cur_time > prev_time {
+                let span = cur_time - prev_time;
+                let p = prev_time.rem_euclid(self.duration);
+                if p + span < self.duration {
+                    return between(p, p + span);
+                }
+                let mut delta = between(p, self.duration);
+                let remaining = (p + span) - self.duration;
+                let full_loops = (remaining / self.duration).floor() as usize;
+                if full_loops > 0 {
+                    let full_cycle = between(0.0, self.duration);
+                    for _ in 0..full_loops {
+                        delta = delta.then(full_cycle);
+                    }
+                }
+                let tail = remaining - (full_loops as f32) * self.duration;
+                if tail > 1e-8 {
+                    delta = delta.then(between(0.0, tail));
+                }
+                return delta;
             }
         }
         between(

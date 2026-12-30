@@ -170,7 +170,26 @@ impl Renderer {
             }
 
             let tex = if in_camera && !entry.debug_cluster_colors {
-                Some(self.resolve_material_textures(device, queue, scene, &entry.material, frame))
+                let resolved =
+                    self.resolve_material_textures(device, queue, scene, &entry.material, frame);
+                if self.textures.streaming().enabled
+                    && resolved != super::material_cache::NO_TEXTURES
+                {
+                    let fp = match world_aabb.filter(|_| entry.frustum_culled) {
+                        Some(wb) => {
+                            let (c, r) = relic_core::bounding_sphere_of_aabb(wb);
+                            relic_core::projected_texture_footprint_px(
+                                camera,
+                                c,
+                                r,
+                                self.effective_viewport_height_px(),
+                            )
+                        }
+                        None => f32::INFINITY,
+                    };
+                    self.record_mat_tex_demand(resolved, fp, frame);
+                }
+                Some(resolved)
             } else {
                 None
             };

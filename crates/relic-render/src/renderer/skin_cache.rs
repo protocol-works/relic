@@ -199,9 +199,8 @@ impl Renderer {
         queue: &wgpu::Queue,
         scene: &Scene,
         worlds: &[Mat4],
+        camera: &relic_core::Camera,
         camera_frustum: &Frustum,
-        eye: Vec3,
-        forward: Vec3,
         mirror_pass: bool,
         collect_shadow_casters: bool,
         max_draw_distance: Option<f32>,
@@ -210,6 +209,8 @@ impl Renderer {
         scratch: &mut PrepareScratch,
         caster_bounds: &mut Bounds,
     ) {
+        let eye = camera.eye;
+        let forward = camera.forward();
         let scene_id = scene.id();
         let world_of = |node: NodeId| worlds.get(node.index()).copied().unwrap_or(Mat4::IDENTITY);
         let visible_nodes = scene.graph().world_visibility_slice();
@@ -306,6 +307,21 @@ impl Renderer {
             let mesh_id = slot.mesh_id;
             let (uniforms, tex) =
                 self.skinned_surface(device, queue, scene, entry, worlds, mesh_id, frame);
+            if self.textures.streaming().enabled && tex != NO_TEXTURES {
+                let fp = match world_aabb.filter(|_| entry.frustum_culled) {
+                    Some(wb) => {
+                        let (c, r) = relic_core::bounding_sphere_of_aabb(wb);
+                        relic_core::projected_texture_footprint_px(
+                            camera,
+                            c,
+                            r,
+                            self.effective_viewport_height_px(),
+                        )
+                    }
+                    None => f32::INFINITY,
+                };
+                self.record_mat_tex_demand(tex, fp, frame);
+            }
             let item = SkinnedItem {
                 mesh_id,
                 revision: slot.revision,
