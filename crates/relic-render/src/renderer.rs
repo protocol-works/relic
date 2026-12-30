@@ -693,8 +693,9 @@ impl Renderer {
         self.last_scene_id = scene.id();
         // Offscreen views are drawn within the frame of the main view that follows them; a stereo
         // pair shares one frame number across both eyes.
-        if !is_secondary_eye {
-            self.frame += u64::from(self.offscreen.pass.is_none());
+        if !is_secondary_eye && self.offscreen.pass.is_none() {
+            self.frame += 1;
+            self.textures.begin_streaming_frame();
         }
         let frame = self.frame;
         if let Some(enc) = encoder.as_deref_mut() {
@@ -737,8 +738,6 @@ impl Renderer {
 
         let worlds = scene.graph().world_matrices_slice();
         let graph_us = phase_clock.lap();
-        let eye = camera.eye;
-        let forward = camera.forward();
         let camera_frustum = match &eye_mode {
             #[cfg(feature = "xr")]
             PrepareEyeMode::StereoPrimary { center_camera, .. }
@@ -789,9 +788,8 @@ impl Renderer {
             queue,
             scene,
             worlds,
+            camera,
             &camera_frustum,
-            eye,
-            forward,
             mirror_pass,
             collect_shadow_casters,
             max_draw_distance,
@@ -806,9 +804,8 @@ impl Renderer {
             queue,
             scene,
             worlds,
+            camera,
             &camera_frustum,
-            eye,
-            forward,
             collect_shadow_casters,
             is_node_outlined,
             frame,
@@ -839,9 +836,8 @@ impl Renderer {
             scene,
             worlds,
             visible_nodes,
+            camera,
             &camera_frustum,
-            eye,
-            forward,
             frame,
             &mut scratch,
         );
@@ -873,6 +869,9 @@ impl Renderer {
             water_captures,
         );
         self.sort_and_coalesce_transparent(&mut scratch);
+        if !is_secondary_eye && self.offscreen.pass.is_none() {
+            self.step_texture_streaming(device, queue, scene);
+        }
 
         // 3. Lights, shadow slots, and per-slot shadow frustum culling.
         let sort_us = phase_clock.lap();

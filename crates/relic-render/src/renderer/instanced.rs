@@ -655,6 +655,32 @@ impl Renderer {
             let visible: u32 = ranges.iter().map(|r| r.len() as u32).sum();
             self.stats.instances += visible;
             self.stats.culled_meshes += count as u32 - visible;
+            if visible > 0 && self.textures.streaming().enabled && tex != MatTexId::NONE {
+                let fp = match (
+                    world_aabb.filter(|_| part.frustum_culled),
+                    mesh.geometry.local_aabb(),
+                ) {
+                    (Some(cluster_aabb), Some(local_aabb)) => {
+                        let (_, local_r) = bounding_sphere_of_aabb(local_aabb);
+                        let world_scale = world
+                            .x_axis
+                            .truncate()
+                            .length_squared()
+                            .max(world.y_axis.truncate().length_squared())
+                            .max(world.z_axis.truncate().length_squared())
+                            .sqrt()
+                            .max(1.0);
+                        relic_core::projected_aabb_instance_footprint_px(
+                            camera,
+                            cluster_aabb,
+                            local_r * world_scale,
+                            self.effective_viewport_height_px(),
+                        )
+                    }
+                    _ => f32::INFINITY,
+                };
+                self.record_mat_tex_demand(tex, fp, frame);
+            }
 
             if main_view && opaque && visible > 0 && self.motion.is_enabled() {
                 self.motion.record_instanced_part(

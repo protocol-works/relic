@@ -24,12 +24,13 @@ impl Renderer {
         scene: &Scene,
         worlds: &[Mat4],
         visible_nodes: &[bool],
+        camera: &relic_core::Camera,
         camera_frustum: &Frustum,
-        eye: Vec3,
-        forward: Vec3,
         frame: u64,
         scratch: &mut PrepareScratch,
     ) {
+        let eye: Vec3 = camera.eye;
+        let forward: Vec3 = camera.forward();
         for entry in scene.sprites() {
             if !visible_nodes
                 .get(entry.node.index())
@@ -58,6 +59,19 @@ impl Renderer {
                 .resolve(device, queue, scene, entry.texture, frame);
             if let Some(key) = tex {
                 self.ensure_prim_bind_group(device, key, true, frame);
+                if self.textures.streaming().enabled {
+                    let fp = if entry.frustum_culled {
+                        relic_core::projected_texture_footprint_px(
+                            camera,
+                            pos,
+                            bound_radius,
+                            self.effective_viewport_height_px(),
+                        )
+                    } else {
+                        f32::INFINITY
+                    };
+                    self.textures.record_demand(key, fp, frame);
+                }
             }
             let additive = entry.blend_mode == BlendMode::Additive;
             scratch.sorted.push(SortedItem {

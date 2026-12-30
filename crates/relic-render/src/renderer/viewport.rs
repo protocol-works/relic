@@ -1,7 +1,7 @@
 //! Turnkey offscreen 3D viewport ([`EmbeddedViewport`]) and multi-slot HiDPI pool
 //! ([`ViewportPool`]) for UI compositors and windowed swapchains.
 
-use relic_core::{Camera, Scene};
+use relic_core::{Camera, Scene, TextureStreamingConfig, TextureStreamingStats};
 
 use crate::blit::{BlitPass, BlitSource};
 use crate::context::{DEPTH_FORMAT, TargetFormats};
@@ -386,6 +386,26 @@ impl EmbeddedViewport {
     /// [`Renderer::set_texture_budget`]).
     pub fn set_texture_budget(&mut self, budget: TextureBudget) {
         self.renderer.set_texture_budget(budget);
+    }
+
+    /// Active demand-driven 2D texture mip-streaming and VRAM residency budget configuration of
+    /// this viewport's [`Renderer`].
+    #[inline]
+    pub fn texture_streaming(&self) -> TextureStreamingConfig {
+        self.renderer.texture_streaming()
+    }
+
+    /// Configures demand-driven 2D texture mip streaming and VRAM residency budgeting on this
+    /// viewport's [`Renderer`] (see [`Renderer::set_texture_streaming`]).
+    pub fn set_texture_streaming(&mut self, config: TextureStreamingConfig) {
+        self.renderer.set_texture_streaming(config);
+    }
+
+    /// Per-frame 2D texture residency and mip-streaming telemetry recorded during the most
+    /// recently encoded frame.
+    #[inline]
+    pub fn texture_streaming_stats(&self) -> TextureStreamingStats {
+        self.renderer.texture_streaming_stats()
     }
 
     /// Currently allocated [`OffscreenTarget`], if screen-sized offscreen targets are resident.
