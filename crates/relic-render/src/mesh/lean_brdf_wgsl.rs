@@ -7,6 +7,52 @@ use crate::mesh::physical_wgsl::ltc_wgsl::{
     ltc_lean_surface_evals_f32_literal,
 };
 
+pub(crate) const LEAN_SHARED_ENV_WGSL: &str = r#"
+fn pow5(x: f32) -> f32 {
+    let x2 = x * x;
+    return x2 * x2 * x;
+}
+
+fn f_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    return f0 + (vec3<f32>(1.0) - f0) * pow5(clamp(1.0 - cos_theta, 0.0, 1.0));
+}
+
+fn studio_env(refl: vec3<f32>, key_dir: vec3<f32>, key_tint: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let sky_t = smoothstep(-0.2, 0.9, refl.y);
+    let ground = vec3<f32>(0.025, 0.022, 0.02);
+    let zenith = vec3<f32>(0.24, 0.27, 0.34);
+    let horizon = vec3<f32>(0.42, 0.40, 0.38) * exp(-abs(refl.y) * 5.0);
+
+    let soft_sharp = mix(28.0, 2.5, roughness);
+    let softbox = pow(max(dot(refl, normalize(key_dir + vec3<f32>(0.0, 0.45, 0.0))), 0.0), soft_sharp)
+        * (1.6 - 1.05 * roughness) * vec3<f32>(1.0, 0.96, 0.88) * key_tint;
+    let cool_panel = pow(max(dot(refl, normalize(vec3<f32>(0.7, 0.35, -0.6))), 0.0), mix(18.0, 2.0, roughness))
+        * (0.75 - 0.45 * roughness) * vec3<f32>(0.68, 0.82, 1.0);
+
+    return mix(ground, zenith, sky_t) + horizon * (1.0 - 0.5 * roughness) + softbox + cool_panel;
+}
+
+fn distance_attenuation_sq(dist2: f32, cutoff_range: f32) -> f32 {
+    let inv_sq = 1.0 / max(dist2, 0.04);
+    if cutoff_range <= 0.0 {
+        return inv_sq;
+    }
+    let r2 = dist2 / (cutoff_range * cutoff_range);
+    let window = clamp(1.0 - r2 * r2, 0.0, 1.0);
+    return inv_sq * window * window;
+}
+
+fn point_attenuation_inv(dist2: f32, inv_dist: f32, cutoff_range: f32) -> f32 {
+    let inv_sq = min(inv_dist * inv_dist, 25.0);
+    if (cutoff_range <= 0.0) {
+        return inv_sq;
+    }
+    let r2 = dist2 / (cutoff_range * cutoff_range);
+    let window = clamp(1.0 - r2 * r2, 0.0, 1.0);
+    return inv_sq * window * window;
+}
+"#;
+
 pub(crate) const LEAN_SHARED_LTC_ENV_WGSL: &str = concat!(
     r#"
 fn pow5(x: f32) -> f32 {
@@ -56,8 +102,9 @@ fn point_attenuation_inv(dist2: f32, inv_dist: f32, cutoff_range: f32) -> f32 {
     ltc_common_wgsl_literal!(),
 );
 
-pub(super) const LEAN_BRDF_CORE_WGSL: &str = concat!(
-    r#"
+macro_rules! lean_brdf_core_base_wgsl {
+    () => {
+        r#"
 fn d_ggx_a2(ndoth: f32, a2: f32) -> f32 {
     let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
     return a2 / max(PI * denom * denom, 1e-12);
@@ -76,7 +123,7 @@ struct LeanBrdfSurface {
     ndotv: f32,
     a2: f32,
     k_direct: f32,
-    gv: f32,
+    vis_v: f32,
     ms_k: f32,
 };
 
@@ -91,18 +138,19 @@ fn build_lean_brdf_surface(
     ms_k: f32,
 ) -> LeanBrdfSurface {
     let alpha = max(roughness * roughness, 0.002);
+    let a2 = alpha * alpha;
     let r = roughness + 1.0;
     let k_direct = (r * r) * 0.125;
-    let gv = ndotv / max(ndotv * (1.0 - k_direct) + k_direct, 1e-5);
+    let vis_v = (a2 * (0.25 / PI)) / max(ndotv * (1.0 - k_direct) + k_direct, 1e-5);
     var surf: LeanBrdfSurface;
     surf.n = n;
     surf.v = v;
     surf.albedo_diff = albedo * ((1.0 - metallic) * (1.0 / PI));
     surf.f0 = f0;
     surf.ndotv = ndotv;
-    surf.a2 = alpha * alpha;
+    surf.a2 = a2;
     surf.k_direct = k_direct;
-    surf.gv = gv;
+    surf.vis_v = vis_v;
     surf.ms_k = ms_k;
     return surf;
 }
@@ -119,8 +167,7 @@ fn eval_lean_direct_brdf(
 
     let denom = ndoth * ndoth * (surf.a2 - 1.0) + 1.0;
     let omk = 1.0 - surf.k_direct;
-    let vis_v = (surf.a2 * (0.25 / PI)) / max(surf.ndotv * omk + surf.k_direct, 1e-5);
-    let spec_scalar = vis_v / max((denom * denom) * (ndotl * omk + surf.k_direct), 1e-12);
+    let spec_scalar = surf.vis_v / max((denom * denom) * (ndotl * omk + surf.k_direct), 1e-12);
     let f = f_schlick(vdoth, surf.f0);
     let spec = spec_scalar * f * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
     let base = (vec3<f32>(1.0) - f) * surf.albedo_diff + spec;
@@ -137,7 +184,14 @@ fn specular_aa_roughness(raw_roughness: f32, dn1: vec3<f32>, dn2: vec3<f32>) -> 
     let alpha = raw_roughness * raw_roughness;
     return clamp(sqrt(sqrt(alpha * alpha + kernel_alpha2)), 0.04, 1.0);
 }
-"#,
+"#
+    };
+}
+
+pub(super) const LEAN_BRDF_CORE_NO_LTC_WGSL: &str = lean_brdf_core_base_wgsl!();
+
+pub(super) const LEAN_BRDF_CORE_WGSL: &str = concat!(
+    lean_brdf_core_base_wgsl!(),
     ltc_lean_surface_evals_f32_literal!(),
 );
 
@@ -181,8 +235,10 @@ fn perturb_normal(
 }
 "#;
 
-pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = concat!(
-    r#"            let light = u.lights[i];
+macro_rules! lean_light_body_base_wgsl {
+    ($csm_fn:literal, $spot_fn:literal, $pt_fn:literal, $shadow_args:literal) => {
+        concat!(
+            r#"            let light = u.lights[i];
             let pos_kind = light.pos_kind;
             let kind = pos_kind.w;
 
@@ -209,23 +265,31 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = concat!(
                     let base_slot = u32(spot_shadow.z + 0.5);
                     let cascades = clamp(u32(spot_shadow.x + 0.5), 1u, 4u);
                     if cascades > 1u {
-                        shadow = sample_csm_shadow_pcf(
+                        shadow = "#,
+            $csm_fn,
+            r#"(
                             base_slot,
                             cascades,
                             in.world_pos,
                             geom_n,
                             l,
                             spot_shadow.w,
-                            in.clip_pos.xy,
+                            "#,
+            $shadow_args,
+            r#",
                         );
                     } else {
-                        shadow = sample_shadow_pcf(
+                        shadow = "#,
+            $spot_fn,
+            r#"(
                             base_slot,
                             in.world_pos,
                             geom_n,
                             l,
                             spot_shadow.w,
-                            in.clip_pos.xy,
+                            "#,
+            $shadow_args,
+            r#",
                         );
                     }
                     if shadow <= 0.0 {
@@ -236,30 +300,39 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = concat!(
                 lo += eval_lean_direct_brdf(surf, l, ndotl, rad);
             } else if kind < 1.5 {
                 let to_light = pos_kind.xyz - in.world_pos;
-                let dr = light.dir_range;
-                let dist2 = dot(to_light, to_light);
-                if dist2 >= dr.x || dot(n, to_light) <= 0.0 {
+                let n_dot_tl = dot(n, to_light);
+                if n_dot_tl <= 0.0 {
                     continue;
                 }
+                let dr = light.dir_range;
+                let dist2 = dot(to_light, to_light);
+                if dist2 >= dr.x {
+                    continue;
+                }
+                let inv_dist = inverseSqrt(max(dist2, 1e-8));
                 let r2 = dist2 * dr.y;
                 let win = 1.0 - r2 * r2;
                 let atten = (win * win) / max(dist2, 0.04);
-                let l = to_light * inverseSqrt(max(dist2, 1e-8));
-                let ndotl = dot(n, l);
+                let l = to_light * inv_dist;
+                let ndotl = min(n_dot_tl * inv_dist, 1.0);
                 let spot_shadow = light.spot_shadow;
                 var shadow = 1.0;
                 if receive_shadow && spot_shadow.z >= -0.25 {
                     if dot(geom_n, l) <= 0.0 {
                         continue;
                     }
-                    shadow = sample_point_shadow_pcf(
+                    shadow = "#,
+            $pt_fn,
+            r#"(
                         u32(spot_shadow.z + 0.5),
                         pos_kind.xyz,
                         in.world_pos,
                         geom_n,
                         l,
                         spot_shadow.w,
-                        in.clip_pos.xy,
+                        "#,
+            $shadow_args,
+            r#",
                     );
                     if shadow <= 0.0 {
                         continue;
@@ -269,14 +342,19 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = concat!(
                 lo += eval_lean_direct_brdf(surf, l, ndotl, rad);
             } else if kind < 2.5 {
                 let to_light = pos_kind.xyz - in.world_pos;
+                let n_dot_tl = dot(n, to_light);
+                if n_dot_tl <= 0.0 {
+                    continue;
+                }
                 let dir_range = light.dir_range;
                 let range = dir_range.w;
                 let dist2 = dot(to_light, to_light);
-                if (range > 0.0 && dist2 >= range * range) || dot(n, to_light) <= 0.0 {
+                if range > 0.0 && dist2 >= range * range {
                     continue;
                 }
                 let spot_shadow = light.spot_shadow;
-                let l = to_light * inverseSqrt(max(dist2, 1e-8));
+                let inv_dist = inverseSqrt(max(dist2, 1e-8));
+                let l = to_light * inv_dist;
                 let cos_outer = spot_shadow.y;
                 let cos_theta = dot(l, dir_range.xyz);
                 if cos_theta <= cos_outer {
@@ -287,7 +365,7 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = concat!(
                 if l_intensity <= 0.0 {
                     continue;
                 }
-                let ndotl = dot(n, l);
+                let ndotl = min(n_dot_tl * inv_dist, 1.0);
                 let atten = distance_attenuation_sq(dist2, range);
                 let cos_inner = spot_shadow.x;
                 let cone = smoothstep(cos_outer, max(cos_inner, cos_outer + 1e-4), cos_theta);
@@ -299,13 +377,17 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = concat!(
                     if dot(geom_n, l) <= 0.0 {
                         continue;
                     }
-                    shadow = sample_shadow_pcf(
+                    shadow = "#,
+            $spot_fn,
+            r#"(
                         u32(spot_shadow.z + 0.5),
                         in.world_pos,
                         geom_n,
                         l,
                         spot_shadow.w,
-                        in.clip_pos.xy,
+                        "#,
+            $shadow_args,
+            r#",
                     );
                     if shadow <= 0.0 {
                         continue;
@@ -329,12 +411,47 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = concat!(
                     let hemi_t = dot(n, light.dir_range.xyz) * 0.5 + 0.5;
                     hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
                 }
-"#,
+"#
+        )
+    };
+}
+
+pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = concat!(
+    lean_light_body_base_wgsl!(
+        "sample_csm_shadow_pcf",
+        "sample_shadow_pcf",
+        "sample_point_shadow_pcf",
+        "in.clip_pos.xy"
+    ),
     ltc_lean_light_dispatch_literal!(
         "eval_lean_rect_area_light",
         "eval_lean_disc_area_light",
         "eval_lean_tube_area_light"
     ),
+);
+
+pub(crate) const LEAN_LIGHT_BODY_CS_WGSL: &str = concat!(
+    lean_light_body_base_wgsl!(
+        "sample_csm_shadow_pcf_cs",
+        "sample_shadow_pcf_cs",
+        "sample_point_shadow_pcf_cs",
+        "shadow_atlas_dim, shadow_inv_atlas, shadow_cs"
+    ),
+    ltc_lean_light_dispatch_literal!(
+        "eval_lean_rect_area_light",
+        "eval_lean_disc_area_light",
+        "eval_lean_tube_area_light"
+    ),
+);
+
+pub(crate) const LEAN_LIGHT_BODY_NO_LTC_WGSL: &str = concat!(
+    lean_light_body_base_wgsl!(
+        "sample_csm_shadow_pcf_cs",
+        "sample_shadow_pcf_cs",
+        "sample_point_shadow_pcf_cs",
+        "shadow_atlas_dim, shadow_inv_atlas, shadow_cs"
+    ),
+    "            }\n",
 );
 
 /// Mixed-precision (`enable f16;`) isotropic Cook-Torrance GGX core.
@@ -346,8 +463,9 @@ pub(crate) const LEAN_LIGHT_BODY_WGSL: &str = concat!(
 /// `inv_alpha <= 493.8h`), every intermediate stays strictly inside normal IEEE-754 `f16` range
 /// (`[5.7e-4h, 32400.0h]`) with zero denormal underflows and zero `65504.0h` overflows, while
 /// outgoing radiance multiplies and accumulates in full `f32`.
-pub(crate) const LEAN_BRDF_CORE_F16_WGSL: &str = concat!(
-    r#"
+macro_rules! lean_brdf_core_f16_base_wgsl {
+    () => {
+        r#"
 fn pow5_h(x: f16) -> f16 {
     let x2 = x * x;
     return x2 * x2 * x;
@@ -447,12 +565,19 @@ fn specular_aa_roughness_f16_safe(raw_roughness: f32, dn1: vec3<f32>, dn2: vec3<
     let alpha = raw_roughness * raw_roughness;
     return clamp(sqrt(sqrt(alpha * alpha + kernel_alpha2)), 0.045, 1.0);
 }
-"#,
+"#
+    };
+}
+
+pub(crate) const LEAN_BRDF_CORE_F16_NO_LTC_WGSL: &str = lean_brdf_core_f16_base_wgsl!();
+
+pub(crate) const LEAN_BRDF_CORE_F16_WGSL: &str = concat!(
+    lean_brdf_core_f16_base_wgsl!(),
     ltc_lean_surface_evals_f16_literal!(),
 );
 
 macro_rules! lean_light_body_f16_impl {
-    ($hemi_accum:literal) => {
+    ($hemi_accum:literal, $csm_fn:literal, $spot_fn:literal, $pt_fn:literal, $shadow_args:literal, $tail:expr) => {
         concat!(
             r#"            let light = u.lights[i];
             let pos_kind = light.pos_kind;
@@ -482,23 +607,31 @@ macro_rules! lean_light_body_f16_impl {
                     let base_slot = u32(spot_shadow.z + 0.5);
                     let cascades = clamp(u32(spot_shadow.x + 0.5), 1u, 4u);
                     if (cascades > 1u) {
-                        shadow = sample_csm_shadow_pcf(
+                        shadow = "#,
+            $csm_fn,
+            r#"(
                             base_slot,
                             cascades,
                             in.world_pos,
                             geom_n,
                             l,
                             spot_shadow.w,
-                            in.clip_pos.xy,
+                            "#,
+            $shadow_args,
+            r#",
                         );
                     } else {
-                        shadow = sample_shadow_pcf(
+                        shadow = "#,
+            $spot_fn,
+            r#"(
                             base_slot,
                             in.world_pos,
                             geom_n,
                             l,
                             spot_shadow.w,
-                            in.clip_pos.xy,
+                            "#,
+            $shadow_args,
+            r#",
                         );
                     }
                     if (shadow <= 0.0) {
@@ -509,10 +642,13 @@ macro_rules! lean_light_body_f16_impl {
                 lo += eval_lean_direct_brdf_h(surf, l_h, ndotl_h, rad);
             } else if (kind < 1.5) {
                 let to_light = pos_kind.xyz - in.world_pos;
+                let n_dot_tl = dot(vec3<f32>(surf.n), to_light);
+                if (n_dot_tl <= 0.0) {
+                    continue;
+                }
                 let dr = light.dir_range;
                 let dist2 = dot(to_light, to_light);
-                let n_dot_tl = dot(vec3<f32>(surf.n), to_light);
-                if ((dist2 >= dr.x) || (n_dot_tl <= 0.0)) {
+                if (dist2 >= dr.x) {
                     continue;
                 }
                 let inv_dist = inverseSqrt(max(dist2, 1e-8));
@@ -528,14 +664,18 @@ macro_rules! lean_light_body_f16_impl {
                     if (dot(geom_n, l) <= 0.0) {
                         continue;
                     }
-                    shadow = sample_point_shadow_pcf(
+                    shadow = "#,
+            $pt_fn,
+            r#"(
                         u32(spot_shadow.z + 0.5),
                         pos_kind.xyz,
                         in.world_pos,
                         geom_n,
                         l,
                         spot_shadow.w,
-                        in.clip_pos.xy,
+                        "#,
+            $shadow_args,
+            r#",
                     );
                     if (shadow <= 0.0) {
                         continue;
@@ -545,11 +685,14 @@ macro_rules! lean_light_body_f16_impl {
                 lo += eval_lean_direct_brdf_h(surf, l_h, ndotl_h, rad);
             } else if (kind < 2.5) {
                 let to_light = pos_kind.xyz - in.world_pos;
+                let n_dot_tl = dot(vec3<f32>(surf.n), to_light);
+                if (n_dot_tl <= 0.0) {
+                    continue;
+                }
                 let dir_range = light.dir_range;
                 let range = dir_range.w;
                 let dist2 = dot(to_light, to_light);
-                let n_dot_tl = dot(vec3<f32>(surf.n), to_light);
-                if (((range > 0.0) && (dist2 >= range * range)) || (n_dot_tl <= 0.0)) {
+                if ((range > 0.0) && (dist2 >= range * range)) {
                     continue;
                 }
                 let spot_shadow = light.spot_shadow;
@@ -578,13 +721,17 @@ macro_rules! lean_light_body_f16_impl {
                     if (dot(geom_n, l) <= 0.0) {
                         continue;
                     }
-                    shadow = sample_shadow_pcf(
+                    shadow = "#,
+            $spot_fn,
+            r#"(
                         u32(spot_shadow.z + 0.5),
                         in.world_pos,
                         geom_n,
                         l,
                         spot_shadow.w,
-                        in.clip_pos.xy,
+                        "#,
+            $shadow_args,
+            r#",
                     );
                     if (shadow <= 0.0) {
                         continue;
@@ -609,17 +756,44 @@ macro_rules! lean_light_body_f16_impl {
 "#,
             $hemi_accum,
             "                }\n",
-            ltc_lean_light_dispatch_literal!(
-                "eval_lean_rect_area_light_h",
-                "eval_lean_disc_area_light_h",
-                "eval_lean_tube_area_light_h"
-            ),
+            $tail,
         )
     };
 }
 
 pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = lean_light_body_f16_impl!(
-    "                    hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;\n"
+    "                    hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;\n",
+    "sample_csm_shadow_pcf",
+    "sample_shadow_pcf",
+    "sample_point_shadow_pcf",
+    "in.clip_pos.xy",
+    ltc_lean_light_dispatch_literal!(
+        "eval_lean_rect_area_light_h",
+        "eval_lean_disc_area_light_h",
+        "eval_lean_tube_area_light_h"
+    )
+);
+
+pub(crate) const LEAN_LIGHT_BODY_F16_CS_WGSL: &str = lean_light_body_f16_impl!(
+    "                    hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;\n",
+    "sample_csm_shadow_pcf_cs",
+    "sample_shadow_pcf_cs",
+    "sample_point_shadow_pcf_cs",
+    "shadow_atlas_dim, shadow_inv_atlas, shadow_cs",
+    ltc_lean_light_dispatch_literal!(
+        "eval_lean_rect_area_light_h",
+        "eval_lean_disc_area_light_h",
+        "eval_lean_tube_area_light_h"
+    )
+);
+
+pub(crate) const LEAN_LIGHT_BODY_F16_NO_LTC_WGSL: &str = lean_light_body_f16_impl!(
+    "                    hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;\n",
+    "sample_csm_shadow_pcf_cs",
+    "sample_shadow_pcf_cs",
+    "sample_point_shadow_pcf_cs",
+    "shadow_atlas_dim, shadow_inv_atlas, shadow_cs",
+    "            }\n"
 );
 
 /// Mixed-precision (`enable f16;`) isotropic unshadowed point-light loop body shared across
@@ -630,10 +804,13 @@ pub(crate) const LEAN_LIGHT_BODY_F16_WGSL: &str = lean_light_body_f16_impl!(
 /// `ndotl`, `ndoth`, `vdoth`, GGX NDF/visibility, Schlick Fresnel, and diffuse+specular BRDF in
 /// `f16` / `vec3<f16>`, and accumulates outgoing radiance into `lo: vec3<f32>`.
 pub(crate) const MESH_PLAIN_POINT_BODY_F16_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
-                            let dr = u.lights[i].dir_range;
-                            let dist2 = dot(to_light, to_light);
                             let n_dot_tl = dot(vec3<f32>(p_n), to_light);
-                            if ((dist2 >= dr.x) || (n_dot_tl <= 0.0)) {
+                            if (n_dot_tl <= 0.0) {
+                                continue;
+                            }
+                            let dist2 = dot(to_light, to_light);
+                            let dr = u.lights[i].dir_range;
+                            if (dist2 >= dr.x) {
                                 continue;
                             }
                             let inv_dist = inverseSqrt(max(dist2, 1e-8));

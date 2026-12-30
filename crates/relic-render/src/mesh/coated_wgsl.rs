@@ -17,8 +17,9 @@ use crate::light_clusters::{
     light_cluster_uniform_init_wgsl, light_prefix_loop_wgsl_with, wgsl_enable_directives,
 };
 use f16_wgsl::{
-    COATED_BRDF_F16_WGSL, COATED_FRAGMENT_HEAD_F16_WGSL, COATED_FRAGMENT_MID_F16_WGSL,
-    COATED_LIGHT_BODY_F16_WGSL, COATED_POINT_BODY_F16_WGSL,
+    COATED_BRDF_F16_NO_LTC_WGSL, COATED_BRDF_F16_WGSL, COATED_FRAGMENT_HEAD_F16_WGSL,
+    COATED_FRAGMENT_MID_F16_WGSL, COATED_LIGHT_BODY_F16_NO_LTC_WGSL, COATED_LIGHT_BODY_F16_WGSL,
+    COATED_POINT_BODY_F16_WGSL,
 };
 
 use super::super::InstanceData;
@@ -32,7 +33,8 @@ use super::super::surface_detail_wgsl::{
 };
 use super::super::wgsl::MESH_PLAIN_POINT_BODY_WGSL;
 use super::brdf::{
-    LEAN_PERTURB_NORMAL_WGSL, LEAN_SHARED_LTC_ENV_WGSL, MESH_PLAIN_POINT_BODY_F16_WGSL,
+    LEAN_PERTURB_NORMAL_WGSL, LEAN_SHARED_ENV_WGSL, LEAN_SHARED_LTC_ENV_WGSL,
+    MESH_PLAIN_POINT_BODY_F16_WGSL,
 };
 use crate::mesh::physical_wgsl::ltc_wgsl::{
     ltc_coated_surface_evals_f32_literal, ltc_physical_light_dispatch_literal,
@@ -315,6 +317,7 @@ const COATED_SOLID_ALPHA_WGSL: &str =
 const COATED_CUTOUT_DISCARD_WGSL: &str = r#"    let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
     if (cutout_discard_test(alpha, in.packed_cutoff, duv1, duv2, u.irr_fog.y)) {
         discard;
+        return vec4<f32>(0.0);
     }"#;
 
 const COATED_CUTOUT_COVERAGE_WGSL: &str = r#"    let raw_cutout_alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
@@ -323,6 +326,7 @@ const COATED_CUTOUT_COVERAGE_WGSL: &str = r#"    let raw_cutout_alpha = clamp(in
     );
     if ((unpack_alpha_cutoff(in.packed_cutoff).x > 0.0) && (alpha <= 0.0)) {
         discard;
+        return vec4<f32>(0.0);
     }"#;
 
 const COATED_CUTOUT_HELPERS_WGSL: &str = r#"
@@ -385,14 +389,17 @@ const COATED_DITHER_SHADOW_FADE_WGSL: &str = r#"    let raw_shadow_fade = in.emi
         if (raw_shadow_fade > 0.0) {
             if (ign < (1.0 - cov)) {
                 discard;
+                return vec4<f32>(0.0);
             }
         } else if (ign >= cov) {
             discard;
+            return vec4<f32>(0.0);
         }
     }"#;
 
-const COATED_BRDF_F32_WGSL: &str = concat!(
-    r#"
+macro_rules! coated_brdf_f32_base_wgsl {
+    () => {
+        r#"
 fn d_ggx_a2(ndoth: f32, a2: f32) -> f32 {
     let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
     return a2 / max(PI * denom * denom, 1e-12);
@@ -432,10 +439,11 @@ struct CoatedBrdfSurface {
     a2: f32,
     k_direct: f32,
     gv: f32,
+    vis_v: f32,
     clearcoat: f32,
     cc_alpha2: f32,
     cc_k_direct: f32,
-    gv_cc: f32,
+    cc_vis_v: f32,
     sheen_scaled: vec3<f32>,
     sheen_inv_alpha: f32,
     ms_k: f32,
@@ -456,19 +464,22 @@ fn build_coated_brdf_surface(
     ms_k: f32,
 ) -> CoatedBrdfSurface {
     let alpha = max(roughness * roughness, 0.002);
+    let a2 = alpha * alpha;
     let r = roughness + 1.0;
     let k_direct = (r * r) * 0.125;
-    let gv = ndotv / max(ndotv * (1.0 - k_direct) + k_direct, 1e-5);
+    let denom_v = max(ndotv * (1.0 - k_direct) + k_direct, 1e-5);
+    let gv = ndotv / denom_v;
+    let vis_v = (a2 * (0.25 / PI)) / denom_v;
     let active_cc = select(0.0, clearcoat, clearcoat > 1e-4);
     var cc_alpha2 = 0.0;
     var cc_k_direct = 0.0;
-    var gv_cc = 0.0;
+    var cc_vis_v = 0.0;
     if (active_cc > 0.0) {
         let cc_alpha = max(cc_rough * cc_rough, 0.002);
         cc_alpha2 = cc_alpha * cc_alpha;
         let cc_r = cc_rough + 1.0;
         cc_k_direct = (cc_r * cc_r) * 0.125;
-        gv_cc = ndotv / max(ndotv * (1.0 - cc_k_direct) + cc_k_direct, 1e-5);
+        cc_vis_v = (cc_alpha2 * (0.25 / PI)) / max(ndotv * (1.0 - cc_k_direct) + cc_k_direct, 1e-5);
     }
     let has_sheen = max(sheen_rgb.x, max(sheen_rgb.y, sheen_rgb.z)) > 1e-4;
     var sheen_inv_alpha = 0.0;
@@ -481,13 +492,14 @@ fn build_coated_brdf_surface(
     surf.albedo_diff = albedo * ((1.0 - metallic) * (1.0 / PI));
     surf.f0 = f0;
     surf.ndotv = ndotv;
-    surf.a2 = alpha * alpha;
+    surf.a2 = a2;
     surf.k_direct = k_direct;
     surf.gv = gv;
+    surf.vis_v = vis_v;
     surf.clearcoat = active_cc;
     surf.cc_alpha2 = cc_alpha2;
     surf.cc_k_direct = cc_k_direct;
-    surf.gv_cc = gv_cc;
+    surf.cc_vis_v = cc_vis_v;
     surf.sheen_scaled = select(vec3<f32>(0.0), (1.0 - metallic) * sheen_rgb, has_sheen);
     surf.sheen_inv_alpha = sheen_inv_alpha;
     surf.ms_k = ms_k;
@@ -507,8 +519,7 @@ fn eval_coated_direct_brdf(
 
     let omk = 1.0 - surf.k_direct;
     let denom = ndoth2 * (surf.a2 - 1.0) + 1.0;
-    let vis_v = (surf.a2 * (0.25 / PI)) / max(surf.ndotv * omk + surf.k_direct, 1e-5);
-    let spec_scalar = vis_v / max((denom * denom) * (ndotl * omk + surf.k_direct), 1e-12);
+    let spec_scalar = surf.vis_v / max((denom * denom) * (ndotl * omk + surf.k_direct), 1e-12);
     let f = f_schlick(vdoth, surf.f0);
     let spec = spec_scalar * f * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
     var base = (vec3<f32>(1.0) - f) * surf.albedo_diff + spec;
@@ -519,15 +530,21 @@ fn eval_coated_direct_brdf(
     if (surf.clearcoat > 0.0) {
         let cc_omk = 1.0 - surf.cc_k_direct;
         let cc_denom = ndoth2 * (surf.cc_alpha2 - 1.0) + 1.0;
-        let cc_vis_v = (surf.cc_alpha2 * (0.25 / PI)) / max(surf.ndotv * cc_omk + surf.cc_k_direct, 1e-5);
-        let cc_spec_scalar = cc_vis_v / max((cc_denom * cc_denom) * (ndotl * cc_omk + surf.cc_k_direct), 1e-12);
+        let cc_spec_scalar = surf.cc_vis_v / max((cc_denom * cc_denom) * (ndotl * cc_omk + surf.cc_k_direct), 1e-12);
         let f_cc = f_schlick(vdoth, vec3<f32>(0.04));
         let spec_cc = (surf.clearcoat * cc_spec_scalar) * f_cc;
         base = base * (vec3<f32>(1.0) - surf.clearcoat * f_cc) + spec_cc;
     }
     return base * (radiance * ndotl);
 }
-"#,
+"#
+    };
+}
+
+const COATED_BRDF_F32_NO_LTC_WGSL: &str = coated_brdf_f32_base_wgsl!();
+
+const COATED_BRDF_F32_WGSL: &str = concat!(
+    coated_brdf_f32_base_wgsl!(),
     ltc_coated_surface_evals_f32_literal!(
         "CoatedBrdfSurface",
         "eval_coated_rect_area_light",
@@ -661,11 +678,18 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         var primary_key_dir = normalize(vec3<f32>(-0.45, 0.78, 0.72));
         var primary_key_tint = vec3<f32>(1.0);
         var found_dir = false;
+        let shadow_atlas_dim = max(u.counts.z, 1.0);
+        let shadow_inv_atlas = 1.0 / shadow_atlas_dim;
+        var shadow_cs = vec2<f32>(1.0, 0.0);
+        if (receive_shadow) {
+            shadow_cs = shadow_ign_cs(in.clip_pos.xy);
+        }
 
 "#;
 
-const COATED_LIGHT_BODY_F32_WGSL: &str = concat!(
-    r#"            let light = u.lights[i];
+macro_rules! coated_light_body_f32_base_wgsl {
+    () => {
+        r#"            let light = u.lights[i];
             let pos_kind = light.pos_kind;
             let kind = pos_kind.w;
 
@@ -693,14 +717,14 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = concat!(
                     let base_slot = u32(spot_shadow.z + 0.5);
                     let cascades = clamp(u32(spot_shadow.x + 0.5), 1u, 4u);
                     if (cascades > 1u) {
-                        shadow = sample_csm_shadow_pcf(
+                        shadow = sample_csm_shadow_pcf_cs(
                             base_slot, cascades, in.world_pos, geom_n, l,
-                            spot_shadow.w, in.clip_pos.xy,
+                            spot_shadow.w, shadow_atlas_dim, shadow_inv_atlas, shadow_cs,
                         );
                     } else {
-                        shadow = sample_shadow_pcf(
+                        shadow = sample_shadow_pcf_cs(
                             base_slot, in.world_pos, geom_n, l,
-                            spot_shadow.w, in.clip_pos.xy,
+                            spot_shadow.w, shadow_atlas_dim, shadow_inv_atlas, shadow_cs,
                         );
                     }
                     shadow_mask *= shadow;
@@ -712,9 +736,13 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = concat!(
                 lo += eval_coated_direct_brdf(surf, l, ndotl, rad);
             } else if (kind < 1.5) {
                 let to_light = pos_kind.xyz - in.world_pos;
+                let n_dot_tl = dot(n, to_light);
+                if (n_dot_tl <= 0.0) {
+                    continue;
+                }
                 let dr = light.dir_range;
                 let dist2 = dot(to_light, to_light);
-                if ((dist2 >= dr.x) || (dot(n, to_light) <= 0.0)) {
+                if (dist2 >= dr.x) {
                     continue;
                 }
                 let inv_dist = inverseSqrt(max(dist2, 1e-8));
@@ -722,7 +750,7 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = concat!(
                 let win = 1.0 - r2 * r2;
                 let atten = min(inv_dist * inv_dist, 25.0) * (win * win);
                 let l = to_light * inv_dist;
-                let ndotl = dot(n, l);
+                let ndotl = min(n_dot_tl * inv_dist, 1.0);
                 let spot_shadow = light.spot_shadow;
                 var shadow = 1.0;
                 if (receive_shadow && (spot_shadow.z >= -0.25)) {
@@ -730,9 +758,9 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = concat!(
                         shadow_mask = 0.0;
                         continue;
                     }
-                    shadow = sample_point_shadow_pcf(
+                    shadow = sample_point_shadow_pcf_cs(
                         u32(spot_shadow.z + 0.5), pos_kind.xyz, in.world_pos, geom_n, l,
-                        spot_shadow.w, in.clip_pos.xy,
+                        spot_shadow.w, shadow_atlas_dim, shadow_inv_atlas, shadow_cs,
                     );
                     shadow_mask *= shadow;
                     if (shadow <= 0.0) {
@@ -743,10 +771,14 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = concat!(
                 lo += eval_coated_direct_brdf(surf, l, ndotl, rad);
             } else if (kind < 2.5) {
                 let to_light = pos_kind.xyz - in.world_pos;
+                let n_dot_tl = dot(n, to_light);
+                if (n_dot_tl <= 0.0) {
+                    continue;
+                }
                 let dir_range = light.dir_range;
                 let range = dir_range.w;
                 let dist2 = dot(to_light, to_light);
-                if (((range > 0.0) && (dist2 >= range * range)) || (dot(n, to_light) <= 0.0)) {
+                if ((range > 0.0) && (dist2 >= range * range)) {
                     continue;
                 }
                 let spot_shadow = light.spot_shadow;
@@ -762,7 +794,7 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = concat!(
                 if (l_intensity <= 0.0) {
                     continue;
                 }
-                let ndotl = dot(n, l);
+                let ndotl = min(n_dot_tl * inv_dist, 1.0);
                 let atten = point_attenuation_inv(dist2, inv_dist, range);
                 let cos_inner = spot_shadow.x;
                 let cone = smoothstep(cos_outer, max(cos_inner, cos_outer + 1e-4), cos_theta);
@@ -775,9 +807,9 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = concat!(
                         shadow_mask = 0.0;
                         continue;
                     }
-                    shadow = sample_shadow_pcf(
+                    shadow = sample_shadow_pcf_cs(
                         u32(spot_shadow.z + 0.5), in.world_pos, geom_n, l,
-                        spot_shadow.w, in.clip_pos.xy,
+                        spot_shadow.w, shadow_atlas_dim, shadow_inv_atlas, shadow_cs,
                     );
                     shadow_mask *= shadow;
                     if (shadow <= 0.0) {
@@ -802,7 +834,15 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = concat!(
                     let hemi_t = dot(n, light.dir_range.xyz) * 0.5 + 0.5;
                     hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
                 }
-"#,
+"#
+    };
+}
+
+const COATED_LIGHT_BODY_F32_NO_LTC_WGSL: &str =
+    concat!(coated_light_body_f32_base_wgsl!(), "            }\n");
+
+const COATED_LIGHT_BODY_F32_WGSL: &str = concat!(
+    coated_light_body_f32_base_wgsl!(),
     ltc_physical_light_dispatch_literal!(
         "eval_coated_rect_area_light",
         "eval_coated_disc_area_light",
@@ -811,10 +851,13 @@ const COATED_LIGHT_BODY_F32_WGSL: &str = concat!(
 );
 
 const COATED_POINT_BODY_F32_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
-                            let dr = u.lights[i].dir_range;
-                            let dist2 = dot(to_light, to_light);
                             let n_dot_tl = dot(surf.n, to_light);
-                            if ((dist2 >= dr.x) || (n_dot_tl <= 0.0)) {
+                            if (n_dot_tl <= 0.0) {
+                                continue;
+                            }
+                            let dist2 = dot(to_light, to_light);
+                            let dr = u.lights[i].dir_range;
+                            if (dist2 >= dr.x) {
                                 continue;
                             }
                             let inv_dist = inverseSqrt(max(dist2, 1e-8));
@@ -941,13 +984,52 @@ const COATED_FRAGMENT_TAIL_WGSL: &str = concat!(
     coated_fragment_tail_body_wgsl!(),
 );
 
-/// Builds the complete WGSL module for [`super::MeshShadingProfile::CoatedSurface`].
+/// Whether Linearly Transformed Cosine (`LTC`) area-light evaluation is compiled into a
+/// specialized PBR shader variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum AreaLightLtc {
+    /// Strips LTC polygon clipping and evaluation functions when a scene has zero area lights.
+    Excluded,
+    /// Compiles full LTC rectangle, disc, and tube area-light evaluation.
+    Included,
+}
+
+impl AreaLightLtc {
+    #[inline]
+    pub(crate) const fn from_bool(enabled: bool) -> Self {
+        if enabled {
+            Self::Included
+        } else {
+            Self::Excluded
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_included(self) -> bool {
+        matches!(self, Self::Included)
+    }
+}
+
+/// [`build_coated_surface_mesh_wgsl`] with explicit adapter `caps`.
 pub(crate) fn build_coated_surface_mesh_wgsl_with(
     solid: bool,
     coverage: bool,
     detail: bool,
     caps: MeshShaderCaps,
 ) -> String {
+    build_coated_surface_mesh_wgsl_for(solid, coverage, detail, caps, AreaLightLtc::Included)
+}
+
+/// [`build_coated_surface_mesh_wgsl_with`] specialized on whether `ltc` area-light evaluation is
+/// compiled into the shader.
+pub(crate) fn build_coated_surface_mesh_wgsl_for(
+    solid: bool,
+    coverage: bool,
+    detail: bool,
+    caps: MeshShaderCaps,
+    ltc: AreaLightLtc,
+) -> String {
+    let area_lights = ltc.is_included();
     let (cutout, shadow_fade, cutout_helpers) = if solid {
         (COATED_SOLID_ALPHA_WGSL, COATED_SOLID_SHADOW_FADE_WGSL, "")
     } else if coverage {
@@ -1004,28 +1086,48 @@ pub(crate) fn build_coated_surface_mesh_wgsl_with(
     };
     let enables = wgsl_enable_directives(caps);
     let cluster_init = light_cluster_uniform_init_wgsl(caps.subgroups);
+    let shared_env = if area_lights {
+        LEAN_SHARED_LTC_ENV_WGSL
+    } else {
+        LEAN_SHARED_ENV_WGSL
+    };
     let (brdf_core, frag_head, light_body, frag_mid, plain_pt_body, coated_pt_body) =
-        if caps.shader_f16 {
-            (
+        match (caps.shader_f16, area_lights) {
+            (true, true) => (
                 COATED_BRDF_F16_WGSL,
                 COATED_FRAGMENT_HEAD_F16_WGSL,
                 COATED_LIGHT_BODY_F16_WGSL,
                 COATED_FRAGMENT_MID_F16_WGSL,
                 MESH_PLAIN_POINT_BODY_F16_WGSL,
                 COATED_POINT_BODY_F16_WGSL,
-            )
-        } else {
-            (
+            ),
+            (true, false) => (
+                COATED_BRDF_F16_NO_LTC_WGSL,
+                COATED_FRAGMENT_HEAD_F16_WGSL,
+                COATED_LIGHT_BODY_F16_NO_LTC_WGSL,
+                COATED_FRAGMENT_MID_F16_WGSL,
+                MESH_PLAIN_POINT_BODY_F16_WGSL,
+                COATED_POINT_BODY_F16_WGSL,
+            ),
+            (false, true) => (
                 COATED_BRDF_F32_WGSL,
                 COATED_FRAGMENT_HEAD_F32_WGSL,
                 COATED_LIGHT_BODY_F32_WGSL,
                 COATED_FRAGMENT_MID_F32_WGSL,
                 MESH_PLAIN_POINT_BODY_WGSL,
                 COATED_POINT_BODY_F32_WGSL,
-            )
+            ),
+            (false, false) => (
+                COATED_BRDF_F32_NO_LTC_WGSL,
+                COATED_FRAGMENT_HEAD_F32_WGSL,
+                COATED_LIGHT_BODY_F32_NO_LTC_WGSL,
+                COATED_FRAGMENT_MID_F32_WGSL,
+                MESH_PLAIN_POINT_BODY_WGSL,
+                COATED_POINT_BODY_F32_WGSL,
+            ),
         };
     format!(
-        "{enables}{header}\n{LIGHTMAP_WGSL}\n{GLINT_CORE_WGSL}\n{wind_helpers}\n{vertex}\n{}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{brdf_core}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{LIGHTING_EXT_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{cutout_helpers}{detail_helpers}\n{}{}{frag_mid}{}{COATED_FRAGMENT_TAIL_WGSL}",
+        "{enables}{header}\n{LIGHTMAP_WGSL}\n{GLINT_CORE_WGSL}\n{wind_helpers}\n{vertex}\n{}\n{shared_env}\n{brdf_core}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{LIGHTING_EXT_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{cutout_helpers}{detail_helpers}\n{}{}{frag_mid}{}{COATED_FRAGMENT_TAIL_WGSL}",
         crate::post::TONEMAP_AGX_WGSL,
         lit_irradiance_volume_wgsl(),
         frag_head

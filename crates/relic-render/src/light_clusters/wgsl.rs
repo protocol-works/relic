@@ -102,6 +102,22 @@ fn cluster_mask_word(mask: vec4<u32>, word: u32) -> u32 {
         word >= 2u,
     );
 }
+
+fn mask_light_word(word: u32, word_idx: u32, start_idx: u32, end_idx: u32) -> u32 {
+    let base = word_idx << 5u;
+    if (end_idx <= base || start_idx >= base + 32u) {
+        return 0u;
+    }
+    var m = word;
+    if (start_idx > base) {
+        m = m & (0xffffffffu << (start_idx - base));
+    }
+    let rem = end_idx - base;
+    if (rem < 32u) {
+        m = m & ((1u << rem) - 1u);
+    }
+    return m;
+}
 "#;
 
 /// WGSL that shades the prefix lights `0..pt_start` (`u.camera_pos.w`) in ascending slot order
@@ -128,16 +144,17 @@ pub(crate) fn light_prefix_loop_wgsl_with(general_body: &str, subgroups: bool) -
     };
     format!(
         r"{init}        let light_count = min(u32(u.counts.x), 128u);
-        let pt_start = min(u32(max(u.camera_pos.w, 0.0)), light_count);
+        let raw_pt_start = u.camera_pos.w;
+        let has_area_lights = raw_pt_start < -0.5;
+        let pt_start = min(u32(abs(raw_pt_start) + 0.5), light_count);
         if (pt_start > 0u) {{
             let prefix_words = (pt_start + 31u) >> 5u;
             for (var p_word: u32 = 0u; p_word < prefix_words; p_word = p_word + 1u) {{
-                var p_pending = cluster_mask_word(cluster_mask, p_word);
-                let p_base = p_word << 5u;
-                let p_rem = pt_start - p_base;
-                if (p_rem < 32u) {{
-                    p_pending = p_pending & ((1u << p_rem) - 1u);
+                var p_pending = mask_light_word(cluster_mask_word(cluster_mask, p_word), p_word, 0u, pt_start);
+                if (p_pending == 0u) {{
+                    continue;
                 }}
+                let p_base = p_word << 5u;
                 for (; p_pending != 0u; ) {{
                     let i = p_base + firstTrailingBit(p_pending);
                     p_pending = p_pending & (p_pending - 1u);
@@ -156,36 +173,52 @@ pub(crate) fn lean_light_point_tail_loop_wgsl_with(plain_body: &str, shader_f16:
     if shader_f16 {
         format!(
             r"        if (pt_start < light_count) {{
-            let p_n = surf.n;
-            let p_v = surf.v;
-            let p_ms = vec3<f16>(1.0h) + surf.f0 * surf.ms_k;
-            let p_spec0 = surf.f0 * p_ms;
-            let p_spec_d = p_ms - p_spec0;
-            let p_diff_k = (vec3<f16>(1.0h) - surf.f0) * surf.albedo_diff;
-            let p_alpha = surf.alpha;
-            let p_inv_alpha = surf.inv_alpha;
-            let p_k = surf.k_direct;
-            let p_omk = 1.0h - p_k;
-            let p_vis_v = surf.vis_v;
+            let tail_mask = vec4<u32>(
+                mask_light_word(cluster_mask.x, 0u, pt_start, light_count),
+                mask_light_word(cluster_mask.y, 1u, pt_start, light_count),
+                mask_light_word(cluster_mask.z, 2u, pt_start, light_count),
+                mask_light_word(cluster_mask.w, 3u, pt_start, light_count),
+            );
+            if ((tail_mask.x | tail_mask.y | tail_mask.z | tail_mask.w) != 0u) {{
+                let p_n = surf.n;
+                let p_v = surf.v;
+                let p_ms = vec3<f16>(1.0h) + surf.f0 * surf.ms_k;
+                let p_spec0 = surf.f0 * p_ms;
+                let p_spec_d = p_ms - p_spec0;
+                let p_diff_k = (vec3<f16>(1.0h) - surf.f0) * surf.albedo_diff;
+                let p_alpha = surf.alpha;
+                let p_inv_alpha = surf.inv_alpha;
+                let p_k = surf.k_direct;
+                let p_omk = 1.0h - p_k;
+                let p_vis_v = surf.vis_v;
 {plain_loop}
+            }}
         }}
 "
         )
     } else {
         format!(
             r"        if (pt_start < light_count) {{
-            let p_n = surf.n;
-            let p_v = surf.v;
-            let p_ndotv = surf.ndotv;
-            let p_ms = vec3<f32>(1.0) + surf.f0 * surf.ms_k;
-            let p_spec0 = surf.f0 * p_ms;
-            let p_spec_d = p_ms - p_spec0;
-            let p_diff_k = (vec3<f32>(1.0) - surf.f0) * surf.albedo_diff;
-            let p_a2_m1 = surf.a2 - 1.0;
-            let p_k = surf.k_direct;
-            let p_omk = 1.0 - p_k;
-            let p_vis_v = (surf.a2 * (0.25 / PI)) / max(surf.ndotv * p_omk + p_k, 1e-5);
+            let tail_mask = vec4<u32>(
+                mask_light_word(cluster_mask.x, 0u, pt_start, light_count),
+                mask_light_word(cluster_mask.y, 1u, pt_start, light_count),
+                mask_light_word(cluster_mask.z, 2u, pt_start, light_count),
+                mask_light_word(cluster_mask.w, 3u, pt_start, light_count),
+            );
+            if ((tail_mask.x | tail_mask.y | tail_mask.z | tail_mask.w) != 0u) {{
+                let p_n = surf.n;
+                let p_v = surf.v;
+                let p_ndotv = surf.ndotv;
+                let p_ms = vec3<f32>(1.0) + surf.f0 * surf.ms_k;
+                let p_spec0 = surf.f0 * p_ms;
+                let p_spec_d = p_ms - p_spec0;
+                let p_diff_k = (vec3<f32>(1.0) - surf.f0) * surf.albedo_diff;
+                let p_a2_m1 = surf.a2 - 1.0;
+                let p_k = surf.k_direct;
+                let p_omk = 1.0 - p_k;
+                let p_vis_v = surf.vis_v;
 {plain_loop}
+            }}
         }}
 "
         )
@@ -197,15 +230,11 @@ fn build_point_tail_branch(body: &str) -> String {
         r"                let start_word = pt_start >> 5u;
                 let word_limit = (light_count + 31u) >> 5u;
                 for (var mask_word: u32 = start_word; mask_word < word_limit; mask_word = mask_word + 1u) {{
-                    var pending = cluster_mask_word(cluster_mask, mask_word);
+                    var pending = cluster_mask_word(tail_mask, mask_word);
+                    if (pending == 0u) {{
+                        continue;
+                    }}
                     let word_base = mask_word << 5u;
-                    if (mask_word == start_word) {{
-                        pending = pending & (0xffffffffu << (pt_start & 31u));
-                    }}
-                    let word_rem = light_count - word_base;
-                    if (word_rem < 32u) {{
-                        pending = pending & ((1u << word_rem) - 1u);
-                    }}
                     for (; pending != 0u; ) {{
                         let i = word_base + firstTrailingBit(pending);
                         pending = pending & (pending - 1u);
@@ -228,22 +257,30 @@ pub(crate) fn coated_light_point_tail_loop_wgsl(
     if shader_f16 {
         format!(
             r"        if (pt_start < light_count) {{
-            let plain_pbr = (surf.sheen_inv_alpha <= 0.0h) && (surf.clearcoat <= 0.0h);
-            if (plain_pbr) {{
-                let p_n = surf.n;
-                let p_v = surf.v;
-                let p_ms = vec3<f16>(1.0h) + surf.f0 * surf.ms_k;
-                let p_spec0 = surf.f0 * p_ms;
-                let p_spec_d = p_ms - p_spec0;
-                let p_diff_k = (vec3<f16>(1.0h) - surf.f0) * surf.albedo_diff;
-                let p_alpha = surf.alpha;
-                let p_inv_alpha = surf.inv_alpha;
-                let p_k = surf.k_direct;
-                let p_omk = 1.0h - p_k;
-                let p_vis_v = surf.vis_v;
+            let tail_mask = vec4<u32>(
+                mask_light_word(cluster_mask.x, 0u, pt_start, light_count),
+                mask_light_word(cluster_mask.y, 1u, pt_start, light_count),
+                mask_light_word(cluster_mask.z, 2u, pt_start, light_count),
+                mask_light_word(cluster_mask.w, 3u, pt_start, light_count),
+            );
+            if ((tail_mask.x | tail_mask.y | tail_mask.z | tail_mask.w) != 0u) {{
+                let plain_pbr = (surf.sheen_inv_alpha <= 0.0h) && (surf.clearcoat <= 0.0h);
+                if (plain_pbr) {{
+                    let p_n = surf.n;
+                    let p_v = surf.v;
+                    let p_ms = vec3<f16>(1.0h) + surf.f0 * surf.ms_k;
+                    let p_spec0 = surf.f0 * p_ms;
+                    let p_spec_d = p_ms - p_spec0;
+                    let p_diff_k = (vec3<f16>(1.0h) - surf.f0) * surf.albedo_diff;
+                    let p_alpha = surf.alpha;
+                    let p_inv_alpha = surf.inv_alpha;
+                    let p_k = surf.k_direct;
+                    let p_omk = 1.0h - p_k;
+                    let p_vis_v = surf.vis_v;
 {plain_loop}
-            }} else {{
+                }} else {{
 {coated_loop}
+                }}
             }}
         }}
 "
@@ -251,22 +288,30 @@ pub(crate) fn coated_light_point_tail_loop_wgsl(
     } else {
         format!(
             r"        if (pt_start < light_count) {{
-            let plain_pbr = (surf.sheen_inv_alpha <= 0.0) && (surf.clearcoat <= 0.0);
-            if (plain_pbr) {{
-                let p_n = surf.n;
-                let p_v = surf.v;
-                let p_ndotv = surf.ndotv;
-                let p_ms = vec3<f32>(1.0) + surf.f0 * surf.ms_k;
-                let p_spec0 = surf.f0 * p_ms;
-                let p_spec_d = p_ms - p_spec0;
-                let p_diff_k = (vec3<f32>(1.0) - surf.f0) * surf.albedo_diff;
-                let p_a2_m1 = surf.a2 - 1.0;
-                let p_k = surf.k_direct;
-                let p_omk = 1.0 - p_k;
-                let p_vis_v = (surf.a2 * (0.25 / PI)) / max(surf.ndotv * p_omk + p_k, 1e-5);
+            let tail_mask = vec4<u32>(
+                mask_light_word(cluster_mask.x, 0u, pt_start, light_count),
+                mask_light_word(cluster_mask.y, 1u, pt_start, light_count),
+                mask_light_word(cluster_mask.z, 2u, pt_start, light_count),
+                mask_light_word(cluster_mask.w, 3u, pt_start, light_count),
+            );
+            if ((tail_mask.x | tail_mask.y | tail_mask.z | tail_mask.w) != 0u) {{
+                let plain_pbr = (surf.sheen_inv_alpha <= 0.0) && (surf.clearcoat <= 0.0);
+                if (plain_pbr) {{
+                    let p_n = surf.n;
+                    let p_v = surf.v;
+                    let p_ndotv = surf.ndotv;
+                    let p_ms = vec3<f32>(1.0) + surf.f0 * surf.ms_k;
+                    let p_spec0 = surf.f0 * p_ms;
+                    let p_spec_d = p_ms - p_spec0;
+                    let p_diff_k = (vec3<f32>(1.0) - surf.f0) * surf.albedo_diff;
+                    let p_a2_m1 = surf.a2 - 1.0;
+                    let p_k = surf.k_direct;
+                    let p_omk = 1.0 - p_k;
+                    let p_vis_v = surf.vis_v;
 {plain_loop}
-            }} else {{
+                }} else {{
 {coated_loop}
+                }}
             }}
         }}
 "
@@ -294,26 +339,34 @@ pub(crate) fn light_point_tail_loop_wgsl_with(
     if shader_f16 {
         format!(
             r"        if (pt_start < light_count) {{
-            let plain_pbr = (!transl_on)
-                && (surf.aniso_strength <= 0.0h)
-                && (surf.sheen_inv_alpha <= 0.0h)
-                && (surf.clearcoat <= 0.0h)
-                && (surf.irid_factor <= 0.0h);
-            if (plain_pbr) {{
-                let p_n = surf.n;
-                let p_v = surf.v;
-                let p_ms = vec3<f16>(1.0h) + surf.f0 * surf.ms_k;
-                let p_spec0 = surf.f0 * p_ms;
-                let p_spec_d = p_ms - p_spec0;
-                let p_diff_k = (vec3<f16>(1.0h) - surf.f0) * surf.albedo_diff;
-                let p_alpha = surf.aniso_ab;
-                let p_inv_alpha = 1.0h / surf.aniso_ab;
-                let p_k = surf.k_direct;
-                let p_omk = 1.0h - p_k;
-                let p_vis_v = surf.vis_v;
+            let tail_mask = vec4<u32>(
+                mask_light_word(cluster_mask.x, 0u, pt_start, light_count),
+                mask_light_word(cluster_mask.y, 1u, pt_start, light_count),
+                mask_light_word(cluster_mask.z, 2u, pt_start, light_count),
+                mask_light_word(cluster_mask.w, 3u, pt_start, light_count),
+            );
+            if ((tail_mask.x | tail_mask.y | tail_mask.z | tail_mask.w) != 0u) {{
+                let plain_pbr = (!transl_on)
+                    && (surf.aniso_strength <= 0.0h)
+                    && (surf.sheen_inv_alpha <= 0.0h)
+                    && (surf.clearcoat <= 0.0h)
+                    && (surf.irid_factor <= 0.0h);
+                if (plain_pbr) {{
+                    let p_n = surf.n;
+                    let p_v = surf.v;
+                    let p_ms = vec3<f16>(1.0h) + surf.f0 * surf.ms_k;
+                    let p_spec0 = surf.f0 * p_ms;
+                    let p_spec_d = p_ms - p_spec0;
+                    let p_diff_k = (vec3<f16>(1.0h) - surf.f0) * surf.albedo_diff;
+                    let p_alpha = surf.aniso_ab;
+                    let p_inv_alpha = 1.0h / surf.aniso_ab;
+                    let p_k = surf.k_direct;
+                    let p_omk = 1.0h - p_k;
+                    let p_vis_v = surf.vis_v;
 {plain_loop}
-            }} else {{
+                }} else {{
 {full_loop}
+                }}
             }}
         }}
 "
@@ -321,26 +374,34 @@ pub(crate) fn light_point_tail_loop_wgsl_with(
     } else {
         format!(
             r"        if (pt_start < light_count) {{
-            let plain_pbr = (!transl_on)
-                && (surf.aniso_strength <= 0.0)
-                && (surf.sheen_inv_alpha <= 0.0)
-                && (surf.clearcoat <= 0.0)
-                && (surf.irid_factor <= 0.0);
-            if (plain_pbr) {{
-                let p_n = surf.n;
-                let p_v = surf.v;
-                let p_ndotv = surf.ndotv;
-                let p_ms = vec3<f32>(1.0) + surf.f0 * surf.ms_k;
-                let p_spec0 = surf.f0 * p_ms;
-                let p_spec_d = p_ms - p_spec0;
-                let p_diff_k = (vec3<f32>(1.0) - surf.f0) * surf.albedo_diff;
-                let p_a2_m1 = surf.aniso_iso - 1.0;
-                let p_k = surf.k_direct;
-                let p_omk = 1.0 - p_k;
-                let p_vis_v = (surf.aniso_iso * (0.25 / PI)) / max(surf.ndotv * p_omk + p_k, 1e-5);
+            let tail_mask = vec4<u32>(
+                mask_light_word(cluster_mask.x, 0u, pt_start, light_count),
+                mask_light_word(cluster_mask.y, 1u, pt_start, light_count),
+                mask_light_word(cluster_mask.z, 2u, pt_start, light_count),
+                mask_light_word(cluster_mask.w, 3u, pt_start, light_count),
+            );
+            if ((tail_mask.x | tail_mask.y | tail_mask.z | tail_mask.w) != 0u) {{
+                let plain_pbr = (!transl_on)
+                    && (surf.aniso_strength <= 0.0)
+                    && (surf.sheen_inv_alpha <= 0.0)
+                    && (surf.clearcoat <= 0.0)
+                    && (surf.irid_factor <= 0.0);
+                if (plain_pbr) {{
+                    let p_n = surf.n;
+                    let p_v = surf.v;
+                    let p_ndotv = surf.ndotv;
+                    let p_ms = vec3<f32>(1.0) + surf.f0 * surf.ms_k;
+                    let p_spec0 = surf.f0 * p_ms;
+                    let p_spec_d = p_ms - p_spec0;
+                    let p_diff_k = (vec3<f32>(1.0) - surf.f0) * surf.albedo_diff;
+                    let p_a2_m1 = surf.aniso_iso - 1.0;
+                    let p_k = surf.k_direct;
+                    let p_omk = 1.0 - p_k;
+                    let p_vis_v = (surf.aniso_iso * (0.25 / PI)) / max(surf.ndotv * p_omk + p_k, 1e-5);
 {plain_loop}
-            }} else {{
+                }} else {{
 {full_loop}
+                }}
             }}
         }}
 "

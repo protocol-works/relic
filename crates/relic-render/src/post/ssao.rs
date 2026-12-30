@@ -1,7 +1,6 @@
 //! Depth-reconstructed SSAO stage (native or half-resolution) and 2-pass separable (`5 + 5`-tap)
 //! bilateral blur for [`super::EffectComposer`].
 
-use bytemuck::{Pod, Zeroable};
 use relic_core::Camera;
 
 use super::shaders::{
@@ -11,6 +10,8 @@ use super::shaders::{
     SSAO_TEMPORAL_BODY_WGSL,
 };
 use super::ssao_bent::SsaoBentPipelines;
+pub(super) use super::ssao_uniforms::SsaoUniforms;
+pub(crate) use super::ssao_uniforms::{ssao_depth_pyramid_bytes, ssao_depth_pyramid_mips};
 use super::stage::{
     buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline, fullscreen_shader,
     fullscreen_shader_maybe_f16, sampler_bind, sampler_entry, view_entry,
@@ -27,95 +28,6 @@ pub(super) const SSAO_BYTES_PER_TEXEL: u64 = 6;
 /// Additional bytes per SSAO texel when temporal accumulation is enabled: `R8Unorm` history AO
 /// (`1` B) and `Rgba8Unorm` history depth (`4` B).
 pub(super) const SSAO_TEMPORAL_EXTRA_BYTES_PER_TEXEL: u64 = 5;
-
-/// Maximum mip count of the half-resolution linear view-Z pyramid read by wide SSAO taps.
-const SSAO_MAX_DEPTH_MIPS: u32 = 4;
-
-/// Mip-0 dimensions and total mip count (`1..=4`) of the half-resolution linear view-Z pyramid
-/// paired with an `(ao_w, ao_h)` SSAO attachment set.
-#[inline]
-pub(crate) fn ssao_depth_pyramid_mips(ao_w: u32, ao_h: u32) -> (u32, u32, u32) {
-    let w0 = ao_w.div_ceil(2).max(1);
-    let h0 = ao_h.div_ceil(2).max(1);
-    let mips = (1 + w0.max(h0).ilog2()).min(SSAO_MAX_DEPTH_MIPS);
-    (w0, h0, mips)
-}
-
-/// Exact GPU byte footprint of the `R32Float` linear view-Z mip pyramid paired with `(ao_w, ao_h)`.
-#[inline]
-pub(crate) fn ssao_depth_pyramid_bytes(ao_w: u32, ao_h: u32) -> u64 {
-    let (w0, h0, mips) = ssao_depth_pyramid_mips(ao_w, ao_h);
-    let mut bytes = 0_u64;
-    for level in 0..mips {
-        let mw = (w0 >> level).max(1);
-        let mh = (h0 >> level).max(1);
-        bytes += u64::from(mw) * u64::from(mh) * 4;
-    }
-    bytes
-}
-
-/// Estimates diffuse surface albedo `[0.0..=0.85]` from linear HDR scene radiance for
-/// [`multi_bounce_ao`], mirroring `estimate_hdr_albedo` in WGSL.
-#[cfg(test)]
-#[inline]
-pub(crate) fn estimate_hdr_albedo(hdr: [f32; 3]) -> [f32; 3] {
-    let r = hdr[0].max(0.0);
-    let g = hdr[1].max(0.0);
-    let b = hdr[2].max(0.0);
-    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    let scale = 0.5 / (lum + 0.35).max(1e-4);
-    [
-        (r * scale).clamp(0.0, 0.85),
-        (g * scale).clamp(0.0, 0.85),
-        (b * scale).clamp(0.0, 0.85),
-    ]
-}
-
-/// Jiménez et al. 2016 cubic multi-bounce ambient occlusion polynomial, returning per-channel
-/// colored visibility `[0.0..=1.0]` from scalar `visibility` and estimated linear `albedo`.
-#[cfg(test)]
-#[inline]
-pub(crate) fn multi_bounce_ao(visibility: f32, albedo: [f32; 3]) -> [f32; 3] {
-    let v = if visibility.is_finite() {
-        visibility.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    albedo.map(|alb| {
-        let alb = if alb.is_finite() {
-            alb.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let a = 2.0404 * alb - 0.3324;
-        let b = -4.7951 * alb + 0.6417;
-        let c = 2.7552 * alb + 0.6903;
-        let bounced = ((v * a + b) * v + c) * v;
-        bounced.max(v).clamp(0.0, 1.0)
-    })
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub(super) struct SsaoUniforms {
-    pub(super) proj: [[f32; 4]; 4],
-    pub(super) inv_proj: [[f32; 4]; 4],
-    pub(super) prev_proj: [[f32; 4]; 4],
-    pub(super) cur_to_prev_view: [[f32; 4]; 4],
-    /// `[width, height, 1.0 / width, 1.0 / height]`.
-    pub(super) viewport: [f32; 4],
-    /// `[radius, bias, intensity, res_divisor]`.
-    pub(super) params: [f32; 4],
-    /// `[ao_w, ao_h, 1.0 / ao_w, 1.0 / ao_h]`.
-    pub(super) ao_dims: [f32; 4],
-    /// `[frame_index_f, reset_flag, blend_alpha, 0.0]`.
-    pub(super) temporal: [f32; 4],
-    /// `[prev_inv_proj[2].z, prev_inv_proj[3].z, prev_inv_proj[2].w, prev_inv_proj[3].w]`.
-    pub(super) prev_depth_proj: [f32; 4],
-}
-
-const _: () = assert!(std::mem::size_of::<SsaoUniforms>() == 336);
-const _: () = assert!(std::mem::size_of::<SsaoUniforms>().is_multiple_of(16));
 
 #[derive(Debug)]
 pub(super) struct SsaoPipelines {
@@ -679,34 +591,29 @@ impl EffectComposer {
                 (proj, inv_proj, glam::Mat4::IDENTITY, 0.0, true)
             };
 
-        let ao_w = ssao_att.width.max(1) as f32;
-        let ao_h = ssao_att.height.max(1) as f32;
-        let ssao_u = SsaoUniforms {
-            proj: proj.to_cols_array_2d(),
-            inv_proj: inv_proj.to_cols_array_2d(),
-            prev_proj: prev_proj.to_cols_array_2d(),
-            cur_to_prev_view: cur_to_prev_view.to_cols_array_2d(),
-            viewport: [hdr_w, hdr_h, 1.0 / hdr_w, 1.0 / hdr_h],
-            params: [
-                self.config.ssao.radius.max(0.01),
-                self.config.ssao.bias.max(0.0),
-                self.config.ssao.intensity.max(0.0),
-                ssao_att.res_divisor as f32,
-            ],
-            ao_dims: [ao_w, ao_h, 1.0 / ao_w, 1.0 / ao_h],
-            temporal: [
-                frame_f,
-                if reset { 1.0 } else { 0.0 },
-                0.15,
-                ssao_att.pyr_mips.saturating_sub(1) as f32,
-            ],
-            prev_depth_proj: [
-                prev_inv_proj.z_axis.z,
-                prev_inv_proj.w_axis.z,
-                prev_inv_proj.z_axis.w,
-                prev_inv_proj.w_axis.w,
-            ],
+        let active_pyr_mips = if ssao_att.bent_normals {
+            ssao_att.pyr_mips
+        } else {
+            ssao_att.pyr_mips.min(2)
         };
+        let ssao_u = SsaoUniforms::build(
+            proj,
+            inv_proj,
+            prev_proj,
+            prev_inv_proj,
+            cur_to_prev_view,
+            hdr_w,
+            hdr_h,
+            ssao_att.width.max(1),
+            ssao_att.height.max(1),
+            ssao_att.res_divisor,
+            active_pyr_mips,
+            self.config.ssao.radius,
+            self.config.ssao.bias,
+            self.config.ssao.intensity,
+            frame_f,
+            reset,
+        );
         crate::upload::write_buffer_maybe_belt(
             queue,
             encoder,
@@ -730,7 +637,8 @@ impl EffectComposer {
             &ssao_att.depth_mip0_bg,
             self.sub_timestamps("ssao", "ssao:depth-mip"),
         );
-        for (idx, bg) in ssao_att.depth_down_bgs.iter().enumerate() {
+        let down_passes = active_pyr_mips.saturating_sub(1) as usize;
+        for (idx, bg) in ssao_att.depth_down_bgs.iter().take(down_passes).enumerate() {
             fullscreen_pass(
                 encoder,
                 "relic-ssao-depth-down-pass",
@@ -881,25 +789,5 @@ impl EffectComposer {
                 copy_size,
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{estimate_hdr_albedo, multi_bounce_ao};
-
-    #[test]
-    fn multi_bounce_ao_preserves_endpoints_and_boosts_warm_chroma_over_greyscale() {
-        let terracotta = estimate_hdr_albedo([0.75, 0.16, 0.05]);
-        assert!(terracotta[0] > terracotta[1] && terracotta[1] > terracotta[2]);
-        assert_eq!(multi_bounce_ao(0.0, terracotta), [0.0, 0.0, 0.0]);
-        assert_eq!(multi_bounce_ao(1.0, terracotta), [1.0, 1.0, 1.0]);
-        assert_eq!(multi_bounce_ao(0.4, [0.0, 0.0, 0.0]), [0.4, 0.4, 0.4]);
-
-        let bounced = multi_bounce_ao(0.4, terracotta);
-        assert!(
-            bounced[0] > 0.52 && bounced[0] > bounced[1] && bounced[1] >= bounced[2],
-            "warm surface must bounce more red than green/blue in crevices: {bounced:?}"
-        );
     }
 }

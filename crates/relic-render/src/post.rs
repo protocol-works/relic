@@ -76,6 +76,7 @@ mod shafts_wgsl;
 mod smaa;
 mod ssao;
 mod ssao_bent;
+mod ssao_uniforms;
 mod ssr;
 mod ssr_surface;
 mod ssr_surface_detail_wgsl;

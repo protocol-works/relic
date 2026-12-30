@@ -201,9 +201,11 @@ const DITHER_SHADOW_FADE_WGSL: &str = r#"    let raw_shadow_fade = in.emissive_f
         if raw_shadow_fade > 0.0 {
             if ign < (1.0 - cov) {
                 discard;
+                return vec4<f32>(0.0);
             }
         } else if ign >= cov {
             discard;
+            return vec4<f32>(0.0);
         }
     }"#;
 
@@ -213,6 +215,7 @@ const DITHER_SHADOW_FADE_WGSL: &str = r#"    let raw_shadow_fade = in.emissive_f
 const CUTOUT_DISCARD_WGSL: &str = r#"    let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
     if cutout_discard_test(alpha, in.cutoff_thickness.x, duv1, duv2, u.irr_fog.y) {
         discard;
+        return vec4<f32>(0.0);
     }"#;
 
 /// The alpha test of a pipeline with alpha-to-coverage (see
@@ -224,6 +227,7 @@ const CUTOUT_COVERAGE_WGSL: &str = r#"    let raw_cutout_alpha = clamp(in.mat_pa
     );
     if unpack_alpha_cutoff(in.cutoff_thickness.x).x > 0.0 && alpha <= 0.0 {
         discard;
+        return vec4<f32>(0.0);
     }"#;
 
 /// Shared helpers for [`CUTOUT_DISCARD_WGSL`] and [`CUTOUT_COVERAGE_WGSL`].
@@ -903,41 +907,43 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
                             * color_int.w;
                     }
                 }
-            } else if kind < 4.5 {
-                let color_int = light.color_intensity;
-                if color_int.w > 0.0 {
-                    lo += eval_rect_area_light(
-                        surf, roughness, cc_rough, sheen_rough,
-                        pos_kind.xyz - in.world_pos,
-                        light.dir_range.xyz,
-                        light.spot_shadow.xyz,
-                        color_int.rgb * color_int.w,
-                    );
-                }
-            } else if kind < 5.5 {
-                let color_int = light.color_intensity;
-                if color_int.w > 0.0 {
-                    lo += eval_disc_area_light(
-                        surf, roughness, cc_rough, sheen_rough,
-                        pos_kind.xyz - in.world_pos,
-                        light.dir_range.xyz,
-                        light.spot_shadow.xyz,
-                        light.dir_range.w,
-                        color_int.rgb * color_int.w,
-                    );
-                }
-            } else {
-                let color_int = light.color_intensity;
-                if color_int.w > 0.0 {
-                    lo += eval_tube_area_light(
-                        surf, roughness, cc_rough, sheen_rough,
-                        pos_kind.xyz - in.world_pos,
-                        light.dir_range.xyz,
-                        light.dir_range.w,
-                        light.spot_shadow.xyz,
-                        light.spot_shadow.w,
-                        color_int.rgb * color_int.w,
-                    );
+            } else if has_area_lights {
+                if kind < 4.5 {
+                    let color_int = light.color_intensity;
+                    if color_int.w > 0.0 {
+                        lo += eval_rect_area_light(
+                            surf, roughness, cc_rough, sheen_rough,
+                            pos_kind.xyz - in.world_pos,
+                            light.dir_range.xyz,
+                            light.spot_shadow.xyz,
+                            color_int.rgb * color_int.w,
+                        );
+                    }
+                } else if kind < 5.5 {
+                    let color_int = light.color_intensity;
+                    if color_int.w > 0.0 {
+                        lo += eval_disc_area_light(
+                            surf, roughness, cc_rough, sheen_rough,
+                            pos_kind.xyz - in.world_pos,
+                            light.dir_range.xyz,
+                            light.spot_shadow.xyz,
+                            light.dir_range.w,
+                            color_int.rgb * color_int.w,
+                        );
+                    }
+                } else {
+                    let color_int = light.color_intensity;
+                    if color_int.w > 0.0 {
+                        lo += eval_tube_area_light(
+                            surf, roughness, cc_rough, sheen_rough,
+                            pos_kind.xyz - in.world_pos,
+                            light.dir_range.xyz,
+                            light.dir_range.w,
+                            light.spot_shadow.xyz,
+                            light.spot_shadow.w,
+                            color_int.rgb * color_int.w,
+                        );
+                    }
                 }
             }
 "#;
@@ -946,7 +952,7 @@ pub(crate) const MESH_LIGHT_BODY_WGSL: &str = r#"            let light = u.light
 /// unshadowed point-light loop body reading only scalar/vec3 locals so extended `BrdfSurface`
 /// fields do not occupy live registers across the clustered point-light loop.
 pub(crate) const MESH_PLAIN_POINT_BODY_WGSL: &str = r#"                            let to_light = u.lights[i].pos_kind.xyz - in.world_pos;
-                            let dr = u.lights[i].dir_range;
+                            let dr = u.lights[i].dir_range.xyz;
                             let dist2 = dot(to_light, to_light);
                             let n_dot_tl = dot(p_n, to_light);
                             if ((dist2 >= dr.x) || (n_dot_tl <= 0.0)) {
@@ -958,9 +964,10 @@ pub(crate) const MESH_PLAIN_POINT_BODY_WGSL: &str = r#"                         
                             let atten = min(inv_dist * inv_dist, 25.0) * (win * win);
                             let ndotl = min(n_dot_tl * inv_dist, 1.0);
                             let vdotl = dot(p_v, to_light) * inv_dist;
-                            let inv_s = inverseSqrt(max(2.0 + 2.0 * vdotl, 1e-8));
+                            let s2_len = max(2.0 + 2.0 * vdotl, 1e-8);
+                            let inv_s = inverseSqrt(s2_len);
                             let ndoth = min((p_ndotv + ndotl) * inv_s, 1.0);
-                            let vdoth = clamp((1.0 + vdotl) * inv_s, 0.0, 1.0);
+                            let vdoth = clamp(0.5 * s2_len * inv_s, 0.0, 1.0);
                             let denom = ndoth * ndoth * p_a2_m1 + 1.0;
                             let spec_scalar = p_vis_v / max((denom * denom) * (ndotl * p_omk + p_k), 1e-12);
                             let x5 = pow5(1.0 - vdoth);

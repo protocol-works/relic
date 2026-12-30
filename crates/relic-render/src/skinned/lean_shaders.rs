@@ -27,7 +27,7 @@ struct LeanBrdfSurface {
     ndotv: f32,
     a2: f32,
     k_direct: f32,
-    gv: f32,
+    vis_v: f32,
     ms_k: f32,
 };
 
@@ -42,18 +42,19 @@ fn build_lean_brdf_surface(
     ms_k: f32,
 ) -> LeanBrdfSurface {
     let alpha = max(roughness * roughness, 0.002);
+    let a2 = alpha * alpha;
     let r = roughness + 1.0;
     let k_direct = (r * r) * 0.125;
-    let gv = ndotv / max(ndotv * (1.0 - k_direct) + k_direct, 1e-5);
+    let vis_v = (a2 * (0.25 / PI)) / max(ndotv * (1.0 - k_direct) + k_direct, 1e-5);
     var surf: LeanBrdfSurface;
     surf.n = n;
     surf.v = v;
     surf.albedo_diff = albedo * ((1.0 - metallic) * (1.0 / PI));
     surf.f0 = f0;
     surf.ndotv = ndotv;
-    surf.a2 = alpha * alpha;
+    surf.a2 = a2;
     surf.k_direct = k_direct;
-    surf.gv = gv;
+    surf.vis_v = vis_v;
     surf.ms_k = ms_k;
     return surf;
 }
@@ -68,11 +69,11 @@ fn eval_lean_direct_brdf(
     let ndoth = max(dot(surf.n, h), 0.0);
     let vdoth = max(dot(surf.v, h), 0.0);
 
-    let d = d_ggx_a2(ndoth, surf.a2);
-    let gl = ndotl / max(ndotl * (1.0 - surf.k_direct) + surf.k_direct, 1e-5);
+    let denom = ndoth * ndoth * (surf.a2 - 1.0) + 1.0;
+    let omk = 1.0 - surf.k_direct;
+    let spec_scalar = surf.vis_v / max((denom * denom) * (ndotl * omk + surf.k_direct), 1e-12);
     let f = f_schlick(vdoth, surf.f0);
-    let inv_denom = 1.0 / max(4.0 * surf.ndotv * ndotl, 1e-4);
-    let spec = (d * (surf.gv * gl) * inv_denom) * f * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
+    let spec = spec_scalar * f * (vec3<f32>(1.0) + surf.f0 * surf.ms_k);
     let base = (vec3<f32>(1.0) - f) * surf.albedo_diff + spec;
     return base * (radiance * ndotl);
 }
