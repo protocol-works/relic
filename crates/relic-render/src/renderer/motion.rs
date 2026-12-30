@@ -205,6 +205,20 @@ impl MotionHistory {
         }
     }
 
+    /// Drops previous-frame object-space placements after a floating-origin recenter so static
+    /// geometry relies on the origin-shifted TAA camera reprojection instead of emitting a fake
+    /// object velocity spike.
+    pub(super) fn reset_for_origin_shift(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.prev_stamp = 0;
+        self.films_last.clear();
+        self.instanced.reset();
+        #[cfg(feature = "skinned")]
+        self.skinned.reset();
+    }
+
     /// Ensures cross-scene `NodeId` slots never alias when a renderer switches scenes without an
     /// explicit history reset.
     pub(super) fn check_scene(&mut self, scene_id: u64) {
@@ -849,7 +863,7 @@ impl Renderer {
             let size = entry.map_or(glam::Vec2::ZERO, crate::water::vertex_scale);
             let reactivity = entry.map_or(0.0, |w| w.surface.taa_reactivity.clamp(0.0, 1.0));
             waters.push(WaterReactiveInstance {
-                world: scene.world_matrix(node).to_cols_array_2d(),
+                world: self.scene_world_matrix(scene, node).to_cols_array_2d(),
                 size_weight: [size.x, size.y, reactivity, 0.0],
             });
         }

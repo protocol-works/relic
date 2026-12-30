@@ -146,12 +146,18 @@ impl Renderer {
         if let Some(caustics) = &mut self.spectral_caustics {
             caustics.ensure_formats(device, formats);
         }
+        if let Some(impostors) = &mut self.impostors {
+            impostors.ensure_formats(device, formats);
+        }
+        self.wboit = None;
         if self.points.take().is_some() {
             self.points_bgs.clear();
         }
         self.retained_prims.invalidate();
         self.ribbons = None;
         self.decals
+            .ensure_formats(device, formats, self.color_hook.as_ref());
+        self.vfx
             .ensure_formats(device, formats, self.color_hook.as_ref());
     }
 
@@ -163,6 +169,7 @@ impl Renderer {
         self.atmosphere.drop_sky();
         self.offscreen.water.drop_pass();
         self.decals.drop_hooked();
+        self.vfx.drop_hooked();
         #[cfg(feature = "skinned")]
         if let Some(skinned_pass) = &mut self.skinned_pass {
             skinned_pass.set_shared(Arc::clone(self.mesh_shared.resources()));
@@ -195,6 +202,9 @@ impl Renderer {
         {
             self.spectral_caustics = None;
         }
+        self.impostors = None;
+        self.impostor_atlases.clear();
+        self.wboit = None;
     }
 }
 

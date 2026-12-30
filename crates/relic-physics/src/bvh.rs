@@ -266,6 +266,78 @@ impl TriMeshBvh {
         bvh
     }
 
+    /// Hydrates a [`TriMeshBvh`] directly from a pre-baked [`relic_core::CookedBvh`] and its
+    /// matching [`MeshData`] in a single linear pass, skipping runtime 12-bin SAH construction.
+    pub fn from_cooked(
+        cooked: &relic_core::CookedBvh,
+        mesh: &MeshData,
+    ) -> Result<Self, relic_core::BundleError> {
+        if cooked.is_empty() {
+            return Ok(Self::default());
+        }
+        let tri_count = mesh.indices.len() / 3;
+        let nodes: Vec<TriBvhNode> = cooked
+            .nodes()
+            .iter()
+            .map(|n| TriBvhNode {
+                aabb: n.aabb,
+                right_or_first: n.right_or_first,
+                tri_count: n.tri_count,
+            })
+            .collect();
+        let mut tris = Vec::with_capacity(cooked.face_order().len());
+        let mut tri_meta = Vec::with_capacity(cooked.face_order().len());
+        for &face_index in cooked.face_order() {
+            let fi = face_index as usize;
+            if fi >= tri_count {
+                return Err(relic_core::BundleError::CorruptPayload {
+                    kind: relic_core::BundleEntryKind::Bvh,
+                    detail: format!(
+                        "CookedBvh face_index {face_index} out of bounds for {tri_count} mesh triangles"
+                    ),
+                });
+            }
+            let base = fi * 3;
+            let (Some(va), Some(vb), Some(vc)) = (
+                mesh.vertices.get(mesh.indices[base] as usize),
+                mesh.vertices.get(mesh.indices[base + 1] as usize),
+                mesh.vertices.get(mesh.indices[base + 2] as usize),
+            ) else {
+                return Err(relic_core::BundleError::CorruptPayload {
+                    kind: relic_core::BundleEntryKind::Bvh,
+                    detail: "MeshData index out of bounds during TriMeshBvh hydration".into(),
+                });
+            };
+            let a = Vec3::from(va.pos);
+            let b = Vec3::from(vb.pos);
+            let c = Vec3::from(vc.pos);
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                return Err(relic_core::BundleError::CorruptPayload {
+                    kind: relic_core::BundleEntryKind::Bvh,
+                    detail: "non-finite vertex position during TriMeshBvh hydration".into(),
+                });
+            }
+            let cross = (b - a).cross(c - a);
+            tris.push(CachedTriangle {
+                face_index,
+                a,
+                b,
+                c,
+            });
+            tri_meta.push(TriPrecomp {
+                min: Vec3A::from(a.min(b).min(c)),
+                max: Vec3A::from(a.max(b).max(c)),
+                cross,
+                cross_len_sq: cross.length_squared(),
+            });
+        }
+        Ok(Self {
+            nodes,
+            tris,
+            tri_meta,
+        })
+    }
+
     /// Flat pre-order SAH node array (`nodes[0]` is the root; internal left child is `idx + 1` and
     /// right child is [`TriBvhNode::right_or_first`]).
     #[inline]
@@ -685,5 +757,31 @@ mod tests {
             }
         }
         assert_eq!(leaf_tri_total, rebuilt.triangle_count());
+    }
+
+    #[test]
+    fn from_cooked_hydrates_identical_raycast_and_overlap_queries_without_sah_rebuild() {
+        let mesh = sphere_mesh(1.5, 24, 36);
+        let fresh = TriMeshBvh::from_mesh(&mesh);
+        let cooked = relic_core::CookedBvh::from_mesh(&mesh);
+        let hydrated = TriMeshBvh::from_cooked(&cooked, &mesh).expect("valid cooked TriMeshBvh");
+
+        assert_eq!(hydrated.triangle_count(), fresh.triangle_count());
+        assert_eq!(hydrated.root_aabb(), fresh.root_aabb());
+
+        let ray = Ray::new(Vec3::new(0.25, 0.35, 4.0), Vec3::NEG_Z);
+        let h1 = fresh.raycast_local(&ray, 20.0).expect("fresh hit");
+        let h2 = hydrated.raycast_local(&ray, 20.0).expect("hydrated hit");
+        assert!((h1.0 - h2.0).abs() < 1e-5);
+        assert_eq!(h1.1, h2.1);
+
+        let query = Aabb::new(Vec3::new(-0.4, -0.4, 0.8), Vec3::new(0.4, 0.4, 1.6));
+        let mut f_faces = Vec::new();
+        let mut h_faces = Vec::new();
+        fresh.query_aabb(&query, |t| f_faces.push(t.face_index));
+        hydrated.query_aabb(&query, |t| h_faces.push(t.face_index));
+        f_faces.sort_unstable();
+        h_faces.sort_unstable();
+        assert_eq!(f_faces, h_faces);
     }
 }

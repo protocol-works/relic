@@ -70,7 +70,7 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: Option<&mut wgpu::CommandEncoder>,
-        scene: &Scene,
+        (scene, worlds): (&Scene, &[Mat4]),
         shadow_camera: &Camera,
         frame: u64,
         lit: &mut LitFrameBindings,
@@ -103,7 +103,8 @@ impl Renderer {
             && scene.batched_meshes().is_empty()
             && scene.skinned_meshes().is_empty()
             && scene.vat_meshes().is_empty();
-        let caster_snapshots = self.collect_vsm_caster_snapshots(scene, &prelim_lf, scratch);
+        let caster_snapshots =
+            self.collect_vsm_caster_snapshots(scene, worlds, &prelim_lf, scratch);
 
         let viewport = self.viewport;
         let vsm = self
@@ -129,7 +130,7 @@ impl Renderer {
             self.materialize_casters_for_dirty_vsm_pages(
                 device,
                 queue,
-                scene,
+                (scene, worlds),
                 frame,
                 &light_frame,
                 &outer_frustum,
@@ -218,10 +219,10 @@ impl Renderer {
     fn collect_vsm_caster_snapshots(
         &self,
         scene: &Scene,
+        worlds: &[Mat4],
         lf: &LightFrame,
         scratch: &PrepareScratch,
     ) -> Vec<CasterSnapshot> {
-        let worlds = scene.graph().world_matrices_slice();
         let visible_nodes = scene.graph().world_visibility_slice();
         let mut out = Vec::with_capacity(scene.meshes().len() + scene.instanced_meshes().len() + 8);
 
@@ -388,7 +389,7 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        scene: &Scene,
+        (scene, worlds): (&Scene, &[Mat4]),
         frame: u64,
         lf: &LightFrame,
         outer_frustum: &Frustum,
@@ -420,7 +421,6 @@ impl Renderer {
         }
 
         // 2a. Cached off-camera casters from `scratch.mesh_cache` (`!in_camera[ei]`).
-        let worlds = scene.graph().world_matrices_slice();
         if scratch.mesh_cache.active_this_view && !scratch.mesh_cache.entries.is_empty() {
             let n = scratch.mesh_cache.entries.len();
             let view_gen = scratch.mesh_cache.view_gen;

@@ -288,6 +288,7 @@ pub struct Renderer {
     points: Option<PointsPass>,
     ribbons: Option<RibbonPass>,
     decals: decals::DecalState,
+    vfx: vfx::VfxState,
     opaque_draws: Vec<MeshDraw>,
     solid_opaque_count: usize,
     coverage_opaque_end: usize,
@@ -315,6 +316,12 @@ pub struct Renderer {
     restir_di: Option<crate::restir_di::RestirDiPass>,
     #[cfg(feature = "water")]
     spectral_caustics: Option<crate::caustics::SpectralCausticsPass>,
+    oit_mode: relic_core::OitMode,
+    wboit: Option<crate::wboit::WboitState>,
+    impostors: Option<crate::impostor::ImpostorPass>,
+    impostor_atlases: FastHashMap<(u64, u64), Cached<crate::impostor::GpuImpostorAtlas>>,
+    impostor_draws: Vec<wboit_impostor::ImpostorDraw>,
+    impostor_instance_count: u32,
     points_draws: Vec<PrimDraw>,
     line_verts: Vec<LineVertex>,
     sprite_instances: Vec<SpriteInstance>,
@@ -322,6 +329,7 @@ pub struct Renderer {
     retained_prims: prims::RetainedPrims,
     ribbon_verts: Vec<RibbonVertex>,
     offscreen: offscreen::OffscreenViews,
+    floating_origin: floating_origin::FloatingOriginState,
     motion: motion::MotionHistory,
     opaque_reuse: opaque_reuse::OpaqueReuse,
     gpu_cull: gpu_cull::RendererGpuCull,
@@ -449,6 +457,7 @@ impl Renderer {
             points: None,
             ribbons: None,
             decals: decals::DecalState::default(),
+            vfx: vfx::VfxState::default(),
             opaque_draws: Vec::new(),
             solid_opaque_count: 0,
             coverage_opaque_end: 0,
@@ -476,6 +485,12 @@ impl Renderer {
             restir_di: None,
             #[cfg(feature = "water")]
             spectral_caustics: None,
+            oit_mode: relic_core::OitMode::Sorted,
+            wboit: None,
+            impostors: None,
+            impostor_atlases: FastHashMap::default(),
+            impostor_draws: Vec::new(),
+            impostor_instance_count: 0,
             points_draws: Vec::new(),
             line_verts: Vec::new(),
             sprite_instances: Vec::new(),
@@ -483,6 +498,7 @@ impl Renderer {
             retained_prims: prims::RetainedPrims::default(),
             ribbon_verts: Vec::with_capacity(1024),
             offscreen: offscreen::OffscreenViews::default(),
+            floating_origin: floating_origin::FloatingOriginState::default(),
             motion: motion::MotionHistory::default(),
             opaque_reuse: opaque_reuse::OpaqueReuse::default(),
             gpu_cull: gpu_cull::RendererGpuCull::new(device),
@@ -645,8 +661,13 @@ impl Renderer {
         scene: &Scene,
         camera: &Camera,
     ) {
-        self.render_offscreen_views(device, queue, None, scene, camera);
-        self.prepare_for(device, queue, None, scene, camera, None);
+        let saved_origin = self.save_floating_origin_view_state();
+        let (_, rel_camera) = self.begin_view_floating_origin(scene, camera);
+        self.floating_origin.camera_already_relative = true;
+        self.render_offscreen_views(device, queue, None, scene, &rel_camera);
+        self.prepare_for(device, queue, None, scene, &rel_camera, None);
+        let main_view = self.offscreen.pass.is_none();
+        self.restore_floating_origin_view_state(saved_origin, main_view);
         self.textures.submit_pending_mips(device, queue);
     }
 
@@ -688,6 +709,57 @@ impl Renderer {
     ) {
         let t_prepare = stats::FrameClock::start();
         let (_, is_secondary_eye) = eye_mode.flags();
+        let already_rel = self.floating_origin.camera_already_relative;
+        let (active_origin, rel_cam_val) = if already_rel {
+            self.floating_origin
+                .ensure_shifted_worlds(scene, self.floating_origin.active_origin);
+            (self.floating_origin.active_origin, *camera)
+        } else if is_secondary_eye {
+            let ro = self.floating_origin.active_origin;
+            self.floating_origin.ensure_shifted_worlds(scene, ro);
+            (ro, camera.relative_to(ro.0))
+        } else {
+            self.begin_view_floating_origin(scene, camera)
+        };
+        let camera = &rel_cam_val;
+        #[cfg(feature = "xr")]
+        let (rel_center_storage, rel_right_storage);
+        let eye_mode = match eye_mode {
+            #[cfg(feature = "xr")]
+            PrepareEyeMode::StereoPrimary {
+                center_camera,
+                gpu_cull_right,
+                out_shared,
+            } if !already_rel
+                && (!active_origin.is_zero() || !center_camera.world_origin.is_zero()) =>
+            {
+                rel_center_storage = center_camera.relative_to(active_origin.0);
+                rel_right_storage = gpu_cull_right.map(|rc| rc.relative_to(active_origin.0));
+                PrepareEyeMode::StereoPrimary {
+                    center_camera: &rel_center_storage,
+                    gpu_cull_right: rel_right_storage.as_ref(),
+                    out_shared,
+                }
+            }
+            #[cfg(feature = "xr")]
+            PrepareEyeMode::StereoMultiview {
+                center_camera,
+                right_camera,
+            } if !already_rel
+                && (!active_origin.is_zero()
+                    || !center_camera.world_origin.is_zero()
+                    || !right_camera.world_origin.is_zero()) =>
+            {
+                rel_center_storage = center_camera.relative_to(active_origin.0);
+                rel_right_storage = Some(right_camera.relative_to(active_origin.0));
+                PrepareEyeMode::StereoMultiview {
+                    center_camera: &rel_center_storage,
+                    right_camera: rel_right_storage.as_ref().unwrap_or(right_camera),
+                }
+            }
+            other => other,
+        };
+        let _ = active_origin;
         let right_camera = eye_mode.right_camera();
         let gpu_cull_mode = eye_mode.gpu_cull_secondary_camera();
         self.last_scene_id = scene.id();
@@ -736,7 +808,8 @@ impl Renderer {
         let mut phase_clock = stats::FrameClock::start();
         let cull_start = phase_clock;
 
-        let worlds = scene.graph().world_matrices_slice();
+        let mut taken_worlds = Vec::new();
+        let worlds = self.take_or_borrow_worlds(scene, &mut taken_worlds);
         let graph_us = phase_clock.lap();
         let camera_frustum = match &eye_mode {
             #[cfg(feature = "xr")]
@@ -777,7 +850,7 @@ impl Renderer {
         );
         self.collect_lods(
             (device, queue),
-            (scene, camera, &camera_frustum),
+            (scene, worlds, camera, &camera_frustum),
             collect_shadow_casters,
             (&mut caster_bounds, &mut plane_bounds),
             &mut scratch,
@@ -848,7 +921,7 @@ impl Renderer {
             .is_some_and(|right| self.use_gpu_cull_for_instances(target_size, right.is_some()));
         self.collect_instanced(
             (device, queue),
-            (scene, camera, &camera_frustum),
+            (scene, worlds, camera, &camera_frustum),
             use_gpu_cull,
             (&mut caster_bounds, &mut plane_bounds),
             (&mut scratch.sorted, &mut scratch.transmissive),
@@ -861,8 +934,19 @@ impl Renderer {
         self.assign_opaque_vat_draws(&mut scratch.opaque_vat, &mut scratch.assigned_vat_casters);
         let transmissive_needs_mips = self.sort_and_coalesce_transmissive(&mut scratch);
         let water_captures =
-            self.collect_water(device, queue, scene, camera, target_size.is_some());
-        self.collect_decals(device, queue, scene, camera, target_size);
+            self.collect_water(device, queue, scene, worlds, camera, target_size.is_some());
+        self.collect_decals(device, queue, scene, worlds, camera, target_size);
+        self.collect_vfx(
+            device,
+            queue,
+            scene,
+            camera,
+            &camera_frustum,
+            worlds,
+            visible_nodes,
+            target_size,
+            frame,
+        );
         self.scene_capture = SceneCapture::of(
             !self.transmissive_draws.is_empty(),
             transmissive_needs_mips,
@@ -879,7 +963,7 @@ impl Renderer {
             device,
             queue,
             encoder.as_deref_mut(),
-            scene,
+            (scene, worlds),
             camera,
             right_camera,
             target_size,
@@ -897,7 +981,7 @@ impl Renderer {
             device,
             queue,
             encoder.as_deref_mut(),
-            scene,
+            (scene, worlds),
             camera,
             right_camera,
             &lighting,
@@ -931,7 +1015,8 @@ impl Renderer {
             &lit,
             &mut scratch,
         );
-        self.upload_ribbons(device, queue, encoder, scene, camera);
+        self.upload_ribbons(device, queue, encoder.as_deref_mut(), scene, camera);
+        self.upload_vfx(device, queue, encoder, scene, camera);
         if !is_secondary_eye {
             self.evict_stale();
         }
@@ -941,6 +1026,17 @@ impl Renderer {
         self.prepare_terrain(device, queue, scene, camera, &lighting);
         #[cfg(feature = "grass-blades")]
         self.prepare_grass(device, queue, scene, camera, &lighting);
+        self.prepare_impostors(
+            device,
+            queue,
+            scene,
+            worlds,
+            visible_nodes,
+            &camera_frustum,
+            camera,
+            &lighting,
+            frame,
+        );
         #[cfg(feature = "dust-motes")]
         self.prepare_dust_motes(
             device,
@@ -958,15 +1054,15 @@ impl Renderer {
             && self.offscreen.pass.is_none()
             && let Some(size) = target_size
         {
-            self.prepare_dynamic_gi(device, queue, scene, camera, size);
+            self.prepare_dynamic_gi(device, queue, scene, worlds, camera, size);
         }
         if single_eye
             && self.offscreen.pass.is_none()
             && let Some(size) = target_size
         {
-            self.prepare_restir_di(device, queue, scene, camera, size);
+            self.prepare_restir_di(device, queue, scene, worlds, camera, size);
             #[cfg(feature = "water")]
-            self.prepare_spectral_caustics(device, scene, camera, &lighting, size);
+            self.prepare_spectral_caustics(device, scene, worlds, camera, &lighting, size);
         }
 
         // 5. Finalize exact RenderStats across shadow + main passes.
@@ -989,6 +1085,7 @@ impl Renderer {
         );
         scratch.lights = lighting.lights;
         self.scratch = scratch;
+        self.restore_taken_worlds(taken_worlds);
     }
 
     /// Prepares `scene`, records its shadow pass and offscreen MSAA render pass (automatically
@@ -1057,8 +1154,14 @@ impl Renderer {
         self.ensure_formats(device, target.formats());
         self.set_viewport_size(target.width(), target.height());
         let size = [target.width(), target.height()];
+        let saved_origin = self.save_floating_origin_view_state();
+        let (_, rel_camera) = self.begin_view_floating_origin(scene, camera);
+        let camera = &rel_camera;
+        self.floating_origin.camera_already_relative = true;
         self.render_offscreen_views(device, queue, Some(encoder), scene, camera);
         self.prepare_for(device, queue, Some(encoder), scene, camera, Some(size));
+        let main_view = self.offscreen.pass.is_none();
+        self.restore_floating_origin_view_state(saved_origin, main_view);
         let t_encode = stats::FrameClock::start();
         self.textures.flush_pending_mips(device, encoder);
         self.encode_gpu_cull_syncs(device, queue, encoder);
@@ -1139,12 +1242,15 @@ impl Renderer {
                 false
             }
         };
+        let wboit_active = self.wboit_active_for(scene);
         if self.scene_capture.any()
             || self.decals.has_draws()
+            || self.vfx.needs_depth_copy()
             || has_dust_motes
             || has_dynamic_gi
             || has_restir_di
             || has_caustics
+            || wboit_active
         {
             {
                 let ts = self.pass_timestamps("scene opaque");
@@ -1187,6 +1293,7 @@ impl Renderer {
             }
             self.offscreen.water.capture_depth(device, encoder, target);
             self.decals.capture_depth(device, encoder, target);
+            self.vfx.capture_depth(device, encoder, target);
             #[cfg(feature = "dust-motes")]
             if let Some(dust_motes) = &mut self.dust_motes {
                 dust_motes.capture_depth(device, encoder, target);
@@ -1210,7 +1317,24 @@ impl Renderer {
                     grab.capture_target_levels(device, queue, encoder, target, mips, timer);
                 }
             }
-            {
+            if wboit_active {
+                if self.has_pre_wboit_transparent_work(water_first) {
+                    let ts = self.pass_timestamps("scene transmissive");
+                    let mut pass = target.begin_load_pass(encoder, true, true, ts);
+                    self.draw_pre_wboit_phase(&mut pass, water_first);
+                }
+                self.encode_wboit_accum_pass(device, encoder, target);
+                let ts = self.pass_timestamps("scene transparent");
+                let mut pass = target.begin_load_pass(encoder, false, keep_depth, ts);
+                self.draw_wboit_resolve_and_remainder(&mut pass, target.has_depth());
+                #[cfg(feature = "dynamic-gi")]
+                if self.offscreen.pass.is_none()
+                    && let Some(dynamic_gi) = &self.dynamic_gi
+                {
+                    dynamic_gi.draw_debug_probes(&mut pass);
+                }
+                custom_draws(self, &mut pass);
+            } else {
                 let ts = self.pass_timestamps("scene transparent");
                 let mut pass = target.begin_load_pass(encoder, false, keep_depth, ts);
                 if water_first {
@@ -1287,6 +1411,7 @@ mod draw_lists;
 #[cfg(feature = "dynamic-gi")]
 mod dynamic_gi;
 mod edge_cache;
+mod floating_origin;
 pub(crate) mod geo_key;
 mod gpu_cull;
 mod gpu_cull_batches;
@@ -1326,6 +1451,7 @@ mod taa_signature;
 mod texture_cache;
 #[cfg(feature = "vat")]
 mod vat_encode;
+mod vfx;
 mod viewport;
 #[cfg(feature = "virtual-shadows")]
 mod virtual_shadows;
@@ -1333,6 +1459,7 @@ mod warm;
 mod warm_hook;
 mod warm_pipelines;
 mod water;
+mod wboit_impostor;
 mod wireframe;
 
 pub use opaque::{GpuOcclusionConfig, GpuOcclusionStats};

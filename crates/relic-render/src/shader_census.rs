@@ -128,6 +128,7 @@ fn points_lines_sprites_and_ribbons() {
         }
         LinePass::with_hook(device, formats, 2, hook);
         SpritePass::with_hook(device, formats, 1, hook);
+        crate::VfxPass::with_hook(device, formats, 1, hook);
         RibbonPass::with_hook(device, &CameraBinding::new(device), formats, 1, hook);
         #[cfg(feature = "wide-lines")]
         crate::WideLinePass::with_hook(device, formats, 1, hook);
@@ -168,6 +169,9 @@ fn outdoor_surfaces() {
         crate::RestirDiPass::with_hook(device, formats, hook);
         #[cfg(feature = "water")]
         crate::SpectralCausticsPass::with_hook(device, formats, hook);
+        crate::ImpostorPass::with_hook(device, formats, 4, hook);
+        let shared = Arc::new(SharedMeshResources::new(device).rehooked(hook.cloned()));
+        crate::wboit::WboitState::new(device, shared, formats).compile_every_shader();
         let _ = (device, formats, hook);
     });
 }
