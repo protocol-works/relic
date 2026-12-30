@@ -404,7 +404,8 @@ mod tests {
         scene.add_mesh(Mesh::new(PlaneGeometry::new(6.0, 6.0), stone).with_xyz(7.0, 0.002, 0.0));
         scene.add_mesh(Mesh::new(BoxGeometry::new(1.0, 0.5, 1.0), stone).with_xyz(0.0, 0.25, 0.0));
 
-        let found = extract_scene_caustics(&scene, &CausticConfig::new());
+        let worlds = scene.graph().world_matrices();
+        let found = extract_scene_caustics(&scene, &worlds, &CausticConfig::new());
         assert_eq!(found.receiver_count, 3);
         let surface_at = |top: f32| {
             found.receivers[..3]
