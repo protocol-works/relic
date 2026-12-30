@@ -57,6 +57,7 @@ mod area_light;
 pub mod atmosphere_lut;
 #[cfg(feature = "audio-reactive")]
 pub mod audio_spectrum;
+pub mod bindless;
 pub mod blit;
 #[cfg(feature = "water")]
 pub mod caustics;
@@ -85,6 +86,7 @@ mod motion;
 mod motion_wgsl;
 mod parallel_compile;
 pub mod perf_trace;
+pub mod pipeline_cache;
 pub mod points;
 pub mod post;
 #[cfg(feature = "reflector")]
@@ -128,6 +130,10 @@ pub mod xr;
 pub use atmosphere_lut::AerialPerspectiveSources;
 #[cfg(feature = "audio-reactive")]
 pub use audio_spectrum::{GpuAudioSpectrum, RelicAudioUniform, SHADER_AUDIO_WGSL};
+pub use bindless::{
+    BINDLESS_TEXTURE_SLOTS, BindlessDrawBatch, BindlessDrawInstance, BindlessLighting,
+    BindlessMeshId, BindlessMeshPass, BindlessTextureTable, MAX_BINDLESS_TEXTURE_SLOTS,
+};
 pub use blit::{BlitPass, BlitSource};
 #[cfg(all(feature = "water", feature = "compute"))]
 pub use caustics::supports_spectral_caustics_compute;
@@ -146,14 +152,17 @@ pub use compute::{
 #[cfg(feature = "compute")]
 pub use context::supports_compute;
 pub use context::{
-    CameraBinding, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEPTH_FORMAT, GpuContext,
-    GpuContextOptions, HDR_COMPACT_FEATURES, MULTISAMPLE_ARRAY_FEATURES, MULTIVIEW_FEATURES,
-    RenderError, SHADER_F16_FEATURES, SUBGROUP_FEATURES, SceneUniforms, TargetFormats,
-    normalize_multiview_samples, supported_hdr_compact_features,
+    BINDLESS_TEXTURE_FEATURES, CameraBinding, DEFAULT_COLOR_FORMAT, DEFAULT_SAMPLES, DEPTH_FORMAT,
+    GpuContext, GpuContextOptions, HDR_COMPACT_FEATURES, MULTI_DRAW_INDIRECT_COUNT_FEATURES,
+    MULTISAMPLE_ARRAY_FEATURES, MULTIVIEW_FEATURES, PIPELINE_CACHE_FEATURES, RenderError,
+    SHADER_F16_FEATURES, SUBGROUP_FEATURES, SceneUniforms, TargetFormats,
+    normalize_multiview_samples, supported_bindless_texture_features,
+    supported_hdr_compact_features, supported_multi_draw_indirect_count_features,
     supported_multisample_array_features, supported_multiview_features,
-    supported_shader_f16_features, supported_subgroup_features, supports_hdr_compact,
+    supported_pipeline_cache_features, supported_shader_f16_features, supported_subgroup_features,
+    supports_bindless_textures, supports_hdr_compact, supports_multi_draw_indirect_count,
     supports_multisample_array, supports_multiview, supports_multiview_samples,
-    supports_shader_f16, supports_subgroups,
+    supports_pipeline_cache, supports_shader_f16, supports_subgroups,
 };
 #[cfg(feature = "decals")]
 pub use decal::{DecalGpu, DecalPass, DecalUniforms};
@@ -191,6 +200,7 @@ pub use meshlet::{
     GpuMeshletCluster, GpuMeshletVertex, MeshletConfig, MeshletDrawUniforms, MeshletPass,
 };
 pub use perf_trace::{FrameTrace, PERF_TRACE_ENABLED, TraceCategory, TraceEvent};
+pub use pipeline_cache::RelicPipelineCache;
 pub use points::{PointInstance, PointsPass, PointsUniforms};
 #[cfg(feature = "weather-rain")]
 pub use post::RainConfig;

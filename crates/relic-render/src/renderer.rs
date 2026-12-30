@@ -37,6 +37,7 @@ use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
 use crate::ibl::{IblCache, SkyboxPass, TransmissionGrabChain};
 use crate::line::{LineBlend, LinePass, LineVertex};
 use crate::mesh::{MeshPipelineKey, MeshShadingProfile, SharedLitScene, SharedMeshPipelines};
+use crate::pipeline_cache::RelicPipelineCache;
 use crate::points::{PointInstance, PointsPass};
 use crate::post::LightShaftLights;
 use crate::ribbon::{RibbonPass, RibbonVertex};
@@ -206,6 +207,7 @@ enum SortedDraw {
 #[derive(Debug)]
 pub struct Renderer {
     device: wgpu::Device,
+    pipeline_cache: RelicPipelineCache,
     formats: TargetFormats,
     multiview_mask: Option<std::num::NonZeroU32>,
     formats_generation: u64,
@@ -368,13 +370,19 @@ impl Renderer {
         ribbon_vertex_capacity: usize,
     ) -> Self {
         rune_wgsl_gpu::install();
+        let pipeline_cache = RelicPipelineCache::new(device);
         let camera_binding = CameraBinding::new(device);
-        let mesh_shared = Arc::new(SharedMeshPipelines::new(device, formats));
+        let mesh_shared = Arc::new(SharedMeshPipelines::new_with_cache(
+            device,
+            formats,
+            pipeline_cache.as_wgpu(),
+        ));
         let depth_camera_bg = mesh_shared
             .resources()
             .create_depth_bind_group(&camera_binding.buffer);
         Self {
             device: device.clone(),
+            pipeline_cache,
             formats,
             multiview_mask: None,
             formats_generation: 0,
@@ -528,6 +536,28 @@ impl Renderer {
     #[inline]
     pub fn frame_trace(&self) -> &crate::perf_trace::FrameTrace {
         &self.frame_trace
+    }
+
+    /// Safe driver pipeline cache owned by this renderer ([`RelicPipelineCache`]).
+    #[inline]
+    pub fn pipeline_cache(&self) -> &RelicPipelineCache {
+        &self.pipeline_cache
+    }
+
+    /// Returns `true` when this renderer owns an active driver [`wgpu::PipelineCache`] (created
+    /// safely via [`wgpu::Device::create_empty_pipeline_cache`] when
+    /// [`crate::supports_pipeline_cache`] is `true` on `device`).
+    #[inline]
+    pub fn has_pipeline_cache(&self) -> bool {
+        self.pipeline_cache.is_active()
+    }
+
+    /// Extracts serialized driver pipeline-cache bytes accumulated so far, or `None` when pipeline
+    /// caching is inactive or when the active backend manages pipeline caches transparently without
+    /// exposing raw bytes.
+    #[inline]
+    pub fn pipeline_cache_data(&self) -> Option<Vec<u8>> {
+        self.pipeline_cache.get_data()
     }
 
     /// Current [`crate::upload::StagingBelt`] chunk size in bytes used for batched per-frame dynamic
