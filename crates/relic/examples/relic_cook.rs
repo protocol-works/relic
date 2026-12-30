@@ -143,7 +143,7 @@ fn parse_cli() -> Result<Command, Box<dyn Error>> {
 fn gltf_load_options() -> GltfLoadOptions {
     #[cfg(feature = "image")]
     {
-        GltfLoadOptions::new().with_image_decoder(relic::image::image_decoder())
+        GltfLoadOptions::new().with_image_decoder(relic::image::image_decoder)
     }
     #[cfg(not(feature = "image"))]
     {
