@@ -35,8 +35,8 @@ use super::taa_stage::TaaStage;
 use super::upscale::SpatialUpscaleStage;
 use super::vbgi::VbgiPipelines;
 use super::{
-    EffectComposer, FXAA_INTERMEDIATE_FORMAT, PostProcessConfig, bloom, create_fullscreen_pipeline,
-    sanitize_samples,
+    EffectComposer, FXAA_INTERMEDIATE_FORMAT, PostProcessConfig, bloom,
+    create_fullscreen_pipeline_cached, sanitize_samples,
 };
 use crate::parallel_compile::run_parallel;
 
@@ -234,6 +234,7 @@ impl WarmPlan {
 
 struct WarmCompileCx<'a> {
     device: &'a wgpu::Device,
+    pipeline_cache: Option<&'a wgpu::PipelineCache>,
     multisampled: bool,
     composite_ref: Option<&'a CompositePipelines>,
     fused_composite_ref: Option<&'a FusedCompositePipelines>,
@@ -255,12 +256,13 @@ impl WarmCompileCx<'_> {
 
     fn compile_core(&self, task: CoreWarmTask) -> CoreWarmResult {
         let device = self.device;
+        let cache = self.pipeline_cache;
         match task {
             CoreWarmTask::Composite { format, key } => {
                 let (shader, pipeline) = if let Some(comp) = self.composite_ref {
                     comp.build_pipeline(device, format, key)
                 } else {
-                    let comp = CompositePipelines::new(device, self.multisampled);
+                    let comp = CompositePipelines::new_with_cache(device, self.multisampled, cache);
                     comp.build_pipeline(device, format, key)
                 };
                 CoreWarmResult::Composite {
@@ -274,7 +276,8 @@ impl WarmCompileCx<'_> {
                 let (shader, pipeline) = if let Some(comp) = self.fused_composite_ref {
                     comp.build_pipeline(device, format, key)
                 } else {
-                    let comp = FusedCompositePipelines::new(device, self.multisampled);
+                    let comp =
+                        FusedCompositePipelines::new_with_cache(device, self.multisampled, cache);
                     comp.build_pipeline(device, format, key)
                 };
                 CoreWarmResult::FusedComposite {
@@ -285,7 +288,7 @@ impl WarmCompileCx<'_> {
                 }
             }
             CoreWarmTask::Fxaa { format } => {
-                let pipeline = create_fullscreen_pipeline(
+                let pipeline = create_fullscreen_pipeline_cached(
                     device,
                     "relic-fxaa-pipeline",
                     self.fxaa_pl,
@@ -293,29 +296,31 @@ impl WarmCompileCx<'_> {
                     "fs_fxaa",
                     format,
                     None,
+                    cache,
                 );
                 CoreWarmResult::Fxaa { format, pipeline }
             }
             CoreWarmTask::Ssao { multisampled } => {
-                CoreWarmResult::Ssao(SsaoPipelines::new(device, multisampled))
+                CoreWarmResult::Ssao(SsaoPipelines::new(device, multisampled, cache))
             }
             CoreWarmTask::SsaoBent { multisampled } => {
-                CoreWarmResult::SsaoBent(SsaoBentPipelines::new(device, multisampled))
+                CoreWarmResult::SsaoBent(SsaoBentPipelines::new(device, multisampled, cache))
             }
             CoreWarmTask::Vbgi { multisampled } => {
-                CoreWarmResult::Vbgi(VbgiPipelines::new(device, multisampled))
+                CoreWarmResult::Vbgi(VbgiPipelines::new(device, multisampled, cache))
             }
             CoreWarmTask::BloomWidePrefilter { hdr_format } => CoreWarmResult::BloomWidePrefilter(
-                bloom::wide_prefilter_pipeline(device, self.bloom_bgl, hdr_format),
+                bloom::wide_prefilter_pipeline(device, self.bloom_bgl, hdr_format, cache),
             ),
             CoreWarmTask::OutlineMask => {
-                CoreWarmResult::OutlineMask(OutlineMaskPipeline::new(device))
+                CoreWarmResult::OutlineMask(OutlineMaskPipeline::with_cache(device, cache))
             }
             CoreWarmTask::OutlineOverlayNew {
                 multisampled,
                 color_format,
             } => {
-                let mut overlay = OutlineOverlayPipelines::new(device, multisampled);
+                let mut overlay =
+                    OutlineOverlayPipelines::new_with_cache(device, multisampled, cache);
                 overlay.ensure_format(device, color_format);
                 CoreWarmResult::OutlineOverlayNew(overlay)
             }
@@ -326,7 +331,8 @@ impl WarmCompileCx<'_> {
                         pipeline: overlay.build_format_pipeline(device, color_format),
                     }
                 } else {
-                    let mut overlay = OutlineOverlayPipelines::new(device, self.multisampled);
+                    let mut overlay =
+                        OutlineOverlayPipelines::new_with_cache(device, self.multisampled, cache);
                     overlay.ensure_format(device, color_format);
                     CoreWarmResult::OutlineOverlayNew(overlay)
                 }
@@ -513,6 +519,7 @@ impl EffectComposer {
 
         let cx = WarmCompileCx {
             device,
+            pipeline_cache: self.pipeline_cache.as_ref(),
             multisampled,
             composite_ref: pick_msaa(
                 multisampled,
@@ -581,6 +588,7 @@ impl EffectComposer {
         #[cfg(not(feature = "lens-flare"))]
         let lens_flare_on = false;
 
+        let cache = self.pipeline_cache.as_ref();
         for comp_key in [Some(plain_key), passes_key].into_iter().flatten() {
             if comp_key.bloom && !lens_flare_on {
                 let fused = if multisampled {
@@ -592,7 +600,9 @@ impl EffectComposer {
                     .as_ref()
                     .is_some_and(|c| c.get(composite_format, comp_key).is_some());
                 plan.push_if(missing, || {
-                    fused.get_or_insert_with(|| FusedCompositePipelines::new(device, multisampled));
+                    fused.get_or_insert_with(|| {
+                        FusedCompositePipelines::new_with_cache(device, multisampled, cache)
+                    });
                     PostWarmTask::Core(CoreWarmTask::FusedComposite {
                         format: composite_format,
                         key: comp_key,
@@ -608,7 +618,9 @@ impl EffectComposer {
                     .as_ref()
                     .is_some_and(|c| c.get(composite_format, comp_key).is_some());
                 plan.push_if(missing, || {
-                    composite.get_or_insert_with(|| CompositePipelines::new(device, multisampled));
+                    composite.get_or_insert_with(|| {
+                        CompositePipelines::new_with_cache(device, multisampled, cache)
+                    });
                     PostWarmTask::Core(CoreWarmTask::Composite {
                         format: composite_format,
                         key: comp_key,
@@ -862,6 +874,7 @@ impl EffectComposer {
         multisampled: bool,
         result: CoreWarmResult,
     ) {
+        let cache = self.pipeline_cache.as_ref();
         match result {
             CoreWarmResult::Composite {
                 format,
@@ -874,7 +887,9 @@ impl EffectComposer {
                     &mut self.composite_msaa,
                     &mut self.composite_1x,
                 )
-                .get_or_insert_with(|| CompositePipelines::new(device, multisampled));
+                .get_or_insert_with(|| {
+                    CompositePipelines::new_with_cache(device, multisampled, cache)
+                });
                 comp.insert_pipeline(format, key, shader, pipeline);
             }
             CoreWarmResult::FusedComposite {
@@ -888,7 +903,9 @@ impl EffectComposer {
                     &mut self.fused_composite_msaa,
                     &mut self.fused_composite_1x,
                 )
-                .get_or_insert_with(|| FusedCompositePipelines::new(device, multisampled));
+                .get_or_insert_with(|| {
+                    FusedCompositePipelines::new_with_cache(device, multisampled, cache)
+                });
                 comp.insert_pipeline(format, key, shader, pipeline);
             }
             CoreWarmResult::Fxaa { format, pipeline } => {
@@ -921,7 +938,9 @@ impl EffectComposer {
                 pipeline,
             } => {
                 let overlay = pick_msaa(multisampled, &mut self.outline_msaa, &mut self.outline_1x)
-                    .get_or_insert_with(|| OutlineOverlayPipelines::new(device, multisampled));
+                    .get_or_insert_with(|| {
+                        OutlineOverlayPipelines::new_with_cache(device, multisampled, cache)
+                    });
                 overlay.insert_format_pipeline(color_format, pipeline);
             }
         }

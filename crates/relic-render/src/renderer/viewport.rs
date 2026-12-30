@@ -324,8 +324,16 @@ impl EmbeddedViewport {
             let remaining_budget = budget
                 .max_pipelines
                 .saturating_sub(progress.compiled_pipelines);
+            let cache = self.renderer.pipeline_cache().as_wgpu();
             let composer = self.composer.get_or_insert_with(|| {
-                let mut c = EffectComposer::with_config(device, 1, 1, self.formats.samples, cfg);
+                let mut c = EffectComposer::with_config_and_cache(
+                    device,
+                    1,
+                    1,
+                    self.formats.samples,
+                    cfg,
+                    cache,
+                );
                 c.release_targets();
                 c.set_render_passes(std::mem::take(&mut self.render_passes));
                 c
@@ -360,8 +368,16 @@ impl EmbeddedViewport {
         if cfg.is_noop() {
             return (0, 0);
         }
+        let cache = self.renderer.pipeline_cache().as_wgpu();
         let composer = self.composer.get_or_insert_with(|| {
-            let mut c = EffectComposer::with_config(device, 1, 1, self.formats.samples, *cfg);
+            let mut c = EffectComposer::with_config_and_cache(
+                device,
+                1,
+                1,
+                self.formats.samples,
+                *cfg,
+                cache,
+            );
             c.release_targets();
             c.set_render_passes(std::mem::take(&mut self.render_passes));
             c
@@ -578,6 +594,7 @@ impl EmbeddedViewport {
                 self.formats.samples,
                 self.render_scale,
                 (w, h),
+                self.renderer.pipeline_cache().as_wgpu(),
             );
             self.renderer.encode_with_composer_and_reactive_draws(
                 composer,
@@ -642,6 +659,7 @@ impl EmbeddedViewport {
             self.formats.samples,
             self.render_scale,
             size,
+            self.renderer.pipeline_cache().as_wgpu(),
         )
         .taa_jittered_camera(camera)
     }
@@ -686,6 +704,7 @@ fn prepared_composer<'c>(
     samples: u32,
     render_scale: f32,
     size: (u32, u32),
+    cache: Option<&wgpu::PipelineCache>,
 ) -> &'c mut EffectComposer {
     let (w, h) = size;
     let composer = match composer {
@@ -709,7 +728,8 @@ fn prepared_composer<'c>(
                 crate::perf_trace::TraceCategory::TargetAlloc,
                 "effect-composer-init",
             );
-            let mut new = EffectComposer::with_config(device, cw, ch, samples, cfg);
+            let mut new =
+                EffectComposer::with_config_and_cache(device, cw, ch, samples, cfg, cache);
             new.set_render_passes(std::mem::take(render_passes));
             composer.insert(new)
         }

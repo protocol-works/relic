@@ -251,9 +251,11 @@ impl Renderer {
                 cached.last_used = frame;
                 if cached.value.1 != generation {
                     let id = cached.value.0;
+                    let cache = self.pipeline_cache.as_wgpu();
                     self.shader_pass
                         .get_or_insert_with(|| {
                             ShaderPass::with_hook(device, formats, None, self.color_hook.as_ref())
+                                .with_pipeline_cache(cache)
                         })
                         .upload_mesh(device, id, morphed_mesh);
                     cached.value.1 = generation;
@@ -263,9 +265,11 @@ impl Renderer {
             None => {
                 let id = self.next_shader_mesh_id;
                 self.next_shader_mesh_id += 1;
+                let cache = self.pipeline_cache.as_wgpu();
                 self.shader_pass
                     .get_or_insert_with(|| {
                         ShaderPass::with_hook(device, formats, None, self.color_hook.as_ref())
+                            .with_pipeline_cache(cache)
                     })
                     .upload_mesh(device, id, morphed_mesh);
                 self.shader_meshes.insert(

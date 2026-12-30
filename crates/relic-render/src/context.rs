@@ -1,8 +1,9 @@
 //! Shared GPU context, target formats, camera uniforms, and errors.
 
+mod camera;
+
 use std::fmt;
 
-mod camera;
 pub use camera::{CameraBinding, SceneUniforms};
 pub(crate) use camera::{color_target, uniform_entry};
 
@@ -181,6 +182,25 @@ pub fn supports_multiview_samples(device: &wgpu::Device, samples: u32) -> bool {
         }
 }
 
+/// Optional [`wgpu::Features`] flag enabling safe driver-managed pipeline caches
+/// ([`wgpu::Features::PIPELINE_CACHE`] / [`wgpu::Device::create_empty_pipeline_cache`]).
+pub const PIPELINE_CACHE_FEATURES: wgpu::Features = wgpu::Features::PIPELINE_CACHE;
+
+/// Returns [`PIPELINE_CACHE_FEATURES`] if `adapter` supports driver pipeline caching, or
+/// [`wgpu::Features::empty()`] otherwise.
+#[inline]
+pub fn supported_pipeline_cache_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & PIPELINE_CACHE_FEATURES
+}
+
+/// Returns `true` when `device` was created with [`PIPELINE_CACHE_FEATURES`] enabled, allowing
+/// [`crate::RelicPipelineCache`] to create a safe driver pipeline cache via
+/// [`wgpu::Device::create_empty_pipeline_cache`].
+#[inline]
+pub fn supports_pipeline_cache(device: &wgpu::Device) -> bool {
+    device.features().contains(PIPELINE_CACHE_FEATURES)
+}
+
 /// Optional [`wgpu::Features`] flags enabling fixed-size WGSL
 /// `binding_array<texture_2d<f32>, N>` bindless texture tables with dynamic / non-uniform
 /// per-draw and per-fragment indexing (`NonUniformResourceIndex` on DX12,
@@ -285,6 +305,7 @@ pub struct GpuContextOptions {
     shader_f16: bool,
     subgroups: bool,
     multiview: bool,
+    pipeline_cache: bool,
     bindless_textures: bool,
     multi_draw_indirect_count: bool,
 }
@@ -419,6 +440,25 @@ impl GpuContextOptions {
         self.multiview
     }
 
+    /// Enables safe driver pipeline caching ([`PIPELINE_CACHE_FEATURES`]) when the adapter offers
+    /// it, allowing [`crate::RelicPipelineCache`] and [`crate::Renderer`] to accelerate pipeline
+    /// creation via [`wgpu::Device::create_empty_pipeline_cache`] with zero `unsafe`.
+    ///
+    /// Nothing is required of the adapter: one without `PIPELINE_CACHE` yields a device without
+    /// the feature and [`crate::RelicPipelineCache`] falls back cleanly to `None`.
+    #[inline]
+    #[must_use]
+    pub fn with_pipeline_cache(mut self, pipeline_cache: bool) -> Self {
+        self.pipeline_cache = pipeline_cache;
+        self
+    }
+
+    /// Whether safe driver pipeline caching is requested ([`Self::with_pipeline_cache`]).
+    #[inline]
+    pub fn pipeline_cache(&self) -> bool {
+        self.pipeline_cache
+    }
+
     /// Enables fixed-size `binding_array<texture_2d<f32>, N>` bindless texture tables and
     /// non-uniform sampled-texture array indexing ([`BINDLESS_TEXTURE_FEATURES`]) when the adapter
     /// offers them, allowing [`crate::BindlessTextureTable`] and [`crate::BindlessMeshPass`].
@@ -480,6 +520,9 @@ impl GpuContextOptions {
         }
         if self.multiview {
             features |= supported_multiview_features(adapter);
+        }
+        if self.pipeline_cache {
+            features |= supported_pipeline_cache_features(adapter);
         }
         if self.bindless_textures {
             features |= supported_bindless_texture_features(adapter);
@@ -798,6 +841,7 @@ mod tests {
                 && !none.hdr_compact()
                 && !none.shader_f16()
                 && !none.subgroups()
+                && !none.pipeline_cache()
         );
         let timed = none.with_gpu_timings(true);
         assert!(timed.gpu_timings() && !timed.compute() && !timed.texture_compression());
@@ -814,6 +858,10 @@ mod tests {
         let sg_opt = none.with_subgroups(true);
         assert!(sg_opt.subgroups() && !sg_opt.shader_f16() && !sg_opt.compute());
         assert_eq!(sg_opt.with_subgroups(false), none);
+
+        let pc_opt = none.with_pipeline_cache(true);
+        assert!(pc_opt.pipeline_cache() && !pc_opt.subgroups() && !pc_opt.compute());
+        assert_eq!(pc_opt.with_pipeline_cache(false), none);
 
         let compute = none.with_compute(true);
         assert!(compute.compute() && !compute.texture_compression());

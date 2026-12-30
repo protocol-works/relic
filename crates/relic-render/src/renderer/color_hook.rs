@@ -54,8 +54,12 @@ impl Renderer {
         self.color_hook.as_ref().and(scene.color_hook.as_ref())
     }
 
-    /// Hands the hook to the composer that draws `scene` next.
+    /// Hands the hook (and any active driver [`wgpu::PipelineCache`]) to the composer that draws
+    /// `scene` next.
     pub(super) fn feed_color_hook(&self, composer: &mut EffectComposer, scene: &Scene) {
+        if composer.pipeline_cache().is_none() && self.has_pipeline_cache() {
+            composer.set_pipeline_cache(self.pipeline_cache.as_wgpu());
+        }
         let hooked = HookedScene {
             active: self.active_hook_values(scene).is_some(),
             #[cfg(feature = "aerial-perspective")]
@@ -84,10 +88,11 @@ impl Renderer {
         } else {
             Arc::clone(resources)
         };
-        self.mesh_shared = Arc::new(SharedMeshPipelines::with_resources_multiview(
+        self.mesh_shared = Arc::new(SharedMeshPipelines::with_resources_multiview_and_cache(
             resources,
             formats,
             multiview_mask,
+            self.pipeline_cache.as_wgpu(),
         ));
         for batch in self.batches.values_mut() {
             batch.pass.set_shared(Arc::clone(&self.mesh_shared));

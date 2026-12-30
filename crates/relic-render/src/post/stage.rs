@@ -6,7 +6,7 @@ use relic_core::Camera;
 use wgpu::util::DeviceExt;
 
 use super::shaders::{FULLSCREEN_VS_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL};
-use super::{create_2d_attachment, create_fullscreen_pipeline};
+use super::{create_2d_attachment, create_fullscreen_pipeline_cached};
 use crate::color_hook::ColorHookBinding;
 #[cfg(any(
     feature = "aerial-perspective",
@@ -268,12 +268,27 @@ pub(crate) fn fullscreen_pipeline(
     fs_entry: &str,
     format: wgpu::TextureFormat,
 ) -> wgpu::RenderPipeline {
+    fullscreen_pipeline_cached(device, label, bgl, shader, fs_entry, format, None)
+}
+
+/// Like [`fullscreen_pipeline`], forwarding an optional driver [`wgpu::PipelineCache`].
+pub(crate) fn fullscreen_pipeline_cached(
+    device: &wgpu::Device,
+    label: &str,
+    bgl: &wgpu::BindGroupLayout,
+    shader: &wgpu::ShaderModule,
+    fs_entry: &str,
+    format: wgpu::TextureFormat,
+    cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::RenderPipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
         bind_group_layouts: &[Some(bgl)],
         immediate_size: 0,
     });
-    create_fullscreen_pipeline(device, label, &layout, shader, fs_entry, format, None)
+    create_fullscreen_pipeline_cached(
+        device, label, &layout, shader, fs_entry, format, None, cache,
+    )
 }
 
 /// Records one fullscreen triangle into `view` (cleared to black first), writing `timestamps`.

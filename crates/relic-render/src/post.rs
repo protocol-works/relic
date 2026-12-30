@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use bytemuck::{Pod, Zeroable};
+use bytemuck::Zeroable;
 use relic_core::Camera;
 use wgpu::util::DeviceExt;
 
@@ -54,6 +54,7 @@ pub(crate) fn froxel_fog_wgsl_sources() -> Vec<(&'static str, String)> {
 }
 mod froxel_sources;
 mod fused_wgsl;
+mod fxaa;
 mod introspect;
 #[cfg(feature = "lens-flare")]
 mod lens_flare;
@@ -175,6 +176,7 @@ use composite::{CompositePipelines, CompositeUniforms};
 use fused_wgsl::{
     FusedCompositeBgCache, FusedCompositePipelines, FusedCompositeUniforms, fxaa_shader_source,
 };
+use fxaa::{FxaaAttachments, FxaaUniforms};
 use outline::{
     OutlineAttachments, OutlineOverlayPipelines, OutlineOverlayUniforms, OutlineScissorState,
 };
@@ -195,22 +197,6 @@ const FXAA_INTERMEDIATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8
 
 fn sanitize_samples(samples: u32) -> u32 {
     if samples >= 4 { 4 } else { 1 }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct FxaaUniforms {
-    /// `[1.0 / width, 1.0 / height, width, height]`.
-    texel_size: [f32; 4],
-}
-
-#[derive(Debug)]
-struct FxaaAttachments {
-    width: u32,
-    height: u32,
-    _fxaa_ldr_tex: wgpu::Texture,
-    fxaa_ldr_view: wgpu::TextureView,
-    fxaa_bg: wgpu::BindGroup,
 }
 
 #[derive(Debug)]
@@ -259,6 +245,12 @@ fn create_2d_attachment(
     (tex, view)
 }
 
+#[cfg(any(
+    test,
+    feature = "postfx-extended",
+    feature = "lens-flare",
+    feature = "volumetric-fog"
+))]
 fn create_fullscreen_pipeline(
     device: &wgpu::Device,
     label: &str,
@@ -267,6 +259,19 @@ fn create_fullscreen_pipeline(
     fs_entry: &str,
     format: wgpu::TextureFormat,
     blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    create_fullscreen_pipeline_cached(device, label, layout, shader, fs_entry, format, blend, None)
+}
+
+fn create_fullscreen_pipeline_cached(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    fs_entry: &str,
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -291,7 +296,7 @@ fn create_fullscreen_pipeline(
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
-        cache: None,
+        cache,
     })
 }
 
@@ -301,6 +306,7 @@ fn create_fullscreen_pipeline(
 #[derive(Debug)]
 pub struct EffectComposer {
     device: wgpu::Device,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     config: PostProcessConfig,
     hdr_target: OffscreenTarget,
     /// Size of the image the composer writes: [`Self::hdr_target`]'s, or larger while TAA
@@ -366,6 +372,20 @@ impl EffectComposer {
         samples: u32,
         config: PostProcessConfig,
     ) -> Self {
+        Self::with_config_and_cache(device, width, height, samples, config, None)
+    }
+
+    /// Allocates an [`EffectComposer`] with explicit `(width, height, samples, config)`,
+    /// forwarding an optional driver [`wgpu::PipelineCache`] to all eager and lazily compiled
+    /// post-processing pipelines.
+    pub fn with_config_and_cache(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        samples: u32,
+        config: PostProcessConfig,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let samples = sanitize_samples(samples);
         let hdr_format = if config.hdr_compact {
             TargetFormats::hdr_compact(device.features(), samples).color
@@ -423,7 +443,7 @@ impl EffectComposer {
             bind_group_layouts: &[Some(&bloom_bgl)],
             immediate_size: 0,
         });
-        let bloom_prefilter_pipeline = create_fullscreen_pipeline(
+        let bloom_prefilter_pipeline = create_fullscreen_pipeline_cached(
             device,
             "relic-bloom-prefilter-pipeline",
             &bloom_pl,
@@ -431,8 +451,9 @@ impl EffectComposer {
             "fs_bloom_prefilter",
             hdr_format,
             None,
+            cache,
         );
-        let bloom_downsample_pipeline = create_fullscreen_pipeline(
+        let bloom_downsample_pipeline = create_fullscreen_pipeline_cached(
             device,
             "relic-bloom-downsample-pipeline",
             &bloom_pl,
@@ -440,6 +461,7 @@ impl EffectComposer {
             "fs_bloom_downsample",
             hdr_format,
             None,
+            cache,
         );
         let additive_blend = wgpu::BlendState {
             color: wgpu::BlendComponent {
@@ -453,7 +475,7 @@ impl EffectComposer {
                 operation: wgpu::BlendOperation::Add,
             },
         };
-        let bloom_upsample_pipeline = create_fullscreen_pipeline(
+        let bloom_upsample_pipeline = create_fullscreen_pipeline_cached(
             device,
             "relic-bloom-upsample-pipeline",
             &bloom_pl,
@@ -461,6 +483,7 @@ impl EffectComposer {
             "fs_bloom_upsample",
             hdr_format,
             Some(additive_blend),
+            cache,
         );
 
         let bloom_down_ubos = std::array::from_fn(|i| {
@@ -495,13 +518,13 @@ impl EffectComposer {
         let initial_comp_key = CompositeKey::predicted(&config, false, false, false);
         let warm_ldr = config.fxaa_active() || config.smaa_active() || config.upscale.active();
         let (composite_1x, composite_msaa) = if multisampled {
-            let mut comp = CompositePipelines::new(device, true);
+            let mut comp = CompositePipelines::new_with_cache(device, true, cache);
             if warm_ldr {
                 let _ = comp.pipeline_for(device, FXAA_INTERMEDIATE_FORMAT, initial_comp_key);
             }
             (None, Some(comp))
         } else {
-            let mut comp = CompositePipelines::new(device, false);
+            let mut comp = CompositePipelines::new_with_cache(device, false, cache);
             if warm_ldr {
                 let _ = comp.pipeline_for(device, FXAA_INTERMEDIATE_FORMAT, initial_comp_key);
             }
@@ -547,7 +570,7 @@ impl EffectComposer {
         let mut fxaa_pipelines = HashMap::new();
         fxaa_pipelines.insert(
             FXAA_INTERMEDIATE_FORMAT,
-            create_fullscreen_pipeline(
+            create_fullscreen_pipeline_cached(
                 device,
                 "relic-fxaa-pipeline",
                 &fxaa_pl,
@@ -555,6 +578,7 @@ impl EffectComposer {
                 "fs_fxaa",
                 FXAA_INTERMEDIATE_FORMAT,
                 None,
+                cache,
             ),
         );
 
@@ -600,6 +624,7 @@ impl EffectComposer {
 
         Self {
             device: device.clone(),
+            pipeline_cache: cache.cloned(),
             config,
             output_size: (hdr_target.width(), hdr_target.height()),
             render_scale: 1.0,
@@ -689,53 +714,53 @@ impl EffectComposer {
         })
     }
 
-    fn ensure_fxaa_attachments(&mut self, device: &wgpu::Device) -> bool {
-        let (w, h) = self.scene_color_size();
-        if self
-            .attachments
-            .fxaa
-            .as_ref()
-            .is_some_and(|f| (f.width, f.height) == (w, h))
-        {
-            return false;
+    /// Attaches an optional driver [`wgpu::PipelineCache`] forwarded to future post-processing
+    /// pipeline compilations on this composer.
+    #[inline]
+    #[must_use]
+    pub fn with_pipeline_cache(mut self, cache: Option<&wgpu::PipelineCache>) -> Self {
+        self.set_pipeline_cache(cache);
+        self
+    }
+
+    /// Updates or clears (`None`) the driver [`wgpu::PipelineCache`] forwarded to future
+    /// post-processing pipeline compilations on this composer.
+    pub fn set_pipeline_cache(&mut self, cache: Option<&wgpu::PipelineCache>) {
+        self.pipeline_cache = cache.cloned();
+        if let Some(comp) = &mut self.composite_1x {
+            comp.set_cache(cache);
         }
-        let (fxaa_ldr_tex, fxaa_ldr_view) =
-            create_2d_attachment(device, "relic-fxaa-ldr", w, h, FXAA_INTERMEDIATE_FORMAT);
-        let fxaa_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("relic-fxaa-bg"),
-            layout: &self.fxaa_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.fxaa_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&fxaa_ldr_view),
-                },
-            ],
-        });
-        self.attachments.fxaa = Some(FxaaAttachments {
-            width: w,
-            height: h,
-            _fxaa_ldr_tex: fxaa_ldr_tex,
-            fxaa_ldr_view,
-            fxaa_bg,
-        });
-        true
+        if let Some(comp) = &mut self.composite_msaa {
+            comp.set_cache(cache);
+        }
+        if let Some(comp) = &mut self.fused_composite_1x {
+            comp.set_cache(cache);
+        }
+        if let Some(comp) = &mut self.fused_composite_msaa {
+            comp.set_cache(cache);
+        }
+        if let Some(outline) = &mut self.outline_1x {
+            outline.set_cache(cache);
+        }
+        if let Some(outline) = &mut self.outline_msaa {
+            outline.set_cache(cache);
+        }
+    }
+
+    /// Optional driver [`wgpu::PipelineCache`] attached to this composer.
+    #[inline]
+    pub fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.pipeline_cache.as_ref()
     }
 
     fn active_composite_pipelines_mut(&mut self, device: &wgpu::Device) -> &mut CompositePipelines {
+        let cache = self.pipeline_cache.as_ref();
         if self.hdr_target.samples() > 1 {
             self.composite_msaa
-                .get_or_insert_with(|| CompositePipelines::new(device, true))
+                .get_or_insert_with(|| CompositePipelines::new_with_cache(device, true, cache))
         } else {
             self.composite_1x
-                .get_or_insert_with(|| CompositePipelines::new(device, false))
+                .get_or_insert_with(|| CompositePipelines::new_with_cache(device, false, cache))
         }
     }
 
@@ -759,10 +784,11 @@ impl EffectComposer {
             self.attachments.fused_composite_bg = None;
         }
         let multisampled = self.hdr_target.samples() > 1;
+        let cache = self.pipeline_cache.as_ref();
         if multisampled && self.composite_msaa.is_none() {
-            self.composite_msaa = Some(CompositePipelines::new(device, true));
+            self.composite_msaa = Some(CompositePipelines::new_with_cache(device, true, cache));
         } else if !multisampled && self.composite_1x.is_none() {
-            self.composite_1x = Some(CompositePipelines::new(device, false));
+            self.composite_1x = Some(CompositePipelines::new_with_cache(device, false, cache));
         }
         let composite_bgl = if multisampled {
             &self
@@ -1023,7 +1049,7 @@ impl EffectComposer {
     #[inline]
     pub fn outline_pipeline(&self, device: &wgpu::Device) -> &OutlineMaskPipeline {
         self.outline_mask_pipeline
-            .get_or_init(|| OutlineMaskPipeline::new(device))
+            .get_or_init(|| OutlineMaskPipeline::with_cache(device, self.pipeline_cache.as_ref()))
     }
 
     /// Begins the `1×` silhouette mask render pass, clearing `.r` to `0.0` and mask depth to `1.0`.
@@ -1058,22 +1084,6 @@ impl EffectComposer {
             occlusion_query_set: None,
             multiview_mask: None,
         }))
-    }
-
-    fn ensure_fxaa_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if self.fxaa_pipelines.contains_key(&format) {
-            return;
-        }
-        let pipeline = create_fullscreen_pipeline(
-            device,
-            "relic-fxaa-pipeline",
-            &self.fxaa_pl,
-            &self.fxaa_shader,
-            "fs_fxaa",
-            format,
-            None,
-        );
-        self.fxaa_pipelines.insert(format, pipeline);
     }
 
     /// Executes all enabled post-processing stages from [`Self::hdr_target`] into `output`: SSAO +
@@ -1419,31 +1429,8 @@ impl EffectComposer {
                 }
             }
         };
-        if run_fxaa
-            && let (Some(fxaa_pipeline), Some(fxaa_att)) = (
-                self.fxaa_pipelines.get(&aa_dst_format),
-                &self.attachments.fxaa,
-            )
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("relic-fxaa-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: aa_dst_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: self.timestamps("fxaa"),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(fxaa_pipeline);
-            pass.set_bind_group(0, &fxaa_att.fxaa_bg, &[]);
-            pass.draw(0..3, 0..1);
+        if run_fxaa {
+            self.encode_fxaa_pass(encoder, aa_dst_view, aa_dst_format);
         }
 
         if run_smaa {
