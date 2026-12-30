@@ -307,25 +307,26 @@ pub use relic_render::wgpu;
 pub mod prelude {
     #[cfg(feature = "anim")]
     pub use relic_anim::{
-        AnimEvent, AnimGraph, AnimLayer, AnimParams, AnimStateMachine, AnimStateSource, ArmPose,
-        AuditedState, BlendMode2D, BlendSample1D, BlendSample2D, BlendSpace1D, BlendSpace2D,
-        BlendWeights1D, BoneInertialState, BoneJointLimit, BoneMask, BoneTrack, ClipAuditIssue,
-        ClipAuditReport, ClipAuditThresholds, ClipBuilder, DEFAULT_INERTIAL_HALF_LIFE,
-        DEFAULT_TRAJECTORY_HORIZONS, DeadBlender, Ease, Entry, FabrikConfig, Finger, GaitCycle,
+        AnimBlackboard, AnimEvent, AnimGraph, AnimLayer, AnimParam, AnimParams, AnimPoseLayer,
+        AnimStateMachine, AnimStateSource, AnimStepOutput, AnimTransition, ArmPose, AuditedState,
+        BlendMode2D, BlendSample1D, BlendSample2D, BlendSpace1D, BlendSpace2D, BlendWeights1D,
+        BoneInertialState, BoneJointLimit, BoneMask, BoneTrack, ClipAuditIssue, ClipAuditReport,
+        ClipAuditThresholds, ClipBuilder, DEFAULT_INERTIAL_HALF_LIFE, DEFAULT_TRAJECTORY_HORIZONS,
+        DeadBlender, Ease, Entry, EventTrack, FabrikConfig, Finger, FloatCompare, GaitCycle,
         GaitGenerator, GaitKind, GaitParams, GroundMotion, HandPose, HumanoidAnimator,
         HumanoidBone, HumanoidRig, HumanoidRigBuilder, IdleParams, Inertializer, JointAngleRange,
-        JointAxis, JointLimitViolation, JointLimits, JumpParams, LayerMode, LegPose, LocalPose,
-        LocomotionSet, LookAtBone, LookAtConfig, MAX_BLEND2D_ACTIVE, MOTION_FEATURE_DIM, ModelPose,
-        MotionDatabase, MotionDatabaseBuilder, MotionFeature, MotionFeatureWeights,
-        MotionFrameMeta, MotionMatchResult, MotionMatching, MotionQuery, OrientationWarpConfig,
-        PoseBuilder, PoseClip, PoseMotion, Rig, RigBuilder, RigError, RootMotionDelta,
-        RootMotionMode, RuleBuilder, RuleError, Side, SitParams, SpringBoneChain,
-        SpringBoneCollider, SpringBoneConfig, StairParams, StrideWarpConfig, TrajectoryPredictor,
-        Transition, TransitionAuditConfig, TransitionAuditReport, TransitionKind,
-        TransitionQuality, TransitionRules, TwistHelper, TwoBoneIkConfig, apply_orientation_warp,
-        apply_stride_warp, apply_twist_bone, apply_twist_chain, audit_clip,
-        audit_clip_with_thresholds, audit_transitions, search_best_frame, solve_fabrik,
-        solve_look_at_chain, solve_two_bone_ik,
+        JointAxis, JointLimitViolation, JointLimits, JumpParams, LayerBlendMode, LayerMode,
+        LayeredAnimGraph, LegPose, LocalPose, LocomotionSet, LookAtBone, LookAtConfig,
+        MAX_BLEND2D_ACTIVE, MOTION_FEATURE_DIM, ModelPose, MotionDatabase, MotionDatabaseBuilder,
+        MotionFeature, MotionFeatureWeights, MotionFrameMeta, MotionMatchResult, MotionMatching,
+        MotionQuery, OrientationWarpConfig, PoseBuilder, PoseClip, PoseMotion, Rig, RigBuilder,
+        RigError, RootMotionDelta, RootMotionMode, RuleBuilder, RuleError, Side, SitParams,
+        SpringBoneChain, SpringBoneCollider, SpringBoneConfig, StairParams, StrideWarpConfig,
+        TrajectoryPredictor, Transition, TransitionAuditConfig, TransitionAuditReport,
+        TransitionCondition, TransitionKind, TransitionQuality, TransitionRules, TwistHelper,
+        TwoBoneIkConfig, apply_orientation_warp, apply_stride_warp, apply_twist_bone,
+        apply_twist_chain, audit_clip, audit_clip_with_thresholds, audit_transitions,
+        search_best_frame, solve_fabrik, solve_look_at_chain, solve_two_bone_ik,
     };
     #[cfg(feature = "character")]
     pub use relic_character::{
@@ -344,7 +345,7 @@ pub mod prelude {
     #[cfg(feature = "foliage-wind")]
     pub use relic_core::WindConfig;
     pub use relic_core::color::{hex_rgb, linear_to_srgb, mix_rgb, shade_rgb, srgb_to_linear};
-    pub use relic_core::glam::{Mat4, Quat, Vec2, Vec3};
+    pub use relic_core::glam::{DVec3, Mat4, Quat, Vec2, Vec3};
     #[cfg(feature = "audio-reactive")]
     pub use relic_core::{AUDIO_FFT_SIZE, AUDIO_SPECTRUM_BINS, AudioSpectrum};
     pub use relic_core::{
@@ -378,49 +379,49 @@ pub mod prelude {
         ImportedPrimitive, ImportedScene, ImportedSkin, ImportedTexture, ImpostorAtlas,
         ImpostorBakeConfig, ImpostorBakePart, ImpostorInstance, InstanceBvh, InstancedMesh,
         InstancedMeshEntry, Interpolation, IrradianceVolume, Key3d, KeyframeTrack, LatheGeometry,
-        LatheOptions, LayoutGlyph, LightHelper, Lightmap, LightmapBake, LightmapFilter,
-        LightmapPlacement, LineCurve, LineCurve2, LineCurve3, LineEntry, LineSegments,
-        LineVertexData, Lod, LodEntry, LodLevel, LodSelection, LodThreshold, LoopMode,
-        MAX_ANISOTROPY, MAX_CAUSTIC_EMITTERS, MAX_CAUSTIC_MAP_RESOLUTION, MAX_CAUSTIC_PHOTON_GRID,
-        MAX_CURVE_SEGMENTS, MAX_IMPOSTOR_GRID_SIZE, MAX_IMPOSTOR_TILE_SIZE,
-        MAX_IRRADIANCE_ATLAS_EXTENT, MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES,
+        LatheOptions, LayerBlendMode as MaterialLayerBlendMode, LayoutGlyph, LightHelper, Lightmap,
+        LightmapBake, LightmapFilter, LightmapPlacement, LineCurve, LineCurve2, LineCurve3,
+        LineEntry, LineSegments, LineVertexData, Lod, LodEntry, LodLevel, LodSelection,
+        LodThreshold, LoopMode, MAX_ANISOTROPY, MAX_CAUSTIC_EMITTERS, MAX_CAUSTIC_MAP_RESOLUTION,
+        MAX_CAUSTIC_PHOTON_GRID, MAX_CURVE_SEGMENTS, MAX_IMPOSTOR_GRID_SIZE,
+        MAX_IMPOSTOR_TILE_SIZE, MAX_IRRADIANCE_ATLAS_EXTENT, MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES,
         MIN_CAUSTIC_MAP_RESOLUTION, MIN_CAUSTIC_PHOTON_GRID, MIN_IMPOSTOR_GRID_SIZE,
-        MIN_IMPOSTOR_TILE_SIZE, Material, Mesh, MeshData, MeshEntry, MeshPhysicalMaterial,
-        MorphTarget, NodeId, NodeMut, ObjAsset, ObjObject, ObjSubmesh, OctahedralBlend,
-        OctahedralImpostor, OctahedralImpostorEntry, OctahedralMode, OitMode, OrbitSpec,
-        OrthographicCamera, Parallax, Path2D, PerspectiveCamera, PhysicalMaterial, PlaneGeometry,
-        PlyAsset, PlyError, PlyFormat, PlyHeader, PlyLoadOptions, PointLight, PointerOutcome,
-        Points, PointsEntry, PointsMaterial, Projection, QuadraticBezierCurve,
-        QuadraticBezierCurve2, QuadraticBezierCurve3, Ray, RayHit, Raycaster, RectAreaLight,
-        Reflector, ReflectorEntry, RefreshPolicy, RenderTarget, RenderTargetId, RestirDiConfig,
-        RibbonCurve, Scene, SceneGraph, SceneHost, SceneNode, SdfAtlasConfig, SdfFontAtlas,
-        SdfGlyph, SdfTextGeometry, ShaderMaterial, ShadowMaterial, Shape2D, ShapeGeometry,
-        ShapePoints, Skeleton, SkeletonHelper, SkinnedMesh, SkinnedMeshEntry, SphereGeometry,
-        SplatDepthSorter, SplatTransparencyMode, SpotLight, Sprite, SpriteEntry, StandardMaterial,
-        SurfaceWeathering, SweepOptions, TextAlign, TextGeometry, TextGlyph, TextLayout, TextMesh,
-        TextOptions, Texture2D, TextureFilter, TextureId, TextureStreamingConfig,
-        TextureStreamingStats, TextureWrap, TorusGeometry, TrackTarget, TrackValues, Transform,
-        TransformControls, TriangleHit, TubeAreaLight, TubeGeometry, TubeOptions, UnwrapOptions,
-        VatMesh, VatMeshEntry, VatSource, Vertex, Water, WaterCourse, WaterEntry, WaterSection,
-        WaterSurface, WaveLayer, XrButtons, XrControllerState, XrEye, XrFov, XrHand, XrPose,
-        XrStereoViews, XrView, bake_irradiance_volume, bake_lightmaps, bake_scene_lightmaps,
-        bounding_sphere_of_aabb, box_mesh, capsule_mesh, cauchy_ior_rgb, cone_mesh,
-        cubemap_face_direction, cylinder_mesh, dct2_orthonormal, decal_mesh, decode_png,
-        desired_mip_level, encode_png, evaluate_morph_vertices, extrude_along_mesh, extrude_mesh,
-        full_mip_level_count, generate_lightmap_uvs, hemi_oct_decode, hemi_oct_encode,
-        idct2_orthonormal, impostor_cell_basis, lathe_mesh, load_font_from_path,
-        load_glb_from_path, load_glb_from_path_with_options, load_gltf_from_path,
-        load_gltf_from_path_with_options, load_hdr_from_path, load_obj_from_path,
-        load_ply_from_path, load_splats_from_path, mip_extent, mirror_camera,
-        normalize_skin_weights, oct_decode, oct_encode, pack_vat_position_texture, parse_glb,
-        parse_glb_with_options, parse_gltf, parse_gltf_with_options, parse_gltf_with_resolver,
-        parse_hdr, parse_mtl, parse_obj, parse_obj_with_mtl, parse_ply, parse_ply_header,
-        parse_ply_splats, parse_ply_with_options, parse_splat, plane_mesh,
-        projected_aabb_instance_footprint_px, projected_texture_footprint_px, raycast_aabb,
-        raycast_aabb_distance, raycast_sphere, raycast_triangle, sdf_text_mesh, shape_mesh,
-        sphere_mesh, text_mesh, torus_mesh, transform_aabb, triangulate_polygon, tube_mesh,
-        unpack_vat_position_texture, unwrap_lightmap_uvs, vat_carrier_mesh, write_glb, write_hdr,
-        write_obj,
+        MIN_IMPOSTOR_TILE_SIZE, Material, MaterialLayer, MaterialLayerBlend, Mesh, MeshData,
+        MeshEntry, MeshPhysicalMaterial, MorphTarget, NodeId, NodeMut, ObjAsset, ObjObject,
+        ObjSubmesh, OctahedralBlend, OctahedralImpostor, OctahedralImpostorEntry, OctahedralMode,
+        OitMode, OrbitSpec, OrthographicCamera, Parallax, Path2D, PerspectiveCamera,
+        PhysicalMaterial, PlaneGeometry, PlyAsset, PlyError, PlyFormat, PlyHeader, PlyLoadOptions,
+        PointLight, PointerOutcome, Points, PointsEntry, PointsMaterial, Projection,
+        QuadraticBezierCurve, QuadraticBezierCurve2, QuadraticBezierCurve3, Ray, RayHit, Raycaster,
+        RectAreaLight, Reflector, ReflectorEntry, RefreshPolicy, RenderTarget, RenderTargetId,
+        RestirDiConfig, RibbonCurve, Scene, SceneGraph, SceneHost, SceneNode, SdfAtlasConfig,
+        SdfFontAtlas, SdfGlyph, SdfTextGeometry, ShaderMaterial, ShadowMaterial, Shape2D,
+        ShapeGeometry, ShapePoints, Skeleton, SkeletonHelper, SkinnedMesh, SkinnedMeshEntry,
+        SphereGeometry, SplatDepthSorter, SplatTransparencyMode, SpotLight, Sprite, SpriteEntry,
+        StandardMaterial, SurfaceWeathering, SweepOptions, TextAlign, TextGeometry, TextGlyph,
+        TextLayout, TextMesh, TextOptions, Texture2D, TextureFilter, TextureId,
+        TextureStreamingConfig, TextureStreamingStats, TextureWrap, TorusGeometry, TrackTarget,
+        TrackValues, Transform, TransformControls, TriangleHit, TubeAreaLight, TubeGeometry,
+        TubeOptions, UnwrapOptions, VatMesh, VatMeshEntry, VatSource, Vertex, Water, WaterCourse,
+        WaterEntry, WaterSection, WaterSurface, WaveLayer, WorldOrigin, XrButtons,
+        XrControllerState, XrEye, XrFov, XrHand, XrPose, XrStereoViews, XrView,
+        bake_irradiance_volume, bake_lightmaps, bake_scene_lightmaps, bounding_sphere_of_aabb,
+        box_mesh, capsule_mesh, cauchy_ior_rgb, cone_mesh, cubemap_face_direction, cylinder_mesh,
+        dct2_orthonormal, decal_mesh, decode_png, desired_mip_level, encode_png,
+        evaluate_morph_vertices, extrude_along_mesh, extrude_mesh, full_mip_level_count,
+        generate_lightmap_uvs, hemi_oct_decode, hemi_oct_encode, idct2_orthonormal,
+        impostor_cell_basis, lathe_mesh, load_font_from_path, load_glb_from_path,
+        load_glb_from_path_with_options, load_gltf_from_path, load_gltf_from_path_with_options,
+        load_hdr_from_path, load_obj_from_path, load_ply_from_path, load_splats_from_path,
+        mip_extent, mirror_camera, normalize_skin_weights, oct_decode, oct_encode,
+        pack_vat_position_texture, parse_glb, parse_glb_with_options, parse_gltf,
+        parse_gltf_with_options, parse_gltf_with_resolver, parse_hdr, parse_mtl, parse_obj,
+        parse_obj_with_mtl, parse_ply, parse_ply_header, parse_ply_splats, parse_ply_with_options,
+        parse_splat, plane_mesh, projected_aabb_instance_footprint_px,
+        projected_texture_footprint_px, raycast_aabb, raycast_aabb_distance, raycast_sphere,
+        raycast_triangle, sdf_text_mesh, shape_mesh, sphere_mesh, text_mesh, torus_mesh,
+        transform_aabb, triangulate_polygon, tube_mesh, unpack_vat_position_texture,
+        unwrap_lightmap_uvs, vat_carrier_mesh, write_glb, write_hdr, write_obj,
     };
     #[cfg(feature = "dynamic-bounce")]
     pub use relic_core::{
@@ -441,12 +442,16 @@ pub mod prelude {
     pub use relic_physics::{
         ArcballControls, ArcballDrag, BodyType, CachedTriangle, CharacterController,
         CharacterControllerConfig, CharacterMoveInput, CharacterMoveResult, ColliderMaterial,
-        ContactManifold, ContactPoint, ContactRefresh, DistanceJoint, FlyControls, FlyInput,
-        HingeJoint, JointId, MAX_MANIFOLD_POINTS, MapControls, MapDrag, POSITION_BETA,
-        POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld, PointerButton, PointerEvent,
-        RigidBody, RigidBodyId, SpringCamera, SpringValue, SpringVec3, SweepHit, TriBvhNode,
-        TriMeshBvh, WheelSuspensionSample, arcball_point, closest_point_on_triangle,
-        closest_points_segment_segment, collide_bodies, collide_shapes,
+        ContactManifold, ContactPoint, ContactRefresh, CrowdAgent, CrowdAgentConfig, CrowdAgentId,
+        CrowdAgentState, CrowdObstacleSegment, CrowdSimulator, DEFAULT_FATTEN_MARGIN,
+        DistanceJoint, DynamicAabbTree, DynamicBvh, DynamicBvhProxyId, DynamicBvhUpdate,
+        FlyControls, FlyInput, HingeJoint, JointId, KinematicCharacterController,
+        MAX_MANIFOLD_POINTS, MapControls, MapDrag, NavMesh, NavMeshBuilder, NavMeshConfig,
+        NavNearestPoint, NavPath, NavPoly, NavPolyId, NavRayHit, NavWaypointKind, OffMeshLink,
+        OffMeshLinkId, POSITION_BETA, POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld,
+        PointerButton, PointerEvent, RigidBody, RigidBodyId, SpringCamera, SpringValue, SpringVec3,
+        SweepHit, TriBvhNode, TriMeshBvh, WheelSuspensionSample, arcball_point,
+        closest_point_on_triangle, closest_points_segment_segment, collide_bodies, collide_shapes,
     };
     #[cfg(feature = "weather-rain")]
     pub use relic_render::RainConfig;
@@ -639,6 +644,27 @@ mod anim_prelude_tests {
         );
         assert_eq!(set.clips.len(), set.speeds.len());
         assert!(HandPose::fist().curl(Finger::Index) > HandPose::open().curl(Finger::Index));
+
+        let spine = humanoid.bone(HumanoidBone::Spine).expect("spine");
+        let mask = BoneMask::from_subtree(humanoid.rig(), spine, 1.0);
+        let track = EventTrack::new().with_notify(0.25, "step");
+        assert_eq!(track.len(), 1);
+        assert_eq!(mask.len(), humanoid.rig().bone_count());
+        let _mode = LayerBlendMode::Additive;
+        let mut bb = AnimBlackboard::new()
+            .with_param("speed", AnimParam::Float(1.2))
+            .with_bool("grounded", true);
+        bb.set_trigger("jump");
+        assert!(TransitionCondition::float_ge("speed", 1.0).evaluate(&bb));
+        let _cmp = FloatCompare::Greater;
+        let base_sm =
+            AnimStateMachine::new(humanoid.rig(), 0_usize, AnimStateSource::looping_clip(0))
+                .with_transition(AnimTransition::new(0_usize, 0_usize).with_exit_time(1.0));
+        let layer = AnimPoseLayer::new(humanoid.rig(), base_sm.clone(), mask);
+        let mut layered =
+            LayeredAnimGraph::new(humanoid.rig().clone(), set.clips, base_sm).with_layer(layer);
+        let step_out: AnimStepOutput<usize> = layered.step(1.0 / 60.0, &mut bb);
+        assert_eq!(step_out.state, 0_usize);
     }
 }
 
@@ -659,5 +685,29 @@ mod compute_prelude_tests {
         let _fn_ptr: fn(&wgpu::Device) -> bool = supports_compute;
         let _sys_opt: Option<GpuParticleSystem> = None;
         let _cloth_opt: Option<GpuSpringCloth> = None;
+    }
+}
+
+#[cfg(all(test, feature = "physics"))]
+mod physics_nav_prelude_tests {
+    use crate::prelude::*;
+
+    #[test]
+    fn prelude_reexports_navmesh_and_crowd_types() {
+        let floor = plane_mesh(10.0, 10.0);
+        let navmesh = NavMeshBuilder::with_config(NavMeshConfig::default())
+            .with_mesh(&floor)
+            .with_off_mesh_link(OffMeshLink::new(Vec3::ZERO, Vec3::X))
+            .build();
+        let path: NavPath = navmesh
+            .find_path(Vec3::new(-2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0))
+            .expect("path");
+        assert!(!path.is_empty());
+
+        let mut crowd = CrowdSimulator::new();
+        let id: CrowdAgentId = crowd.add_agent(Vec3::ZERO, CrowdAgentConfig::default());
+        crowd.set_agent_path(id, path);
+        crowd.step(1.0 / 60.0);
+        assert_eq!(crowd.agent_count(), 1);
     }
 }

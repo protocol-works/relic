@@ -251,9 +251,9 @@ pub use relic_core::{
     MAX_IMPOSTOR_GRID_SIZE, MAX_IMPOSTOR_TILE_SIZE, MIN_CAUSTIC_MAP_RESOLUTION,
     MIN_CAUSTIC_PHOTON_GRID, MIN_IMPOSTOR_GRID_SIZE, MIN_IMPOSTOR_TILE_SIZE, OctahedralBlend,
     OctahedralImpostor, OctahedralImpostorEntry, OctahedralMode, OitMode, TextureStreamingConfig,
-    TextureStreamingStats, cauchy_ior_rgb, desired_mip_level, hemi_oct_decode, hemi_oct_encode,
-    impostor_cell_basis, oct_decode, oct_encode, projected_aabb_instance_footprint_px,
-    projected_texture_footprint_px,
+    TextureStreamingStats, WorldOrigin, cauchy_ior_rgb, desired_mip_level, hemi_oct_decode,
+    hemi_oct_encode, impostor_cell_basis, oct_decode, oct_encode,
+    projected_aabb_instance_footprint_px, projected_texture_footprint_px,
 };
 #[cfg(feature = "dust-motes")]
 pub use relic_core::{

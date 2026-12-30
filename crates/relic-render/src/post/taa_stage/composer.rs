@@ -108,6 +108,28 @@ impl EffectComposer {
         }
     }
 
+    /// Re-expresses TAA's stored previous-frame camera when the renderer's floating
+    /// [`relic_core::WorldOrigin`] shifts from `prev_origin` to `new_origin`, so static geometry
+    /// reprojects seamlessly without triggering a spurious camera-cut reset.
+    pub(crate) fn shift_taa_origin(
+        &mut self,
+        prev_origin: relic_core::WorldOrigin,
+        new_origin: relic_core::WorldOrigin,
+    ) {
+        let delta_sq = (prev_origin.0 - new_origin.0).length_squared();
+        if !delta_sq.is_finite() || delta_sq > 1e12 {
+            self.reset_taa_history();
+            return;
+        }
+        if let Some(stage) = &mut self.lazy.taa
+            && let Some(prev_cam) = &mut stage.prev_camera
+        {
+            *prev_cam = prev_cam
+                .with_world_origin(prev_origin)
+                .relative_to(new_origin.0);
+        }
+    }
+
     /// Returns `true` if TAA's screen-sized targets are allocated.
     pub fn has_taa_attachments(&self) -> bool {
         self.lazy.taa.as_ref().is_some_and(|s| s.has_attachments())

@@ -62,11 +62,14 @@
 //! # }
 //! ```
 
+mod blackboard;
 mod blend_space;
 mod driven;
 mod entry;
 mod layer;
+mod layer_stack;
 mod machine;
+mod machine_blackboard;
 mod mix;
 mod motion;
 mod root;
@@ -76,13 +79,17 @@ mod transition;
 
 use glam::Vec2;
 
+pub use blackboard::{
+    AnimBlackboard, AnimParam, AnimStepOutput, AnimTransition, FloatCompare, TransitionCondition,
+};
 pub use blend_space::{
     BlendMode2D, BlendSample1D, BlendSample2D, BlendSpace1D, BlendSpace2D, BlendWeights1D,
     MAX_BLEND2D_ACTIVE,
 };
 pub use driven::AnimGraph;
 pub use entry::Entry;
-pub use layer::{AnimLayer, LayerMode};
+pub use layer::{AnimLayer, LayerBlendMode, LayerMode};
+pub use layer_stack::{AnimPoseLayer, LayeredAnimGraph};
 pub use machine::AnimStateMachine;
 pub use motion::MotionMatching;
 pub use rules::{RuleBuilder, RuleError, TransitionRules};

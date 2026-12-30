@@ -16,6 +16,9 @@ pub struct Sprite {
     pub name: String,
     /// Local transform relative to parent group (or world root).
     pub transform: Transform,
+    /// Optional double-precision (`f64`) floating-origin world coordinate anchor (default
+    /// [`crate::WorldOrigin::ZERO`], zero cost when zero).
+    pub world_origin: crate::WorldOrigin,
     /// World-space `(width, height)` before parent/node scale.
     pub size: Vec2,
     /// **Linear** RGBA tint and opacity multiplier.
@@ -48,6 +51,7 @@ impl Sprite {
         Self {
             name: String::from("sprite"),
             transform: Transform::IDENTITY,
+            world_origin: crate::WorldOrigin::ZERO,
             size: size.abs(),
             color: linear_rgba,
             texture: None,
@@ -279,6 +283,9 @@ pub struct LineSegments {
     pub name: String,
     /// Local transform relative to parent group (or world root).
     pub transform: Transform,
+    /// Optional double-precision (`f64`) floating-origin world coordinate anchor (default
+    /// [`crate::WorldOrigin::ZERO`], zero cost when zero).
+    pub world_origin: crate::WorldOrigin,
     /// Even-length list of segment endpoint pairs `(v[0]..v[1])`, `(v[2]..v[3])`, …
     pub vertices: Vec<LineVertexData>,
     /// Surface blending mode.
@@ -313,6 +320,7 @@ impl LineSegments {
         Self {
             name: String::from("lines"),
             transform: Transform::IDENTITY,
+            world_origin: crate::WorldOrigin::ZERO,
             vertices,
             blend_mode: if translucent {
                 BlendMode::Alpha
@@ -345,6 +353,7 @@ impl LineSegments {
         Self {
             name: String::from("lines"),
             transform: Transform::IDENTITY,
+            world_origin: crate::WorldOrigin::ZERO,
             vertices,
             blend_mode: if translucent {
                 BlendMode::Alpha
@@ -672,6 +681,9 @@ pub struct Points {
     pub name: String,
     /// Local transform relative to parent group (or world root).
     pub transform: Transform,
+    /// Optional double-precision (`f64`) floating-origin world coordinate anchor (default
+    /// [`crate::WorldOrigin::ZERO`], zero cost when zero).
+    pub world_origin: crate::WorldOrigin,
     /// Local-space particle positions.
     pub positions: Vec<Vec3>,
     /// Optional per-point **linear** RGBA multipliers (empty = `[1.0, 1.0, 1.0, 1.0]` for all points).
@@ -688,6 +700,7 @@ impl Points {
         Self {
             name: String::from("points"),
             transform: Transform::IDENTITY,
+            world_origin: crate::WorldOrigin::ZERO,
             positions,
             colors: Vec::new(),
             sizes: Vec::new(),

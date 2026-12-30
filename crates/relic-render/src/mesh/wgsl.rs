@@ -574,7 +574,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         let ao_intensity = unpack_ao_glint(in.emissive_fog_shadow_ao.w).x;
         let ao = clamp(mix(1.0, ao_sample.r, ao_intensity), 0.0, 1.0);
 
-        let base_clearcoat = clamp(in.physical_params.x, 0.0, 1.0);
+        var base_clearcoat = clamp(in.physical_params.x, 0.0, 1.0);
         let base_cc_rough = clamp(in.physical_params.y, 0.04, 1.0);
         let transmission = clamp(in.physical_params.z, 0.0, 1.0);
         let ior = clamp(in.physical_params.w, 1.0, 2.5);
@@ -585,10 +585,15 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
         let face_sign = select(-1.0, 1.0, front_facing);
         let geom_n = unit_world_n * face_sign;
+        var extra_wetness = 0.0;
 /*NORMAL*/
         let ior_ratio = (ior - 1.0) / (ior + 1.0);
         let base_dielec_f0 = clamp(ior_ratio * ior_ratio, 0.0, 0.25);
-        let wetness_amount = decode_instance_wetness(in.emissive_fog_shadow_ao.y);
+        let wetness_amount = clamp(
+            decode_instance_wetness(in.emissive_fog_shadow_ao.y) + extra_wetness,
+            0.0,
+            1.0,
+        );
         var wet_n = mapped_n;
         var wet_raw_rough = base_raw_roughness;
         var clearcoat = base_clearcoat;
