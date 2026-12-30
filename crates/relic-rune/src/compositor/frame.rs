@@ -4,12 +4,13 @@ use std::fmt;
 
 use relic::prelude::{
     Camera, Key3d, PostProcessConfig, RenderStats, Renderer, Scene, TargetFormats, ViewportPool,
-    WarmBudget, WarmProgress, wgpu,
+    WarmBudget, WarmProgress, supports_gpu_timings, wgpu,
 };
 use relic::render::{supports_hdr_compact, supports_shader_f16, supports_subgroups};
 use rune::Runtime;
 
 use crate::mailbox::lookup_slot_key;
+use crate::perf::{GpuTimingMode, SlotPerfSnapshot, StallSummary, apply_viewport_gpu_timing_mode};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MountedSlotInfo {
@@ -64,6 +65,7 @@ pub struct RelicFrame<'a> {
     pub(super) mounted_slots: &'a [MountedSlotInfo],
     pub(super) animating: bool,
     pub(super) invalidate_ui: bool,
+    pub(super) invalidate_ui_now: bool,
 }
 
 impl fmt::Debug for RelicFrame<'_> {
@@ -149,10 +151,50 @@ impl<'a> RelicFrame<'a> {
         supports_subgroups(self.device)
     }
 
+    /// Returns `true` when the active `wgpu::Device` supports per-pass GPU timestamp queries
+    /// ([`relic::prelude::GPU_TIMING_FEATURES`]).
+    #[inline]
+    pub fn supports_gpu_timings(&self) -> bool {
+        supports_gpu_timings(self.device)
+    }
+
+    /// Read-only access to the underlying multi-slot [`ViewportPool`].
+    #[inline]
+    pub fn pool(&self) -> &ViewportPool {
+        self.pool
+    }
+
     /// Mutable access to the underlying multi-slot [`ViewportPool`].
     #[inline]
     pub fn pool_mut(&mut self) -> &mut ViewportPool {
         self.pool
+    }
+
+    /// Configures per-pass GPU timestamp-query mode (`Off`, `Coarse`, or `Detailed`) on `slot`
+    /// without marking the compositor as animating, returning the effective [`GpuTimingMode`]
+    /// (`Off` when `device` lacks `TIMESTAMP_QUERY` or `mode == Off`).
+    pub fn set_slot_gpu_timing_mode(&mut self, slot: u32, mode: GpuTimingMode) -> GpuTimingMode {
+        if !mode.is_enabled() && !self.pool.has_slot(slot) {
+            return GpuTimingMode::Off;
+        }
+        let vp = self.pool.viewport_mut(self.device, slot);
+        apply_viewport_gpu_timing_mode(vp, self.queue, mode)
+    }
+
+    /// Captures a zero-allocation [`SlotPerfSnapshot`] (`RenderStats`, `CpuFrameTimings`,
+    /// categorized `GpuTimings`, and sticky `FrameTrace` stall summary) for `slot`, if `slot` has
+    /// been allocated in the pool.
+    pub fn slot_perf(
+        &self,
+        slot: u32,
+        prev_last_stall: Option<StallSummary>,
+    ) -> Option<SlotPerfSnapshot> {
+        let vp = self.pool.viewport(slot)?;
+        Some(SlotPerfSnapshot::from_viewport(
+            vp,
+            self.device,
+            prev_last_stall,
+        ))
     }
 
     /// Marks the compositor as actively animating for this frame so Rune keeps its display link
@@ -170,6 +212,15 @@ impl<'a> RelicFrame<'a> {
     #[inline]
     pub fn invalidate_ui(&mut self) {
         self.invalidate_ui = true;
+    }
+
+    /// Re-evaluates Rune's 2D `view()` before the current frame's `ui.prepare` pass rather than
+    /// deferring to the next display tick (useful for single-frame headless UI snapshot captures
+    /// whose HUD displays GPU telemetry recorded during `on_frame`).
+    #[inline]
+    pub fn invalidate_ui_immediate(&mut self) {
+        self.invalidate_ui = true;
+        self.invalidate_ui_now = true;
     }
 
     /// Tells `slot`'s temporal anti-aliasing that its next frame differs from the last in a way

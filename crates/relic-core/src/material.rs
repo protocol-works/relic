@@ -9,8 +9,10 @@ use glam::camera::rh::{proj::directx, view::look_at_mat4};
 use glam::{Mat4, Vec3};
 
 use crate::color::{hex_rgb, srgb_to_linear};
+use crate::origin::WorldOrigin;
 use crate::texture::TextureId;
 
+mod layer;
 mod physical_ext;
 #[cfg(feature = "pbr-strand")]
 mod strand;
@@ -18,6 +20,7 @@ mod surface_detail;
 mod thin_ext;
 mod weathering;
 
+pub use layer::{LayerBlendMode, MaterialLayer, MaterialLayerBlend};
 #[cfg(feature = "pbr-strand")]
 pub use strand::StrandParams;
 pub use weathering::SurfaceWeathering;
@@ -140,6 +143,9 @@ pub struct StandardMaterial {
     pub parallax: Option<Parallax>,
     /// Procedural world-space surface weathering (snow, moss, dust, patina; default `None`).
     pub weathering: Option<SurfaceWeathering>,
+    /// Optional secondary height-contrasted PBR material layer (moss, snow, rust, dust, puddles;
+    /// default `None`, zero extra cost when unused; see [`Self::with_layer`]).
+    pub layer: Option<MaterialLayer>,
     /// Surface wetness / puddle saturation in `0.0..=1.0` (`0.0` = dry, `1.0` = soaked; see
     /// [`Self::with_wetness`]).
     pub wetness: f32,
@@ -233,6 +239,7 @@ impl StandardMaterial {
             detail_map: None,
             parallax: None,
             weathering: None,
+            layer: None,
             wetness: 0.0,
             glint_strength: 0.0,
             glint_density: 64.0,
@@ -1037,6 +1044,9 @@ pub struct PointLight {
     /// Optional physical light source radius in world units for opt-in PCSS contact-hardening
     /// soft shadows (`0.0` = disabled, zero extra cost).
     pub shadow_light_radius: f32,
+    /// Optional double-precision (`f64`) floating-origin world coordinate anchor (default
+    /// [`WorldOrigin::ZERO`], zero cost when zero).
+    pub world_origin: WorldOrigin,
 }
 
 impl PointLight {
@@ -1060,6 +1070,7 @@ impl PointLight {
             cast_shadow: false,
             shadow_bias: 0.003,
             shadow_light_radius: 0.0,
+            world_origin: WorldOrigin::ZERO,
         }
     }
 
@@ -1155,6 +1166,9 @@ pub struct SpotLight {
     /// perspective frustum UV space (`[0.0, 1.0]²`) to modulate beam color and intensity
     /// (`rgb * a`).
     pub gobo: Option<TextureId>,
+    /// Optional double-precision (`f64`) floating-origin world coordinate anchor (default
+    /// [`WorldOrigin::ZERO`], zero cost when zero).
+    pub world_origin: WorldOrigin,
 }
 
 impl SpotLight {
@@ -1182,6 +1196,7 @@ impl SpotLight {
             shadow_bias: 0.0012,
             shadow_light_radius: 0.0,
             gobo: None,
+            world_origin: WorldOrigin::ZERO,
         }
     }
 
