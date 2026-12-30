@@ -50,6 +50,7 @@ mod terrain_cdlod;
 mod text;
 mod vbgi_atmosphere;
 mod velvet_strand;
+mod vfx_particles;
 mod virtual_shadows;
 mod wet_reflections;
 
@@ -103,6 +104,7 @@ pub use terrain_cdlod::TerrainCdlod;
 pub use text::Typography;
 pub use vbgi_atmosphere::VbgiAtmosphere;
 pub use velvet_strand::VelvetStrand;
+pub use vfx_particles::VfxParticlesCourtyard;
 pub use virtual_shadows::VirtualShadowColonnade;
 pub use wet_reflections::WetReflections;
 
@@ -311,6 +313,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: NavMeshCrowd::INFO,
         build: || Box::new(NavMeshCrowd::new()),
+    },
+    FeatureEntry {
+        info: VfxParticlesCourtyard::INFO,
+        build: || Box::new(VfxParticlesCourtyard::new()),
     },
 ];
 

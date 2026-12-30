@@ -49,6 +49,7 @@ impl Renderer {
         self.backdrop = ActiveBackdrop::None;
         self.scene_capture = SceneCapture::None;
         self.decals.clear_draws();
+        self.vfx.clear_frame();
         self.opaque_line_draws.clear();
         self.transparent_line_draws.clear();
         #[cfg(feature = "wide-lines")]
@@ -344,6 +345,7 @@ impl Renderer {
         self.textures.evict(tex_fresh);
         self.offscreen.evict(fresh, &mut self.textures);
         self.decals.evict(fresh);
+        self.vfx.evict(fresh);
         #[cfg(feature = "vat")]
         self.evict_vat_caches(frame);
         let before_mat_bgs = self.material_bgs.len();

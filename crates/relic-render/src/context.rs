@@ -66,15 +66,12 @@ pub(crate) fn supports_shader_f16_varyings(device: &wgpu::Device) -> bool {
 /// (`subgroupOr`) to scalarize Relic's clustered forward light loops across active lanes.
 pub const SUBGROUP_FEATURES: wgpu::Features = wgpu::Features::SUBGROUP;
 
-/// Returns [`SUBGROUP_FEATURES`] if `adapter` and the active WGSL compiler support subgroup
-/// collective operations, or [`wgpu::Features::empty()`] otherwise.
-///
-/// Note: `rune-wgsl` does not yet implement `enable subgroups;` / `subgroupOr`, so this returns
-/// [`wgpu::Features::empty()`] to route clustered forward passes through Relic's portable scalar
-/// path on all backends.
+/// Returns [`SUBGROUP_FEATURES`] if `adapter` supports WGSL `enable subgroups;` collective
+/// operations (Apple Metal SIMDgroups, Vulkan 1.1+ subgroup arithmetic, and WebGPU `"subgroups"`),
+/// or [`wgpu::Features::empty()`] otherwise.
 #[inline]
-pub fn supported_subgroup_features(_adapter: &wgpu::Adapter) -> wgpu::Features {
-    wgpu::Features::empty()
+pub fn supported_subgroup_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & SUBGROUP_FEATURES
 }
 
 /// Returns `true` when `device` was created with [`SUBGROUP_FEATURES`] enabled, allowing

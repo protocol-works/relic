@@ -1243,6 +1243,22 @@ mod tests {
             wgsl_enable_directives_for_target(MeshShaderCaps::default(), true),
             ""
         );
+        assert_eq!(
+            wgsl_enable_directives_for_target(MeshShaderCaps::default(), false),
+            ""
+        );
+        let sg_only = MeshShaderCaps {
+            shader_f16: false,
+            subgroups: true,
+        };
+        assert_eq!(
+            wgsl_enable_directives_for_target(sg_only, true),
+            "enable subgroups;\n"
+        );
+        assert_eq!(
+            wgsl_enable_directives_for_target(sg_only, false),
+            "enable subgroups;\n"
+        );
         let both = MeshShaderCaps {
             shader_f16: true,
             subgroups: true,
@@ -1253,7 +1269,7 @@ mod tests {
         );
         assert_eq!(
             wgsl_enable_directives_for_target(both, false),
-            "enable f16;\n"
+            "enable f16;\nenable subgroups;\n"
         );
 
         for shader_f16 in [false, true] {
@@ -1286,6 +1302,7 @@ mod tests {
                         "{name} (f16={shader_f16}, sg={subgroups}) has unreplaced marker"
                     );
                     assert_eq!(src.starts_with("enable f16;\n"), shader_f16, "{name}");
+                    assert_eq!(src.contains("enable subgroups;\n"), subgroups, "{name}");
                     assert_eq!(src.contains("vec3<f16>"), shader_f16, "{name}");
                     if shader_f16 {
                         assert!(

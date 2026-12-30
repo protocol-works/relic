@@ -53,7 +53,7 @@ pub use feature::{
     MeshletLod, MultilayerPbrCourtyard, NavMeshCrowd, NeonCrt, PbrPapers, Primitives,
     ProceduralGeometry, RainStorm, Readout, RigKind, SkyClouds, SplatLayer, StereoXr,
     SubsurfaceSss, SurfaceDetail, SynthPattern, TerrainCdlod, Typography, VbgiAtmosphere,
-    VirtualShadowColonnade, WetReflections, find_system_font,
+    VfxParticlesCourtyard, VirtualShadowColonnade, WetReflections, find_system_font,
 };
 pub use materials::{
     ALBEDO_TINTS, MATERIALS_BG_HEX, MaterialSwatch, MaterialsStudio, PbrParam, SwatchSpec,

@@ -806,6 +806,9 @@ impl Renderer {
         if scene.grass.as_ref().is_some_and(|g| g.active()) {
             return false;
         }
+        if !scene.vfx_emitters().is_empty() {
+            return false;
+        }
         true
     }
 
@@ -864,6 +867,9 @@ impl Renderer {
         }
         #[cfg(feature = "grass-blades")]
         if scene.grass.as_ref().is_some_and(|g| g.active()) {
+            return false;
+        }
+        if !scene.vfx_emitters().is_empty() {
             return false;
         }
         let rel_camera = if self.floating_origin.camera_already_relative {
@@ -1097,7 +1103,7 @@ impl Renderer {
         let clear = clear_color(scene);
         let prepass_ran = precomputed_prepass
             .unwrap_or_else(|| self.encode_depth_prepass_eye(encoder, target, viewport));
-        if (self.scene_capture.any() || self.decals.has_draws())
+        if (self.scene_capture.any() || self.decals.has_draws() || self.vfx.needs_depth_copy())
             && let Some(offscreen) = target.offscreen()
         {
             {
@@ -1125,6 +1131,7 @@ impl Renderer {
                 .water
                 .capture_depth(device, encoder, offscreen);
             self.decals.capture_depth(device, encoder, offscreen);
+            self.vfx.capture_depth(device, encoder, offscreen);
             {
                 let ts = self.pass_timestamps("scene transparent");
                 let mut pass = offscreen.begin_load_pass(encoder, false, keep_depth, ts);
