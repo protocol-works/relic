@@ -102,6 +102,35 @@ impl Renderer {
         } else {
             ranges.push(0..count as u32);
         }
+        if !ranges.is_empty()
+            && self.textures.streaming().enabled
+            && tex != super::material_cache::MatTexId::NONE
+        {
+            let fp = match (
+                world_aabb.filter(|_| part.frustum_culled),
+                lod_mesh.geometry().local_aabb(),
+            ) {
+                (Some(cluster_aabb), Some(local_aabb)) => {
+                    let (_, local_r) = bounding_sphere_of_aabb(local_aabb);
+                    let world_scale = world
+                        .x_axis
+                        .truncate()
+                        .length_squared()
+                        .max(world.y_axis.truncate().length_squared())
+                        .max(world.z_axis.truncate().length_squared())
+                        .sqrt()
+                        .max(1.0);
+                    relic_core::projected_aabb_instance_footprint_px(
+                        camera,
+                        cluster_aabb,
+                        local_r * world_scale,
+                        self.effective_viewport_height_px(),
+                    )
+                }
+                _ => f32::INFINITY,
+            };
+            self.record_mat_tex_demand(tex, fp, frame);
+        }
 
         let tier_count = lod_mesh.lod_tier_count();
         let mut lod_buckets = std::mem::take(&mut self.instanced.lod_buckets);
