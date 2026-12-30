@@ -171,3 +171,39 @@ fn splat_shaders_compile_to_msl_spv_and_hlsl() {
         check_wgsl_all_backends(label, &src);
     }
 }
+
+#[test]
+fn bindless_mesh_shaders_compile_to_msl_spv_and_hlsl() {
+    for (label, src) in crate::bindless::cross_backend_wgsl_sources() {
+        check_wgsl_all_backends(label, &src);
+
+        let validated =
+            rune_wgsl::parse_and_validate_with_caps(&src, rune_wgsl::WgslCapabilities::empty())
+                .unwrap_or_else(|e| panic!("[{label}] WGSL validation failed: {e}"));
+
+        let msl = rune_wgsl::msl::emit_msl(&validated, &rune_wgsl::msl::MslOptions::default())
+            .unwrap_or_else(|e| panic!("[{label}] MSL emit failed: {e}"));
+        assert!(
+            msl.source
+                .contains("_rune_binding_array<texture2d<float>, 64>"),
+            "[{label}] MSL output should declare 64-slot _rune_binding_array: {}",
+            msl.source
+        );
+
+        let hlsl = rune_wgsl::hlsl::emit_hlsl(&validated, &rune_wgsl::hlsl::HlslOptions::default())
+            .unwrap_or_else(|e| panic!("[{label}] HLSL emit failed: {e}"));
+        assert!(
+            hlsl.source
+                .contains("Texture2D<float4> bindless_textures[64]")
+                && hlsl.source.contains("NonUniformResourceIndex("),
+            "[{label}] HLSL output should emit Texture2D[64] with NonUniformResourceIndex: {}",
+            hlsl.source
+        );
+
+        let spv = rune_wgsl::spv::emit_spv(&validated, &rune_wgsl::spv::SpvOptions::default())
+            .unwrap_or_else(|e| panic!("[{label}] SPIR-V emit failed: {e}"));
+        // SPIR-V magic word 0x0723_0203 and non-empty instruction stream.
+        assert_eq!(spv.first().copied(), Some(0x0723_0203));
+        assert!(spv.len() > 64);
+    }
+}
