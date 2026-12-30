@@ -167,14 +167,13 @@ pub(super) fn rebuild_mesh_cache(
     scene: &Scene,
     worlds: &[Mat4],
     visible_nodes: &[bool],
-    formats_generation: u64,
-    samples: u32,
-    batch_eviction_gen: u64,
+    (formats_generation, samples, batch_eviction_gen, origin_bits): (u64, u32, u64, [u64; 3]),
 ) {
     let meshes = scene.meshes();
     let n = meshes.len();
     cache.valid = true;
     cache.placement_stamp = scene.graph().placement_stamp();
+    cache.render_origin_bits = origin_bits;
     cache.entries_stamp = scene.meshes_stamp();
     cache.compared_stamp = cache.entries_stamp;
     cache.unchanged_this_view = false;
@@ -288,19 +287,9 @@ fn rebuild_and_cull_mesh_cache(
     worlds: &[Mat4],
     visible_nodes: &[bool],
     camera_frustum: &Frustum,
-    formats_generation: u64,
-    samples: u32,
-    batch_eviction_gen: u64,
+    invalidation: (u64, u32, u64, [u64; 3]),
 ) {
-    rebuild_mesh_cache(
-        cache,
-        scene,
-        worlds,
-        visible_nodes,
-        formats_generation,
-        samples,
-        batch_eviction_gen,
-    );
+    rebuild_mesh_cache(cache, scene, worlds, visible_nodes, invalidation);
     cull_cache_frustum(cache, scene.meshes().len(), camera_frustum);
 }
 
@@ -521,10 +510,9 @@ pub(super) fn sync_and_cull_mesh_cache(
     worlds: &[Mat4],
     visible_nodes: &[bool],
     (camera_frustum, carried): (&Frustum, Option<&[bool]>),
-    formats_generation: u64,
-    samples: u32,
-    batch_eviction_gen: u64,
+    invalidation: (u64, u32, u64, [u64; 3]),
 ) {
+    let (formats_generation, samples, batch_eviction_gen, origin_bits) = invalidation;
     let meshes = scene.meshes();
     let n = meshes.len();
     if !cache.valid || cache.scene_id != scene.id() || cache.entries.len() != n {
@@ -534,9 +522,7 @@ pub(super) fn sync_and_cull_mesh_cache(
             worlds,
             visible_nodes,
             camera_frustum,
-            formats_generation,
-            samples,
-            batch_eviction_gen,
+            invalidation,
         );
         return;
     }
@@ -551,15 +537,18 @@ pub(super) fn sync_and_cull_mesh_cache(
 
     // 1. Update visibility & world AABBs FIRST so camera frustum culling runs on current bounds.
     let placement_stamp = scene.graph().placement_stamp();
-    let (vis_unchanged, xform_unchanged) = if placement_stamp == cache.placement_stamp {
-        (true, true)
-    } else {
-        cache.placement_stamp = placement_stamp;
-        (
-            cache.sync_graph_visibility(visible_nodes),
-            cache.sync_graph_transforms(worlds),
-        )
-    };
+    let origin_changed = origin_bits != cache.render_origin_bits;
+    let (vis_unchanged, xform_unchanged) =
+        if !origin_changed && placement_stamp == cache.placement_stamp {
+            (true, true)
+        } else {
+            cache.placement_stamp = placement_stamp;
+            cache.render_origin_bits = origin_bits;
+            (
+                cache.sync_graph_visibility(visible_nodes),
+                cache.sync_graph_transforms(worlds),
+            )
+        };
     if !cache.valid {
         rebuild_and_cull_mesh_cache(
             cache,
@@ -567,9 +556,7 @@ pub(super) fn sync_and_cull_mesh_cache(
             worlds,
             visible_nodes,
             camera_frustum,
-            formats_generation,
-            samples,
-            batch_eviction_gen,
+            invalidation,
         );
         return;
     }
@@ -604,9 +591,7 @@ pub(super) fn sync_and_cull_mesh_cache(
             worlds,
             visible_nodes,
             camera_frustum,
-            formats_generation,
-            samples,
-            batch_eviction_gen,
+            invalidation,
         ),
         VerifyOutcome::Synced {
             entries_unchanged,

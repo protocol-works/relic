@@ -48,7 +48,7 @@ impl Renderer {
         camera_frustum: &Frustum,
         (eye, forward, has_outlines, collect_shadow_casters, frame): (Vec3, Vec3, bool, bool, u64),
         entry_index: usize,
-        (batch_cache, parent_cache): (&mut BatchLookupCache, &mut Option<(NodeId, Option<Vec3>)>),
+        (batch_cache, parent_cache): (&mut BatchLookupCache, &mut Option<(NodeId, bool)>),
         (mat_cache, mat_cache_mru, mat_cache_next): (
             &mut [Option<CachedMeshMaterial>; 4],
             &mut usize,
@@ -148,7 +148,7 @@ impl Renderer {
         let visible_nodes = scene.graph().world_visibility_slice();
 
         let mut batch_cache = BatchLookupCache::default();
-        let mut parent_cache: Option<(NodeId, Option<Vec3>)> = None;
+        let mut parent_cache: Option<(NodeId, bool)> = None;
         let mut mat_cache: [Option<CachedMeshMaterial>; 4] = [None; 4];
         let mut mat_cache_mru = 0_usize;
         let mut mat_cache_next = 0_usize;
@@ -307,7 +307,7 @@ impl Renderer {
         worlds: &[Mat4],
         (eye, forward, has_outlines, collect_shadow_casters, frame): (Vec3, Vec3, bool, bool, u64),
         cand: UncachedMeshCandidate<'_>,
-        (batch_cache, parent_cache): (&mut BatchLookupCache, &mut Option<(NodeId, Option<Vec3>)>),
+        (batch_cache, parent_cache): (&mut BatchLookupCache, &mut Option<(NodeId, bool)>),
         (mat_cache, mat_cache_mru, mat_cache_next): (
             &mut [Option<CachedMeshMaterial>; 4],
             &mut usize,

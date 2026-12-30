@@ -106,6 +106,7 @@ pub(crate) mod mesh_tests;
 #[cfg(feature = "meshlets")]
 pub mod meshlet;
 pub mod offscreen;
+pub mod origin;
 mod parallel;
 pub mod ply;
 pub mod png;
@@ -243,9 +244,10 @@ pub use lod::{Lod, LodEntry, LodLevel, LodSelection, LodThreshold, projected_scr
 pub use material::StrandParams;
 pub use material::{
     AmbientLight, BlendMode, DEFAULT_ALPHA_MIP_SCALE, DETAIL_NEUTRAL, DetailMap, DirectionalLight,
-    Fog, HemisphereLight, MAX_PARALLAX_STEPS, Material, MeshPhysicalMaterial, PARALLAX_MIN_COS,
-    Parallax, PhysicalMaterial, PointLight, ShaderMaterial, SpotLight, StandardMaterial,
-    SurfaceWeathering, blend_detail_normal, decode_detail_normal, detail_albedo_factor,
+    Fog, HemisphereLight, LayerBlendMode, MAX_PARALLAX_STEPS, Material, MaterialLayer,
+    MaterialLayerBlend, MeshPhysicalMaterial, PARALLAX_MIN_COS, Parallax, PhysicalMaterial,
+    PointLight, ShaderMaterial, SpotLight, StandardMaterial, SurfaceWeathering,
+    blend_detail_normal, decode_detail_normal, detail_albedo_factor,
 };
 pub use mesh_opt::{FORSYTH_CACHE_SIZE, compute_acmr, optimize_vertex_cache_indices};
 #[cfg(feature = "meshlets")]
@@ -260,6 +262,7 @@ pub use offscreen::{
     CUBE_CAMERA_FACES, CubeCamera, CubeCameraId, Reflector, ReflectorEntry, RefreshPolicy,
     RenderTarget, RenderTargetId, ShadowMaterial, mirror_camera,
 };
+pub use origin::WorldOrigin;
 pub use ply::{
     PlyAsset, PlyElement, PlyError, PlyFormat, PlyHeader, PlyLoadOptions, PlyProperty,
     PlyPropertyType, PlyScalarType, load_ply_from_path, parse_ply, parse_ply_header,

@@ -427,6 +427,7 @@ impl Renderer {
         assignment_count: &mut usize,
         pending_gobos: &mut Vec<PendingSpotGobo>,
     ) {
+        let render_origin = self.floating_origin.active_origin.0;
         for light in scene.spot_lights() {
             if light.intensity <= 0.0 {
                 continue;
@@ -437,9 +438,10 @@ impl Renderer {
             if lighting.lights.len() >= MAX_LIGHTS {
                 break;
             }
+            let light_pos = light.relative_position(render_origin);
             let light_index = lighting.lights.len();
             let mut gpu_light = GpuLight::spot(
-                light.position,
+                light_pos,
                 light.direction,
                 light.color,
                 light.intensity,
@@ -452,7 +454,7 @@ impl Renderer {
                 let slot = *assignment_count;
                 let far = light.range.max(1.0);
                 let vp = spot_shadow_matrix(
-                    light.position,
+                    light_pos,
                     light.direction,
                     light.outer_angle,
                     SPOT_SHADOW_NEAR,
@@ -484,7 +486,7 @@ impl Renderer {
             {
                 let view_proj = spot_vp.unwrap_or_else(|| {
                     spot_shadow_matrix(
-                        light.position,
+                        light_pos,
                         light.direction,
                         light.outer_angle,
                         SPOT_SHADOW_NEAR,
@@ -523,7 +525,13 @@ impl Renderer {
             assignments,
             assignment_count,
         );
-        crate::area_light::collect_scene_area_lights(scene, &mut lighting.lights, MAX_LIGHTS);
+        let area_shift = scene.world_origin.0 - self.floating_origin.active_origin.0;
+        crate::area_light::collect_scene_area_lights_shifted(
+            scene,
+            area_shift,
+            &mut lighting.lights,
+            MAX_LIGHTS,
+        );
         if let Some(hemi) = scene.hemisphere_light
             && hemi.intensity > 0.0
             && lighting.lights.len() < MAX_LIGHTS
@@ -585,18 +593,17 @@ impl Renderer {
         if cap == 0 {
             return;
         }
+        let render_origin = self.floating_origin.active_origin.0;
         // On non-compute / offscreen fallback views with > 128 unshadowed point lights, select the
         // `cap` highest-impact lights (`intensity / (dist^2 + 1)`) deterministically.
         if !want_shadow && scene.point_lights().len() > cap {
             let mut ranked: Vec<(f32, GpuLight)> = point_lights
                 .filter(|l| !l.cast_shadow && l.intensity > 0.0)
                 .map(|l| {
-                    let d2 = camera_eye.distance_squared(l.position);
+                    let pos = l.relative_position(render_origin);
+                    let d2 = camera_eye.distance_squared(pos);
                     let score = l.intensity / (d2 + 1.0);
-                    (
-                        score,
-                        GpuLight::point(l.position, l.color, l.intensity, l.range),
-                    )
+                    (score, GpuLight::point(pos, l.color, l.intensity, l.range))
                 })
                 .collect();
             if ranked.len() > cap {
@@ -614,8 +621,9 @@ impl Renderer {
             if lighting.lights.len() >= MAX_LIGHTS {
                 break;
             }
+            let light_pos = light.relative_position(render_origin);
             let mut gpu_light =
-                GpuLight::point(light.position, light.color, light.intensity, light.range);
+                GpuLight::point(light_pos, light.color, light.intensity, light.range);
             if want_shadow && fit.is_some() && *assignment_count < MAX_SHADOW_MAPS {
                 let slot = *assignment_count;
                 let far = if light.range > 0.0 {
@@ -634,7 +642,7 @@ impl Renderer {
                     pcss_uv_radius,
                     is_directional: false,
                     is_cascade: false,
-                    octa_point: Some((light.position, far)),
+                    octa_point: Some((light_pos, far)),
                 };
                 *assignment_count += 1;
                 gpu_light = gpu_light.with_point_shadow_slots(slot);
@@ -790,10 +798,13 @@ impl Renderer {
         if clusters.is_some() {
             self.stats.clustered_lights = cullable_count(&lighting.lights) as u32;
         }
-        let irradiance =
-            self.lit_frame
-                .irradiance
-                .update(device, queue, scene.irradiance_volume.as_ref());
+        let irr_shift = scene.world_origin.0 - self.floating_origin.active_origin.0;
+        let irradiance = self.lit_frame.irradiance.update_shifted(
+            device,
+            queue,
+            scene.irradiance_volume.as_ref(),
+            irr_shift,
+        );
         if !pending_gobos.is_empty()
             && let Some(enc) = encoder.as_deref_mut()
         {

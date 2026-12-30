@@ -32,8 +32,9 @@ use crate::mesh::{InstanceData, MeshPipelineKey, MeshShadingProfile};
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ViewKey {
     scene_id: u64,
-    /// Without jitter.
+    /// Without jitter (already relative to `render_origin_bits`).
     camera: Camera,
+    render_origin_bits: [u64; 3],
     formats_generation: u64,
     samples: u32,
     batch_eviction_gen: u64,
@@ -159,11 +160,17 @@ fn same_item(a: &MeshItem, b: &MeshItem) -> bool {
 impl OpaqueReuse {
     /// Entries that were visible in the recorded view, when `scene` is seen through the same
     /// camera: a view that differs only by jitter draws them as well.
-    pub(super) fn carried_visibility(&self, scene: &Scene, camera: &Camera) -> Option<&[bool]> {
+    pub(super) fn carried_visibility(
+        &self,
+        scene: &Scene,
+        camera: &Camera,
+        origin_bits: [u64; 3],
+    ) -> Option<&[bool]> {
         let key = self.last_key.as_ref()?;
         (self.eligible
             && self.collected
             && key.scene_id == scene.id()
+            && key.render_origin_bits == origin_bits
             && key.camera == camera.with_jitter(Vec2::ZERO))
         .then_some(self.in_camera.as_slice())
     }
@@ -245,6 +252,7 @@ impl Renderer {
         let key = ViewKey {
             scene_id: scene.id(),
             camera: camera.with_jitter(Vec2::ZERO),
+            render_origin_bits: self.floating_origin.active_origin.normalized_bits(),
             formats_generation: self.formats_generation,
             samples: self.formats.samples,
             batch_eviction_gen: self.batches.eviction_generation(),

@@ -516,6 +516,9 @@ pub(super) struct MeshPrepCache {
     pub(super) entries: Vec<CachedEntryMeta>,
     /// [`relic_core::SceneGraph::placement_stamp`] of the placements held here.
     pub(super) placement_stamp: u64,
+    /// Normalized `[u64; 3]` bits of the floating `WorldOrigin` the placements held here are
+    /// expressed relative to.
+    pub(super) render_origin_bits: [u64; 3],
     /// [`relic_core::Scene::meshes_stamp`] of the entries held here, once every one of them was
     /// compared in full. `0`, which names nothing, before that.
     pub(super) entries_stamp: u64,

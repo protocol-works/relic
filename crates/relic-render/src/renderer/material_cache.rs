@@ -262,7 +262,7 @@ pub(super) struct DetailKey {
 #[derive(Debug)]
 struct DetailGroup {
     params: SurfaceDetailParams,
-    held: [u32; 28],
+    held: [u32; 44],
     bind_group: wgpu::BindGroup,
 }
 
@@ -334,7 +334,7 @@ impl<T: Copy + Eq + std::hash::Hash> SlotTable<T> {
 #[derive(Debug, Default)]
 pub(super) struct SurfaceDetailCache {
     /// Uniforms met in the view being prepared, per detail texture.
-    seen: FastHashMap<Option<u64>, SlotTable<[u32; 28]>>,
+    seen: FastHashMap<Option<u64>, SlotTable<[u32; 44]>>,
     groups: FastHashMap<DetailKey, DetailGroup>,
     generation: u64,
 }
@@ -351,7 +351,7 @@ impl SurfaceDetailCache {
     }
 
     /// The slot of `bits` among the draws of this view that share the detail `texture`.
-    fn slot_bits(&mut self, texture: Option<u64>, bits: [u32; 28]) -> u32 {
+    fn slot_bits(&mut self, texture: Option<u64>, bits: [u32; 44]) -> u32 {
         self.seen.entry(texture).or_default().slot_for(bits)
     }
 
@@ -563,7 +563,8 @@ impl Renderer {
         let parallax = material.parallax.filter(|_| has_normal_map);
         let uniform = SurfaceDetailUniform::new(detail, texture.is_some(), parallax)
             .with_hex_tiling(material.hex_tiling)
-            .with_weathering(material.weathering);
+            .with_weathering(material.weathering)
+            .with_material_layer(material.layer);
         let bits = uniform.bits();
         let key = DetailKey {
             texture,
@@ -917,7 +918,7 @@ mod tests {
             "a scrolling detail map must not churn bind groups"
         );
         assert_eq!(renderer.material_bgs.len(), 1);
-        let held = groups.values().next().map(|g| g.held).unwrap_or_default();
+        let held = groups.values().next().map(|g| g.held).unwrap_or([0; 44]);
         let held: SurfaceDetailUniform = bytemuck::cast(held);
         assert_eq!(
             held.detail_uv[2], 0.29,

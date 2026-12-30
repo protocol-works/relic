@@ -182,7 +182,7 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        scene: &Scene,
+        (scene, worlds): (&Scene, &[Mat4]),
         frame: u64,
         shadow_frustums: &[Frustum; MAX_SHADOW_MAPS],
         scratch: &mut PrepareScratch,
@@ -227,7 +227,7 @@ impl Renderer {
         self.cull_cached_offscreen_casters(
             device,
             queue,
-            scene,
+            (scene, worlds),
             frame,
             active_frustums,
             candidate_mask,
@@ -239,7 +239,7 @@ impl Renderer {
         self.cull_uncached_offscreen_casters(
             device,
             queue,
-            scene,
+            (scene, worlds),
             frame,
             active_frustums,
             candidate_mask,
@@ -258,7 +258,7 @@ impl Renderer {
         #[cfg(feature = "skinned")]
         self.build_skinned_shadow_draws(count, candidate_mask, shadow_frustums, scratch);
 
-        self.assign_instanced_shadow_draws(scene, shadow_frustums);
+        self.assign_instanced_shadow_draws(scene, worlds, shadow_frustums);
         #[cfg(feature = "vat")]
         self.assign_vat_shadow_draws(
             &mut scratch.offscreen_vat_casters,
@@ -450,7 +450,7 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        scene: &Scene,
+        (scene, worlds): (&Scene, &[Mat4]),
         frame: u64,
         active_frustums: &[Frustum],
         candidate_mask: u16,
@@ -461,7 +461,6 @@ impl Renderer {
         if !scratch.mesh_cache.active_this_view || scratch.mesh_cache.entries.is_empty() {
             return;
         }
-        let worlds = scene.graph().world_matrices_slice();
         if candidate_mask.count_ones() == 1 {
             self.cull_cached_offscreen_single_slot(
                 (device, queue),
@@ -610,7 +609,7 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        scene: &Scene,
+        (scene, worlds): (&Scene, &[Mat4]),
         frame: u64,
         active_frustums: &[Frustum],
         candidate_mask: u16,
@@ -621,7 +620,6 @@ impl Renderer {
         if scratch.offscreen_casters.is_empty() {
             return;
         }
-        let worlds = scene.graph().world_matrices_slice();
         let mut batch_cache = BatchLookupCache::default();
         let mut off_base = 0;
         while off_base < scratch.offscreen_casters.len() {
