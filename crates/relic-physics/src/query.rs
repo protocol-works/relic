@@ -9,6 +9,9 @@ use crate::body::{PhysicsShape, RigidBodyId, normalize_quat_safe};
 use crate::bvh::TriMeshBvh;
 use crate::collide::closest_point_on_triangle;
 
+pub(crate) mod capsule_sweep;
+pub(crate) use capsule_sweep::sweep_capsule_shape;
+
 /// Result of a [`crate::PhysicsWorld::raycast`] query.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PhysicsRayHit {
@@ -404,7 +407,7 @@ pub(crate) fn sweep_sphere_shape(
     }
 }
 
-fn sweep_sphere_obb(
+pub(super) fn sweep_sphere_obb(
     origin: Vec3,
     r: f32,
     unit_dir: Vec3,
@@ -582,7 +585,7 @@ fn sweep_sphere_trimesh(
     best_hit.map(|(_face, pt, n)| (best_world_t, pt, n))
 }
 
-fn sweep_sphere_single_triangle(
+pub(crate) fn sweep_sphere_single_triangle(
     origin: Vec3,
     r: f32,
     unit_dir: Vec3,
@@ -653,7 +656,7 @@ fn sweep_sphere_single_triangle(
 }
 
 #[inline]
-fn safe_non_zero_scale(scale: Vec3) -> Vec3 {
+pub(crate) fn safe_non_zero_scale(scale: Vec3) -> Vec3 {
     Vec3::new(
         if scale.x.abs() > 1e-6 {
             scale.x
