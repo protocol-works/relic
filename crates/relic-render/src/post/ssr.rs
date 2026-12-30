@@ -403,6 +403,27 @@ impl SsrStage {
         &self.surface_pipeline
     }
 
+    /// Whether the stage's GPU trace/filter/composite pipelines are already compiled for
+    /// `(msaa, hdr_format)`.
+    pub(super) fn has_pipelines_for(&self, msaa: bool, hdr_format: wgpu::TextureFormat) -> bool {
+        self.pipelines
+            .as_ref()
+            .is_some_and(|p| p.msaa == msaa && p.hdr_format == hdr_format)
+    }
+
+    /// Pre-compiles the stage's GPU trace/filter/composite pipelines for `(msaa, hdr_format)`.
+    pub(super) fn warm_pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        msaa: bool,
+        hdr_format: wgpu::TextureFormat,
+    ) {
+        if !self.has_pipelines_for(msaa, hdr_format) {
+            self.pipelines = Some(Self::build_pipelines(device, msaa, hdr_format));
+            self.bind_groups = None;
+        }
+    }
+
     /// Resets temporal reflection history (called on manual scene switches or target releases).
     pub(super) fn reset_history(&mut self) {
         self.prev_camera = None;

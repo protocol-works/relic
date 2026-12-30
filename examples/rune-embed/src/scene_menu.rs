@@ -701,8 +701,8 @@ mod tests {
             );
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
-        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 14);
-        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 11);
+        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 15);
+        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 12);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 8);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 8);
     }

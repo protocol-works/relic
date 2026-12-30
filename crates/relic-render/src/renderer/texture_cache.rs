@@ -522,6 +522,11 @@ fn upload_with_budget_deferred(
     max_dim: Option<u32>,
     normal_map: bool,
 ) -> (GpuTexture2D, Option<PendingUpload>) {
+    let _trace = crate::perf_trace::scope_bytes(
+        crate::perf_trace::TraceCategory::TextureUpload,
+        label.to_owned(),
+        u64::from(texture.width()) * u64::from(texture.height()) * 4,
+    );
     let Some(cap) = max_dim else {
         let (gpu, needs_mips) = mips.upload_deferred(device, queue, label, texture);
         return (gpu, needs_mips.then_some(PendingUpload::MipsOnly));

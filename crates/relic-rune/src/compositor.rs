@@ -21,6 +21,7 @@ use crate::mailbox::{
 
 pub use config::RelicConfig;
 pub use frame::RelicFrame;
+#[cfg(any(test, feature = "xr"))]
 pub(crate) use frame::taa_wants_frames;
 
 use frame::{MountedSlotInfo, collect_mounted_slots_into};

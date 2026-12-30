@@ -188,6 +188,14 @@ impl EmbeddedViewport {
         self.renderer.stats()
     }
 
+    /// Most recent per-frame CPU stall and GPU resource-creation trace
+    /// ([`crate::FrameTrace`]). Always empty with zero runtime overhead in default `--release`
+    /// builds without `--features perf-trace`.
+    #[inline]
+    pub fn frame_trace(&self) -> &crate::perf_trace::FrameTrace {
+        self.renderer.frame_trace()
+    }
+
     /// Virtual Shadow Map telemetry recorded during the most recently encoded frame
     /// (`--features virtual-shadows`).
     #[cfg(feature = "virtual-shadows")]
@@ -336,6 +344,36 @@ impl EmbeddedViewport {
             progress.complete = progress.remaining == 0;
         }
         progress
+    }
+
+    /// Pre-compiles post-processing pipelines for an explicit [`PostProcessConfig`] (for example
+    /// an upcoming scene's shafts/SSR/bokeh or a goggles cinematic-aberration look) without
+    /// changing this viewport's active post-processing configuration.
+    ///
+    /// Returns `(compiled, remaining)` pipeline groups.
+    pub fn warm_post_processing(
+        &mut self,
+        device: &wgpu::Device,
+        cfg: &PostProcessConfig,
+        max_pipelines: usize,
+    ) -> (usize, usize) {
+        if cfg.is_noop() {
+            return (0, 0);
+        }
+        let composer = self.composer.get_or_insert_with(|| {
+            let mut c = EffectComposer::with_config(device, 1, 1, self.formats.samples, *cfg);
+            c.release_targets();
+            c.set_render_passes(std::mem::take(&mut self.render_passes));
+            c
+        });
+        composer.warm_pipelines_with_remaining(
+            device,
+            self.formats.color,
+            self.formats.depth,
+            self.formats.samples,
+            cfg,
+            max_pipelines,
+        )
     }
 
     /// Active 2D texture residency budget of this viewport's [`Renderer`].
@@ -498,10 +536,17 @@ impl EmbeddedViewport {
         {
             self.stereo_state = None;
         }
+        if crate::perf_trace::gpu_timings_env_enabled() && !self.renderer.gpu_timings_enabled() {
+            self.renderer.set_detailed_gpu_timings(queue, true);
+            self.renderer.set_gpu_timings(queue, true);
+        }
+        crate::perf_trace::begin_capture();
         let (w, h) = (size.0.max(1), size.1.max(1));
         self.ensure_target(device, w, h);
         self.blit.prepare(device, destination_format);
         let Some((target, _)) = &self.surface else {
+            let frame = self.renderer.frame;
+            crate::perf_trace::finish_capture(frame, &mut self.renderer.frame_trace);
             return;
         };
         if let Some(cfg) = self.active_post_config() {
@@ -541,6 +586,14 @@ impl EmbeddedViewport {
                 .staging_belt
                 .finish_and_recall_on_submit(encoder);
             self.renderer.end_timed_frame();
+        }
+        let frame = self.renderer.frame;
+        crate::perf_trace::finish_capture(frame, &mut self.renderer.frame_trace);
+        if crate::perf_trace::gpu_timings_env_enabled()
+            && frame.is_multiple_of(30)
+            && let Some(timings) = self.renderer.gpu_timings()
+        {
+            crate::perf_trace::log_gpu_timings(frame, &self.renderer.stats(), timings);
         }
     }
 
@@ -632,6 +685,10 @@ fn prepared_composer<'c>(
             } else {
                 (w, h)
             };
+            let _trace = crate::perf_trace::scope(
+                crate::perf_trace::TraceCategory::TargetAlloc,
+                "effect-composer-init",
+            );
             let mut new = EffectComposer::with_config(device, cw, ch, samples, cfg);
             new.set_render_passes(std::mem::take(render_passes));
             composer.insert(new)

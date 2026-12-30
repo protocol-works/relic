@@ -492,6 +492,41 @@ impl CinematicStage {
         self.aa_intermediate.as_ref().map(|a| &a.view)
     }
 
+    /// Whether the cinematic render pipeline is already compiled for `(dst_format, depth_msaa)`.
+    pub(super) fn has_pipeline_for(
+        &self,
+        dst_format: wgpu::TextureFormat,
+        depth_msaa: bool,
+    ) -> bool {
+        self.pipelines.contains_key(&(dst_format, depth_msaa))
+    }
+
+    /// Pre-compiles the cinematic render pipeline for `(dst_format, depth_msaa)`.
+    pub(super) fn warm_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        dst_format: wgpu::TextureFormat,
+        depth_msaa: bool,
+    ) {
+        let key = (dst_format, depth_msaa);
+        if !self.pipelines.contains_key(&key) {
+            let (bgl, shader) = if depth_msaa {
+                (&self.bgl_msaa, &self.shader_msaa)
+            } else {
+                (&self.bgl_1x, &self.shader_1x)
+            };
+            let pipe = fullscreen_pipeline(
+                device,
+                "relic-cinematic-pipeline",
+                bgl,
+                shader,
+                "fs_cinematic",
+                dst_format,
+            );
+            self.pipelines.insert(key, pipe);
+        }
+    }
+
     pub(super) fn encode(
         &mut self,
         device: &wgpu::Device,

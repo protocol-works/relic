@@ -129,6 +129,10 @@ dynamic-gi = ["relic-core/dynamic-gi"]
 # `VirtualShadowStats`, `VirtualShadowConfig`). Default OFF so slim default/WASM builds pay zero
 # code size when unused.
 virtual-shadows = ["relic-core/virtual-shadows"]
+# Opt-in per-frame CPU stall and GPU resource-creation tracer (`FrameTrace`, `TraceEvent`,
+# `TraceCategory`). Always active in debug builds; compiled out to a zero-sized no-op in default
+# `--release` builds so shipping binaries pay zero logging or timing overhead.
+perf-trace = []
 
 [dependencies]
 bytemuck.workspace = true

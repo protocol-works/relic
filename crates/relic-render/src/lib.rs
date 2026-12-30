@@ -89,6 +89,7 @@ pub mod meshlet;
 mod motion;
 mod motion_wgsl;
 mod parallel_compile;
+pub mod perf_trace;
 pub mod points;
 pub mod post;
 #[cfg(feature = "reflector")]
@@ -189,6 +190,7 @@ pub use mesh::{
 pub use meshlet::{
     GpuMeshletCluster, GpuMeshletVertex, MeshletConfig, MeshletDrawUniforms, MeshletPass,
 };
+pub use perf_trace::{FrameTrace, PERF_TRACE_ENABLED, TraceCategory, TraceEvent};
 pub use points::{PointInstance, PointsPass, PointsUniforms};
 #[cfg(feature = "weather-rain")]
 pub use post::RainConfig;
