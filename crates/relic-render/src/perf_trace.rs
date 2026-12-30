@@ -75,6 +75,7 @@ mod imp {
     use std::borrow::Cow;
     use std::cell::RefCell;
     use std::fmt::Write as _;
+    #[cfg(not(target_arch = "wasm32"))]
     use std::sync::OnceLock;
 
     use super::{TraceCategory, TraceEvent};
@@ -294,7 +295,10 @@ mod imp {
     #[inline]
     pub(crate) fn finish_capture(frame: u64, out: &mut FrameTrace) {
         let mut completed = false;
+        #[cfg(not(target_arch = "wasm32"))]
         let mut total_us = 0_u64;
+        #[cfg(target_arch = "wasm32")]
+        let total_us = 0_u64;
         ACTIVE.with(|cell| {
             let mut active = cell.borrow_mut();
             if active.depth == 0 {

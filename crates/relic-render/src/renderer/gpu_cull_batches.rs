@@ -103,7 +103,7 @@ impl Renderer {
             let mut min_direct_solid_coarse = u8::MAX;
 
             for draw in &self.opaque_draws {
-                if draw.is_gpu_indirect() {
+                if draw.is_gpu_indirect() || draw.bindless_collapsed {
                     continue;
                 }
                 let insts = draw.range.len() as u32;
@@ -169,7 +169,7 @@ impl Renderer {
             // `opaque_draws` is strictly partitioned `Solid` first, then non-solid, satisfying
             // `GpuWholeDrawCuller::push_draw`'s `[0..solid_count]` ordering invariant.
             for draw in opaque_draws {
-                if draw.is_gpu_indirect() {
+                if draw.is_gpu_indirect() || draw.bindless_collapsed {
                     continue;
                 }
                 let insts = draw.range.len() as u32;

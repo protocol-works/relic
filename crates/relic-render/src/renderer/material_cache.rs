@@ -112,6 +112,31 @@ impl MaterialBindCache {
         Some(&self.slots.get(idx)?.as_ref()?.key)
     }
 
+    /// Returns `Some((albedo_content_id, emissive_uses_albedo))` when `id` binds an uploaded
+    /// albedo map (excluding the missing-texture stand-in), zero normal/roughness/AO maps, either
+    /// no emissive map or `emissive_map == albedo_map`, no lightmap, and no `@group(2)` surface
+    /// detail — qualifying for bindless texture-array routing.
+    #[inline]
+    pub(super) fn bindless_albedo_only(&self, id: MatTexId) -> Option<(u64, bool)> {
+        let key = self.mat_key(id)?;
+        let albedo = key.maps[0].filter(|&k| k != STAND_IN)?;
+        if key.maps[1].is_some()
+            || key.maps[2].is_some()
+            || key.maps[4].is_some()
+            || key.lightmap.is_some()
+            || key.lightmap_off
+            || key.detail.is_some()
+        {
+            return None;
+        }
+        let emissive_uses_albedo = match key.maps[3] {
+            None => false,
+            Some(em) if em == albedo => true,
+            Some(_) => return None,
+        };
+        Some((albedo, emissive_uses_albedo))
+    }
+
     #[cfg(any(feature = "skinned", feature = "vat"))]
     #[inline]
     pub(super) fn is_lightmapped(&self, id: MatTexId) -> bool {

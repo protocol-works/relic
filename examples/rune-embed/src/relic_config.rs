@@ -28,10 +28,12 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
     let base = RelicConfig::<AppState>::new();
 
     base
-        // Optional: timestamp queries time each pass for the performance overlay (`F3`), and
+        // Optional: timestamp queries time each pass for the performance overlay (`F3`),
         // `RG11B10UFLOAT_RENDERABLE` lets the Compact HDR toggle halve HDR bandwidth on devices
-        // that support it (masked with adapter features so device creation can never fail).
+        // that support it, and `with_bindless_opaque` enables bindless texture arrays + single-call
+        // MDI opaque batching on desktop adapters (all masked with adapter features).
         .features(GPU_TIMING_FEATURES | relic_rune::relic::render::HDR_COMPACT_FEATURES)
+        .with_bindless_opaque(true)
         .on_release_gpu(move || {
             compute_release.borrow_mut().reset();
             splats_release.borrow_mut().reset();

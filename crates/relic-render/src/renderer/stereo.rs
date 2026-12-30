@@ -131,6 +131,12 @@ fn combine_stereo_stats(left_with_shared: RenderStats, right_eye_only: RenderSta
         bytes_uploaded: left_with_shared
             .bytes_uploaded
             .saturating_add(right_eye_only.bytes_uploaded),
+        bindless_mdi_calls: left_with_shared
+            .bindless_mdi_calls
+            .saturating_add(right_eye_only.bindless_mdi_calls),
+        bindless_collapsed_draws: left_with_shared
+            .bindless_collapsed_draws
+            .saturating_add(right_eye_only.bindless_collapsed_draws),
         cpu: super::CpuFrameTimings {
             prepare_us: left_with_shared
                 .cpu

@@ -575,6 +575,13 @@ impl GpuContext {
         if required_features.contains(wgpu::Features::MULTIVIEW) {
             required_limits.max_multiview_view_count = adapter.limits().max_multiview_view_count;
         }
+        if required_features.contains(BINDLESS_TEXTURE_FEATURES) {
+            let adapter_limits = adapter.limits();
+            required_limits.max_sampled_textures_per_shader_stage =
+                adapter_limits.max_sampled_textures_per_shader_stage;
+            required_limits.max_samplers_per_shader_stage =
+                adapter_limits.max_samplers_per_shader_stage;
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some(options.label()),

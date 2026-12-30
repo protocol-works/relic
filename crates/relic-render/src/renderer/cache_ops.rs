@@ -36,6 +36,7 @@ impl Renderer {
         self.opaque_draws.clear();
         self.solid_opaque_count = 0;
         self.coverage_opaque_end = 0;
+        self.bindless_opaque.reset_frame();
         #[cfg(feature = "skinned")]
         {
             self.opaque_skinned_count = 0;
@@ -403,5 +404,7 @@ impl Renderer {
             meshlet_pass.evict_stale(frame);
         }
         self.evict_stale_gpu_cull();
+        self.bindless_opaque
+            .evict_stale(frame, &self.batches, &self.textures);
     }
 }

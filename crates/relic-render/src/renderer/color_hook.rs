@@ -77,6 +77,7 @@ impl Renderer {
         let (formats, multiview_mask) = (self.formats, self.multiview_mask);
         self.formats_generation = self.formats_generation.wrapping_add(1);
         self.opaque_bundle.invalidate();
+        self.bindless_opaque.invalidate_pipelines();
         self.offscreen.release(&mut self.textures);
         let resources = self.mesh_shared.resources();
         let resources = if hook_changed {

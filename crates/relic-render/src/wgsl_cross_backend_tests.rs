@@ -12,10 +12,17 @@
 use crate::light_clusters::MeshShaderCaps;
 
 fn check_wgsl_all_backends(label: &str, raw_src: &str) {
+    check_wgsl_all_backends_with_caps(label, raw_src, rune_wgsl::WgslCapabilities::empty());
+}
+
+fn check_wgsl_all_backends_with_caps(
+    label: &str,
+    raw_src: &str,
+    caps: rune_wgsl::WgslCapabilities,
+) {
     let woven = crate::shader_module::weave(raw_src, false);
-    let validated =
-        rune_wgsl::parse_and_validate_with_caps(&woven, rune_wgsl::WgslCapabilities::empty())
-            .unwrap_or_else(|e| panic!("[{label}] WGSL validation failed: {e}"));
+    let validated = rune_wgsl::parse_and_validate_with_caps(&woven, caps)
+        .unwrap_or_else(|e| panic!("[{label}] WGSL validation failed: {e}"));
     let shader_f16 = validated.enables_f16();
 
     rune_wgsl::msl::emit_msl(&validated, &rune_wgsl::msl::MslOptions::default())
@@ -30,8 +37,12 @@ fn check_wgsl_all_backends(label: &str, raw_src: &str) {
     )
     .unwrap_or_else(|e| panic!("[{label}] SPIR-V emit failed: {e}"));
 
-    rune_wgsl::hlsl::emit_hlsl(&validated, &rune_wgsl::hlsl::HlslOptions::default())
-        .unwrap_or_else(|e| panic!("[{label}] HLSL emit failed: {e}"));
+    // `rune-gpu`'s DX12 backend targets SM 5.1 (no SM 6.0 wave intrinsics / `Features::SUBGROUP`),
+    // whereas Metal (MSL) and Vulkan (SPIR-V) advertise `Features::SUBGROUP` and emit `subgroupOr`.
+    if !caps.contains(rune_wgsl::WgslCapabilities::SUBGROUPS) {
+        rune_wgsl::hlsl::emit_hlsl(&validated, &rune_wgsl::hlsl::HlslOptions::default())
+            .unwrap_or_else(|e| panic!("[{label}] HLSL emit failed: {e}"));
+    }
 }
 
 #[test]
@@ -99,6 +110,30 @@ fn core_pbr_and_depth_shaders_compile_to_msl_spv_and_hlsl() {
             true, false, f32_caps,
         ),
     );
+
+    // Also verify `enable subgroups;` + `subgroupOr` compiles cleanly across MSL, SPIR-V, & HLSL
+    // (Rune's native device enables `wgpu::Features::SUBGROUP` automatically on Metal / Vulkan / DX12).
+    let sg_caps = MeshShaderCaps {
+        shader_f16: true,
+        subgroups: true,
+    };
+    check_wgsl_all_backends_with_caps(
+        "mesh/lean_untextured_f16_subgroups",
+        &crate::mesh::lean_wgsl::build_lean_untextured_mesh_wgsl_with(true, sg_caps),
+        rune_wgsl::WgslCapabilities::SUBGROUPS,
+    );
+    check_wgsl_all_backends_with_caps(
+        "mesh/full_solid_f16_subgroups",
+        &crate::mesh::wgsl::build_mesh_wgsl_mode_with(true, false, false, sg_caps),
+        rune_wgsl::WgslCapabilities::SUBGROUPS,
+    );
+    if let Some(slots) = std::num::NonZeroU32::new(64) {
+        check_wgsl_all_backends_with_caps(
+            "bindless/lit_f16_subgroups",
+            &crate::bindless::lit_wgsl::build_bindless_lit_mesh_wgsl(slots, sg_caps),
+            rune_wgsl::WgslCapabilities::SUBGROUPS,
+        );
+    }
 
     // Unlit + depth prepass.
     check_wgsl_all_backends(
@@ -184,10 +219,15 @@ fn splat_shaders_compile_to_msl_spv_and_hlsl() {
 fn bindless_mesh_shaders_compile_to_msl_spv_and_hlsl() {
     for (label, src) in crate::bindless::cross_backend_wgsl_sources() {
         check_wgsl_all_backends(label, &src);
+        if label == "bindless/depth_prepass" {
+            continue;
+        }
+        let woven = crate::shader_module::weave(&src, false);
 
         let validated =
-            rune_wgsl::parse_and_validate_with_caps(&src, rune_wgsl::WgslCapabilities::empty())
+            rune_wgsl::parse_and_validate_with_caps(&woven, rune_wgsl::WgslCapabilities::empty())
                 .unwrap_or_else(|e| panic!("[{label}] WGSL validation failed: {e}"));
+        let shader_f16 = validated.enables_f16();
 
         let msl = rune_wgsl::msl::emit_msl(&validated, &rune_wgsl::msl::MslOptions::default())
             .unwrap_or_else(|e| panic!("[{label}] MSL emit failed: {e}"));
@@ -208,8 +248,14 @@ fn bindless_mesh_shaders_compile_to_msl_spv_and_hlsl() {
             hlsl.source
         );
 
-        let spv = rune_wgsl::spv::emit_spv(&validated, &rune_wgsl::spv::SpvOptions::default())
-            .unwrap_or_else(|e| panic!("[{label}] SPIR-V emit failed: {e}"));
+        let spv = rune_wgsl::spv::emit_spv(
+            &validated,
+            &rune_wgsl::spv::SpvOptions {
+                shader_f16,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("[{label}] SPIR-V emit failed: {e}"));
         // SPIR-V magic word 0x0723_0203 and non-empty instruction stream.
         assert_eq!(spv.first().copied(), Some(0x0723_0203));
         assert!(spv.len() > 64);

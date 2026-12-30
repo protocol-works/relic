@@ -138,6 +138,7 @@ struct MeshDraw {
     solid: bool,
     world_aabb: Option<relic_core::Aabb>,
     gpu_indirect: opaque::GpuIndirectKind,
+    bindless_collapsed: bool,
 }
 
 impl MeshDraw {
@@ -292,6 +293,7 @@ pub struct Renderer {
     solid_opaque_count: usize,
     coverage_opaque_end: usize,
     opaque_bundle: bundles::OpaqueBundleCache,
+    bindless_opaque: bindless_opaque::BindlessOpaqueState,
     opaque_shader_count: usize,
     transmissive_draws: Vec<TransmissiveDraw>,
     sorted_draws: Vec<SortedDraw>,
@@ -459,6 +461,7 @@ impl Renderer {
             solid_opaque_count: 0,
             coverage_opaque_end: 0,
             opaque_bundle: bundles::OpaqueBundleCache::default(),
+            bindless_opaque: bindless_opaque::BindlessOpaqueState::default(),
             opaque_shader_count: 0,
             transmissive_draws: Vec::new(),
             sorted_draws: Vec::new(),
@@ -1317,6 +1320,7 @@ impl Renderer {
 
 mod atmosphere;
 mod batch_arena;
+mod bindless_opaque;
 mod bundles;
 mod cache_ops;
 #[cfg(feature = "water")]

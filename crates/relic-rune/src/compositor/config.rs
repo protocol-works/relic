@@ -5,7 +5,10 @@ use std::fmt;
 use relic::prelude::{
     OutlineConfig, PostProcessConfig, TargetFormats, TextureBudget, ViewportPool, wgpu,
 };
-use relic::render::{HDR_COMPACT_FEATURES, SHADER_F16_FEATURES, SUBGROUP_FEATURES};
+use relic::render::{
+    BINDLESS_TEXTURE_FEATURES, HDR_COMPACT_FEATURES, MULTI_DRAW_INDIRECT_COUNT_FEATURES,
+    SHADER_F16_FEATURES, SUBGROUP_FEATURES,
+};
 
 use super::RelicFrame;
 
@@ -25,6 +28,7 @@ pub struct RelicConfig<S: 'static> {
     pub(crate) default_post_processing: Option<PostProcessConfig>,
     pub(crate) texture_budget: TextureBudget,
     pub(crate) render_scale: f32,
+    pub(crate) bindless_opaque: bool,
     pub(crate) features: wgpu::Features,
     pub(crate) on_tick: Option<TickCallback<S>>,
     pub(crate) is_animating: Option<AnimatingPred<S>>,
@@ -62,6 +66,7 @@ impl<S: 'static> RelicConfig<S> {
             default_post_processing: Some(post),
             texture_budget: TextureBudget::unlimited(),
             render_scale: 1.0,
+            bindless_opaque: false,
             features: wgpu::Features::empty(),
             on_tick: None,
             is_animating: None,
@@ -84,6 +89,7 @@ impl<S: 'static> RelicConfig<S> {
             default_post_processing: Some(post),
             texture_budget: TextureBudget::unlimited(),
             render_scale: 1.0,
+            bindless_opaque: false,
             features: wgpu::Features::empty(),
             on_tick: None,
             is_animating: None,
@@ -170,6 +176,25 @@ impl<S: 'static> RelicConfig<S> {
             self.features |= SUBGROUP_FEATURES;
         } else {
             self.features.remove(SUBGROUP_FEATURES);
+        }
+        self
+    }
+
+    /// Opts into (`true`) or out of (`false`, the default) bindless texture-array + single-call
+    /// `multi_draw_indexed_indirect(_count)` batching for solid opaque `StandardMaterial` meshes
+    /// ([`BINDLESS_TEXTURE_FEATURES`] + [`MULTI_DRAW_INDIRECT_COUNT_FEATURES`]).
+    ///
+    /// Masked automatically against the host adapter's supported features (`wasm32` / WebGPU
+    /// ignores bindless features and executes the portable per-material path unchanged).
+    #[must_use]
+    pub fn with_bindless_opaque(mut self, enabled: bool) -> Self {
+        self.bindless_opaque = enabled;
+        #[cfg(not(target_arch = "wasm32"))]
+        if enabled {
+            self.features |= BINDLESS_TEXTURE_FEATURES | MULTI_DRAW_INDIRECT_COUNT_FEATURES;
+        } else {
+            self.features
+                .remove(BINDLESS_TEXTURE_FEATURES | MULTI_DRAW_INDIRECT_COUNT_FEATURES);
         }
         self
     }

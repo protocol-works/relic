@@ -308,6 +308,9 @@ impl Renderer {
         let mut active_double_sided: Option<bool> = None;
         let mut active_batch_ptr = 0usize;
         for draw in self.solid_opaque_draws() {
+            if draw.bindless_collapsed {
+                continue;
+            }
             let Some(batch) = self.batches.get_id(draw.batch_id) else {
                 continue;
             };
@@ -320,6 +323,7 @@ impl Renderer {
                 .pass
                 .draw_depth_prepass_tracked(pass, draw.range.clone(), &mut active_batch_ptr);
         }
+        self.draw_bindless_depth_prepass(pass);
     }
 
     /// Records the shadow-atlas depth pass for the prepared frame onto `encoder` (a no-op when
@@ -624,6 +628,7 @@ impl Renderer {
         pass: &mut wgpu::RenderPass<'_>,
         prepass_ran: bool,
     ) {
+        self.draw_bindless_opaque(pass, prepass_ran);
         if let Some(bundle) = self.opaque_bundle.active_bundle_for(prepass_ran) {
             pass.execute_bundles(std::iter::once(bundle));
         } else {
@@ -635,10 +640,16 @@ impl Renderer {
                 OpaqueColorMode::Solid
             };
             for draw in self.solid_opaque_draws() {
+                if draw.bindless_collapsed {
+                    continue;
+                }
                 tracked.notify_layout(lit_layout_kind(draw.pipeline, draw.profile));
                 self.draw_mesh_with_state(&mut tracked, draw, solid_mode, &mut mesh_state);
             }
             for draw in self.nonsolid_opaque_draws() {
+                if draw.bindless_collapsed {
+                    continue;
+                }
                 tracked.notify_layout(lit_layout_kind(draw.pipeline, draw.profile));
                 self.draw_mesh_with_state(
                     &mut tracked,
