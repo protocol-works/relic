@@ -107,20 +107,41 @@ impl GpuTexture2D {
         desc: GpuTextureDesc<'_>,
         compressed: &CompressedTexture,
     ) -> Option<Self> {
+        Self::from_compressed_at_level(device, queue, desc, compressed, 0, None).map(|(gpu, _)| gpu)
+    }
+
+    /// Creates a block-compressed texture starting at `start_level` of `compressed` (so
+    /// `desc.width × desc.height` must match `mip_extent(compressed.width(), compressed.height(), start_level)`),
+    /// uploading at most `write_level_limit` levels (`None` = all allocated levels) and returning
+    /// `(gpu_texture, uploaded_bytes)`.
+    pub(crate) fn from_compressed_at_level(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        desc: GpuTextureDesc<'_>,
+        compressed: &CompressedTexture,
+        start_level: u32,
+        write_level_limit: Option<u32>,
+    ) -> Option<(Self, u64)> {
         let format = compressed.format();
         let (width, height) = (desc.width, desc.height);
         let (block_w, block_h) = format.block_dimensions();
+        let expected_extent = mip_extent(compressed.width(), compressed.height(), start_level);
         if width == 0
             || height == 0
+            || start_level >= compressed.level_count()
             || !width.is_multiple_of(block_w)
             || !height.is_multiple_of(block_h)
             || !supports_compressed_format(device, format)
-            || (compressed.width(), compressed.height()) != (width, height)
+            || expected_extent != (width, height)
         {
             return None;
         }
         let wgpu_format = wgpu_format(format, desc.srgb)?;
-        let mip_level_count = desc.mip_level_count.clamp(1, compressed.level_count());
+        let available = compressed.level_count() - start_level;
+        let mip_level_count = desc.mip_level_count.clamp(1, available);
+        let write_levels = write_level_limit
+            .unwrap_or(mip_level_count)
+            .min(mip_level_count);
 
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: desc.label,
@@ -136,9 +157,12 @@ impl GpuTexture2D {
             usage: UPLOAD_USAGE,
             view_formats: &[],
         });
-        for level in 0..mip_level_count {
+        let mut uploaded_bytes = 0_u64;
+        for level in 0..write_levels {
             let (w, h) = mip_extent(width, height, level);
             let (blocks_x, blocks_y) = (w.div_ceil(block_w), h.div_ceil(block_h));
+            let slice = compressed.level(start_level + level)?;
+            uploaded_bytes = uploaded_bytes.saturating_add(slice.len() as u64);
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture,
@@ -146,7 +170,7 @@ impl GpuTexture2D {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                compressed.level(level)?,
+                slice,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(blocks_x * format.block_bytes() as u32),
@@ -165,20 +189,55 @@ impl GpuTexture2D {
             ..Default::default()
         });
         let (sampler, anisotropy) = create_sampler(device, &desc);
-        Some(Self {
-            width,
-            height,
-            srgb: desc.srgb,
-            wrap: desc.wrap,
-            filter: desc.filter,
-            mip_level_count,
-            anisotropy,
-            format: wgpu_format,
-            compressed: Some(format),
-            supplied_levels: true,
-            texture,
-            view,
-            sampler,
-        })
+        Some((
+            Self {
+                width,
+                height,
+                srgb: desc.srgb,
+                wrap: desc.wrap,
+                filter: desc.filter,
+                mip_level_count,
+                anisotropy,
+                format: wgpu_format,
+                compressed: Some(format),
+                supplied_levels: true,
+                texture,
+                view,
+                sampler,
+            },
+            uploaded_bytes,
+        ))
+    }
+
+    /// Computes how many compressed bytes [`Self::from_compressed_at_level`] would upload for
+    /// `start_level..end_level` when `device` supports `compressed` at `start_level`.
+    pub(crate) fn compressed_upload_cost(
+        device: &wgpu::Device,
+        compressed: &CompressedTexture,
+        srgb: bool,
+        start_level: u32,
+        level_count: u32,
+    ) -> Option<u64> {
+        let format = compressed.format();
+        let (block_w, block_h) = format.block_dimensions();
+        let (width, height) = mip_extent(compressed.width(), compressed.height(), start_level);
+        if width == 0
+            || height == 0
+            || start_level >= compressed.level_count()
+            || !width.is_multiple_of(block_w)
+            || !height.is_multiple_of(block_h)
+            || !supports_compressed_format(device, format)
+            || wgpu_format(format, srgb).is_none()
+        {
+            return None;
+        }
+        let end = start_level
+            .saturating_add(level_count)
+            .min(compressed.level_count());
+        let mut total = 0_u64;
+        for lvl in start_level..end {
+            total = total.saturating_add(compressed.level(lvl)?.len() as u64);
+        }
+        Some(total)
     }
 }

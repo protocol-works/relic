@@ -80,6 +80,8 @@ impl Renderer {
         if let Some(caustics) = &mut self.spectral_caustics {
             caustics.clear_frame();
         }
+        self.impostor_draws.clear();
+        self.impostor_instance_count = 0;
         self.points_draws.clear();
         self.line_verts.clear();
         self.sprite_instances.clear();
@@ -329,20 +331,26 @@ impl Renderer {
                 }
             });
         }
-        self.textures.evict(fresh);
+        let tex_evict_frames = if self.textures.streaming().enabled {
+            self.textures.streaming().evict_after_frames
+        } else {
+            EVICT_AFTER_FRAMES
+        };
+        let tex_fresh = |last_used: u64| last_used.saturating_add(tex_evict_frames) >= frame;
+        self.textures.evict(tex_fresh);
         self.offscreen.evict(fresh, &mut self.textures);
         self.decals.evict(fresh);
         #[cfg(feature = "vat")]
         self.evict_vat_caches(frame);
         let before_mat_bgs = self.material_bgs.len();
-        self.material_bgs.retain(fresh);
+        self.material_bgs.retain(tex_fresh);
         if self.material_bgs.len() != before_mat_bgs {
             self.material_bg_generation = self.material_bg_generation.wrapping_add(1);
         }
         self.lightmaps.evict(&self.material_bgs);
         self.surface_details.evict(&self.material_bgs);
-        self.sprite_bgs.retain(|_, b| fresh(b.last_used));
-        self.points_bgs.retain(|_, b| fresh(b.last_used));
+        self.sprite_bgs.retain(|_, b| tex_fresh(b.last_used));
+        self.points_bgs.retain(|_, b| tex_fresh(b.last_used));
         self.edge_cache.retain_fresh(fresh);
         let shader_pass = &mut self.shader_pass;
         self.shader_meshes.retain(|_, m| {
@@ -372,6 +380,13 @@ impl Renderer {
         {
             self.transmission_grab = None;
         }
+        if let Some(wboit) = &mut self.wboit
+            && wboit.targets.is_some()
+            && !fresh(wboit.last_used_frame)
+        {
+            wboit.targets = None;
+        }
+        self.impostor_atlases.retain(|_, a| fresh(a.last_used));
         if let Some(ibl_cache) = self.ibl_cache.get_mut() {
             ibl_cache.evict_stale(frame, EVICT_AFTER_FRAMES);
         }

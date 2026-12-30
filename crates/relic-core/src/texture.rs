@@ -12,9 +12,16 @@ use crate::color::{linear_channel_to_srgb, srgb_channel_to_linear};
 mod compressed;
 mod pack;
 mod release;
+mod streaming;
 
 pub use compressed::{CompressedFamily, CompressedFormat, CompressedTexture};
 pub use release::TextureLife;
+pub use streaming::{
+    DEFAULT_STREAMING_EVICT_AFTER_FRAMES, DEFAULT_STREAMING_MIN_RESIDENT_DIM,
+    DEFAULT_STREAMING_UPLOAD_BUDGET_BYTES, DEFAULT_STREAMING_VRAM_BUDGET_BYTES,
+    TextureStreamingConfig, TextureStreamingStats, desired_mip_level,
+    projected_aabb_instance_footprint_px, projected_texture_footprint_px,
+};
 
 /// Largest anisotropic filtering ratio accepted by [`Texture2D::with_anisotropy`].
 pub const MAX_ANISOTROPY: u8 = 16;
