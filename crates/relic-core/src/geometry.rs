@@ -210,6 +210,36 @@ impl MeshData {
         let _ = self.bvh();
     }
 
+    pub(crate) fn from_cooked_parts(
+        vertices: Vec<Vertex>,
+        indices: Vec<u16>,
+        lightmap_uvs: Vec<[f32; 2]>,
+        precomputed_aabb: Option<Aabb>,
+    ) -> Self {
+        let aabb_cache = match (vertices.first(), vertices.last()) {
+            (Some(first), Some(last)) => {
+                OnceLock::from((vertices.len(), first.pos, last.pos, precomputed_aabb))
+            }
+            _ => OnceLock::new(),
+        };
+        let lightmap_uvs = if lightmap_uvs.len() == vertices.len() {
+            lightmap_uvs
+        } else {
+            Vec::new()
+        };
+        Self {
+            vertices,
+            indices,
+            lightmap_uvs,
+            bvh_cache: OnceLock::new(),
+            aabb_cache,
+        }
+    }
+
+    pub(crate) fn set_prebaked_bvh(&mut self, bvh: Arc<Bvh>) {
+        self.bvh_cache = OnceLock::from(bvh);
+    }
+
     /// A unit `1 × 1 × 1` box centered at the origin (`-0.5..=0.5` on every axis).
     pub fn unit_box() -> Self {
         box_mesh(Vec3::ONE)

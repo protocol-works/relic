@@ -144,11 +144,19 @@ example with a motion matching state and a jump.
   quickest response, and `Crossfade` with `Entry::SamePhase` between gaits.
 - **Entries (`Entry`)** say where the new clip starts. `BestMatch` finds the frame closest to the
   pose and its velocity in a table that `with_prepared_entries` makes in advance.
-- **Layers (`AnimLayer`)** play a graph of their own on some bones, or add it to the pose below. A
-  layer in an `Empty` state fades out.
-- **Sync markers, events and root motion:** clips that share markers, such as the foot plants of all
-  gaits, stay in step while they blend, although their steps are unevenly long. Events come from the
-  clip that counts most, so that no footstep is heard twice, and `root_motion` blends as well.
+- **Layers (`AnimLayer`, `AnimPoseLayer`, `LayeredAnimGraph`, `LayerBlendMode`):** compose a full-body
+  base locomotion graph with partial-body `Override` or reference-pose `Additive`
+  (`base * (ref⁻¹ * additive)^weight`) layers masked via `BoneMask::from_subtree` and per-joint
+  overrides.
+- **Data-driven blackboard transitions (`AnimBlackboard`, `AnimParam`, `AnimTransition`,
+  `TransitionCondition`):** drive `AnimStateMachine` or `LayeredAnimGraph::step(dt, &mut params) -> AnimStepOutput`
+  purely from typed `Float`, `Bool`, and auto-consumed `Trigger` parameters with priority ordering,
+  crossfades, spring inertialization handoff, and normalized exit times.
+- **Sync markers, `EventTrack` notifies, and `RootMotionDelta`:** clips that share markers, such as
+  the foot plants of all gaits, stay in step while they blend. `EventTrack` fires every `AnimEvent`
+  crossed in `[prev_time, curr_time)` cleanly across single- and multi-loop wraps, and
+  `RootMotionDelta` extracts wrap-safe planar XZ translation & Y-yaw while locking root XZ/yaw in
+  the evaluated pose.
 - **Motion matching (`AnimStateSource::Motion`)** picks its frames by pose and wanted path, and starts
   where the state before it has left off.
 - **Audit (`audit_transitions`)** plays each transition from many moments and reports how far bones

@@ -43,13 +43,12 @@ pub(super) struct CachedMeshMaterial {
 }
 
 #[inline]
-fn pure_translation_parent(worlds: &[Mat4], parent: NodeId) -> Option<Vec3> {
-    worlds.get(parent.index()).and_then(|pw| {
-        (pw.x_axis == Vec4::X
+fn is_pure_translation_parent(worlds: &[Mat4], parent: NodeId) -> bool {
+    worlds.get(parent.index()).is_some_and(|pw| {
+        pw.x_axis == Vec4::X
             && pw.y_axis == Vec4::Y
             && pw.z_axis == Vec4::Z
-            && pw.w_axis.w.to_bits() == 1.0_f32.to_bits())
-        .then(|| pw.w_axis.truncate())
+            && pw.w_axis.w.to_bits() == 1.0_f32.to_bits()
     })
 }
 
@@ -73,24 +72,24 @@ pub(super) fn decompose_world_cached(
     worlds: &[Mat4],
     node: NodeId,
     world: Mat4,
-    parent_cache: &mut Option<(NodeId, Option<Vec3>)>,
+    parent_cache: &mut Option<(NodeId, bool)>,
 ) -> (Vec3, Quat, Vec3) {
     if let Some(sn) = scene.graph().node(node) {
-        let parent_translation = match sn.parent {
-            None => Some(Vec3::ZERO),
+        let pure_parent = match sn.parent {
+            None => true,
             Some(p) => match *parent_cache {
-                Some((cached_p, cached_pos)) if cached_p == p => cached_pos,
+                Some((cached_p, is_pure)) if cached_p == p => is_pure,
                 _ => {
-                    let resolved = pure_translation_parent(worlds, p);
+                    let resolved = is_pure_translation_parent(worlds, p);
                     *parent_cache = Some((p, resolved));
                     resolved
                 }
             },
         };
-        if let Some(parent_pos) = parent_translation {
+        if pure_parent {
             let t = sn.transform;
             if t.scale.x > 0.0 && t.scale.y > 0.0 && t.scale.z > 0.0 && t.rotation.is_normalized() {
-                return (t.scale, t.rotation, parent_pos + t.position);
+                return (t.scale, t.rotation, world.w_axis.truncate());
             }
         }
     }
@@ -247,6 +246,7 @@ impl Renderer {
         }
 
         let visible_nodes = scene.graph().world_visibility_slice();
+        let origin_bits = self.floating_origin.active_origin.normalized_bits();
         sync_and_cull_mesh_cache(
             &mut scratch.mesh_cache,
             scene,
@@ -254,11 +254,15 @@ impl Renderer {
             visible_nodes,
             (
                 camera_frustum,
-                self.opaque_reuse.carried_visibility(scene, camera),
+                self.opaque_reuse
+                    .carried_visibility(scene, camera, origin_bits),
             ),
-            self.formats_generation,
-            self.formats.samples,
-            self.batches.eviction_generation(),
+            (
+                self.formats_generation,
+                self.formats.samples,
+                self.batches.eviction_generation(),
+                origin_bits,
+            ),
         );
         scratch.mesh_cache.active_this_view = true;
         scratch.mesh_cache.view_gen = scratch.mesh_cache.view_gen.wrapping_add(1).max(1);
@@ -292,7 +296,7 @@ impl Renderer {
         let fwd_y = Vec4::splat(forward.y);
         let fwd_z = Vec4::splat(forward.z);
         let has_outlines = !scene.outlined_nodes().is_empty();
-        let mut parent_cache: Option<(NodeId, Option<Vec3>)> = None;
+        let mut parent_cache: Option<(NodeId, bool)> = None;
         let mut batch_cache = BatchLookupCache::default();
         let mut mat_cache: [Option<CachedMeshMaterial>; 4] = [None; 4];
         let mut mat_cache_mru = 0_usize;
@@ -304,7 +308,7 @@ impl Renderer {
 
         let flush_vis = |this: &mut Self,
                          scratch: &mut PrepareScratch,
-                         parent_cache: &mut Option<(NodeId, Option<Vec3>)>,
+                         parent_cache: &mut Option<(NodeId, bool)>,
                          buf: &[usize]| {
             let mut vcx = [0.0_f32; 4];
             let mut vcy = [0.0_f32; 4];

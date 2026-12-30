@@ -11,18 +11,18 @@ pub(crate) struct MeshShaderCaps {
     pub subgroups: bool,
 }
 
-/// Emits top-of-module WGSL `enable` directives for `(shader_f16, subgroups)` on either native
-/// `wgpu` (`wasm_target = false`) or browser WebGPU / Chrome Tint (`wasm_target = true`).
+/// Emits top-of-module WGSL `enable` directives for `(shader_f16, subgroups)` across native
+/// `rune-wgsl` (`wasm_target = false`) and browser WebGPU / Chrome Tint (`wasm_target = true`).
 ///
-/// Browser WebGPU requires `enable subgroups;` before calling `subgroupOr`, whereas `naga 30.0`
-/// gates `subgroupOr` on `wgpu::Features::SUBGROUP` (`Capabilities::SUBGROUP`) and rejects the
-/// `enable subgroups;` directive (`UnimplementedEnableExtension::Subgroups`, `naga#5555`).
+/// Both `rune-wgsl` (`WgslCapabilities::SUBGROUPS` / `wgpu::Features::SUBGROUP` on Metal and
+/// Vulkan) and browser WebGPU require standard WGSL `enable subgroups;` before calling
+/// `subgroupOr`.
 #[inline]
 pub(crate) const fn wgsl_enable_directives_for_target(
     caps: MeshShaderCaps,
-    wasm_target: bool,
+    _wasm_target: bool,
 ) -> &'static str {
-    match (caps.shader_f16, caps.subgroups && wasm_target) {
+    match (caps.shader_f16, caps.subgroups) {
         (false, false) => "",
         (true, false) => "enable f16;\n",
         (false, true) => "enable subgroups;\n",

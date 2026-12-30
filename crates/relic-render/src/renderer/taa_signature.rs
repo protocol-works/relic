@@ -211,6 +211,7 @@ pub(super) struct ContentWatch {
     reflectors: Vec<ReflectorEntry>,
     waters: Vec<WaterEntry>,
     decals: Vec<relic_core::DecalEntry>,
+    vfx_emitters: Vec<(NodeId, u64)>,
     impostors: Vec<relic_core::OctahedralImpostorEntry>,
     ribbons: Vec<RibbonCurve>,
     lines: Vec<LineEntry>,
@@ -254,6 +255,13 @@ impl ContentWatch {
         changed |= sync_entries(&mut self.reflectors, scene.reflectors());
         changed |= sync_entries(&mut self.waters, scene.waters());
         changed |= sync_entries(&mut self.decals, scene.decals());
+        changed |= sync_keys(
+            &mut self.vfx_emitters,
+            scene
+                .vfx_emitters()
+                .iter()
+                .map(|e| (e.node, e.emitter.revision())),
+        );
         changed |= sync_entries(&mut self.impostors, scene.impostors());
         changed |= sync_entries(&mut self.ribbons, scene.ribbons());
         changed |= sync_keys(
@@ -421,6 +429,9 @@ fn sync_other_placements(kept: &mut Vec<(NodeId, Mat4, bool)>, scene: &Scene) ->
         sync.push(e.node);
     }
     for e in scene.decals() {
+        sync.push(e.node);
+    }
+    for e in scene.vfx_emitters() {
         sync.push(e.node);
     }
     for e in scene.impostors() {

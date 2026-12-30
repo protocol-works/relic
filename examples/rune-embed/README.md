@@ -20,7 +20,8 @@ cargo run --manifest-path examples/rune-embed/Cargo.toml -- --scene physics --fi
 ```
 
 Scenes, shortcuts and keyboard controls are listed in the [examples index](../README.md#scenes).
-`--perf` shows the `RenderStats` panel, and `--font FONT.ttf` picks the lettering font for the Text
+`--perf` opens the live `F3` flamegraph & telemetry profiler HUD (`--perf-detailed` or `Shift+F3`
+toggles detailed GPU sub-pass timings), and `--font FONT.ttf` picks the lettering font for the Text
 and glTF Export scenes (default: the first common system font found).
 
 ## Phones and render quality

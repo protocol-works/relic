@@ -66,6 +66,7 @@ pub(super) fn measure_emitter_bounce(
         shadow_bias: 0.0012,
         shadow_light_radius: 0.0,
         gobo: emitter.gobo,
+        world_origin: crate::WorldOrigin::ZERO,
     });
 
     let mut primary_node: Option<NodeId> = None;

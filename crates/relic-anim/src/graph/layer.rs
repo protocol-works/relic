@@ -1,4 +1,4 @@
-//! Motion that plays on top of another one ([`AnimLayer`]).
+//! Motion that plays on top of another one ([`AnimLayer`], [`LayerBlendMode`]).
 
 use relic_core::math::smoothstep;
 
@@ -7,16 +7,20 @@ use crate::clip::{AnimEvent, PoseClip};
 use crate::pose::{BoneMask, LocalPose};
 use crate::rig::Rig;
 
-/// How an [`AnimLayer`] changes the pose below it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LayerMode {
-    /// Replaces it, such as an arm that waves.
+/// How an animation layer blends its evaluated pose onto the pose below it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LayerBlendMode {
+    /// Masked linear/spherical override (`lerp` / `slerp` weighted by `layer_weight * mask[joint]`),
+    /// such as an upper-body carry, reload, or wave gesture over lower-body locomotion.
     #[default]
     Override,
-    /// Adds the difference between its own pose and a reference to it, such as the recoil of a
-    /// hit or a lean.
+    /// Reference-pose additive delta blending (`base * (ref⁻¹ * additive)^(layer_weight * mask[joint])`),
+    /// such as aim offsets, breathing, recoil, or hit reactions.
     Additive,
 }
+
+/// Alias for [`LayerBlendMode`] retained for source compatibility.
+pub type LayerMode = LayerBlendMode;
 
 /// A graph that plays on top of a pose, on some of its bones.
 ///
@@ -27,7 +31,7 @@ pub enum LayerMode {
 pub struct AnimLayer<S, P, T = ()> {
     graph: AnimGraph<S, P, T>,
     mask: BoneMask,
-    mode: LayerMode,
+    mode: LayerBlendMode,
     weight: f32,
     fade_seconds: f32,
     /// How far it has faded in, `0.0..=1.0`.
@@ -44,7 +48,7 @@ impl<S: Copy + Eq, P, T: Copy + Eq> AnimLayer<S, P, T> {
             level: if graph.machine.is_empty() { 0.0 } else { 1.0 },
             graph,
             mask,
-            mode: LayerMode::Override,
+            mode: LayerBlendMode::Override,
             weight: 1.0,
             fade_seconds: 0.22,
             pose: bind.clone(),
@@ -56,9 +60,69 @@ impl<S: Copy + Eq, P, T: Copy + Eq> AnimLayer<S, P, T> {
     /// the reference, bones that its clips do not move stay as they are.
     #[must_use]
     pub fn additive_to(mut self, reference: LocalPose) -> Self {
-        self.mode = LayerMode::Additive;
+        self.mode = LayerBlendMode::Additive;
         self.reference = reference;
         self
+    }
+
+    /// Sets the [`LayerBlendMode`] (`Override` or `Additive`).
+    #[must_use]
+    pub const fn with_mode(mut self, mode: LayerBlendMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Mutates the [`LayerBlendMode`].
+    pub fn set_mode(&mut self, mode: LayerBlendMode) {
+        self.mode = mode;
+    }
+
+    /// Current [`LayerBlendMode`].
+    #[inline]
+    pub const fn mode(&self) -> LayerBlendMode {
+        self.mode
+    }
+
+    /// Sets the reference pose subtracted when [`LayerBlendMode::Additive`] is active.
+    #[must_use]
+    pub fn with_reference_pose(mut self, reference: LocalPose) -> Self {
+        self.reference = reference;
+        self
+    }
+
+    /// Updates the additive reference pose.
+    pub fn set_reference_pose(&mut self, reference: LocalPose) {
+        self.reference = reference;
+    }
+
+    /// Reference pose used by [`LayerBlendMode::Additive`].
+    #[inline]
+    pub const fn reference_pose(&self) -> &LocalPose {
+        &self.reference
+    }
+
+    /// Replaces the per-joint [`BoneMask`].
+    #[must_use]
+    pub fn with_mask(mut self, mask: BoneMask) -> Self {
+        self.mask = mask;
+        self
+    }
+
+    /// Updates the per-joint [`BoneMask`].
+    pub fn set_mask(&mut self, mask: BoneMask) {
+        self.mask = mask;
+    }
+
+    /// Active per-joint [`BoneMask`].
+    #[inline]
+    pub const fn mask(&self) -> &BoneMask {
+        &self.mask
+    }
+
+    /// Mutable access to the per-joint [`BoneMask`].
+    #[inline]
+    pub const fn mask_mut(&mut self) -> &mut BoneMask {
+        &mut self.mask
     }
 
     /// Sets how many seconds it takes to fade in and out.
@@ -77,7 +141,19 @@ impl<S: Copy + Eq, P, T: Copy + Eq> AnimLayer<S, P, T> {
 
     /// Sets how much of it is seen when it has faded in.
     pub fn set_weight(&mut self, weight: f32) {
-        self.weight = weight;
+        self.weight = if weight.is_finite() { weight } else { 0.0 };
+    }
+
+    /// Configured layer blend weight.
+    #[inline]
+    pub const fn weight(&self) -> f32 {
+        self.weight
+    }
+
+    /// Current automatic fade-in level (`0.0..=1.0`).
+    #[inline]
+    pub const fn level(&self) -> f32 {
+        self.level
     }
 
     /// Reports that something has happened. One rule may use it up.
@@ -109,8 +185,8 @@ impl<S: Copy + Eq, P, T: Copy + Eq> AnimLayer<S, P, T> {
         self.level = (self.level + if empty { -step } else { step }).clamp(0.0, 1.0);
         let weight = self.weight * smoothstep(0.0, 1.0, self.level);
         match self.mode {
-            LayerMode::Override => pose.blend_masked(&self.pose, &self.mask, weight),
-            LayerMode::Additive => {
+            LayerBlendMode::Override => pose.blend_masked(&self.pose, &self.mask, weight),
+            LayerBlendMode::Additive => {
                 pose.blend_additive_masked(&self.pose, &self.reference, &self.mask, weight);
             }
         }

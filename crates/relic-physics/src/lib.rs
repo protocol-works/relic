@@ -5,16 +5,22 @@
 //! [Relic](https://github.com/protocol-works/relic):
 //!
 //! * [`PhysicsWorld`] — deterministic fixed-substep (`<= 1/240 s`) rigid-body & collision engine
-//!   with `+X` sweep-and-prune broadphase, exact `Sphere` / `Box` / `Capsule` / `O(log N)` concave
-//!   `TriMesh` contact manifolds, sequential-impulse (PGS) Coulomb friction & Baumgarte position
-//!   projection, [`DistanceJoint`] and [`HingeJoint`] constraints, raycasts, continuous sphere
-//!   sweeps, collide-and-slide character movement, raycast vehicle suspension, and
+//!   with dynamic fattened-AABB [`DynamicBvh`] + SAH static broadphase, cohesive sleeping islands,
+//!   opt-in per-body [`RigidBody::with_ccd`] continuous collision detection, exact `Sphere` /
+//!   `Box` / `Capsule` / `O(log N)` concave `TriMesh` contact manifolds, sequential-impulse (PGS)
+//!   Coulomb friction & Baumgarte position projection, [`DistanceJoint`] and [`HingeJoint`]
+//!   constraints, raycasts, continuous sphere & capsule sweeps, [`KinematicCharacterController`]
+//!   (`move_and_slide`) character locomotion, raycast vehicle suspension, and
 //!   [`relic_core::Scene`] transform synchronization.
 //! * [`SpringValue`] and [`SpringVec3`] — 1D and 3D damped springs integrated with fixed
 //!   sub-steps (≤ 1/240 s) so stiff and elastic springs stay stable at any framerate.
 //! * [`SpringCamera`] — smooth damped orbit, pan, and zoom camera controller.
 //! * [`MapControls`] / [`ArcballControls`] / [`FlyControls`] — ground-plane map, free-rotation
 //!   arcball, and free-flight camera rigs ([`controls`]).
+//! * [`NavMesh`] & [`CrowdSimulator`] — walkable triangle-soup / [`relic_core::MeshData`] navmesh
+//!   baking with `O(log N)` BVH nearest-point & surface raycasting, A* + Simple Stupid Funnel
+//!   string-pulling ([`NavPath`]) with [`OffMeshLink`] support, and RVO2 / ORCA multi-agent crowd
+//!   avoidance ([`nav`]).
 //!
 //! Everything here is a pure function of the `dt` inputs you feed it: no clocks, no global RNG.
 //!
@@ -53,11 +59,15 @@
 pub mod body;
 mod broadphase;
 pub mod bvh;
+mod ccd;
 pub mod character;
 pub mod collide;
 pub mod controls;
+pub mod dynamic_bvh;
 pub mod joints;
+pub mod kcc;
 mod manifold;
+pub mod nav;
 pub mod query;
 pub mod solver;
 pub mod spring;
@@ -74,7 +84,16 @@ pub use controls::{
     ArcballControls, ArcballDrag, FlyControls, FlyInput, MapControls, MapDrag, PointerButton,
     PointerEvent, arcball_point,
 };
+pub use dynamic_bvh::{
+    DEFAULT_FATTEN_MARGIN, DynamicAabbTree, DynamicBvh, DynamicBvhProxyId, DynamicBvhUpdate,
+};
 pub use joints::{DistanceJoint, HingeJoint, JointId};
+pub use kcc::KinematicCharacterController;
+pub use nav::{
+    CrowdAgent, CrowdAgentConfig, CrowdAgentId, CrowdAgentState, CrowdObstacleSegment,
+    CrowdSimulator, NavMesh, NavMeshBuilder, NavMeshConfig, NavNearestPoint, NavPath, NavPoly,
+    NavPolyId, NavRayHit, NavWaypointKind, OffMeshLink, OffMeshLinkId,
+};
 pub use query::{CharacterMoveResult, PhysicsRayHit, SweepHit, WheelSuspensionSample};
 pub use solver::{POSITION_BETA, POSITION_SLOP};
 pub use spring::{SpringCamera, SpringValue, SpringVec3};

@@ -53,6 +53,7 @@
 mod compositor;
 mod elements;
 mod mailbox;
+pub mod perf;
 
 pub use compositor::{RelicAppExt, RelicCompositor, RelicConfig, RelicFrame, eval_relic_frame};
 pub use elements::{
@@ -60,7 +61,15 @@ pub use elements::{
     DEFAULT_ZOOM_WHEEL_SENSITIVITY, RelicElExt, Scene3d, ViewportSlot, anchor_pin, canvas3d,
     occlude_orbit, occlude_orbit_and_hover, rune_srgb_color, viewport_slot,
 };
-pub use mailbox::{scene_anchor, scene_is_hovered, scene_stats, scene_window_anchor};
+pub use mailbox::{
+    scene_anchor, scene_is_hovered, scene_perf, scene_stats, scene_window_anchor,
+    set_scene_gpu_timing_mode,
+};
+pub use perf::{
+    CpuPhaseBreakdown, FrameTrace, GpuPassBucket, GpuPassSample, GpuTimingMode,
+    INLINE_LABEL_CAPACITY, InlineLabel, MAX_PERF_TOP_PASSES, PERF_TRACE_ENABLED, SlotPerfSnapshot,
+    StallSummary, TraceCategory, TraceEvent,
+};
 pub use relic;
 pub use rune;
 
@@ -69,13 +78,16 @@ pub use rune;
 /// ...), core Rune UI builders (`App`, `AppSpec`, `Cx`, `El`, `col`, `row`, `el`, `text`, `Color`,
 /// `Cursor`, ...), and `relic-rune`'s modifiers and HUD helpers (`RelicAppExt`, `RelicElExt`,
 /// `Scene3d`, `Canvas3d`, `canvas3d`, `occlude_orbit`, `anchor_pin`, `scene_anchor`,
-/// `rune_srgb_color`).
+/// `rune_srgb_color`, `SlotPerfSnapshot`).
 pub mod prelude {
     pub use crate::{
-        Canvas3d, RelicAppExt, RelicCompositor, RelicConfig, RelicElExt, RelicFrame, Scene3d,
-        ViewportSlot, anchor_pin, canvas3d, eval_relic_frame, occlude_orbit,
-        occlude_orbit_and_hover, rune_srgb_color, scene_anchor, scene_is_hovered, scene_stats,
-        scene_window_anchor, viewport_slot,
+        Canvas3d, CpuPhaseBreakdown, FrameTrace, GpuPassBucket, GpuPassSample, GpuTimingMode,
+        INLINE_LABEL_CAPACITY, InlineLabel, MAX_PERF_TOP_PASSES, PERF_TRACE_ENABLED, RelicAppExt,
+        RelicCompositor, RelicConfig, RelicElExt, RelicFrame, Scene3d, SlotPerfSnapshot,
+        StallSummary, TraceCategory, TraceEvent, ViewportSlot, anchor_pin, canvas3d,
+        eval_relic_frame, occlude_orbit, occlude_orbit_and_hover, rune_srgb_color, scene_anchor,
+        scene_is_hovered, scene_perf, scene_stats, scene_window_anchor, set_scene_gpu_timing_mode,
+        viewport_slot,
     };
     pub use relic::prelude::*;
     pub use rune::{
@@ -86,6 +98,8 @@ pub mod prelude {
 
 #[cfg(test)]
 mod audit_tests;
+#[cfg(test)]
+mod perf_tests;
 #[cfg(test)]
 mod taa_tests;
 

@@ -78,7 +78,21 @@ mod ssao;
 mod ssao_bent;
 mod ssr;
 mod ssr_surface;
+mod ssr_surface_detail_wgsl;
 mod ssr_surface_wgsl;
+#[cfg(test)]
+pub(crate) fn ssr_surface_wgsl_sources() -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "post/ssr_surface_base",
+            ssr_surface_wgsl::build_ssr_surface_wgsl(false),
+        ),
+        (
+            "post/ssr_surface_detail",
+            ssr_surface_wgsl::build_ssr_surface_wgsl(true),
+        ),
+    ]
+}
 mod ssr_wgsl;
 #[cfg(feature = "pbr-sss")]
 mod sss;

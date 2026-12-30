@@ -24,6 +24,7 @@ pub use cut::{
     DagCutResult, MeshletCullParams, decompose_world_cull_scale, is_cluster_backfacing,
     projected_sphere_error_px, select_dag_cut,
 };
+pub(crate) use dag::next_meshlet_dag_id;
 pub use dag::{build_meshlet_dag, build_meshlet_dag_indexed};
 pub use scene::{MeshletInstance, MeshletMesh, MeshletMeshEntry, MeshletVisibilityMode};
 
@@ -140,6 +141,20 @@ impl MeshletDag {
     #[inline]
     pub fn total_dag_triangles(&self) -> u32 {
         (self.indices.len() / 3) as u32
+    }
+
+    /// Deep structural equality check across all vertices, indices, clusters, groups, and metadata
+    /// (unlike [`PartialEq`], which compares process-unique [`Self::id`] handles in `O(1)`).
+    #[must_use]
+    pub fn content_eq(&self, other: &Self) -> bool {
+        self.leaf_cluster_count == other.leaf_cluster_count
+            && self.leaf_triangle_count == other.leaf_triangle_count
+            && self.max_lod_level == other.max_lod_level
+            && self.local_aabb == other.local_aabb
+            && self.vertices == other.vertices
+            && self.indices == other.indices
+            && self.clusters == other.clusters
+            && self.groups == other.groups
     }
 
     /// Counts directed boundary half-edges that lack a cancelling opposite half-edge across
