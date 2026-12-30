@@ -12,7 +12,7 @@ use relic_core::{
     PlaneGeometry, Scene, StandardMaterial, Water, WaterSurface, WaveLayer,
 };
 #[cfg(feature = "compute")]
-use relic_core::{BoxGeometry, HemisphereLight};
+use relic_core::{BlendMode, BoxGeometry, HemisphereLight};
 #[cfg(feature = "compute")]
 use relic_render::GpuContextOptions;
 use relic_render::{
@@ -422,6 +422,155 @@ fn gerstner_water_caustics_refract_through_water_and_downlevel_fallback_produces
             "large scene.time jump (> 0.25 s) must cleanly reset caustic EMA history with zero ghosting (max 8-bit dither diff = {max_cut_diff})"
         );
     }
+}
+
+/// Calm water over a wide bed under a low sun, seen by a still camera.
+#[cfg(feature = "compute")]
+fn build_calm_water_scene(depth: f32, sun_elevation: f32) -> Scene {
+    let (sin, cos) = sun_elevation.to_radians().sin_cos();
+    let mut scene = Scene::new()
+        .with_background(0x0c141c)
+        .with_ambient_light(AmbientLight::new(0xffffff, 0.3))
+        .with_directional_light(DirectionalLight::new(
+            Vec3::new(0.94 * cos, sin, -0.34 * cos),
+            2.0,
+        ));
+    scene.add_mesh(Mesh::new(PlaneGeometry::new(16.0, 30.0), bed_material()));
+    scene.add_water(
+        Water::new(16.0, 30.0)
+            .with_position(Vec3::new(0.0, depth, 0.0))
+            .with_surface(
+                WaterSurface::lake()
+                    .with_layer(
+                        0,
+                        WaveLayer::new(Vec2::new(1.0, 0.3), 3.2, 0.05).with_strength(0.22),
+                    )
+                    .with_layer(
+                        1,
+                        WaveLayer::new(Vec2::new(-0.4, 1.0), 1.1, 0.03).with_strength(0.14),
+                    )
+                    .with_clarity(3.0)
+                    .with_reflectivity(0.0),
+            ),
+    );
+    scene.set_caustics(Some(
+        CausticConfig::new()
+            .with_extent(28.0)
+            .with_intensity(0.65)
+            .with_water_wave_amplitude(0.75),
+    ));
+    scene
+}
+
+#[cfg(feature = "compute")]
+fn bed_material() -> StandardMaterial {
+    StandardMaterial::new([0.6, 0.55, 0.5], 0.0, 0.85)
+}
+
+/// The largest jump of a 32-pixel block's mean brightness (of 255) that the very next frame
+/// takes back, over 90 frames at 60 Hz with a still camera. Waves that move on do not count.
+#[cfg(feature = "compute")]
+fn worst_one_frame_jump(gpu: &GpuContext, scene: &mut Scene) -> f32 {
+    const BLOCK: usize = 32;
+    let (w, h) = (640_u32, 352_u32);
+    let out = OffscreenTarget::new(&gpu.device, w, h, TargetFormats::single_sample());
+    let mut composer = EffectComposer::with_config(&gpu.device, w, h, 1, minimal_post(0.5));
+    let mut renderer = Renderer::new(&gpu.device, composer.hdr_formats());
+    let cam = PerspectiveCamera::new(1.257, w as f32 / h as f32, 0.1, 60.0)
+        .look_at(Vec3::new(1.6, 1.7, 9.0), Vec3::new(0.0, 0.0, 3.0));
+
+    let columns = w as usize / BLOCK;
+    let blocks: Vec<Vec<f32>> = (0..90_u32)
+        .map(|frame| {
+            scene.time = 1.0 + frame as f32 / 60.0;
+            renderer.render_with_composer(
+                &mut composer,
+                &gpu.device,
+                &gpu.queue,
+                scene,
+                &cam,
+                &out,
+            );
+            let px = out.read_rgba(&gpu.device, &gpu.queue).expect("readback");
+            let mut means = vec![0.0_f32; columns * (h as usize / BLOCK)];
+            for y in 0..h {
+                for x in 0..w {
+                    let block = y as usize / BLOCK * columns + x as usize / BLOCK;
+                    means[block] += luma(pixel_rgb(&px, w, x, y)) / (BLOCK * BLOCK) as f32;
+                }
+            }
+            means
+        })
+        .collect();
+    let stats = renderer.spectral_caustics_stats().expect("caustics active");
+    assert!(stats.used_gpu_compute);
+
+    blocks
+        .windows(3)
+        .flat_map(|f| (0..f[0].len()).map(move |i| (f[1][i] - f[0][i], f[1][i] - f[2][i])))
+        .filter(|(rise, fall)| rise * fall > 0.0)
+        .map(|(rise, fall)| rise.abs().min(fall.abs()))
+        .fold(0.0, f32::max)
+}
+
+/// A film of algae a few millimetres above the water spans the height of the waves: chosen by
+/// the passing wave, it would catch the light in one frame and let it through in the next.
+#[cfg(feature = "compute")]
+#[test]
+fn caustics_under_a_floating_sheet_do_not_flicker() {
+    let Ok(gpu) = GpuContext::headless_compute() else {
+        return;
+    };
+    if !relic_render::supports_spectral_caustics_compute(&gpu.device) {
+        return;
+    }
+    // Above the water, level with it, and awash just below.
+    for height in [0.006, 0.0, -0.006] {
+        let mut scene = build_calm_water_scene(0.14, 21.0);
+        let film = StandardMaterial::new([0.3, 0.4, 0.3], 0.0, 0.5)
+            .with_opacity(0.92)
+            .with_blend_mode(BlendMode::Alpha)
+            .with_depth_write(false);
+        scene.add_mesh(
+            Mesh::new(PlaneGeometry::new(16.0, 12.0), film)
+                .with_xyz(0.0, 0.14 + height, 0.0)
+                .with_cast_shadow(false),
+        );
+        let jump = worst_one_frame_jump(&gpu, &mut scene);
+        assert!(
+            jump < 0.5,
+            "light under a sheet {height} m from the water's surface must not come and go from frame to frame (worst jump = {jump:.2} of 255)"
+        );
+    }
+}
+
+/// Light that lands beside a step and light that lands on top of it are apart by the height of
+/// the step, not because the water focuses it: taken for focus, the edges glow and jitter.
+#[cfg(feature = "compute")]
+#[test]
+fn caustics_beside_steps_on_the_bed_do_not_flicker() {
+    let Ok(gpu) = GpuContext::headless_compute() else {
+        return;
+    };
+    if !relic_render::supports_spectral_caustics_compute(&gpu.device) {
+        return;
+    }
+    let mut scene = build_calm_water_scene(1.0, 30.0);
+    for i in 0..8 {
+        let f = i as f32;
+        scene.add_mesh(
+            Mesh::new(BoxGeometry::new(0.8, 0.6, 0.64), bed_material()).with_xyz(
+                -4.0 + f,
+                0.3,
+                6.0 - (f * 2.3) % 5.0,
+            ),
+        );
+    }
+    let jump = worst_one_frame_jump(&gpu, &mut scene);
+    assert!(
+        jump < 0.25,
+        "the edges of boxes under water must not light up from frame to frame (worst jump = {jump:.2} of 255)"
+    );
 }
 
 #[cfg(feature = "compute")]

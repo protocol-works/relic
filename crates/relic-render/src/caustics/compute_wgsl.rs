@@ -87,7 +87,9 @@ struct RefractedPhoton {
     uv_g: vec2<f32>,
     uv_b: vec2<f32>,
     trans_rgb: vec3<f32>,
-    emitter_tag: u32,
+    // Bits 0-2: valid bands. Bits 3-7: emitter + 1. Bits 8-28: 7 bits per band for the surface
+    // the band landed on.
+    tag: u32,
     is_solid_glass: bool,
 };
 
@@ -118,12 +120,22 @@ fn slab_1d(orig: f32, dir: f32, lo: f32, hi: f32) -> vec2<f32> {
     return vec2<f32>(min(t0, t1), max(t0, t1));
 }
 
+struct ReceiverHit {
+    pos: vec3<f32>,
+    // Path length to the landing point (`0` = nothing hit).
+    dist: f32,
+    // Number of the surface: receivers whose tops are level share one, and the sides of each
+    // receiver have their own (`+ 32` across X, `+ 64` across Z).
+    surface: u32,
+};
+
 // Intersects refracted ray `(ro, rd)` against scene opaque receiver AABBs (excluding surfaces
 // above `ceiling_y`), falling back to horizontal plane `u.solver_params.w`.
-fn intersect_receiver(ro: vec3<f32>, rd: vec3<f32>, ceiling_y: f32) -> vec4<f32> {
+fn intersect_receiver(ro: vec3<f32>, rd: vec3<f32>, ceiling_y: f32) -> ReceiverHit {
     let rec_count = min(u.counts.y, 24u);
     var best_t = 1e20;
     var hit = false;
+    var surface = 24u;
     let origin = ro + rd * 0.015;
 
     for (var r: u32 = 0u; r < rec_count; r = r + 1u) {
@@ -142,6 +154,11 @@ fn intersect_receiver(ro: vec3<f32>, rd: vec3<f32>, ceiling_y: f32) -> vec4<f32>
             if t_cand < best_t {
                 best_t = t_cand;
                 hit = true;
+                if t_en <= max(sy.x, 0.0) {
+                    surface = u32(u.receivers[r].max_pad.w + 0.5);
+                } else {
+                    surface = r + select(64u, 32u, sx.x >= sz.x);
+                }
             }
         }
     }
@@ -155,9 +172,9 @@ fn intersect_receiver(ro: vec3<f32>, rd: vec3<f32>, ceiling_y: f32) -> vec4<f32>
     }
 
     if !hit {
-        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return ReceiverHit(vec3<f32>(0.0), 0.0, 0u);
     }
-    return vec4<f32>(origin + rd * best_t, best_t + 0.015);
+    return ReceiverHit(origin + rd * best_t, best_t + 0.015, surface);
 }
 
 // Analytical 4-component Gerstner wave height + surface gradient `(dh_dx, dh_dz, height)`.
@@ -222,6 +239,7 @@ fn trace_photon_3band(ro: vec3<f32>, d_in: vec3<f32>) -> RefractedPhoton {
     var best_idx = 99u;
     var hit_n_in = vec3<f32>(0.0, 1.0, 0.0);
     var hit_p_in = vec3<f32>(0.0);
+    var still_water_y = 0.0;
     var lens_top_first = true;
 
     for (var i: u32 = 0u; i < em_count; i = i + 1u) {
@@ -371,6 +389,7 @@ fn trace_photon_3band(ro: vec3<f32>, d_in: vec3<f32>) -> RefractedPhoton {
                         best_t = t;
                         best_idx = i;
                         hit_p_in = p_plane + ay * g.z;
+                        still_water_y = p_plane.y;
                         hit_n_in = normalize(ay - ax * g.x - az * g.y);
                     }
                 }
@@ -393,6 +412,7 @@ fn trace_photon_3band(ro: vec3<f32>, d_in: vec3<f32>) -> RefractedPhoton {
     var uvs = array<vec2<f32>, 3>(vec2<f32>(-2.0), vec2<f32>(-2.0), vec2<f32>(-2.0));
     var trans = vec3<f32>(0.0);
     var valid_mask = 0u;
+    var surfaces = 0u;
 
     for (var b: u32 = 0u; b < 3u; b = b + 1u) {
         let ior = iors[b];
@@ -483,6 +503,13 @@ fn trace_photon_3band(ro: vec3<f32>, d_in: vec3<f32>) -> RefractedPhoton {
             } else {
                 d_exit = vec3<f32>(0.0);
             }
+        } else {
+            // Which receivers lie under water, and where the ray starts looking for them, follow
+            // the still surface: by the height of the passing wave, whatever floats on the water
+            // or lies just below it would catch a photon in one frame and miss it in the next.
+            let ay = em.axis_y.xyz;
+            p_exit = hit_p_in + d_mid * (dot(c - hit_p_in, ay) / min(dot(d_mid, ay), -0.1));
+            ceiling_y = still_water_y - 0.045;
         }
 
         if dot(d_exit, d_exit) < 0.5 {
@@ -490,7 +517,7 @@ fn trace_photon_3band(ro: vec3<f32>, d_in: vec3<f32>) -> RefractedPhoton {
         }
         let d_unit = normalize(d_exit);
         let rec_hit = intersect_receiver(p_exit, d_unit, ceiling_y);
-        if rec_hit.w <= 0.0 {
+        if rec_hit.dist <= 0.0 {
             continue;
         }
 
@@ -498,12 +525,13 @@ fn trace_photon_3band(ro: vec3<f32>, d_in: vec3<f32>) -> RefractedPhoton {
         if kind > 2.5 && em.tint_atten.w > 0.0 {
             // Spectral Beer-Lambert underwater attenuation (red absorbs faster than emerald/blue).
             let sigma_b = select(select(1.45, 0.72, b == 1u), 0.52, b == 2u);
-            atten = exp(-rec_hit.w * em.tint_atten.w * sigma_b);
+            atten = exp(-rec_hit.dist * em.tint_atten.w * sigma_b);
         }
 
-        uvs[b] = project_light_uv(rec_hit.xyz);
+        uvs[b] = project_light_uv(rec_hit.pos);
         trans[b] = t_in * t_out_fresnel * tint[b] * em_weight * atten;
         valid_mask = valid_mask | (1u << b);
+        surfaces = surfaces | (rec_hit.surface << (8u + 7u * b));
     }
 
     out.uv_r = uvs[0];
@@ -512,7 +540,7 @@ fn trace_photon_3band(ro: vec3<f32>, d_in: vec3<f32>) -> RefractedPhoton {
     out.trans_rgb = trans;
     out.is_solid_glass = kind < 2.5;
     if valid_mask != 0u {
-        out.emitter_tag = ((best_idx + 1u) << 3u) | valid_mask;
+        out.tag = surfaces | ((best_idx + 1u) << 3u) | valid_mask;
     }
     return out;
 }
@@ -527,6 +555,14 @@ fn photon_origin(ix: i32, iy: i32) -> vec3<f32> {
     let fx = ((f32(ix) + 0.5) * inv_n - 0.5) * ext;
     let fy = (0.5 - (f32(iy) + 0.5) * inv_n) * ext;
     return u.light_origin.xyz + u.light_right.xyz * fx + u.light_up.xyz * fy;
+}
+
+// Whether a neighbour's `band` landed on the same surface, through the same emitter, as the
+// photon's own. Only then does the distance between the two say how the light is focused: across
+// the edge of a step it is the step that sets it, which would light up as a caustic.
+fn same_surface(own: u32, neighbour: u32, band: u32) -> bool {
+    let bits = (127u << (8u + 7u * band)) | (31u << 3u) | (1u << band);
+    return ((own ^ neighbour) & bits) == 0u;
 }
 
 fn jacobian_area(
@@ -592,7 +628,7 @@ fn cs_trace_caustic_photons(
                 traced.trans_rgb.b,
                 select(0.5, 1.0, traced.is_solid_glass),
             ));
-            wg_meta[slot] = traced.emitter_tag;
+            wg_meta[slot] = traced.tag;
         } else {
             wg_uv_r[slot] = vec2<f32>(-2.0);
             wg_uv_g[slot] = vec2<f32>(-2.0);
@@ -616,7 +652,7 @@ fn cs_trace_caustic_photons(
 
     if ix < grid_n && iy < grid_n {
         let c_meta = wg_meta[c_slot];
-        let c_em = c_meta >> 3u;
+        let c_em = (c_meta >> 3u) & 31u;
         let c_bands = c_meta & 7u;
 
         if c_em != 0u && c_bands != 0u {
@@ -635,11 +671,6 @@ fn cs_trace_caustic_photons(
             let l_meta = wg_meta[l_slot];
             let d_meta = wg_meta[d_slot];
             let u_meta = wg_meta[u_slot];
-
-            let same_r = (r_meta >> 3u) == c_em;
-            let same_l = (l_meta >> 3u) == c_em;
-            let same_d = (d_meta >> 3u) == c_em;
-            let same_u = (u_meta >> 3u) == c_em;
 
             let inv_n = u.grid_params.y;
             let area_in = inv_n * inv_n;
@@ -661,24 +692,24 @@ fn cs_trace_caustic_photons(
             if (c_bands & 1u) != 0u {
                 area_r = jacobian_area(
                     wg_uv_r[c_slot], wg_uv_r[r_slot], wg_uv_r[l_slot], wg_uv_r[d_slot], wg_uv_r[u_slot],
-                    same_r && ((r_meta & 1u) != 0u), same_l && ((l_meta & 1u) != 0u),
-                    same_d && ((d_meta & 1u) != 0u), same_u && ((u_meta & 1u) != 0u),
+                    same_surface(c_meta, r_meta, 0u), same_surface(c_meta, l_meta, 0u),
+                    same_surface(c_meta, d_meta, 0u), same_surface(c_meta, u_meta, 0u),
                 );
             }
             var area_g = -1.0;
             if (c_bands & 2u) != 0u {
                 area_g = jacobian_area(
                     wg_uv_g[c_slot], wg_uv_g[r_slot], wg_uv_g[l_slot], wg_uv_g[d_slot], wg_uv_g[u_slot],
-                    same_r && ((r_meta & 2u) != 0u), same_l && ((l_meta & 2u) != 0u),
-                    same_d && ((d_meta & 2u) != 0u), same_u && ((u_meta & 2u) != 0u),
+                    same_surface(c_meta, r_meta, 1u), same_surface(c_meta, l_meta, 1u),
+                    same_surface(c_meta, d_meta, 1u), same_surface(c_meta, u_meta, 1u),
                 );
             }
             var area_b = -1.0;
             if (c_bands & 4u) != 0u {
                 area_b = jacobian_area(
                     wg_uv_b[c_slot], wg_uv_b[r_slot], wg_uv_b[l_slot], wg_uv_b[d_slot], wg_uv_b[u_slot],
-                    same_r && ((r_meta & 4u) != 0u), same_l && ((l_meta & 4u) != 0u),
-                    same_d && ((d_meta & 4u) != 0u), same_u && ((u_meta & 4u) != 0u),
+                    same_surface(c_meta, r_meta, 2u), same_surface(c_meta, l_meta, 2u),
+                    same_surface(c_meta, d_meta, 2u), same_surface(c_meta, u_meta, 2u),
                 );
             }
 
@@ -697,10 +728,16 @@ fn cs_trace_caustic_photons(
             let kernel_norm = 1.0 / max(0.78539816 * rad_uv * rad_uv, 1e-9);
 
             let max_j = max(j_r, max(j_g, j_b));
-            let min_j = min(j_r, min(j_g, j_b));
+            // Bands say something about dispersion only where they landed on one surface.
+            let surf_g = (c_meta >> 15u) & 127u;
+            let r_on_g = area_r >= 0.0 && area_g >= 0.0 && ((c_meta >> 8u) & 127u) == surf_g;
+            let b_on_g = area_b >= 0.0 && area_g >= 0.0 && ((c_meta >> 22u) & 127u) == surf_g;
+            let split_r = select(0.0, abs(j_r - j_g), r_on_g);
+            let split_b = select(0.0, abs(j_b - j_g), b_on_g);
+            let split_rb = select(0.0, abs(j_r - j_b), r_on_g && b_on_g);
             let water_crest = max(
                 smoothstep(1.06, 1.55, max_j),
-                smoothstep(0.10, 0.30, max_j - min_j),
+                smoothstep(0.10, 0.30, max(split_rb, max(split_r, split_b))),
             );
             let focus_keep = select(water_crest, 1.0, is_glass);
             let new_w = u.temporal_params.w;
