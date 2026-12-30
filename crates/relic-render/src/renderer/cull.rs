@@ -283,6 +283,8 @@ impl Renderer {
 
         let eye = camera.eye;
         let forward = camera.forward();
+        let streaming_enabled = self.textures.streaming().enabled;
+        let vh_px = self.effective_viewport_height_px();
         let eye_x = Vec4::splat(eye.x);
         let eye_y = Vec4::splat(eye.y);
         let eye_z = Vec4::splat(eye.z);
@@ -341,6 +343,26 @@ impl Renderer {
                     view_gen,
                     frame,
                 );
+                if streaming_enabled && res.tex != NO_TEXTURES {
+                    let fp = if meta.has_aabb() && meta.is_frustum_culled() {
+                        let c = Vec3::new(vcx[lane], vcy[lane], vcz[lane]);
+                        let h = Vec3::new(
+                            scratch.mesh_cache.hx[ei],
+                            scratch.mesh_cache.hy[ei],
+                            scratch.mesh_cache.hz[ei],
+                        );
+                        relic_core::projected_texture_footprint_px(camera, c, h.length(), vh_px)
+                    } else {
+                        f32::INFINITY
+                    };
+                    let ms = &mut scratch.mesh_cache.mat_slots[meta.mat_slot as usize];
+                    if ms.demand_view != view_gen {
+                        ms.demand_view = view_gen;
+                        ms.max_footprint_px = fp;
+                    } else if fp > ms.max_footprint_px {
+                        ms.max_footprint_px = fp;
+                    }
+                }
                 if scratch.mesh_cache.inst_state[ei] != CachedInstState::Ready {
                     let geom_scale =
                         scratch.mesh_cache.geo_slots[meta.geo_slot as usize].geom_scale;
@@ -493,7 +515,7 @@ impl Renderer {
                         worlds,
                         visible_nodes,
                         camera_frustum,
-                        (eye, forward, has_outlines, collect_shadow_casters, frame),
+                        (camera, has_outlines, collect_shadow_casters, frame),
                         i,
                         (&mut batch_cache, &mut parent_cache),
                         (&mut mat_cache, &mut mat_cache_mru, &mut mat_cache_next),
@@ -518,6 +540,15 @@ impl Renderer {
             }
         }
 
+        if streaming_enabled && !carried {
+            for ms in &scratch.mesh_cache.mat_slots {
+                if ms.demand_view == view_gen
+                    && let Some(res) = ms.resolved
+                {
+                    self.record_mat_tex_demand(res.tex, ms.max_footprint_px, frame);
+                }
+            }
+        }
         if carried {
             visible_cached = self.opaque_reuse.visible();
         } else {

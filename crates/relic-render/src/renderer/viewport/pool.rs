@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use relic_core::{Camera, Scene};
+use relic_core::{Camera, Scene, TextureStreamingConfig, TextureStreamingStats};
 
 use super::EmbeddedViewport;
 #[cfg(doc)]
@@ -40,6 +40,7 @@ pub struct ViewportPool {
     /// Textures only a dropped slot's renderer had, for the renderer that takes its place.
     kept_textures: HashMap<u32, KeptTextures>,
     texture_budget: TextureBudget,
+    texture_streaming: TextureStreamingConfig,
     render_scale: f32,
     color_hook: Option<ColorHook>,
     frame: u64,
@@ -68,6 +69,7 @@ impl ViewportPool {
             slots: HashMap::new(),
             kept_textures: HashMap::new(),
             texture_budget: TextureBudget::unlimited(),
+            texture_streaming: TextureStreamingConfig::default(),
             render_scale: 1.0,
             color_hook: None,
             frame: 0,
@@ -242,6 +244,7 @@ impl ViewportPool {
         let formats = self.formats;
         let effective_post = self.slot_post_processing(slot);
         let texture_budget = self.texture_budget;
+        let texture_streaming = self.texture_streaming;
         let color_hook = &self.color_hook;
         let frame = self.frame;
         let kept_textures = &mut self.kept_textures;
@@ -249,6 +252,7 @@ impl ViewportPool {
             let mut viewport =
                 EmbeddedViewport::with_formats_and_post(device, formats, effective_post);
             viewport.set_texture_budget(texture_budget);
+            viewport.set_texture_streaming(texture_streaming);
             viewport.renderer_mut().set_color_hook(color_hook.clone());
             if let Some(kept) = kept_textures.remove(&slot) {
                 viewport.renderer_mut().adopt_kept_textures(kept);
@@ -279,6 +283,35 @@ impl ViewportPool {
         for entry in self.slots.values_mut() {
             entry.viewport.set_texture_budget(normalized);
         }
+    }
+
+    /// Active demand-driven 2D texture mip-streaming configuration applied to every slot in this
+    /// pool.
+    #[inline]
+    pub fn texture_streaming(&self) -> TextureStreamingConfig {
+        self.texture_streaming
+    }
+
+    /// Configures demand-driven 2D texture mip streaming and VRAM residency budgeting for all
+    /// existing and future viewport slots in this pool (see [`Renderer::set_texture_streaming`]).
+    pub fn set_texture_streaming(&mut self, config: TextureStreamingConfig) {
+        let normalized = config.normalized();
+        if self.texture_streaming == normalized {
+            return;
+        }
+        self.texture_streaming = normalized;
+        for entry in self.slots.values_mut() {
+            entry.viewport.set_texture_streaming(normalized);
+        }
+    }
+
+    /// Latest [`TextureStreamingStats`] recorded for `slot`, or `None` if `slot` is not currently
+    /// allocated.
+    #[inline]
+    pub fn slot_texture_streaming_stats(&self, slot: u32) -> Option<TextureStreamingStats> {
+        self.slots
+            .get(&slot)
+            .map(|entry| entry.viewport.texture_streaming_stats())
     }
 
     /// Installs, replaces or removes the colour hook of every existing and future slot, also after
