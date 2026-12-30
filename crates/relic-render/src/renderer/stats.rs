@@ -258,6 +258,9 @@ impl Renderer {
         if let Some(caustics) = &mut self.spectral_caustics {
             caustics.release_transient_targets();
         }
+        if let Some(wboit) = &mut self.wboit {
+            wboit.targets = None;
+        }
     }
 
     /// Number of shadow-atlas slots rendered for the most recently prepared frame.
@@ -431,6 +434,10 @@ impl Renderer {
 
         self.stats.draw_calls = tally.draw_calls;
         self.stats.triangles = tally.triangles;
+        self.stats.instances = self
+            .stats
+            .instances
+            .saturating_add(self.impostor_instance_count);
         self.stats.pipeline_switches = tally.pipeline_switches;
         self.stats.bind_group_switches = tally.bind_group_switches;
         self.stats.vertex_buffer_switches = tally.vertex_buffer_switches;
@@ -626,6 +633,14 @@ impl Renderer {
         #[cfg(feature = "grass-blades")]
         if let Some(grass) = &self.grass {
             tally.add_uniform_pass(grass.draw_count(), grass.triangle_count());
+        }
+        if !self.impostor_draws.is_empty() {
+            let imp_tris: u64 = self
+                .impostor_draws
+                .iter()
+                .map(|d| (d.range.len() as u64) * 2)
+                .sum();
+            tally.add_uniform_pass(self.impostor_draws.len() as u32, imp_tris);
         }
         #[cfg(feature = "dust-motes")]
         if let Some(dust_motes) = &self.dust_motes {

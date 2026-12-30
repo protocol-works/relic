@@ -222,6 +222,9 @@ impl Scene {
         if !self.vfx_emitters.is_empty() {
             self.vfx_emitters.retain(|e| e.node != id);
         }
+        if !self.impostors.is_empty() {
+            self.impostors.retain(|imp| imp.node != id);
+        }
         if let Some(key) = self.take_node_key(id)
             && self.key_to_node.get(&key) == Some(&id)
         {
@@ -248,6 +251,7 @@ impl Scene {
         self.ribbons.clear();
         self.decals.clear();
         self.vfx_emitters.clear();
+        self.impostors.clear();
         self.extra_directional_lights.clear();
         self.point_lights.clear();
         #[cfg(feature = "dynamic-bounce")]

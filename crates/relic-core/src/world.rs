@@ -23,12 +23,14 @@ use crate::dynamic_gi::DynamicGiConfig;
 use crate::environment::EnvironmentConfig;
 #[cfg(feature = "grass-blades")]
 use crate::grass::GrassFieldConfig;
+use crate::impostor::OctahedralImpostorEntry;
 use crate::irradiance_volume::IrradianceVolume;
 use crate::lod::{Lod, LodEntry};
 use crate::material::{
     AmbientLight, DirectionalLight, Fog, HemisphereLight, PointLight, ShaderMaterial, SpotLight,
     StandardMaterial,
 };
+use crate::oit::OitMode;
 use crate::raycast::{Collider, ColliderShape, RayHit, Raycaster};
 use crate::restir_di::RestirDiConfig;
 use crate::scene::stamp::Stamped;
@@ -100,7 +102,7 @@ pub struct Scene {
     pub(crate) instanced_meshes: Vec<InstancedMeshEntry>,
     pub(crate) batched_meshes: Vec<BatchedMeshEntry>,
     skinned_meshes: Vec<SkinnedMeshEntry>,
-    vat_meshes: Vec<VatMeshEntry>,
+    pub(crate) vat_meshes: Vec<VatMeshEntry>,
     #[cfg(feature = "meshlets")]
     pub(crate) meshlet_meshes: Vec<crate::meshlet::MeshletMeshEntry>,
     lods: Vec<LodEntry>,
@@ -110,6 +112,7 @@ pub struct Scene {
     ribbons: Vec<RibbonCurve>,
     decals: Vec<crate::decal::DecalEntry>,
     vfx_emitters: Vec<crate::vfx::VfxEmitterEntry>,
+    pub(crate) impostors: Vec<OctahedralImpostorEntry>,
     textures: Vec<Texture2D>,
     extra_directional_lights: Vec<DirectionalLight>,
     point_lights: Vec<PointLight>,
@@ -206,6 +209,8 @@ pub struct Scene {
     pub caustics: Option<CausticConfig>,
     /// Registered refractive glass spheres, biconvex lenses, prisms, and water caustic emitters.
     pub(crate) caustic_emitters: Vec<CausticEmitter>,
+    /// Transparency compositing mode (`Sorted` default or `WeightedBlended` WBOIT).
+    pub oit_mode: OitMode,
 }
 
 impl Default for Scene {
@@ -234,6 +239,7 @@ impl Scene {
             ribbons: Vec::new(),
             decals: Vec::new(),
             vfx_emitters: Vec::new(),
+            impostors: Vec::new(),
             textures: Vec::new(),
             extra_directional_lights: Vec::new(),
             point_lights: Vec::new(),
@@ -291,6 +297,7 @@ impl Scene {
             restir_di: None,
             caustics: None,
             caustic_emitters: Vec::new(),
+            oit_mode: OitMode::Sorted,
         }
     }
 
@@ -635,75 +642,6 @@ impl Scene {
             }
         }
         self.skinned_meshes.clear();
-    }
-
-    /// Adds a root zero-compute [`VatMesh`] and returns its [`NodeId`].
-    pub fn add_vat_mesh(&mut self, mesh: VatMesh) -> NodeId {
-        self.push_vat_mesh_entry(None, mesh)
-    }
-
-    /// Adds a zero-compute [`VatMesh`] as a child of `parent` and returns its [`NodeId`].
-    pub fn add_vat_mesh_to(&mut self, parent: Group, mesh: VatMesh) -> NodeId {
-        self.push_vat_mesh_entry(Some(parent), mesh)
-    }
-
-    fn push_vat_mesh_entry(&mut self, parent: Option<Group>, mesh: VatMesh) -> NodeId {
-        let node = match parent {
-            Some(p) => self.graph.add_child(p, &mesh.name, mesh.transform),
-            None => self.graph.add_root(&mesh.name, mesh.transform),
-        };
-        if mesh.outlined {
-            self.add_outlined_node(node);
-        }
-        let idx = self.vat_meshes.len();
-        self.vat_meshes.push(VatMeshEntry {
-            node,
-            source: mesh.source,
-            subdivision: mesh.subdivision.clamp(1, 4),
-            material: mesh.material,
-            double_sided: mesh.double_sided,
-            pickable: mesh.pickable,
-            cast_shadow: mesh.cast_shadow,
-            receive_shadow: mesh.receive_shadow,
-            frustum_culled: mesh.frustum_culled,
-            reflect_in_mirrors: mesh.reflect_in_mirrors,
-            outlined: mesh.outlined,
-            lightmap: mesh.lightmap,
-            lightmap_uvs: mesh.lightmap_uvs,
-        });
-        self.set_node_attachment(node, Some(NodeAttachment::VatMesh(idx)));
-        node
-    }
-
-    /// Registered zero-compute [`VatMeshEntry`] surfaces.
-    pub fn vat_meshes(&self) -> &[VatMeshEntry] {
-        &self.vat_meshes
-    }
-
-    /// Looks up the [`VatMeshEntry`] attached to `id` in `O(1)`.
-    pub fn vat_mesh(&self, id: NodeId) -> Option<&VatMeshEntry> {
-        match self.node_attachment(id) {
-            Some(NodeAttachment::VatMesh(i)) => self.vat_meshes.get(i),
-            _ => None,
-        }
-    }
-
-    /// Mutable access to the [`VatMeshEntry`] attached to `id` in `O(1)`.
-    pub fn vat_mesh_mut(&mut self, id: NodeId) -> Option<&mut VatMeshEntry> {
-        match self.node_attachment(id) {
-            Some(NodeAttachment::VatMesh(i)) => self.vat_meshes.get_mut(i),
-            _ => None,
-        }
-    }
-
-    /// Removes all [`VatMeshEntry`] attachments (preserving vector capacity).
-    pub fn clear_vat_meshes(&mut self) {
-        for v in &self.vat_meshes {
-            if let Some(slot) = self.node_attachments.get_mut(v.node.index()) {
-                *slot = None;
-            }
-        }
-        self.vat_meshes.clear();
     }
 
     /// Adds a root [`Lod`] multi-resolution object and returns its [`NodeId`].

@@ -190,7 +190,7 @@ impl SharedMeshStatics {
     }
 
     #[inline]
-    pub(super) fn shader_caps(&self) -> MeshShaderCaps {
+    pub(crate) fn shader_caps(&self) -> MeshShaderCaps {
         MeshShaderCaps {
             shader_f16: supports_shader_f16(&self.device),
             subgroups: supports_subgroups(&self.device),

@@ -682,6 +682,7 @@ impl Renderer {
         if let Some(grass) = &self.grass {
             grass.draw(pass);
         }
+        self.draw_impostors(pass);
         match self.backdrop {
             ActiveBackdrop::None => {}
             ActiveBackdrop::Cubemap => {
@@ -801,6 +802,11 @@ impl Renderer {
             }
         }
 
+        let pass = tracked.into_inner();
+        self.draw_transparent_primitives_tail(pass);
+    }
+
+    pub(super) fn draw_transparent_primitives_tail(&self, pass: &mut wgpu::RenderPass<'_>) {
         self.draw_lines(pass, &self.transparent_line_draws);
         #[cfg(feature = "wide-lines")]
         self.wide_lines.draw_transparent(pass);
