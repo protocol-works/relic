@@ -52,6 +52,7 @@ mod vbgi_atmosphere;
 mod velvet_strand;
 mod vfx_particles;
 mod virtual_shadows;
+mod wboit_impostors;
 mod wet_reflections;
 
 use std::path::Path;
@@ -106,6 +107,7 @@ pub use vbgi_atmosphere::VbgiAtmosphere;
 pub use velvet_strand::VelvetStrand;
 pub use vfx_particles::VfxParticlesCourtyard;
 pub use virtual_shadows::VirtualShadowColonnade;
+pub use wboit_impostors::WboitImpostorPavilion;
 pub use wet_reflections::WetReflections;
 
 /// Static description of a feature scene, shown in menus and the info panel.
@@ -317,6 +319,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: VfxParticlesCourtyard::INFO,
         build: || Box::new(VfxParticlesCourtyard::new()),
+    },
+    FeatureEntry {
+        info: WboitImpostorPavilion::INFO,
+        build: || Box::new(WboitImpostorPavilion::new()),
     },
 ];
 
