@@ -15,6 +15,7 @@ mod camera_rigs;
 mod character_lab;
 mod character_rig;
 mod cloud_godrays;
+mod destruction;
 mod dispersion_decals;
 mod dust_motes;
 mod dynamic_bounce;
@@ -69,6 +70,7 @@ pub use camera_rigs::{CameraRigs, RigKind};
 pub use character_lab::{CharacterArchetype, CharacterLab};
 pub use character_rig::CharacterRig;
 pub use cloud_godrays::CloudGodRaysSanctuary;
+pub use destruction::{DestructionMaterial, VoronoiDestruction};
 pub use dispersion_decals::DispersionDecals;
 pub use dust_motes::DustMotesAtrium;
 pub use dynamic_bounce::DynamicBounce;
@@ -311,6 +313,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: NavMeshCrowd::INFO,
         build: || Box::new(NavMeshCrowd::new()),
+    },
+    FeatureEntry {
+        info: VoronoiDestruction::INFO,
+        build: || Box::new(VoronoiDestruction::new()),
     },
 ];
 

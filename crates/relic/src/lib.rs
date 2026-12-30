@@ -356,22 +356,24 @@ pub mod prelude {
         CAUSTIC_WAVELENGTH_NM, Camera, CameraView, CapsuleGeometry, CatmullRomCurve,
         CatmullRomCurve2, CatmullRomCurve3, CatmullRomKind, CausticConfig, CausticEmitter,
         CausticEmitterShape, ClipId, Collider, ColliderShape, ColorHookValues, CompressedFamily,
-        CompressedFormat, CompressedTexture, ConeGeometry, CubeCamera, CubeCameraId,
-        CubicBezierCurve, CubicBezierCurve2, CubicBezierCurve3, CubicKeyframes, CubicMorphValues,
-        Curve, Curve2, Curve3, CurveFrames, CurvePath, CurvePath2, CurvePath3, CurvePoint, Cx3d,
-        CylinderGeometry, DEFAULT_ALPHA_MIP_SCALE, DEFAULT_ARC_DIVISIONS,
-        DEFAULT_CAUSTIC_MAP_RESOLUTION, DEFAULT_CAUSTIC_PHOTON_GRID, DEFAULT_CREASE_ANGLE,
-        DEFAULT_CURVE_SEGMENTS, DEFAULT_DECAL_NORMAL_OFFSET, DEFAULT_IMPOSTOR_GRID_SIZE,
-        DEFAULT_IMPOSTOR_TILE_SIZE, DEFAULT_STREAMING_EVICT_AFTER_FRAMES,
-        DEFAULT_STREAMING_MIN_RESIDENT_DIM, DEFAULT_STREAMING_UPLOAD_BUDGET_BYTES,
-        DEFAULT_STREAMING_VRAM_BUDGET_BYTES, DEFAULT_TEXT_CURVE_SEGMENTS, DEFAULT_XR_FAR,
-        DEFAULT_XR_IPD_METERS, DEFAULT_XR_NEAR, Decal, DecalEntry, DecalGeometry, DecalMode,
-        DecalProjector, DetailMap, DirectionalLight, DiscAreaLight, EllipseCurve, EnvPreset,
-        EnvironmentConfig, EnvironmentMap, ExtrudeGeometry, ExtrudeOptions, FillRule, Fog, Font,
-        FontError, Frustum, FrustumPlane, GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X, GIZMO_COLOR_XYZ,
-        GIZMO_COLOR_Y, GIZMO_COLOR_Z, GaussianSplat, GaussianSplatCloud, Geometry, GeometryVideo,
-        GeometryVideoConfig, GeometryVideoDecodeScratch, GeometryVideoError, GizmoAxis, GizmoMode,
-        GizmoSpace, GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfExporter, GltfImageFormat,
+        CompressedFormat, CompressedTexture, ConeGeometry, ConvexFace, ConvexPolyhedron,
+        CubeCamera, CubeCameraId, CubicBezierCurve, CubicBezierCurve2, CubicBezierCurve3,
+        CubicKeyframes, CubicMorphValues, Curve, Curve2, Curve3, CurveFrames, CurvePath,
+        CurvePath2, CurvePath3, CurvePoint, Cx3d, CylinderGeometry, DEFAULT_ALPHA_MIP_SCALE,
+        DEFAULT_ARC_DIVISIONS, DEFAULT_CAUSTIC_MAP_RESOLUTION, DEFAULT_CAUSTIC_PHOTON_GRID,
+        DEFAULT_CREASE_ANGLE, DEFAULT_CURVE_SEGMENTS, DEFAULT_DECAL_NORMAL_OFFSET,
+        DEFAULT_IMPOSTOR_GRID_SIZE, DEFAULT_IMPOSTOR_TILE_SIZE,
+        DEFAULT_STREAMING_EVICT_AFTER_FRAMES, DEFAULT_STREAMING_MIN_RESIDENT_DIM,
+        DEFAULT_STREAMING_UPLOAD_BUDGET_BYTES, DEFAULT_STREAMING_VRAM_BUDGET_BYTES,
+        DEFAULT_TEXT_CURVE_SEGMENTS, DEFAULT_XR_FAR, DEFAULT_XR_IPD_METERS, DEFAULT_XR_NEAR, Decal,
+        DecalEntry, DecalGeometry, DecalMode, DecalProjector, DetailMap, DirectionalLight,
+        DiscAreaLight, EllipseCurve, EnvPreset, EnvironmentConfig, EnvironmentMap, ExtrudeGeometry,
+        ExtrudeOptions, FillRule, Fog, Font, FontError, FractureBond, FractureConfig,
+        FracturePattern, FractureShard, Frustum, FrustumPlane, GIZMO_COLOR_HIGHLIGHT,
+        GIZMO_COLOR_X, GIZMO_COLOR_XYZ, GIZMO_COLOR_Y, GIZMO_COLOR_Z, GaussianSplat,
+        GaussianSplatCloud, Geometry, GeometryVideo, GeometryVideoConfig,
+        GeometryVideoDecodeScratch, GeometryVideoError, GizmoAxis, GizmoMode, GizmoSpace,
+        GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfExporter, GltfImageFormat,
         GltfLoadOptions, GltfSceneInstance, GlyphId, GlyphOutline, GlyphPoint, Group,
         HemisphereLight, HitEvent, HitHandler, HoverChangeHandler, ImageDecoder, ImportedAlphaMode,
         ImportedAnimation, ImportedAnimationChannel, ImportedChannelProperty, ImportedImage,
@@ -402,9 +404,9 @@ pub mod prelude {
         TextLayout, TextMesh, TextOptions, Texture2D, TextureFilter, TextureId,
         TextureStreamingConfig, TextureStreamingStats, TextureWrap, TorusGeometry, TrackTarget,
         TrackValues, Transform, TransformControls, TriangleHit, TubeAreaLight, TubeGeometry,
-        TubeOptions, UnwrapOptions, VatMesh, VatMeshEntry, VatSource, Vertex, Water, WaterCourse,
-        WaterEntry, WaterSection, WaterSurface, WaveLayer, WorldOrigin, XrButtons,
-        XrControllerState, XrEye, XrFov, XrHand, XrPose, XrStereoViews, XrView,
+        TubeOptions, UnwrapOptions, VatMesh, VatMeshEntry, VatSource, Vertex, VoronoiFracturer,
+        Water, WaterCourse, WaterEntry, WaterSection, WaterSurface, WaveLayer, WorldOrigin,
+        XrButtons, XrControllerState, XrEye, XrFov, XrHand, XrPose, XrStereoViews, XrView,
         bake_irradiance_volume, bake_lightmaps, bake_scene_lightmaps, bounding_sphere_of_aabb,
         box_mesh, capsule_mesh, cauchy_ior_rgb, cone_mesh, cubemap_face_direction, cylinder_mesh,
         dct2_orthonormal, decal_mesh, decode_png, desired_mip_level, encode_png,
@@ -444,14 +446,15 @@ pub mod prelude {
         CharacterControllerConfig, CharacterMoveInput, CharacterMoveResult, ColliderMaterial,
         ContactManifold, ContactPoint, ContactRefresh, CrowdAgent, CrowdAgentConfig, CrowdAgentId,
         CrowdAgentState, CrowdObstacleSegment, CrowdSimulator, DEFAULT_FATTEN_MARGIN,
-        DistanceJoint, DynamicAabbTree, DynamicBvh, DynamicBvhProxyId, DynamicBvhUpdate,
-        FlyControls, FlyInput, HingeJoint, JointId, KinematicCharacterController,
-        MAX_MANIFOLD_POINTS, MapControls, MapDrag, NavMesh, NavMeshBuilder, NavMeshConfig,
-        NavNearestPoint, NavPath, NavPoly, NavPolyId, NavRayHit, NavWaypointKind, OffMeshLink,
-        OffMeshLinkId, POSITION_BETA, POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld,
-        PointerButton, PointerEvent, RigidBody, RigidBodyId, SpringCamera, SpringValue, SpringVec3,
-        SweepHit, TriBvhNode, TriMeshBvh, WheelSuspensionSample, arcball_point,
-        closest_point_on_triangle, closest_points_segment_segment, collide_bodies, collide_shapes,
+        DestructibleBody, DestructibleConfig, DestructibleState, DistanceJoint, DynamicAabbTree,
+        DynamicBvh, DynamicBvhProxyId, DynamicBvhUpdate, FlyControls, FlyInput, HingeJoint,
+        ImpactOutcome, JointId, KinematicCharacterController, MAX_MANIFOLD_POINTS, MapControls,
+        MapDrag, NavMesh, NavMeshBuilder, NavMeshConfig, NavNearestPoint, NavPath, NavPoly,
+        NavPolyId, NavRayHit, NavWaypointKind, OffMeshLink, OffMeshLinkId, POSITION_BETA,
+        POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld, PointerButton, PointerEvent,
+        RigidBody, RigidBodyId, ShardState, SpringCamera, SpringValue, SpringVec3, SweepHit,
+        TriBvhNode, TriMeshBvh, WheelSuspensionSample, arcball_point, closest_point_on_triangle,
+        closest_points_segment_segment, collide_bodies, collide_shapes,
     };
     #[cfg(feature = "weather-rain")]
     pub use relic_render::RainConfig;
@@ -707,5 +710,34 @@ mod physics_nav_prelude_tests {
         crowd.set_agent_path(id, path);
         crowd.step(1.0 / 60.0);
         assert_eq!(crowd.agent_count(), 1);
+    }
+
+    #[test]
+    fn prelude_reexports_voronoi_fracture_and_destructible_types() {
+        let cfg = FractureConfig::new(8).with_seed(17);
+        let pattern: FracturePattern = VoronoiFracturer::fracture_box(Vec3::splat(0.5), &cfg);
+        assert_eq!(pattern.shard_count(), 8);
+        let _poly = ConvexPolyhedron::from_box(Vec3::splat(0.5));
+
+        let mut world = PhysicsWorld::new();
+        let mut body = DestructibleBody::new(
+            &mut world,
+            pattern,
+            Vec3::new(0.0, 0.5, 0.0),
+            Quat::IDENTITY,
+            DestructibleConfig::limestone(),
+        );
+        assert_eq!(body.state(), DestructibleState::Intact);
+        let out: ImpactOutcome = body.apply_impact(
+            &mut world,
+            Vec3::new(0.0, 0.5, 0.5),
+            Vec3::NEG_Z * 60.0,
+            2.0,
+        );
+        assert!(out.any_damage());
+        assert!(matches!(
+            body.shard_state(0),
+            Some(ShardState::Attached { .. } | ShardState::Detached { .. })
+        ));
     }
 }

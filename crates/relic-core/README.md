@@ -8,8 +8,9 @@ that does not need a device. Depends only on `glam`, with `#![forbid(unsafe_code
   `Sprite`, `LineSegments`, `Points`, planar `Reflector` mirrors and rippling `Water`; perspective
   and orthographic cameras.
 - **Geometry:** parametric solids, 2D and 3D curves, `Shape2D` triangulation with holes, beveled
-  `ExtrudeGeometry`, `TubeGeometry`, `LatheGeometry`, `DecalGeometry`, and a TrueType `Font` parser
-  for extruded `TextGeometry` and SDF labels.
+  `ExtrudeGeometry`, `TubeGeometry`, `LatheGeometry`, `DecalGeometry`, 3D Voronoi convex mesh
+  fracturing (`VoronoiFracturer`, `FracturePattern`), and a TrueType `Font` parser for extruded
+  `TextGeometry` and SDF labels.
 - **Materials and lights:** `StandardMaterial`, `PhysicalMaterial` (clearcoat, refraction, sheen,
   anisotropy, iridescence), wetness, stochastic glints, hex-tiling, coverage-preserving alpha
   cutouts, thin-surface translucency, `DetailMap` grain and `Parallax` occlusion, custom WGSL
