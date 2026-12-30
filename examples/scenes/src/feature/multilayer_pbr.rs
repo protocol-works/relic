@@ -103,7 +103,7 @@ impl MultilayerPbrCourtyard {
         },
     };
 
-    /// Builds the height-blended courtyard anchored at [`PLANETARY_ORIGIN`] (`100,000 m`).
+    /// Builds the height-blended courtyard anchored at `PLANETARY_ORIGIN` (`100,000 m`).
     pub fn new() -> Self {
         let anchor = WorldOrigin::from_dvec3(PLANETARY_ORIGIN);
         let mut scene = Scene::new()
