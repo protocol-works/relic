@@ -12,6 +12,8 @@ use relic::prelude::{
 };
 use relic::render::PostProcessConfig;
 
+use crate::perf::{GpuTimingMode, SlotPerfSnapshot};
+
 /// Base mark offset (`"RL"` prefix) reserved for automatic retained `.with_scene3d` / `canvas3d`
 /// slots so generated marks never collide with low manual `rune::effect(1..)` marks in hybrid apps.
 const AUTO_SLOT_BASE: u32 = 0x524C_0001;
@@ -78,6 +80,8 @@ struct SlotMailboxEntry {
     hovered_any: bool,
     hovered_chain: Vec<Key3d>,
     stats: RenderStats,
+    perf: SlotPerfSnapshot,
+    gpu_timing_mode: GpuTimingMode,
     anchor: Option<AnchorSnapshot>,
 }
 
@@ -243,6 +247,7 @@ pub(crate) struct PulledSlotFrame<S: 'static> {
     pub(crate) el_postfx_override: Option<Option<PostProcessConfig>>,
     pub(crate) ui_observes_hover: bool,
     pub(crate) ui_queries_3d_projection: bool,
+    pub(crate) gpu_timing_mode: GpuTimingMode,
     pub(crate) returned_scene: Option<Scene>,
 }
 
@@ -263,6 +268,7 @@ pub(crate) fn pull_slot_frame_into<S: 'static>(
                 el_postfx_override: None,
                 ui_observes_hover: false,
                 ui_queries_3d_projection: false,
+                gpu_timing_mode: GpuTimingMode::Off,
                 returned_scene: None,
             };
         };
@@ -274,6 +280,7 @@ pub(crate) fn pull_slot_frame_into<S: 'static>(
         let view_dirty = std::mem::take(&mut entry.view_dirty);
         let ui_observes_hover = entry.ui_observes_hover;
         let ui_queries_3d_projection = entry.ui_queries_3d_projection;
+        let gpu_timing_mode = entry.gpu_timing_mode;
         if view_dirty {
             entry.ui_observes_hover = false;
             entry.ui_queries_3d_projection = false;
@@ -286,6 +293,7 @@ pub(crate) fn pull_slot_frame_into<S: 'static>(
             el_postfx_override: entry.el_postfx_override,
             ui_observes_hover,
             ui_queries_3d_projection,
+            gpu_timing_mode,
             returned_scene,
         }
     })
@@ -343,7 +351,7 @@ pub(crate) fn publish_slot_snapshot(
     hovered_any: bool,
     host_observes_hover: bool,
     hovered_chain: &[Key3d],
-    stats: Option<RenderStats>,
+    perf: Option<SlotPerfSnapshot>,
 ) {
     let mut lent_scene = Scene::new();
     std::mem::swap(&mut lent_scene, host_scene);
@@ -357,8 +365,9 @@ pub(crate) fn publish_slot_snapshot(
             entry.hovered_chain.clear();
             entry.hovered_chain.extend_from_slice(hovered_chain);
         }
-        if let Some(st) = stats {
-            entry.stats = st;
+        if let Some(pf) = perf {
+            entry.stats = pf.stats;
+            entry.perf = pf;
         }
         entry.anchor = Some(AnchorSnapshot {
             scene: lent_scene,
@@ -390,6 +399,8 @@ pub(crate) fn clear_slots_runtime_state(slots: impl IntoIterator<Item = u32>) {
                 entry.ui_observes_hover = false;
                 entry.ui_queries_3d_projection = false;
                 entry.stats = RenderStats::default();
+                entry.perf = SlotPerfSnapshot::default();
+                entry.gpu_timing_mode = GpuTimingMode::Off;
                 entry.anchor = None;
                 if was_hovered {
                     mb.hovered_slot_count = mb.hovered_slot_count.saturating_sub(1);
@@ -516,4 +527,35 @@ pub fn scene_stats(viewport_key: impl Into<Key3d>) -> RenderStats {
         entry.ui_queries_3d_projection = true;
         entry.stats
     })
+}
+
+/// Latest zero-allocation [`SlotPerfSnapshot`] (`RenderStats`, `CpuFrameTimings`, top `GpuTimings`
+/// passes, and sticky `FrameTrace` stall summary) recorded for the retained 3D viewport
+/// `viewport_key`.
+pub fn scene_perf(viewport_key: impl Into<Key3d>) -> SlotPerfSnapshot {
+    let vp_key = viewport_key.into();
+    MAILBOX.with(|m| {
+        let mut mb = m.borrow_mut();
+        let Some(&slot) = mb.key_to_slot.get(&vp_key) else {
+            return SlotPerfSnapshot::default();
+        };
+        let Some(entry) = mb.entries.get_mut(&slot) else {
+            return SlotPerfSnapshot::default();
+        };
+        entry.ui_queries_3d_projection = true;
+        entry.perf
+    })
+}
+
+/// Configures per-pass GPU timestamp-query mode (`Off`, `Coarse`, or `Detailed`) for the retained
+/// 3D viewport `viewport_key` without waking or keeping an idle compositor animating.
+pub fn set_scene_gpu_timing_mode(viewport_key: impl Into<Key3d>, mode: GpuTimingMode) {
+    let vp_key = viewport_key.into();
+    MAILBOX.with(|m| {
+        let mut mb = m.borrow_mut();
+        let slot = mb.intern_slot(vp_key);
+        if let Some(entry) = mb.entries.get_mut(&slot) {
+            entry.gpu_timing_mode = mode;
+        }
+    });
 }
