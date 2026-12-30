@@ -215,11 +215,12 @@ impl EmbeddedViewport {
                 .as_ref()
                 .is_some_and(crate::StereoComposer::taa_settling);
         }
-        self.post_config.is_some_and(|config| config.taa.enabled)
+        self.post_config
+            .is_some_and(|config| config.temporal_active())
             && self
                 .composer
                 .as_ref()
-                .is_none_or(|c| !c.config().taa.enabled || c.taa_settling())
+                .is_none_or(|c| !c.config().temporal_active() || c.taa_settling())
     }
 
     /// Drops the history of temporal anti-aliasing and of every other effect that accumulates over
@@ -630,7 +631,7 @@ impl EmbeddedViewport {
         camera: &Camera,
         size: (u32, u32),
     ) -> Camera {
-        let Some(cfg) = self.post_config.filter(|cfg| cfg.taa.enabled) else {
+        let Some(cfg) = self.post_config.filter(PostProcessConfig::temporal_active) else {
             return *camera;
         };
         let size = (size.0.max(1), size.1.max(1));
@@ -696,8 +697,11 @@ fn prepared_composer<'c>(
         }
         None => {
             // Created at the size the scene will render at, so an upscaling composer does not
-            // first allocate full-size targets it drops at once.
-            let (cw, ch) = if cfg.upscales() {
+            // first allocate full-size targets it drops at once. When TSR is enabled, `with_config`
+            // derives the internal size directly from `(w, h)` and `cfg.tsr`.
+            let (cw, ch) = if cfg.tsr.enabled {
+                (w, h)
+            } else if cfg.upscales() {
                 (
                     scaled_extent(w, render_scale),
                     scaled_extent(h, render_scale),

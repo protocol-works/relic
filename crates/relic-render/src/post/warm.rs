@@ -32,6 +32,7 @@ use super::ssao_bent::SsaoBentPipelines;
 #[cfg(feature = "postfx-extended")]
 use super::ssr::SsrStage;
 use super::taa_stage::TaaStage;
+use super::tsr_stage::TsrStage;
 use super::upscale::SpatialUpscaleStage;
 use super::vbgi::VbgiPipelines;
 use super::{
@@ -103,6 +104,7 @@ enum LazyWarmTask {
         hdr_format: wgpu::TextureFormat,
     },
     Taa,
+    Tsr,
     SpatialUpscale {
         color_format: wgpu::TextureFormat,
     },
@@ -163,6 +165,7 @@ enum LazyWarmResult {
     #[cfg(feature = "postfx-extended")]
     Bokeh(Box<BokehStage>),
     Taa(Box<TaaStage>),
+    Tsr(Box<TsrStage>),
     SpatialUpscale(Box<SpatialUpscaleStage>),
     #[cfg(feature = "postfx-extended")]
     Smaa(Box<SmaaStage>),
@@ -385,6 +388,7 @@ impl WarmCompileCx<'_> {
                 LazyWarmResult::Bokeh(stage)
             }
             LazyWarmTask::Taa => LazyWarmResult::Taa(Box::new(TaaStage::new(device))),
+            LazyWarmTask::Tsr => LazyWarmResult::Tsr(Box::new(TsrStage::new(device))),
             LazyWarmTask::SpatialUpscale { color_format } => {
                 let mut stage = Box::new(SpatialUpscaleStage::new(device));
                 stage.pass.prepare_format(device, color_format);
@@ -670,10 +674,10 @@ impl EffectComposer {
             PostWarmTask::Core(CoreWarmTask::Vbgi { multisampled })
         });
 
-        // 5. Wide bloom prefilter (used when TAA upscaling skips fine bloom mips).
+        // 5. Wide bloom prefilter (used when TAA or TSR upscaling skips fine bloom mips).
         let need_wide_bloom = cfg.bloom.enabled
             && cfg.bloom.intensity > 0.0
-            && cfg.taa.enabled
+            && cfg.temporal_active()
             && self.bloom_wide_prefilter_pipeline.get().is_none();
         plan.push_if(need_wide_bloom, || {
             PostWarmTask::Core(CoreWarmTask::BloomWidePrefilter {
@@ -814,8 +818,12 @@ impl EffectComposer {
             });
         }
 
-        plan.push_if(cfg.taa.enabled && self.lazy.taa.is_none(), || {
-            PostWarmTask::Lazy(LazyWarmTask::Taa)
+        plan.push_if(
+            cfg.taa.enabled && !cfg.tsr.enabled && self.lazy.taa.is_none(),
+            || PostWarmTask::Lazy(LazyWarmTask::Taa),
+        );
+        plan.push_if(cfg.tsr.enabled && self.lazy.tsr.is_none(), || {
+            PostWarmTask::Lazy(LazyWarmTask::Tsr)
         });
         plan.push_if(cfg.upscale.active() && self.lazy.upscale.is_none(), || {
             PostWarmTask::Lazy(LazyWarmTask::SpatialUpscale { color_format })
@@ -941,6 +949,7 @@ impl EffectComposer {
             #[cfg(feature = "postfx-extended")]
             LazyWarmResult::Bokeh(stage) => self.lazy.bokeh = Some(stage),
             LazyWarmResult::Taa(stage) => self.lazy.taa = Some(stage),
+            LazyWarmResult::Tsr(stage) => self.lazy.tsr = Some(stage),
             LazyWarmResult::SpatialUpscale(stage) => self.lazy.upscale = Some(stage),
             #[cfg(feature = "postfx-extended")]
             LazyWarmResult::Smaa(stage) => self.lazy.smaa = Some(stage),

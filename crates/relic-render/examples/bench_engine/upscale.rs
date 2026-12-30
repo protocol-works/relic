@@ -10,7 +10,7 @@
 //! With `--gpu-timings` (and an adapter with timestamp queries) each row is followed by the
 //! median GPU time of every pass ([`GpuTimings`]); the slot blit is the host's pass and untimed.
 
-use relic_render::{RenderStats, UpscaleConfig, ViewportPool};
+use relic_render::{RenderStats, TsrConfig, UpscaleConfig, ViewportPool};
 
 use super::report::{BenchReport, BenchRow, PassSamples, TimingFlags};
 use super::*;
@@ -39,6 +39,9 @@ pub(crate) fn bench_temporal_upscaling(
         .with_temporal(true)
         .with_vbgi(true);
     let upscaled = pbr_bench_postfx().with_taa(TaaConfig::new().with_upscaling(true));
+    let tsr_native = pbr_bench_postfx().with_tsr(TsrConfig::native());
+    let tsr_quality = pbr_bench_postfx().with_tsr(TsrConfig::quality());
+    let tsr_perf = pbr_bench_postfx().with_tsr(TsrConfig::performance());
     let sgsr_fxaa = pbr_bench_postfx().with_upscale(UpscaleConfig::new());
     let sgsr_taa = taa.with_upscale(UpscaleConfig::new());
     let heavy = |post: PostProcessConfig| post.with_light_shafts(LightShaftConfig::new());
@@ -54,6 +57,9 @@ pub(crate) fn bench_temporal_upscaling(
     };
     for (label, post, scale) in [
         ("native 2560x1440 TAA            ", taa, 1.0),
+        ("native 2560x1440 TSR (100%)     ", tsr_native, 1.0),
+        ("67% TSR Quality (1715x965)      ", tsr_quality, 1.0),
+        ("50% TSR Performance (1280x720)  ", tsr_perf, 1.0),
         (
             "native 2560x1440 TAA (Rg11b10)  ",
             taa.with_hdr_compact(true),

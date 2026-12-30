@@ -119,12 +119,12 @@ impl ViewportPool {
     }
 
     /// Whether `slot` reconstructs its laid-out size via temporal or spatial upscaling: its
-    /// post-processing has [`PostProcessConfig::upscales`] and [`Self::render_scale`] is below `1`.
+    /// post-processing enables Temporal Super-Resolution ([`crate::TsrConfig::enabled`]), or has
+    /// [`PostProcessConfig::upscales`] with [`Self::render_scale`] below `1`.
     pub fn slot_upscales(&self, slot: u32) -> bool {
-        self.render_scale < 1.0
-            && self
-                .slot_post_processing(slot)
-                .is_some_and(|config| config.upscales())
+        self.slot_post_processing(slot).is_some_and(|config| {
+            config.tsr.enabled || (self.render_scale < 1.0 && config.upscales())
+        })
     }
 
     /// Switches every slot to `samples` MSAA samples (`4` and above mean 4×, anything lower
@@ -565,7 +565,7 @@ impl ViewportPool {
             Some(entry) => entry.viewport.taa_settling(),
             None => self
                 .slot_post_processing(slot)
-                .is_some_and(|config| config.taa.enabled),
+                .is_some_and(|config| config.temporal_active()),
         }
     }
 

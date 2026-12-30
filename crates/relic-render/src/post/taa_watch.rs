@@ -18,8 +18,17 @@ use relic_core::{FogVolume, VolumetricFogConfig};
 use super::SubsurfaceConfig;
 use super::{
     BokehConfig, ContactShadowConfig, FroxelFogConfig, LightShaftConfig, PostProcessConfig,
-    RadianceCascadesConfig, SsaoConfig, SsrConfig, TaaConfig,
+    RadianceCascadesConfig, SsaoConfig, SsrConfig, TaaConfig, TsrPreset,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TsrAccumUpstream {
+    enabled: bool,
+    preset: TsrPreset,
+    jitter_phase_count: u32,
+    history_clamp_gamma: f32,
+    disocclusion_boost: f32,
+}
 
 /// The settings of the post stages whose output the resolve accumulates: ambient occlusion,
 /// contact shadows, Radiance Cascades, screen-space reflections, light shafts and depth of field
@@ -37,6 +46,7 @@ pub(super) struct UpstreamConfig {
     froxel_fog: Option<FroxelFogConfig>,
     bokeh: BokehConfig,
     taa: TaaConfig,
+    tsr: TsrAccumUpstream,
 }
 
 impl UpstreamConfig {
@@ -55,6 +65,7 @@ impl UpstreamConfig {
             bokeh,
             smaa: _,
             taa,
+            tsr,
             upscale: _,
             film_grain: _,
             vignette: _,
@@ -81,6 +92,13 @@ impl UpstreamConfig {
             froxel_fog,
             bokeh,
             taa,
+            tsr: TsrAccumUpstream {
+                enabled: tsr.enabled,
+                preset: tsr.preset,
+                jitter_phase_count: tsr.jitter_phase_count,
+                history_clamp_gamma: tsr.history_clamp_gamma,
+                disocclusion_boost: tsr.disocclusion_boost,
+            },
         }
     }
 }
