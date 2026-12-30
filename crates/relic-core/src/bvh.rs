@@ -244,6 +244,152 @@ impl Bvh {
         Self::build(&mesh.vertices, &mesh.indices)
     }
 
+    pub(crate) fn cooked_parts(&self) -> (Vec<(Aabb, u32, u32)>, &[u32]) {
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|n| (n.aabb, n.right_or_first, n.tri_count))
+            .collect();
+        (nodes, &self.tri_order)
+    }
+
+    pub(crate) fn from_cooked_parts(
+        raw_nodes: &[(Aabb, u32, u32)],
+        tri_order: Vec<u32>,
+        vertices: &[Vertex],
+        indices: &[u16],
+    ) -> Option<Self> {
+        let source_triangle_count = indices.len() / 3;
+        let source_vertex_count = vertices.len();
+        let vertex_stamp = sample_vertex_stamp(vertices);
+        let index_stamp = sample_index_stamp(indices);
+        if raw_nodes.is_empty() {
+            if !tri_order.is_empty() {
+                return None;
+            }
+            return Some(Self {
+                source_triangle_count,
+                source_vertex_count,
+                vertex_stamp,
+                index_stamp,
+                ..Self::default()
+            });
+        }
+        if vertices.is_empty() || source_triangle_count == 0 {
+            return None;
+        }
+
+        let mut visited = vec![false; raw_nodes.len()];
+        let mut stack = Vec::with_capacity(MAX_TREE_DEPTH as usize + 1);
+        stack.push((0_u32, 1_u32));
+        let mut max_depth = 0_u32;
+        let mut leaf_count = 0_usize;
+        let mut next_leaf_offset = 0_usize;
+
+        while let Some((node_idx, depth)) = stack.pop() {
+            if depth > MAX_TREE_DEPTH {
+                return None;
+            }
+            let idx = node_idx as usize;
+            let &(aabb, right_or_first, tri_count) = raw_nodes.get(idx)?;
+            if visited[idx] {
+                return None;
+            }
+            visited[idx] = true;
+            if !aabb.min.is_finite() || !aabb.max.is_finite() || !aabb.min.cmple(aabb.max).all() {
+                return None;
+            }
+            if depth > max_depth {
+                max_depth = depth;
+            }
+            if tri_count == 0 {
+                let left = node_idx.checked_add(1)?;
+                let right = right_or_first;
+                if (left as usize) >= raw_nodes.len()
+                    || (right as usize) >= raw_nodes.len()
+                    || right <= left
+                {
+                    return None;
+                }
+                stack.push((right, depth + 1));
+                stack.push((left, depth + 1));
+            } else {
+                leaf_count += 1;
+                if right_or_first as usize != next_leaf_offset {
+                    return None;
+                }
+                next_leaf_offset = next_leaf_offset.checked_add(tri_count as usize)?;
+                if next_leaf_offset > tri_order.len() {
+                    return None;
+                }
+            }
+        }
+        if next_leaf_offset != tri_order.len() || !visited.into_iter().all(|v| v) {
+            return None;
+        }
+
+        let mut leaf_tris = Vec::with_capacity(tri_order.len());
+        for &face_index in &tri_order {
+            let fi = face_index as usize;
+            if fi >= source_triangle_count {
+                return None;
+            }
+            let base = fi * 3;
+            let va = *vertices.get(*indices.get(base)? as usize)?;
+            let vb = *vertices.get(*indices.get(base + 1)? as usize)?;
+            let vc = *vertices.get(*indices.get(base + 2)? as usize)?;
+            let a = Vec3A::from(va.pos);
+            let e1 = Vec3A::from(vb.pos) - a;
+            let e2 = Vec3A::from(vc.pos) - a;
+            if !(a.is_finite() && e1.is_finite() && e2.is_finite()) {
+                return None;
+            }
+            let normal = Vec3::from(e1).cross(Vec3::from(e2)).normalize_or(Vec3::Y);
+            leaf_tris.push(LeafTri {
+                a,
+                e1,
+                e2,
+                face_index,
+                normal,
+                uv_a: Vec2::from(va.uv),
+                uv_b: Vec2::from(vb.uv),
+                uv_c: Vec2::from(vc.uv),
+            });
+        }
+
+        let nodes: Vec<BvhNode> = raw_nodes
+            .iter()
+            .map(|&(aabb, right_or_first, tri_count)| BvhNode {
+                aabb,
+                right_or_first,
+                tri_count,
+            })
+            .collect();
+        let root_aabb = nodes[0].aabb;
+        let pad = Vec3A::splat(SLAB_PAD_EPS);
+        let wide = if max_depth <= wide::MAX_COLLAPSE_DEPTH {
+            wide::collapse(&nodes, &leaf_tris)
+        } else {
+            wide::WideTree::default()
+        };
+
+        Some(Self {
+            nodes,
+            wide,
+            root_bounds: Some(root_aabb),
+            root_min_pad: Vec3A::from(root_aabb.min) - pad,
+            root_max_pad: Vec3A::from(root_aabb.max) + pad,
+            tri_order,
+            leaf_tris,
+            source_triangle_count,
+            source_vertex_count,
+            vertex_stamp,
+            index_stamp,
+            leaf_count,
+            max_depth,
+        })
+    }
+
     /// Returns `true` when the hierarchy contains zero triangles.
     #[inline]
     pub fn is_empty(&self) -> bool {

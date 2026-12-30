@@ -61,6 +61,7 @@ pub mod atmosphere;
 pub mod audio_spectrum;
 pub mod bake;
 pub mod batched;
+pub mod bundle;
 pub mod bvh;
 pub mod camera;
 pub mod caustics;
@@ -168,6 +169,13 @@ pub use bake::{
     unwrap_lightmap_uvs,
 };
 pub use batched::{BatchPart, BatchedMesh};
+pub use bundle::{
+    AssetBundle, BUNDLE_FLAG_HAS_MESHLETS, BUNDLE_MAGIC, BUNDLE_VERSION, BundleCookOptions,
+    BundleEntry, BundleEntryKind, BundleError, BundleNode, BundlePrimitive, BundleReader,
+    BundleScene, BundleSceneInstance, BundleWriter, CookedBvh, CookedBvhNode, MAX_BUNDLE_ENTRIES,
+    MAX_BUNDLE_NAME_LEN, MeshEncoding, MeshSectionInfo, MeshletSummary, TextureSectionInfo,
+    crc32_checksum, fnv1a_64,
+};
 pub use bvh::{Bvh, BvhStats, BvhTraverseStats, raycast_aabb_distance};
 pub use camera::{Camera, OrthographicCamera, PerspectiveCamera, Projection, Ray};
 pub use caustics::{
