@@ -307,25 +307,26 @@ pub use relic_render::wgpu;
 pub mod prelude {
     #[cfg(feature = "anim")]
     pub use relic_anim::{
-        AnimEvent, AnimGraph, AnimLayer, AnimParams, AnimStateMachine, AnimStateSource, ArmPose,
-        AuditedState, BlendMode2D, BlendSample1D, BlendSample2D, BlendSpace1D, BlendSpace2D,
-        BlendWeights1D, BoneInertialState, BoneJointLimit, BoneMask, BoneTrack, ClipAuditIssue,
-        ClipAuditReport, ClipAuditThresholds, ClipBuilder, DEFAULT_INERTIAL_HALF_LIFE,
-        DEFAULT_TRAJECTORY_HORIZONS, DeadBlender, Ease, Entry, FabrikConfig, Finger, GaitCycle,
+        AnimBlackboard, AnimEvent, AnimGraph, AnimLayer, AnimParam, AnimParams, AnimPoseLayer,
+        AnimStateMachine, AnimStateSource, AnimStepOutput, AnimTransition, ArmPose, AuditedState,
+        BlendMode2D, BlendSample1D, BlendSample2D, BlendSpace1D, BlendSpace2D, BlendWeights1D,
+        BoneInertialState, BoneJointLimit, BoneMask, BoneTrack, ClipAuditIssue, ClipAuditReport,
+        ClipAuditThresholds, ClipBuilder, DEFAULT_INERTIAL_HALF_LIFE, DEFAULT_TRAJECTORY_HORIZONS,
+        DeadBlender, Ease, Entry, EventTrack, FabrikConfig, Finger, FloatCompare, GaitCycle,
         GaitGenerator, GaitKind, GaitParams, GroundMotion, HandPose, HumanoidAnimator,
         HumanoidBone, HumanoidRig, HumanoidRigBuilder, IdleParams, Inertializer, JointAngleRange,
-        JointAxis, JointLimitViolation, JointLimits, JumpParams, LayerMode, LegPose, LocalPose,
-        LocomotionSet, LookAtBone, LookAtConfig, MAX_BLEND2D_ACTIVE, MOTION_FEATURE_DIM, ModelPose,
-        MotionDatabase, MotionDatabaseBuilder, MotionFeature, MotionFeatureWeights,
-        MotionFrameMeta, MotionMatchResult, MotionMatching, MotionQuery, OrientationWarpConfig,
-        PoseBuilder, PoseClip, PoseMotion, Rig, RigBuilder, RigError, RootMotionDelta,
-        RootMotionMode, RuleBuilder, RuleError, Side, SitParams, SpringBoneChain,
-        SpringBoneCollider, SpringBoneConfig, StairParams, StrideWarpConfig, TrajectoryPredictor,
-        Transition, TransitionAuditConfig, TransitionAuditReport, TransitionKind,
-        TransitionQuality, TransitionRules, TwistHelper, TwoBoneIkConfig, apply_orientation_warp,
-        apply_stride_warp, apply_twist_bone, apply_twist_chain, audit_clip,
-        audit_clip_with_thresholds, audit_transitions, search_best_frame, solve_fabrik,
-        solve_look_at_chain, solve_two_bone_ik,
+        JointAxis, JointLimitViolation, JointLimits, JumpParams, LayerBlendMode, LayerMode,
+        LayeredAnimGraph, LegPose, LocalPose, LocomotionSet, LookAtBone, LookAtConfig,
+        MAX_BLEND2D_ACTIVE, MOTION_FEATURE_DIM, ModelPose, MotionDatabase, MotionDatabaseBuilder,
+        MotionFeature, MotionFeatureWeights, MotionFrameMeta, MotionMatchResult, MotionMatching,
+        MotionQuery, OrientationWarpConfig, PoseBuilder, PoseClip, PoseMotion, Rig, RigBuilder,
+        RigError, RootMotionDelta, RootMotionMode, RuleBuilder, RuleError, Side, SitParams,
+        SpringBoneChain, SpringBoneCollider, SpringBoneConfig, StairParams, StrideWarpConfig,
+        TrajectoryPredictor, Transition, TransitionAuditConfig, TransitionAuditReport,
+        TransitionCondition, TransitionKind, TransitionQuality, TransitionRules, TwistHelper,
+        TwoBoneIkConfig, apply_orientation_warp, apply_stride_warp, apply_twist_bone,
+        apply_twist_chain, audit_clip, audit_clip_with_thresholds, audit_transitions,
+        search_best_frame, solve_fabrik, solve_look_at_chain, solve_two_bone_ik,
     };
     #[cfg(feature = "character")]
     pub use relic_character::{
@@ -441,12 +442,13 @@ pub mod prelude {
     pub use relic_physics::{
         ArcballControls, ArcballDrag, BodyType, CachedTriangle, CharacterController,
         CharacterControllerConfig, CharacterMoveInput, CharacterMoveResult, ColliderMaterial,
-        ContactManifold, ContactPoint, ContactRefresh, DistanceJoint, FlyControls, FlyInput,
-        HingeJoint, JointId, MAX_MANIFOLD_POINTS, MapControls, MapDrag, POSITION_BETA,
-        POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld, PointerButton, PointerEvent,
-        RigidBody, RigidBodyId, SpringCamera, SpringValue, SpringVec3, SweepHit, TriBvhNode,
-        TriMeshBvh, WheelSuspensionSample, arcball_point, closest_point_on_triangle,
-        closest_points_segment_segment, collide_bodies, collide_shapes,
+        ContactManifold, ContactPoint, ContactRefresh, DEFAULT_FATTEN_MARGIN, DistanceJoint,
+        DynamicAabbTree, DynamicBvh, DynamicBvhProxyId, DynamicBvhUpdate, FlyControls, FlyInput,
+        HingeJoint, JointId, KinematicCharacterController, MAX_MANIFOLD_POINTS, MapControls,
+        MapDrag, POSITION_BETA, POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld,
+        PointerButton, PointerEvent, RigidBody, RigidBodyId, SpringCamera, SpringValue, SpringVec3,
+        SweepHit, TriBvhNode, TriMeshBvh, WheelSuspensionSample, arcball_point,
+        closest_point_on_triangle, closest_points_segment_segment, collide_bodies, collide_shapes,
     };
     #[cfg(feature = "weather-rain")]
     pub use relic_render::RainConfig;
@@ -637,6 +639,27 @@ mod anim_prelude_tests {
         );
         assert_eq!(set.clips.len(), set.speeds.len());
         assert!(HandPose::fist().curl(Finger::Index) > HandPose::open().curl(Finger::Index));
+
+        let spine = humanoid.bone(HumanoidBone::Spine).expect("spine");
+        let mask = BoneMask::from_subtree(humanoid.rig(), spine, 1.0);
+        let track = EventTrack::new().with_notify(0.25, "step");
+        assert_eq!(track.len(), 1);
+        assert_eq!(mask.len(), humanoid.rig().bone_count());
+        let _mode = LayerBlendMode::Additive;
+        let mut bb = AnimBlackboard::new()
+            .with_param("speed", AnimParam::Float(1.2))
+            .with_bool("grounded", true);
+        bb.set_trigger("jump");
+        assert!(TransitionCondition::float_ge("speed", 1.0).evaluate(&bb));
+        let _cmp = FloatCompare::Greater;
+        let base_sm =
+            AnimStateMachine::new(humanoid.rig(), 0_usize, AnimStateSource::looping_clip(0))
+                .with_transition(AnimTransition::new(0_usize, 0_usize).with_exit_time(1.0));
+        let layer = AnimPoseLayer::new(humanoid.rig(), base_sm.clone(), mask);
+        let mut layered =
+            LayeredAnimGraph::new(humanoid.rig().clone(), set.clips, base_sm).with_layer(layer);
+        let step_out: AnimStepOutput<usize> = layered.step(1.0 / 60.0, &mut bb);
+        assert_eq!(step_out.state, 0_usize);
     }
 }
 
