@@ -4,7 +4,7 @@
 //! every other pipeline keeps the `@group(1)` material layout and its texture count.
 
 use bytemuck::{Pod, Zeroable};
-use relic_core::{DetailMap, Parallax, SurfaceWeathering};
+use relic_core::{DetailMap, MaterialLayer, Parallax, SurfaceWeathering};
 use wgpu::util::DeviceExt;
 
 use super::GpuTexture2D;
@@ -37,9 +37,17 @@ pub(crate) struct SurfaceDetailUniform {
     pub(crate) weather_slope_height: [f32; 4],
     /// `[noise_scale, noise_strength, roughness, cavity_bias]`.
     pub(crate) weather_noise_rough_cavity: [f32; 4],
+    /// Secondary height-contrasted PBR layer linear RGB (`xyz`) and coverage (`w`).
+    pub(crate) layer_color_coverage: [f32; 4],
+    /// `[roughness, metallic, blend_mode_id, blend_contrast]`.
+    pub(crate) layer_pbr_mode: [f32; 4],
+    /// `[slope_threshold, height_span, noise_scale, noise_strength]`.
+    pub(crate) layer_spatial: [f32; 4],
+    /// `[normal_flatten, wetness_boost, 0.0, 0.0]`.
+    pub(crate) layer_surface: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<SurfaceDetailUniform>() == 112);
+const _: () = assert!(std::mem::size_of::<SurfaceDetailUniform>() == 176);
 const _: () = assert!(std::mem::size_of::<SurfaceDetailUniform>().is_multiple_of(16));
 const _: () = assert!(std::mem::align_of::<SurfaceDetailUniform>() == 4);
 
@@ -120,8 +128,42 @@ impl SurfaceDetailUniform {
         self
     }
 
+    /// Packs an optional secondary height-contrasted PBR [`MaterialLayer`].
+    #[inline]
+    pub(crate) fn with_material_layer(mut self, layer: Option<MaterialLayer>) -> Self {
+        if let Some(l) = layer.filter(MaterialLayer::is_active) {
+            let fin = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+            self.layer_color_coverage = [
+                fin(l.color[0], 0.5).max(0.0),
+                fin(l.color[1], 0.5).max(0.0),
+                fin(l.color[2], 0.5).max(0.0),
+                fin(l.coverage, 0.0).clamp(0.0, 1.0),
+            ];
+            self.layer_pbr_mode = [
+                fin(l.roughness, 0.5).clamp(0.04, 1.0),
+                fin(l.metallic, 0.0).clamp(0.0, 1.0),
+                l.blend_mode.shader_id() as f32,
+                fin(l.blend_contrast, 0.75).clamp(0.0, 1.0),
+            ];
+            let span = fin(l.height_span, 1.0);
+            self.layer_spatial = [
+                fin(l.slope_threshold, 0.25),
+                if span.abs() > 1e-4 { span } else { 1.0 },
+                fin(l.noise_scale, 0.0).clamp(0.0, 128.0),
+                fin(l.noise_strength, 0.42).clamp(0.0, 1.0),
+            ];
+            self.layer_surface = [
+                fin(l.normal_flatten, 0.55).clamp(0.0, 1.0),
+                fin(l.wetness_boost, 0.0).clamp(0.0, 1.0),
+                0.0,
+                0.0,
+            ];
+        }
+        self
+    }
+
     /// The uniform's bits, which key the bind group holding it.
-    pub(crate) fn bits(&self) -> [u32; 28] {
+    pub(crate) fn bits(&self) -> [u32; 44] {
         bytemuck::cast(*self)
     }
 }
@@ -246,5 +288,17 @@ mod tests {
         let early = Parallax::new(0.05).with_fade(10.0, 5.0);
         let u = SurfaceDetailUniform::new(None, false, Some(early));
         assert_eq!(u.parallax_fade, [10.0, 5.0, 0.0, 0.0]);
+
+        let moss = MaterialLayer::moss(0.85)
+            .with_metallic(0.12)
+            .with_wetness_boost(0.35);
+        let u_layer = SurfaceDetailUniform::default().with_material_layer(Some(moss));
+        assert!((u_layer.layer_color_coverage[3] - 0.85).abs() < 1e-6);
+        assert!((u_layer.layer_pbr_mode[1] - 0.12).abs() < 1e-6);
+        assert!((u_layer.layer_surface[1] - 0.35).abs() < 1e-6);
+        assert_eq!(
+            SurfaceDetailUniform::default().with_material_layer(Some(MaterialLayer::moss(0.0))),
+            SurfaceDetailUniform::default()
+        );
     }
 }

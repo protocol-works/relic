@@ -21,7 +21,7 @@ impl Renderer {
     pub(super) fn collect_lods(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
-        (scene, camera, camera_frustum): (&Scene, &Camera, &Frustum),
+        (scene, worlds, camera, camera_frustum): (&Scene, &[Mat4], &Camera, &Frustum),
         collect_shadow_casters: bool,
         (caster_bounds, plane_bounds): (&mut Bounds, &mut Bounds),
         scratch: &mut PrepareScratch,
@@ -31,7 +31,6 @@ impl Renderer {
         let max_draw_distance = self.offscreen.max_draw_distance();
         let eye = camera.eye;
         let forward = camera.forward();
-        let worlds = scene.graph().world_matrices_slice();
         let visible_nodes = scene.graph().world_visibility_slice();
         let has_outlines = !scene.outlined_nodes().is_empty();
 
