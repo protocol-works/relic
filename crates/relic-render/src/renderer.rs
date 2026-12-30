@@ -288,6 +288,7 @@ pub struct Renderer {
     points: Option<PointsPass>,
     ribbons: Option<RibbonPass>,
     decals: decals::DecalState,
+    vfx: vfx::VfxState,
     opaque_draws: Vec<MeshDraw>,
     solid_opaque_count: usize,
     coverage_opaque_end: usize,
@@ -456,6 +457,7 @@ impl Renderer {
             points: None,
             ribbons: None,
             decals: decals::DecalState::default(),
+            vfx: vfx::VfxState::default(),
             opaque_draws: Vec::new(),
             solid_opaque_count: 0,
             coverage_opaque_end: 0,
@@ -934,6 +936,17 @@ impl Renderer {
         let water_captures =
             self.collect_water(device, queue, scene, worlds, camera, target_size.is_some());
         self.collect_decals(device, queue, scene, worlds, camera, target_size);
+        self.collect_vfx(
+            device,
+            queue,
+            scene,
+            camera,
+            &camera_frustum,
+            worlds,
+            visible_nodes,
+            target_size,
+            frame,
+        );
         self.scene_capture = SceneCapture::of(
             !self.transmissive_draws.is_empty(),
             transmissive_needs_mips,
@@ -1002,7 +1015,8 @@ impl Renderer {
             &lit,
             &mut scratch,
         );
-        self.upload_ribbons(device, queue, encoder, scene, camera);
+        self.upload_ribbons(device, queue, encoder.as_deref_mut(), scene, camera);
+        self.upload_vfx(device, queue, encoder, scene, camera);
         if !is_secondary_eye {
             self.evict_stale();
         }
@@ -1231,6 +1245,7 @@ impl Renderer {
         let wboit_active = self.wboit_active_for(scene);
         if self.scene_capture.any()
             || self.decals.has_draws()
+            || self.vfx.needs_depth_copy()
             || has_dust_motes
             || has_dynamic_gi
             || has_restir_di
@@ -1278,6 +1293,7 @@ impl Renderer {
             }
             self.offscreen.water.capture_depth(device, encoder, target);
             self.decals.capture_depth(device, encoder, target);
+            self.vfx.capture_depth(device, encoder, target);
             #[cfg(feature = "dust-motes")]
             if let Some(dust_motes) = &mut self.dust_motes {
                 dust_motes.capture_depth(device, encoder, target);
@@ -1435,6 +1451,7 @@ mod taa_signature;
 mod texture_cache;
 #[cfg(feature = "vat")]
 mod vat_encode;
+mod vfx;
 mod viewport;
 #[cfg(feature = "virtual-shadows")]
 mod virtual_shadows;

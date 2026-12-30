@@ -127,6 +127,7 @@ pub mod sweep;
 pub mod terrain;
 pub mod text;
 pub mod texture;
+pub mod vfx;
 pub mod view;
 #[cfg(feature = "virtual-shadows")]
 pub mod virtual_shadows;
@@ -325,6 +326,10 @@ pub use texture::{
     TextureLife, TextureStreamingConfig, TextureStreamingStats, TextureWrap, desired_mip_level,
     full_mip_level_count, mip_extent, projected_aabb_instance_footprint_px,
     projected_texture_footprint_px,
+};
+pub use vfx::{
+    FlipbookAtlas, MAX_VFX_CURVE_KEYS, MAX_VFX_PARTICLES, VfxAlignment, VfxBlendMode,
+    VfxColorCurve, VfxConfig, VfxEmitter, VfxEmitterEntry, VfxParticle, VfxSizeCurve,
 };
 pub use view::{
     BackgroundClickHandler, CameraView, Cx3d, HitEvent, HitHandler, HoverChangeHandler, Key3d,

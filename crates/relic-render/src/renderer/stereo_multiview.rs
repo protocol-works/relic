@@ -427,6 +427,13 @@ impl Renderer {
         if scene.decals().iter().any(|d| vis_of(d.node)) {
             return false;
         }
+        if scene
+            .vfx_emitters()
+            .iter()
+            .any(|e| vis_of(e.node) && !e.emitter.is_empty())
+        {
+            return false;
+        }
         if scene.waters().iter().filter(|w| vis_of(w.node)).any(|w| {
             self.water_scene_capture || (w.surface.planar_reflection && w.course.is_none())
         }) {
