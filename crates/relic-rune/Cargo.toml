@@ -37,6 +37,7 @@ meshlets = ["relic/meshlets"]
 volumetric-fog = ["relic/volumetric-fog"]
 dynamic-gi = ["relic/dynamic-gi"]
 virtual-shadows = ["relic/virtual-shadows"]
+perf-trace = ["relic/perf-trace"]
 tooling = ["rune/tooling"]
 
 [dependencies]

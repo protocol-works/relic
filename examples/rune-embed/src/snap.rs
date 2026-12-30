@@ -8,7 +8,7 @@ use relic_rune::prelude::*;
 
 use super::compute_gpu::Tier4ComputeGpu;
 use super::feature_host::{FeatureDynamicBounceHost, FeatureSplats};
-use super::{AppState, StartupConfig, encode_png};
+use super::{AppState, StartupConfig};
 
 /// Renders the 3D viewport of `cfg` headlessly (no window) and writes it to `out` as PNG.
 pub(crate) fn run_headless_snap(
@@ -262,4 +262,85 @@ pub(crate) fn run_headless_snap(
         renderer.stats().particles,
     );
     Ok(())
+}
+
+/// CRC-32 (IEEE) over the concatenation of `parts`, as required by PNG chunks.
+fn crc32(parts: &[&[u8]]) -> u32 {
+    let mut table = [0_u32; 256];
+    for (n, slot) in table.iter_mut().enumerate() {
+        let mut c = n as u32;
+        for _ in 0..8 {
+            c = if c & 1 == 1 {
+                0xedb8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+        *slot = c;
+    }
+    let mut crc = 0xffff_ffff_u32;
+    for part in parts {
+        for &byte in *part {
+            crc = table[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
+        }
+    }
+    crc ^ 0xffff_ffff
+}
+
+/// Wraps `raw` in a zlib stream of uncompressed (stored) deflate blocks.
+fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+    const BLOCK: usize = 65_535;
+    let mut out = Vec::with_capacity(raw.len() + raw.len() / BLOCK * 5 + 16);
+    out.extend_from_slice(&[0x78, 0x01]);
+    if raw.is_empty() {
+        out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    let mut blocks = raw.chunks(BLOCK).peekable();
+    while let Some(block) = blocks.next() {
+        out.push(u8::from(blocks.peek().is_none()));
+        let len = block.len() as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1_u32, 0_u32);
+    for &byte in raw {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+/// Dependency-free 8-bit RGBA PNG encoder for `--snap` (tightly packed, top row first).
+pub(crate) fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let row = width as usize * 4;
+    if row == 0 || rgba.len() != row * height as usize {
+        return Err(format!(
+            "expected {width}x{height} RGBA8 ({} bytes), got {}",
+            row * height as usize,
+            rgba.len()
+        ));
+    }
+    let mut raw = Vec::with_capacity((row + 1) * height as usize);
+    for line in rgba.chunks_exact(row) {
+        raw.push(0);
+        raw.extend_from_slice(line);
+    }
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    for (tag, data) in [
+        (*b"IHDR", ihdr),
+        (*b"IDAT", zlib_stored(&raw)),
+        (*b"IEND", Vec::new()),
+    ] {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        png.extend_from_slice(&tag);
+        png.extend_from_slice(&data);
+        png.extend_from_slice(&crc32(&[&tag, &data]).to_be_bytes());
+    }
+    Ok(png)
 }
