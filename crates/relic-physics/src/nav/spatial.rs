@@ -16,7 +16,7 @@ const HASH_MASK: u32 = (HASH_BUCKETS as u32) - 1;
 pub(crate) const EMPTY_CELL: u32 = u32::MAX;
 const GRID_CELL_SIZE: f32 = 2.0;
 const INV_GRID_CELL_SIZE: f32 = 1.0 / GRID_CELL_SIZE;
-const SEPARATION_ITERS: usize = 3;
+const SEPARATION_ITERS: usize = 8;
 
 /// Pre-allocated scratch buffers eliminating per-step heap churn inside [`super::CrowdSimulator::step`].
 #[derive(Clone, Debug, Default)]
