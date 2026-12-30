@@ -39,6 +39,7 @@ impl Renderer {
         &mut self,
         device: &wgpu::Device,
         scene: &Scene,
+        worlds: &[glam::Mat4],
         camera: &Camera,
         lighting: &SceneLighting,
         target_size: [u32; 2],
@@ -55,7 +56,7 @@ impl Renderer {
             });
             pass.prepare(
                 device,
-                scene,
+                (scene, worlds),
                 cfg,
                 camera,
                 lighting,

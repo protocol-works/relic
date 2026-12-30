@@ -440,6 +440,7 @@ impl Renderer {
             let geo_key = GeoKey::of(&entry.geometry);
             let next_id = &mut self.next_shader_mesh_id;
             let shader_meshes = &mut self.shader_meshes;
+            let cache = self.pipeline_cache.as_wgpu();
             let pass = self.shader_pass.get_or_insert_with(|| {
                 crate::ShaderPass::with_hook(
                     device,
@@ -447,6 +448,7 @@ impl Renderer {
                     multiview_mask,
                     self.color_hook.as_ref(),
                 )
+                .with_pipeline_cache(cache)
             });
             if let Some(cached) = shader_meshes.get_mut(&geo_key) {
                 cached.last_used = frame;
@@ -472,8 +474,10 @@ impl Renderer {
                 tracker.pending_meshes.insert(geo_key);
             }
         }
+        let cache = self.pipeline_cache.as_wgpu();
         let pass = self.shader_pass.get_or_insert_with(|| {
             crate::ShaderPass::with_hook(device, formats, multiview_mask, self.color_hook.as_ref())
+                .with_pipeline_cache(cache)
         });
         pass.ensure_formats_with_multiview(formats, multiview_mask);
         if !pass.touch_warm_pipeline(

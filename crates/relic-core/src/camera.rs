@@ -8,6 +8,7 @@ use std::ops::{Deref, DerefMut};
 use glam::camera::rh::{proj::directx, view::look_at_mat4};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
+use crate::origin::WorldOrigin;
 use crate::xr::{XrFov, XrPose};
 
 /// Camera projection mode.
@@ -106,6 +107,10 @@ pub struct Camera {
     /// (`2 / width` across is one pixel). Temporal anti-aliasing sets it for one frame at a time;
     /// it is `Vec2::ZERO` otherwise (see [`Self::with_jitter`]).
     pub jitter: Vec2,
+    /// Optional double-precision (`f64`) floating-origin coordinate anchor (default
+    /// [`WorldOrigin::ZERO`], zero cost when zero; see [`Self::with_world_origin`] and
+    /// [`Self::look_at_f64`]).
+    pub world_origin: WorldOrigin,
 }
 
 impl Camera {
@@ -131,6 +136,7 @@ impl Camera {
             },
             clip_plane: None,
             jitter: Vec2::ZERO,
+            world_origin: WorldOrigin::ZERO,
         }
     }
 
@@ -154,6 +160,7 @@ impl Camera {
             },
             clip_plane: None,
             jitter: Vec2::ZERO,
+            world_origin: WorldOrigin::ZERO,
         }
     }
 
@@ -193,6 +200,7 @@ impl Camera {
             },
             clip_plane: None,
             jitter: Vec2::ZERO,
+            world_origin: WorldOrigin::ZERO,
         }
     }
 

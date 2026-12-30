@@ -253,6 +253,7 @@ impl Renderer {
         if let Some(restir_di) = &mut self.restir_di {
             restir_di.release_transient_targets();
         }
+        self.vfx.release_transient_targets();
         #[cfg(feature = "water")]
         if let Some(caustics) = &mut self.spectral_caustics {
             caustics.release_transient_targets();
@@ -382,6 +383,7 @@ impl Renderer {
                 .as_ref()
                 .map_or(0, crate::points::PointsPass::compiled_pipeline_count)
             + usize::from(self.ribbons.is_some())
+            + self.vfx.compiled_pipeline_count()
             + caustics_pipelines
             + xr_pipelines;
         total.min(u32::MAX as usize) as u32
@@ -446,7 +448,8 @@ impl Renderer {
         self.stats.render_bundle_replays = u32::from(self.opaque_bundle.is_active());
         self.stats.particles = self
             .retained_prims
-            .active_point_count(self.point_instances.len());
+            .active_point_count(self.point_instances.len())
+            .saturating_add(self.vfx.particle_count());
         self.stats.sprites = self.sprite_instances.len() as u32;
         self.stats.lines = self
             .retained_prims
@@ -765,6 +768,9 @@ impl Renderer {
         if !self.ribbon_verts.is_empty() {
             tally.add_full_switch_draw((self.ribbon_verts.len() / 3) as u64, 1);
         }
+        if self.vfx.has_draws() {
+            tally.add_uniform_pass(self.vfx.draw_count(), self.vfx.triangle_count());
+        }
     }
 
     fn compute_bytes_uploaded(&mut self, active_lights: u64) -> u64 {
@@ -800,6 +806,10 @@ impl Renderer {
             .saturating_add(
                 (self.ribbon_verts.len() as u64)
                     .saturating_mul(std::mem::size_of::<RibbonVertex>() as u64),
+            )
+            .saturating_add(
+                u64::from(self.vfx.particle_count())
+                    .saturating_mul(std::mem::size_of::<crate::vfx::VfxInstance>() as u64),
             )
     }
 }

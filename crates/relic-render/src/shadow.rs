@@ -893,6 +893,12 @@ impl ShadowPass {
     /// slope-scaled depth bias), the single/double-sided alpha-cutout shadow pipelines, and
     /// allocates the [`MAX_SHADOW_MAPS`] per-slot uniform bindings.
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::with_cache(device, None)
+    }
+
+    /// Like [`Self::new`], forwarding an optional driver [`wgpu::PipelineCache`] into every shadow
+    /// pipeline descriptor.
+    pub fn with_cache(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-shadow-shader"),
             source: wgpu::ShaderSource::Wgsl(SHADOW_WGSL.into()),
@@ -978,7 +984,7 @@ impl ShadowPass {
                 alpha_to_coverage_enabled: false,
             },
             multiview_mask: None,
-            cache: None,
+            cache,
         });
 
         let cutout_pipelines = std::array::from_fn(|ds_idx| {
@@ -1015,7 +1021,7 @@ impl ShadowPass {
                     alpha_to_coverage_enabled: false,
                 },
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         });
 
@@ -1077,7 +1083,7 @@ impl ShadowPass {
                 alpha_to_coverage_enabled: false,
             },
             multiview_mask: None,
-            cache: None,
+            cache,
         });
 
         let octa = create_octa_shadow_resources(
@@ -1086,6 +1092,7 @@ impl ShadowPass {
             &buffers,
             &cutout_buffers,
             depth_stencil,
+            cache,
         );
 
         Self {
