@@ -17,7 +17,7 @@ impl PoseClip {
     pub fn with_sync_markers(mut self, names: &[&str]) -> Self {
         let times: Option<Vec<f32>> = names
             .iter()
-            .map(|name| self.events.iter().find(|e| e.name == *name))
+            .map(|name| self.events().iter().find(|e| e.name == *name))
             .map(|event| event.map(|e| self.wrapped(e.time)))
             .collect();
         self.sync = times.unwrap_or_default();

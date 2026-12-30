@@ -263,22 +263,32 @@ impl Player {
                 speed,
             } => clips.get(*clip_index).map(|clip| {
                 let from = self.time;
-                let to = from + dt * *speed;
+                let to_unwrapped = from + dt * *speed;
                 self.time = match mode {
-                    LoopMode::Loop | LoopMode::Once => clip.map_time(to, *mode),
-                    LoopMode::PingPong => to,
+                    LoopMode::Loop | LoopMode::Once => clip.map_time(to_unwrapped, *mode),
+                    LoopMode::PingPong => to_unwrapped,
                 };
                 let seconds = match mode {
                     LoopMode::Once => self.time - from,
                     LoopMode::Loop | LoopMode::PingPong => dt * *speed,
                 };
-                let travel = sample(clip, [from, self.time], *mode, seconds, stage, out);
+                let played_to = match mode {
+                    LoopMode::Loop => to_unwrapped,
+                    LoopMode::Once | LoopMode::PingPong => self.time,
+                };
+                let travel = sample(clip, [from, played_to], *mode, seconds, stage, out);
                 let what = Playing {
                     clip: *clip_index,
                     mode: *mode,
                 };
-                let to = self.time;
-                (Played { what, from, to }, travel)
+                (
+                    Played {
+                        what,
+                        from,
+                        to: played_to,
+                    },
+                    travel,
+                )
             }),
             AnimStateSource::Blend1D(space) => {
                 let mix = space.mix(stage.params.scalar);

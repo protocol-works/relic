@@ -5,19 +5,24 @@
 //! [Relic](https://github.com/protocol-works/relic):
 //!
 //! * [`Rig`] / [`LocalPose`] / [`ModelPose`] / [`BoneMask`] / [`RootMotionDelta`] — flat,
-//!   topological (`parent < child`) bone hierarchies and reusable pose buffers (`0` steady-state
-//!   heap allocations), bridging directly with [`relic_core::Skeleton`] and [`relic_core::Scene`].
-//! * [`PoseClip`] / [`BoneTrack`] / [`AnimEvent`] — rig-indexed keyframe sampling (`Step`,
-//!   `Linear`, `CubicSpline`), wrap-safe root-motion extraction, deterministic `[prev_t, cur_t)`
-//!   timeline events, and conversion from [`relic_core::AnimationClip`].
+//!   topological (`parent < child`) bone hierarchies, subtree & per-joint blend masks, and
+//!   reusable pose buffers (`0` steady-state heap allocations), bridging directly with
+//!   [`relic_core::Skeleton`] and [`relic_core::Scene`].
+//! * [`PoseClip`] / [`BoneTrack`] / [`AnimEvent`] / [`EventTrack`] — rig-indexed keyframe sampling
+//!   (`Step`, `Linear`, `CubicSpline`), wrap-safe root-motion extraction, deterministic
+//!   `[prev_t, cur_t)` timeline notifies across loop wraps, and conversion from
+//!   [`relic_core::AnimationClip`].
 //! * [`Inertializer`] — David Bollo / Daniel Holden ("Spring-It-On") critically-damped spring
 //!   inertialization evaluating a single target clip per frame with zero-pop mid-transition
 //!   re-interrupts.
 //! * [`DeadBlender`] — blends out of a motion that carries on with fading velocity, for transitions
 //!   between very different motions.
-//! * [`AnimStateMachine`] / [`BlendSpace1D`] / [`BlendSpace2D`] — explicit `enum`-typed state
-//!   machine with inertialized or crossfaded transitions plus phase-synchronized 1D and 2D
-//!   (polar gradient-band & Shepard inverse-distance) locomotion blend spaces.
+//! * [`AnimStateMachine`] / [`LayeredAnimGraph`] / [`AnimPoseLayer`] / [`LayerBlendMode`] /
+//!   [`AnimBlackboard`] / [`AnimParam`] / [`AnimTransition`] / [`TransitionCondition`] /
+//!   [`BlendSpace1D`] / [`BlendSpace2D`] — explicit `enum`-typed or blackboard-driven state
+//!   machines with priority-ordered crossfade & spring-inertialized transitions, exit times,
+//!   masked `Override` and reference-pose `Additive` layers, and phase-synchronized 1D & 2D
+//!   locomotion blend spaces.
 //! * [`solve_two_bone_ik`] / [`solve_fabrik`] / [`solve_look_at_chain`] / [`apply_stride_warp`] /
 //!   [`apply_orientation_warp`] — closed-form Two-Bone IK (terrain foot-planting & VR arm/elbow
 //!   IK), multi-bone FABRIK with cone limits, distributed spine/neck/head aim IK, and locomotion
@@ -118,7 +123,7 @@ pub use audit::{
     JointLimitViolation, TransitionAuditConfig, TransitionAuditReport, TransitionQuality,
     audit_clip, audit_clip_with_thresholds, audit_transitions,
 };
-pub use clip::{AnimEvent, BoneTrack, PoseClip};
+pub use clip::{AnimEvent, BoneTrack, EventTrack, PoseClip};
 pub use clip_builder::{ClipBuilder, Ease};
 pub use dead_blend::DeadBlender;
 pub use gait::{
@@ -126,10 +131,11 @@ pub use gait::{
     SitParams, StairParams,
 };
 pub use graph::{
-    AnimGraph, AnimLayer, AnimParams, AnimStateMachine, AnimStateSource, BlendMode2D,
-    BlendSample1D, BlendSample2D, BlendSpace1D, BlendSpace2D, BlendWeights1D, Entry, LayerMode,
-    MAX_BLEND2D_ACTIVE, MotionMatching, RuleBuilder, RuleError, Transition, TransitionKind,
-    TransitionRules,
+    AnimBlackboard, AnimGraph, AnimLayer, AnimParam, AnimParams, AnimPoseLayer, AnimStateMachine,
+    AnimStateSource, AnimStepOutput, AnimTransition, BlendMode2D, BlendSample1D, BlendSample2D,
+    BlendSpace1D, BlendSpace2D, BlendWeights1D, Entry, FloatCompare, LayerBlendMode, LayerMode,
+    LayeredAnimGraph, MAX_BLEND2D_ACTIVE, MotionMatching, RuleBuilder, RuleError, Transition,
+    TransitionCondition, TransitionKind, TransitionRules,
 };
 pub use hand_pose::{Finger, HandPose};
 pub use humanoid::{
