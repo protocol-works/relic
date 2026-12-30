@@ -246,7 +246,65 @@ impl PartialEq for Texture2D {
 
 impl Eq for Texture2D {}
 
+pub(crate) struct CookedTextureParts {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+    pub(crate) mips: Vec<Vec<u8>>,
+    pub(crate) compressed: Option<CompressedTexture>,
+    pub(crate) mips_from_cpu_filter: bool,
+    pub(crate) generate_mipmaps: bool,
+    pub(crate) anisotropy: u8,
+    pub(crate) srgb: bool,
+    pub(crate) wrap: TextureWrap,
+    pub(crate) filter: TextureFilter,
+}
+
 impl Texture2D {
+    pub(crate) fn from_cooked_parts(parts: CookedTextureParts) -> Option<Self> {
+        if parts.width == 0 || parts.height == 0 {
+            return None;
+        }
+        let expected_base = (parts.width as usize)
+            .checked_mul(parts.height as usize)?
+            .checked_mul(4)?;
+        if parts.rgba.len() != expected_base {
+            return None;
+        }
+        let max_extra = (full_mip_level_count(parts.width, parts.height) - 1) as usize;
+        if parts.mips.len() > max_extra {
+            return None;
+        }
+        let mut stored_mips: Vec<Arc<[u8]>> = Vec::with_capacity(parts.mips.len());
+        for (idx, level_bytes) in parts.mips.into_iter().enumerate() {
+            let (mw, mh) = mip_extent(parts.width, parts.height, (idx + 1) as u32);
+            let expected_mip = (mw as usize).checked_mul(mh as usize)?.checked_mul(4)?;
+            if level_bytes.len() != expected_mip {
+                return None;
+            }
+            stored_mips.push(Arc::from(level_bytes));
+        }
+        if let Some(comp) = &parts.compressed
+            && (comp.width() != parts.width || comp.height() != parts.height)
+        {
+            return None;
+        }
+        Some(Self {
+            width: parts.width,
+            height: parts.height,
+            rgba: Arc::from(parts.rgba),
+            mips_from_cpu_filter: parts.mips_from_cpu_filter && !stored_mips.is_empty(),
+            mips: Arc::from(stored_mips),
+            compressed: parts.compressed,
+            generate_mipmaps: parts.generate_mipmaps,
+            anisotropy: parts.anisotropy.clamp(1, MAX_ANISOTROPY),
+            srgb: parts.srgb,
+            wrap: parts.wrap,
+            filter: parts.filter,
+            content_id: next_content_id(),
+        })
+    }
+
     /// Creates an sRGB RGBA8 texture when `width > 0`, `height > 0`, and `rgba` contains exactly
     /// `width * height * 4` bytes.
     pub fn try_from_rgba8(width: u32, height: u32, rgba: impl Into<Vec<u8>>) -> Option<Self> {
