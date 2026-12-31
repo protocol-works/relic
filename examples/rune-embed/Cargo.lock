@@ -211,6 +211,7 @@ name = "relic"
 version = "0.1.0-dev"
 dependencies = [
  "relic-anim",
+ "relic-audio",
  "relic-character",
  "relic-core",
  "relic-physics",
@@ -219,6 +220,14 @@ dependencies = [
 
 [[package]]
 name = "relic-anim"
+version = "0.1.0-dev"
+dependencies = [
+ "glam",
+ "relic-core",
+]
+
+[[package]]
+name = "relic-audio"
 version = "0.1.0-dev"
 dependencies = [
  "glam",
@@ -259,6 +268,7 @@ name = "relic-example-scenes"
 version = "0.1.0-dev"
 dependencies = [
  "relic-anim",
+ "relic-audio",
  "relic-character",
  "relic-core",
  "relic-physics",

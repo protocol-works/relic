@@ -39,6 +39,7 @@ mod rain_storm;
 mod reflections;
 mod restir_many_lights;
 mod sky_clouds;
+mod spatial_audio;
 mod spectral_caustics;
 mod spectral_materials;
 mod splats;
@@ -96,6 +97,7 @@ pub use rain_storm::RainStorm;
 pub use reflections::Reflections;
 pub use restir_many_lights::RestirManyLights;
 pub use sky_clouds::SkyClouds;
+pub use spatial_audio::SpatialAudioGallery;
 pub use spectral_caustics::SpectralCausticsAtelier;
 pub use spectral_materials::SpectralMaterials;
 pub use splats::GaussianSplats;
@@ -329,6 +331,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: RagdollPhysics::INFO,
         build: || Box::new(RagdollPhysics::new()),
+    },
+    FeatureEntry {
+        info: SpatialAudioGallery::INFO,
+        build: || Box::new(SpatialAudioGallery::new()),
     },
 ];
 

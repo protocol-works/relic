@@ -98,6 +98,9 @@ perf-trace = ["relic-render/perf-trace"]
 # Opt-in character animation, spring inertialization, blend spaces, IK, spring bones, and motion
 # matching (`relic::anim` / `relic-anim`).
 anim = ["dep:relic-anim"]
+# Opt-in 3D spatial audio engine: binaural ITD/ILD panning, Doppler, BVH acoustic occlusion,
+# Schroeder/Moorer reverb zones, and zero-allocation stereo mixing (`relic::audio` / `relic-audio`).
+audio = ["dep:relic-audio"]
 # Opt-in procedural SDF character & creature builder, Dual Surface Nets, Geodesic Voxel Binding,
 # and morphology-agnostic IK locomotion (`relic::character` / `relic-character`); implies `anim`.
 character = ["dep:relic-character", "anim"]
@@ -110,6 +113,7 @@ webp = ["image", "relic-image/webp"]
 
 [dependencies]
 relic-anim = { workspace = true, optional = true }
+relic-audio = { workspace = true, optional = true }
 relic-character = { workspace = true, optional = true }
 relic-core.workspace = true
 relic-image = { workspace = true, optional = true }
