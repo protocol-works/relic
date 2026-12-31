@@ -11,6 +11,7 @@ mod area_lights;
 mod audio_pulse;
 mod baked_light;
 mod batching;
+mod bindless_mdi;
 mod camera_rigs;
 mod character_lab;
 mod character_rig;
@@ -69,6 +70,7 @@ pub use area_lights::AreaLights;
 pub use audio_pulse::{AudioPulse, SynthPattern};
 pub use baked_light::BakedLight;
 pub use batching::Batching;
+pub use bindless_mdi::{BindlessMdiGallery, GalleryLayout};
 pub use camera_rigs::{CameraRigs, RigKind};
 pub use character_lab::{CharacterArchetype, CharacterLab};
 pub use character_rig::CharacterRig;
@@ -335,6 +337,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: SpatialAudioGallery::INFO,
         build: || Box::new(SpatialAudioGallery::new()),
+    },
+    FeatureEntry {
+        info: BindlessMdiGallery::INFO,
+        build: || Box::new(BindlessMdiGallery::new()),
     },
 ];
 

@@ -23,7 +23,7 @@ const INITIAL_INSTANCE_CAPACITY: usize = 16;
 const INITIAL_INDIRECT_CAPACITY: usize = 16;
 
 /// Opaque handle referencing a [`MeshData`] geometry packed inside a [`BindlessDrawBatch`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BindlessMeshId(usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +66,7 @@ const _: () = {
     assert!(std::mem::offset_of!(BindlessDrawInstance, slot_meta) == 96);
 };
 
-const INSTANCE_ATTRS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
+pub(super) const INSTANCE_ATTRS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
     3 => Float32x4,
     4 => Float32x4,
     5 => Float32x4,
@@ -216,11 +216,11 @@ const _: () = {
 #[derive(Debug, Default)]
 pub struct BindlessDrawBatch {
     meshes: Vec<BindlessMeshSlice>,
-    vertices: Vec<GpuVertex>,
-    indices: Vec<u16>,
-    geometry_revision: u64,
-    instances: Vec<BindlessDrawInstance>,
-    indirect_args: Vec<wgpu::DrawIndexedIndirectArgs>,
+    pub(super) vertices: Vec<GpuVertex>,
+    pub(super) indices: Vec<u16>,
+    pub(super) geometry_revision: u64,
+    pub(super) instances: Vec<BindlessDrawInstance>,
+    pub(super) indirect_args: Vec<wgpu::DrawIndexedIndirectArgs>,
 }
 
 impl BindlessDrawBatch {
@@ -276,6 +276,55 @@ impl BindlessDrawBatch {
         self.indirect_args.clear();
     }
 
+    /// Pre-reserves `indirect_draws` and `instances` capacities so frame assembly never reallocates.
+    #[inline]
+    pub(crate) fn reserve_draws(&mut self, indirect_draws: usize, instances: usize) {
+        self.indirect_args.reserve(indirect_draws);
+        self.instances.reserve(instances);
+    }
+
+    /// Appends `instances` produced inline by `emit` as one multi-instance indirect draw command
+    /// for `mesh`, avoiding any temporary intermediate `Vec<BindlessDrawInstance>`.
+    pub(crate) fn push_instanced_with(
+        &mut self,
+        mesh: BindlessMeshId,
+        mut emit: impl FnMut(&mut Vec<BindlessDrawInstance>),
+    ) -> bool {
+        let Some(&slice) = self.meshes.get(mesh.0) else {
+            return false;
+        };
+        let start_len = self.instances.len();
+        let Ok(first_instance) = u32::try_from(start_len) else {
+            return false;
+        };
+        emit(&mut self.instances);
+        let added = self.instances.len().saturating_sub(start_len);
+        if added == 0 {
+            return false;
+        }
+        let Ok(instance_count) = u32::try_from(added) else {
+            self.instances.truncate(start_len);
+            return false;
+        };
+        if first_instance.checked_add(instance_count).is_none()
+            || u32::try_from(self.indirect_args.len())
+                .ok()
+                .and_then(|n| n.checked_add(1))
+                .is_none()
+        {
+            self.instances.truncate(start_len);
+            return false;
+        }
+        self.indirect_args.push(wgpu::DrawIndexedIndirectArgs {
+            index_count: slice.index_count,
+            instance_count,
+            first_index: slice.first_index,
+            base_vertex: slice.base_vertex,
+            first_instance,
+        });
+        true
+    }
+
     /// Appends a single-instance indirect draw command for `mesh` (`false` if `mesh` is invalid
     /// or `u32` instance capacity would overflow).
     #[inline]
@@ -327,6 +376,11 @@ impl BindlessDrawBatch {
         self.meshes.len()
     }
 
+    #[inline]
+    pub(crate) const fn geometry_revision(&self) -> u64 {
+        self.geometry_revision
+    }
+
     /// Number of indirect sub-draw commands queued since the last [`Self::clear_draws`].
     #[inline]
     pub fn draw_count(&self) -> u32 {
@@ -361,19 +415,19 @@ pub struct BindlessMeshPass {
     pipeline: wgpu::RenderPipeline,
     scene_buf: wgpu::Buffer,
     scene_bg: wgpu::BindGroup,
-    vertex_buf: wgpu::Buffer,
-    vertex_cap: usize,
-    index_buf: wgpu::Buffer,
-    index_cap: usize,
-    uploaded_geometry_revision: u64,
-    instance_buf: wgpu::Buffer,
-    instance_cap: usize,
-    indirect_buf: wgpu::Buffer,
-    indirect_cap: usize,
-    count_buf: wgpu::Buffer,
+    pub(super) vertex_buf: wgpu::Buffer,
+    pub(super) vertex_cap: usize,
+    pub(super) index_buf: wgpu::Buffer,
+    pub(super) index_cap: usize,
+    pub(super) uploaded_geometry_revision: u64,
+    pub(super) instance_buf: wgpu::Buffer,
+    pub(super) instance_cap: usize,
+    pub(super) indirect_buf: wgpu::Buffer,
+    pub(super) indirect_cap: usize,
+    pub(super) count_buf: wgpu::Buffer,
     table_capacity: NonZeroU32,
-    supports_mdi_count: bool,
-    active_draw_count: u32,
+    pub(super) supports_mdi_count: bool,
+    pub(super) active_draw_count: u32,
 }
 
 impl BindlessMeshPass {
@@ -570,76 +624,9 @@ impl BindlessMeshPass {
         };
         queue.write_buffer(&self.scene_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        if batch.vertices.is_empty()
-            || batch.indices.is_empty()
-            || batch.instances.is_empty()
-            || batch.indirect_args.is_empty()
-        {
-            self.active_draw_count = 0;
-            return;
-        }
-
-        if self.uploaded_geometry_revision != batch.geometry_revision {
-            if batch.vertices.len() > self.vertex_cap {
-                self.vertex_cap = next_capacity(self.vertex_cap, batch.vertices.len());
-                self.vertex_buf = alloc_buffer::<GpuVertex>(
-                    device,
-                    "relic-bindless-vertices",
-                    self.vertex_cap,
-                    wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                );
-            }
-            if batch.indices.len() > self.index_cap {
-                self.index_cap = next_capacity(self.index_cap, batch.indices.len());
-                self.index_buf = alloc_buffer::<u16>(
-                    device,
-                    "relic-bindless-indices",
-                    self.index_cap,
-                    wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                );
-            }
-            queue.write_buffer(&self.vertex_buf, 0, bytemuck::cast_slice(&batch.vertices));
-            queue.write_buffer(&self.index_buf, 0, bytemuck::cast_slice(&batch.indices));
-            self.uploaded_geometry_revision = batch.geometry_revision;
-        }
-
-        if batch.instances.len() > self.instance_cap {
-            self.instance_cap = next_capacity(self.instance_cap, batch.instances.len());
-            self.instance_buf = alloc_buffer::<BindlessDrawInstance>(
-                device,
-                "relic-bindless-instances",
-                self.instance_cap,
-                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            );
-        }
-        if batch.indirect_args.len() > self.indirect_cap {
-            self.indirect_cap = next_capacity(self.indirect_cap, batch.indirect_args.len());
-            self.indirect_buf = alloc_buffer::<wgpu::DrawIndexedIndirectArgs>(
-                device,
-                "relic-bindless-indirect-args",
-                self.indirect_cap,
-                wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
-            );
-        }
-
-        queue.write_buffer(
-            &self.instance_buf,
-            0,
-            bytemuck::cast_slice(&batch.instances),
-        );
-        queue.write_buffer(
-            &self.indirect_buf,
-            0,
-            bytemuck::cast_slice(&batch.indirect_args),
-        );
-        self.active_draw_count = batch.draw_count();
-        if self.supports_mdi_count {
-            queue.write_buffer(
-                &self.count_buf,
-                0,
-                bytemuck::bytes_of(&self.active_draw_count),
-            );
-        }
+        self.ensure_and_write_batch(device, batch, |buf, bytes| {
+            queue.write_buffer(buf, 0, bytes);
+        });
     }
 
     /// Renders all uploaded sub-draws in **one** bindless texture-array bind and **one**
@@ -656,20 +643,7 @@ impl BindlessMeshPass {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.scene_bg, &[]);
         pass.set_bind_group(1, table_bind_group, &[]);
-        pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
-        pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-        pass.set_index_buffer(self.index_buf.slice(..), wgpu::IndexFormat::Uint16);
-        if self.supports_mdi_count {
-            pass.multi_draw_indexed_indirect_count(
-                &self.indirect_buf,
-                0,
-                &self.count_buf,
-                0,
-                self.active_draw_count,
-            );
-        } else {
-            pass.multi_draw_indexed_indirect(&self.indirect_buf, 0, self.active_draw_count);
-        }
+        self.bind_buffers_and_dispatch(pass);
     }
 
     /// Renders up to `max_count` sub-draws from an external `indirect_buffer` (and GPU
@@ -708,14 +682,7 @@ impl BindlessMeshPass {
     }
 }
 
-fn next_capacity(current: usize, required: usize) -> usize {
-    required
-        .checked_next_power_of_two()
-        .unwrap_or(required)
-        .max(current.saturating_mul(2))
-}
-
-fn alloc_buffer<T>(
+pub(super) fn alloc_buffer<T>(
     device: &wgpu::Device,
     label: &str,
     capacity: usize,

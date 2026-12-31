@@ -727,6 +727,9 @@ impl Renderer {
         let mut active_double_sided: Option<bool> = None;
         let mut active_batch_ptr = 0usize;
         for draw in self.solid_opaque_draws() {
+            if draw.bindless_collapsed {
+                continue;
+            }
             let Some(batch) = self.batches.get_id(draw.batch_id) else {
                 continue;
             };
@@ -784,6 +787,7 @@ impl Renderer {
                 }
             }
         }
+        self.draw_bindless_depth_prepass(&mut pass);
         true
     }
 
@@ -801,7 +805,7 @@ impl Renderer {
         let mut active_double_sided: Option<bool> = None;
         let mut active_batch_ptr = 0usize;
         for draw in self.solid_opaque_draws() {
-            if draw.is_gpu_indirect() {
+            if draw.is_gpu_indirect() || draw.bindless_collapsed {
                 continue;
             }
             let Some(batch) = self.batches.get_id(draw.batch_id) else {
@@ -818,6 +822,7 @@ impl Renderer {
                 &mut active_batch_ptr,
             );
         }
+        self.draw_bindless_depth_prepass(&mut pass);
         true
     }
 

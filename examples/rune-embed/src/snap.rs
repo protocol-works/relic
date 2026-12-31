@@ -17,13 +17,18 @@ pub(crate) fn run_headless_snap(
     size: (u32, u32),
     sim_steps: u32,
 ) -> Result<(), Box<dyn Error>> {
-    let gpu = GpuContext::headless_with(GpuContextOptions::new().with_compute(true))?;
+    let gpu = GpuContext::headless_with(
+        GpuContextOptions::new()
+            .with_compute(true)
+            .with_bindless_textures(true)
+            .with_multi_draw_indirect_count(true),
+    )?;
     let formats = TargetFormats {
         samples: cfg.quality.quality().settings().samples(),
         ..TargetFormats::default()
     };
     let target = OffscreenTarget::new(&gpu.device, size.0, size.1, formats);
-    let mut renderer = Renderer::new(&gpu.device, target.formats());
+    let mut renderer = Renderer::new(&gpu.device, target.formats()).with_bindless_opaque(true);
     let mut compute = Tier4ComputeGpu::default();
     let mut splats = FeatureSplats::default();
     let mut bounce_host = FeatureDynamicBounceHost::default();

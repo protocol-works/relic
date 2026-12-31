@@ -139,6 +139,7 @@ struct MeshDraw {
     solid: bool,
     world_aabb: Option<relic_core::Aabb>,
     gpu_indirect: opaque::GpuIndirectKind,
+    bindless_collapsed: bool,
 }
 
 impl MeshDraw {
@@ -295,6 +296,7 @@ pub struct Renderer {
     solid_opaque_count: usize,
     coverage_opaque_end: usize,
     opaque_bundle: bundles::OpaqueBundleCache,
+    bindless_opaque: bindless_opaque::BindlessOpaqueState,
     opaque_shader_count: usize,
     transmissive_draws: Vec<TransmissiveDraw>,
     sorted_draws: Vec<SortedDraw>,
@@ -470,6 +472,7 @@ impl Renderer {
             solid_opaque_count: 0,
             coverage_opaque_end: 0,
             opaque_bundle: bundles::OpaqueBundleCache::default(),
+            bindless_opaque: bindless_opaque::BindlessOpaqueState::default(),
             opaque_shader_count: 0,
             transmissive_draws: Vec::new(),
             sorted_draws: Vec::new(),
@@ -558,33 +561,6 @@ impl Renderer {
     #[inline]
     pub fn pipeline_cache_data(&self) -> Option<Vec<u8>> {
         self.pipeline_cache.get_data()
-    }
-
-    /// Current [`crate::upload::StagingBelt`] chunk size in bytes used for batched per-frame dynamic
-    /// buffer uploads.
-    #[inline]
-    pub fn staging_belt_chunk_size(&self) -> wgpu::BufferAddress {
-        self.staging_belt_chunk_size
-    }
-
-    /// Sets the [`crate::upload::StagingBelt`] chunk size in bytes for future dynamic buffer uploads
-    /// (clamped to at least 64 KiB and aligned to [`wgpu::COPY_BUFFER_ALIGNMENT`]).
-    pub fn set_staging_belt_chunk_size(&mut self, chunk_size: wgpu::BufferAddress) {
-        let sanitized = crate::upload::sanitize_chunk_size(chunk_size);
-        if sanitized != self.staging_belt_chunk_size {
-            self.staging_belt_chunk_size = sanitized;
-            self.staging_belt = crate::upload::StagingBelt::new(self.device.clone(), sanitized);
-        }
-    }
-
-    /// Recalls any finished staging-belt chunks back to the ring buffer.
-    ///
-    /// [`Self::encode_into`], [`Self::encode_with_composer`], [`Self::render`], and
-    /// [`Self::render_with_composer`] schedule automatic recall on submission via
-    /// `StagingBelt::finish_and_recall_on_submit`, so calling this explicitly is optional and
-    /// harmless.
-    pub fn recall_staging_belt(&mut self) {
-        self.staging_belt.recall();
     }
 
     /// Target formats this renderer is currently compiled for.
@@ -1429,6 +1405,7 @@ impl Renderer {
 
 mod atmosphere;
 mod batch_arena;
+mod bindless_opaque;
 mod bundles;
 mod cache_ops;
 #[cfg(feature = "water")]

@@ -103,9 +103,30 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {{
 }
 
 #[cfg(test)]
-pub(crate) fn cross_backend_wgsl_sources() -> [(&'static str, String); 1] {
-    [(
-        "bindless/mesh_64",
-        build_bindless_mesh_wgsl(clamp_slot_count(BINDLESS_TEXTURE_SLOTS)),
-    )]
+pub(crate) fn cross_backend_wgsl_sources() -> [(&'static str, String); 4] {
+    use super::lit_wgsl::{BINDLESS_DEPTH_PREPASS_WGSL, build_bindless_lit_mesh_wgsl};
+    use crate::light_clusters::MeshShaderCaps;
+
+    let slots = clamp_slot_count(BINDLESS_TEXTURE_SLOTS);
+    [
+        ("bindless/mesh_64", build_bindless_mesh_wgsl(slots)),
+        (
+            "bindless/depth_prepass",
+            BINDLESS_DEPTH_PREPASS_WGSL.to_owned(),
+        ),
+        (
+            "bindless/lit_f32_64",
+            build_bindless_lit_mesh_wgsl(slots, MeshShaderCaps::default()),
+        ),
+        (
+            "bindless/lit_f16_64",
+            build_bindless_lit_mesh_wgsl(
+                slots,
+                MeshShaderCaps {
+                    shader_f16: true,
+                    ..MeshShaderCaps::default()
+                },
+            ),
+        ),
+    ]
 }

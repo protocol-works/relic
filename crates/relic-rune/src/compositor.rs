@@ -85,6 +85,7 @@ impl<S: 'static> RelicCompositor<S> {
         pool.set_default_post_processing(config.default_post_processing);
         pool.set_texture_budget(config.texture_budget);
         pool.set_render_scale(config.render_scale);
+        pool.set_bindless_opaque(config.bindless_opaque);
         Self {
             config,
             device_key: None,

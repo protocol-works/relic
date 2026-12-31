@@ -206,6 +206,13 @@ pub struct RenderStats {
     /// first instance data that changed to the last. A still frame counts nothing for them, and
     /// two nodes moved far apart in one batch count everything drawn between them.
     pub bytes_uploaded: u64,
+    /// Bindless `multi_draw_indexed_indirect` (or `_count`) dispatches recorded in the main
+    /// opaque color pass (`0` unless [`Renderer::set_bindless_opaque`] is enabled on a device
+    /// satisfying [`crate::supports_bindless_textures`]).
+    pub bindless_mdi_calls: u32,
+    /// Individual per-mesh / per-material opaque draw commands collapsed into
+    /// [`Self::bindless_mdi_calls`] (`0` when bindless opaque batching is inactive).
+    pub bindless_collapsed_draws: u32,
     /// Zero-allocation CPU frame-phase timings and render-bundle / pipeline telemetry.
     pub cpu: CpuFrameTimings,
 }
@@ -383,6 +390,7 @@ impl Renderer {
                 .as_ref()
                 .map_or(0, crate::points::PointsPass::compiled_pipeline_count)
             + usize::from(self.ribbons.is_some())
+            + self.bindless_opaque.compiled_pipeline_count()
             + self.vfx.compiled_pipeline_count()
             + caustics_pipelines
             + xr_pipelines;
@@ -442,6 +450,8 @@ impl Renderer {
         self.stats.bind_group_switches = tally.bind_group_switches;
         self.stats.vertex_buffer_switches = tally.vertex_buffer_switches;
         self.stats.bytes_uploaded = bytes_uploaded;
+        self.stats.bindless_mdi_calls = self.bindless_opaque.mdi_calls();
+        self.stats.bindless_collapsed_draws = self.bindless_opaque.collapsed_draws();
         self.stats.active_lights = active_lights as u32;
         self.stats.shadow_tiles = self.shadow_count as u32;
         self.stats.cached_shadow_tiles = self.shadow_cache.cached_count() as u32;
@@ -573,7 +583,13 @@ impl Renderer {
         tally: &mut DrawTally,
     ) {
         let mut mesh_tracker = MeshSwitchTracker::default();
+        if self.bindless_opaque.is_active_this_view() {
+            tally.add_full_switch_draw(self.bindless_opaque.collapsed_triangles(), 2);
+        }
         for d in &self.opaque_draws {
+            if d.bindless_collapsed {
+                continue;
+            }
             tally.add_mesh_draw(&mut mesh_tracker, d, &self.batches);
         }
         #[cfg(feature = "vat")]
@@ -778,7 +794,8 @@ impl Renderer {
             .saturating_add(active_lights.saturating_mul(80))
             .saturating_add(
                 (self.shadow_count as u64).saturating_mul(std::mem::size_of::<glam::Mat4>() as u64),
-            );
+            )
+            .saturating_add(self.bindless_opaque.take_written_bytes());
         for &batch_id in &self.batch_order {
             // Taken, so that a second eye sharing the upload does not count it again.
             if let Some(batch) = self.batches.get_id_mut(batch_id) {

@@ -748,6 +748,7 @@ impl Renderer {
                         solid,
                         world_aabb: draw_bounds,
                         gpu_indirect: GpuIndirectKind::RetainedCompacted,
+                        bindless_collapsed: false,
                     };
                     if material.is_transmissive() {
                         transmissive.push(TransmissiveItem {
@@ -787,6 +788,7 @@ impl Renderer {
                     solid,
                     world_aabb: draw_bounds,
                     gpu_indirect: GpuIndirectKind::Direct,
+                    bindless_collapsed: false,
                 };
                 if material.is_transmissive() {
                     transmissive.push(TransmissiveItem {

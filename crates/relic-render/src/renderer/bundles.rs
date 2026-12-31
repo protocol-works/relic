@@ -255,6 +255,10 @@ impl Renderer {
         h.mix_u64(self.opaque_draws.len() as u64);
 
         for draw in &self.opaque_draws {
+            h.write_bool(draw.bindless_collapsed);
+            if draw.bindless_collapsed {
+                continue;
+            }
             draw.key.hash(&mut h);
             draw.pipeline.hash(&mut h);
             draw.profile.hash(&mut h);
@@ -329,7 +333,10 @@ impl Renderer {
             self.opaque_bundle.pause_for_view();
             return;
         }
-        if !self.opaque_bundle.enabled || self.opaque_draws.is_empty() {
+        if !self.opaque_bundle.enabled
+            || self.opaque_draws.is_empty()
+            || self.opaque_draws.iter().all(|d| d.bindless_collapsed)
+        {
             self.opaque_bundle.active_this_frame = false;
             return;
         }
@@ -376,10 +383,16 @@ impl Renderer {
                     OpaqueColorMode::Solid
                 };
                 for draw in self.solid_opaque_draws() {
+                    if draw.bindless_collapsed {
+                        continue;
+                    }
                     tracked.notify_layout(lit_layout_kind(draw.pipeline, draw.profile));
                     self.draw_mesh_with_state(&mut tracked, draw, solid_mode, &mut mesh_state);
                 }
                 for draw in self.nonsolid_opaque_draws() {
+                    if draw.bindless_collapsed {
+                        continue;
+                    }
                     tracked.notify_layout(lit_layout_kind(draw.pipeline, draw.profile));
                     self.draw_mesh_with_state(
                         &mut tracked,

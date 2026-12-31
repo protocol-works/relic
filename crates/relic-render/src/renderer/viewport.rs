@@ -188,6 +188,20 @@ impl EmbeddedViewport {
         self.renderer.stats()
     }
 
+    /// Enables or disables opt-in bindless texture-array + multi-draw indexed indirect batching
+    /// for opaque meshes on the internal [`Renderer`] (default `false`; see
+    /// [`Renderer::set_bindless_opaque`]).
+    pub fn set_bindless_opaque(&mut self, enabled: bool) {
+        self.renderer.set_bindless_opaque(enabled);
+    }
+
+    /// Whether bindless opaque multi-draw indirect batching has been requested on this viewport
+    /// (see [`Renderer::bindless_opaque`]).
+    #[inline]
+    pub fn bindless_opaque(&self) -> bool {
+        self.renderer.bindless_opaque()
+    }
+
     /// Most recent per-frame CPU stall and GPU resource-creation trace
     /// ([`crate::FrameTrace`]). Always empty with zero runtime overhead in default `--release`
     /// builds without `--features perf-trace`.

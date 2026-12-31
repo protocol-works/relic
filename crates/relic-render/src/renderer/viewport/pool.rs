@@ -42,6 +42,7 @@ pub struct ViewportPool {
     texture_budget: TextureBudget,
     texture_streaming: TextureStreamingConfig,
     render_scale: f32,
+    bindless_opaque: bool,
     color_hook: Option<ColorHook>,
     frame: u64,
 }
@@ -71,6 +72,7 @@ impl ViewportPool {
             texture_budget: TextureBudget::unlimited(),
             texture_streaming: TextureStreamingConfig::default(),
             render_scale: 1.0,
+            bindless_opaque: false,
             color_hook: None,
             frame: 0,
         }
@@ -245,6 +247,7 @@ impl ViewportPool {
         let effective_post = self.slot_post_processing(slot);
         let texture_budget = self.texture_budget;
         let texture_streaming = self.texture_streaming;
+        let bindless_opaque = self.bindless_opaque;
         let color_hook = &self.color_hook;
         let frame = self.frame;
         let kept_textures = &mut self.kept_textures;
@@ -253,6 +256,7 @@ impl ViewportPool {
                 EmbeddedViewport::with_formats_and_post(device, formats, effective_post);
             viewport.set_texture_budget(texture_budget);
             viewport.set_texture_streaming(texture_streaming);
+            viewport.set_bindless_opaque(bindless_opaque);
             viewport.renderer_mut().set_color_hook(color_hook.clone());
             if let Some(kept) = kept_textures.remove(&slot) {
                 viewport.renderer_mut().adopt_kept_textures(kept);
@@ -312,6 +316,26 @@ impl ViewportPool {
         self.slots
             .get(&slot)
             .map(|entry| entry.viewport.texture_streaming_stats())
+    }
+
+    /// Enables or disables opt-in bindless texture-array + multi-draw indexed indirect batching
+    /// for all existing and future viewport slots in this pool (default `false`; see
+    /// [`Renderer::set_bindless_opaque`]).
+    pub fn set_bindless_opaque(&mut self, enabled: bool) {
+        if self.bindless_opaque == enabled {
+            return;
+        }
+        self.bindless_opaque = enabled;
+        for entry in self.slots.values_mut() {
+            entry.viewport.set_bindless_opaque(enabled);
+        }
+    }
+
+    /// Whether bindless opaque multi-draw indirect batching is requested on this pool (see
+    /// [`Renderer::bindless_opaque`]).
+    #[inline]
+    pub fn bindless_opaque(&self) -> bool {
+        self.bindless_opaque
     }
 
     /// Installs, replaces or removes the colour hook of every existing and future slot, also after
@@ -692,6 +716,12 @@ impl ViewportPool {
                 .saturating_add(s.vertex_buffer_switches);
             total.reused_instances = total.reused_instances.saturating_add(s.reused_instances);
             total.bytes_uploaded = total.bytes_uploaded.saturating_add(s.bytes_uploaded);
+            total.bindless_mdi_calls = total
+                .bindless_mdi_calls
+                .saturating_add(s.bindless_mdi_calls);
+            total.bindless_collapsed_draws = total
+                .bindless_collapsed_draws
+                .saturating_add(s.bindless_collapsed_draws);
             total.cpu.prepare_us = total.cpu.prepare_us.saturating_add(s.cpu.prepare_us);
             total.cpu.graph_us = total.cpu.graph_us.saturating_add(s.cpu.graph_us);
             total.cpu.collect_us = total.cpu.collect_us.saturating_add(s.cpu.collect_us);
