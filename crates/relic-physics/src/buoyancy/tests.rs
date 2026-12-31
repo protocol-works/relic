@@ -282,3 +282,33 @@ fn flow_current_drifts_floating_body_and_coupled_simulation_is_bit_exact() {
     };
     assert_eq!(run(), run());
 }
+
+#[test]
+fn light_flat_hull_dropped_on_calm_water_settles_to_sleep_with_and_without_wake_feedback() {
+    let he = Vec3::new(0.5, 0.2, 1.35);
+    for (wake_coupling, step_hz) in [(0.0_f32, 60.0_f32), (1.0, 60.0), (0.0, 30.0), (1.0, 120.0)] {
+        let mut world = PhysicsWorld::new();
+        let mut water = ShallowWaterField::new(
+            ShallowWaterConfig::new()
+                .with_world_size(Vec2::splat(12.0))
+                .with_grid(48, 48),
+        );
+        let shape = PhysicsShape::box_shape(he);
+        let id = world.add_body(RigidBody::dynamic(shape.clone(), 190.0).with_xyz(0.0, 0.1, 0.0));
+        let hull = [BuoyantBody::from_shape(id, &shape)
+            .with_config(BuoyancyConfig::new().with_wake_coupling(wake_coupling))];
+        let dt = 1.0 / step_hz;
+        for _ in 0..(20.0 * step_hz) as u32 {
+            apply_buoyancy_step(&mut world, &mut water, &hull, dt);
+            water.step(dt);
+            world.step(dt);
+        }
+        let body = world.body(id).expect("raft");
+        assert!(
+            body.sleeping && water.is_at_rest(),
+            "coupling {wake_coupling} at {step_hz} Hz still moves after 20 s: v={} peak={}",
+            body.linear_velocity,
+            water.peak_wave_height()
+        );
+    }
+}
