@@ -317,6 +317,14 @@ fn kinds() -> Vec<(&'static str, Add)> {
         kinds.push(("strand", tiles_of(red().with_strand(strand))));
     }
     kinds.push((
+        "marschner hair",
+        tiles_of(red().with_marschner_hair(relic_core::MarschnerHairParams::auburn())),
+    ));
+    kinds.push((
+        "cornea eye",
+        tiles_of(red().with_eye(relic_core::EyeParams::amber())),
+    ));
+    kinds.push((
         "skinned glass",
         Box::new(move |scene, at| {
             scene.add_mesh(tile(at - Vec3::Y * 0.3, unlit(white())));

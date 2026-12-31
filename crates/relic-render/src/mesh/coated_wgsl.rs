@@ -96,7 +96,7 @@ pub(crate) const COATED_SURFACE_INSTANCE_ATTRS: [wgpu::VertexAttribute; 10] = [
     },
 ];
 
-const COATED_HEADER_WGSL: &str = r#"
+pub(crate) const COATED_HEADER_WGSL: &str = r#"
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
 
@@ -311,16 +311,16 @@ fn vs_main(v: VertIn) -> VertOut {
 }
 "#;
 
-const COATED_SOLID_ALPHA_WGSL: &str =
+pub(crate) const COATED_SOLID_ALPHA_WGSL: &str =
     "    let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);";
 
-const COATED_CUTOUT_DISCARD_WGSL: &str = r#"    let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
+pub(crate) const COATED_CUTOUT_DISCARD_WGSL: &str = r#"    let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
     if (cutout_discard_test(alpha, in.packed_cutoff, duv1, duv2, u.irr_fog.y)) {
         discard;
         return vec4<f32>(0.0);
     }"#;
 
-const COATED_CUTOUT_COVERAGE_WGSL: &str = r#"    let raw_cutout_alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
+pub(crate) const COATED_CUTOUT_COVERAGE_WGSL: &str = r#"    let raw_cutout_alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
     let alpha = coverage_alpha(
         raw_cutout_alpha, in.packed_cutoff, duv1, duv2, u.irr_fog.y,
     );
@@ -329,7 +329,7 @@ const COATED_CUTOUT_COVERAGE_WGSL: &str = r#"    let raw_cutout_alpha = clamp(in
         return vec4<f32>(0.0);
     }"#;
 
-const COATED_CUTOUT_HELPERS_WGSL: &str = r#"
+pub(crate) const COATED_CUTOUT_HELPERS_WGSL: &str = r#"
 fn unpack_alpha_cutoff(packed: f32) -> vec2<f32> {
     if (packed >= 0.0) {
         return vec2<f32>(packed, 0.0);
@@ -376,9 +376,10 @@ fn cutout_discard_test(
 }
 "#;
 
-const COATED_SOLID_SHADOW_FADE_WGSL: &str = "    let shadow_mode = in.emissive_fog_shadow_ao.z;";
+pub(crate) const COATED_SOLID_SHADOW_FADE_WGSL: &str =
+    "    let shadow_mode = in.emissive_fog_shadow_ao.z;";
 
-const COATED_DITHER_SHADOW_FADE_WGSL: &str = r#"    let raw_shadow_fade = in.emissive_fog_shadow_ao.z;
+pub(crate) const COATED_DITHER_SHADOW_FADE_WGSL: &str = r#"    let raw_shadow_fade = in.emissive_fog_shadow_ao.z;
     var shadow_mode = raw_shadow_fade;
     if (abs(raw_shadow_fade) >= 3.5) {
         let mag = abs(raw_shadow_fade) - 4.0;
@@ -977,9 +978,9 @@ macro_rules! coated_fragment_tail_body_wgsl {
 }
 
 #[cfg(not(feature = "virtual-shadows"))]
-const COATED_FRAGMENT_TAIL_WGSL: &str = coated_fragment_tail_body_wgsl!();
+pub(crate) const COATED_FRAGMENT_TAIL_WGSL: &str = coated_fragment_tail_body_wgsl!();
 #[cfg(feature = "virtual-shadows")]
-const COATED_FRAGMENT_TAIL_WGSL: &str = concat!(
+pub(crate) const COATED_FRAGMENT_TAIL_WGSL: &str = concat!(
     "\n        lo = apply_vsm_debug_overlay(lo, in.world_pos);",
     coated_fragment_tail_body_wgsl!(),
 );
@@ -1007,6 +1008,40 @@ impl AreaLightLtc {
     #[inline]
     pub(crate) const fn is_included(self) -> bool {
         matches!(self, Self::Included)
+    }
+}
+
+/// Patches `(header, vertex)` with the opt-in GPU vertex-shader foliage wind uniforms and hooks
+/// when `--features foliage-wind` is active, or passes them through unchanged otherwise.
+pub(crate) fn apply_foliage_wind_header_and_vertex(
+    base_header: &str,
+    base_vertex: &str,
+) -> (String, &'static str, String) {
+    #[cfg(not(feature = "foliage-wind"))]
+    {
+        (base_header.to_owned(), "", base_vertex.to_owned())
+    }
+    #[cfg(feature = "foliage-wind")]
+    {
+        use super::super::wind_wgsl::{WIND_HELPERS_WGSL, WIND_UNIFORM_FIELDS_WGSL};
+        (
+            base_header.replace(
+                "    shadow_pcss_radii: array<vec4<f32>, 4>,\n};",
+                &format!(
+                    "    shadow_pcss_radii: array<vec4<f32>, 4>,\n{WIND_UNIFORM_FIELDS_WGSL}}};"
+                ),
+            ),
+            WIND_HELPERS_WGSL,
+            base_vertex
+                .replace(
+                    "    let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);",
+                    "    let rw = unpack_rim_wind(v.inst_material.y);\n    let base_world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);\n    let world_pos = apply_foliage_wind(v.pos, v.uv, base_world_pos, v.inst_pos_emissive.xyz, rw.y);",
+                )
+                .replace(
+                    "    out.mat_params = v.inst_material;",
+                    "    out.mat_params = vec4<f32>(v.inst_material.x, rw.x, v.inst_material.z, v.inst_material.w);",
+                ),
+        )
     }
 }
 
@@ -1060,30 +1095,8 @@ pub(crate) fn build_coated_surface_mesh_wgsl_for(
     } else {
         COATED_VERTEX_WGSL
     };
-    #[cfg(not(feature = "foliage-wind"))]
-    let (header, wind_helpers, vertex) = (COATED_HEADER_WGSL, "", base_vertex);
-    #[cfg(feature = "foliage-wind")]
-    let (header, wind_helpers, vertex) = {
-        use super::super::wind_wgsl::{WIND_HELPERS_WGSL, WIND_UNIFORM_FIELDS_WGSL};
-        (
-            COATED_HEADER_WGSL.replace(
-                "    shadow_pcss_radii: array<vec4<f32>, 4>,\n};",
-                &format!(
-                    "    shadow_pcss_radii: array<vec4<f32>, 4>,\n{WIND_UNIFORM_FIELDS_WGSL}}};"
-                ),
-            ),
-            WIND_HELPERS_WGSL,
-            base_vertex
-                .replace(
-                    "    let world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);",
-                    "    let rw = unpack_rim_wind(v.inst_material.y);\n    let base_world_pos = v.inst_pos_emissive.xyz + quat_rotate(v.inst_rot, scaled);\n    let world_pos = apply_foliage_wind(v.pos, v.uv, base_world_pos, v.inst_pos_emissive.xyz, rw.y);",
-                )
-                .replace(
-                    "    out.mat_params = v.inst_material;",
-                    "    out.mat_params = vec4<f32>(v.inst_material.x, rw.x, v.inst_material.z, v.inst_material.w);",
-                ),
-        )
-    };
+    let (header, wind_helpers, vertex) =
+        apply_foliage_wind_header_and_vertex(COATED_HEADER_WGSL, base_vertex);
     let enables = wgsl_enable_directives(caps);
     let cluster_init = light_cluster_uniform_init_wgsl(caps.subgroups);
     let shared_env = if area_lights {

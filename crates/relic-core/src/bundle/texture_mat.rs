@@ -3,7 +3,10 @@
 
 use super::wire::{ByteReader, ByteWriter};
 use super::{BundleEntryKind, BundleError};
-use crate::material::{BlendMode, DetailMap, Parallax, StandardMaterial, SurfaceWeathering};
+use crate::material::{
+    BlendMode, DetailMap, EyeParams, MarschnerHairParams, Parallax, StandardMaterial,
+    SurfaceWeathering,
+};
 use crate::texture::{
     CompressedFormat, CompressedTexture, CookedTextureParts, MAX_ANISOTROPY, Texture2D,
     TextureFilter, TextureId, TextureWrap, full_mip_level_count, mip_extent,
@@ -25,6 +28,8 @@ const MAT_EXT_DETAIL_MAP: u8 = 1 << 0;
 const MAT_EXT_PARALLAX: u8 = 1 << 1;
 const MAT_EXT_WEATHERING: u8 = 1 << 2;
 const MAT_EXT_STRAND: u8 = 1 << 3;
+const MAT_EXT_MARSCHNER_HAIR: u8 = 1 << 4;
+const MAT_EXT_EYE: u8 = 1 << 5;
 
 /// Maximum single-texture RGBA8 base pixel count accepted from a `.relicpack` buffer (`2^26`,
 /// matching [`crate::MAX_PNG_PIXELS`], i.e. `8192 × 8192` = `256` MiB).
@@ -430,6 +435,12 @@ pub(super) fn encode_material(mat: &StandardMaterial) -> Vec<u8> {
     if mat.strand.is_some() {
         ext_mask |= MAT_EXT_STRAND;
     }
+    if mat.marschner_hair.is_some() {
+        ext_mask |= MAT_EXT_MARSCHNER_HAIR;
+    }
+    if mat.eye.is_some() {
+        ext_mask |= MAT_EXT_EYE;
+    }
 
     w.write_u8(encode_blend_mode(mat.blend_mode));
     w.write_u8(bools);
@@ -526,6 +537,28 @@ pub(super) fn encode_material(mat: &StandardMaterial) -> Vec<u8> {
         w.write_f32(st.velvet_fuzz);
         w.write_f32(st.tangent_rotation);
     }
+    if let Some(mh) = &mat.marschner_hair {
+        w.write_f32(mh.melanin);
+        w.write_f32(mh.melanin_redness);
+        w.write_f32_3(mh.dye_color);
+        w.write_f32(mh.roughness);
+        w.write_f32(mh.azimuthal_roughness);
+        w.write_f32(mh.cuticle_tilt);
+        w.write_f32(mh.ior);
+        w.write_f32(mh.multi_scatter);
+    }
+    if let Some(ey) = &mat.eye {
+        w.write_f32_3(ey.iris_color);
+        w.write_f32_3(ey.iris_outer_color);
+        w.write_f32_3(ey.sclera_color);
+        w.write_f32(ey.pupil_radius);
+        w.write_f32(ey.iris_radius);
+        w.write_f32(ey.cornea_ior);
+        w.write_f32(ey.iris_depth);
+        w.write_f32(ey.limbus_darkness);
+        w.write_f32(ey.caustic_intensity);
+        w.write_f32(ey.wetness);
+    }
 
     w.into_inner()
 }
@@ -545,7 +578,12 @@ pub(super) fn decode_material(bytes: &[u8]) -> Result<StandardMaterial, BundleEr
         | MAT_BOOL_ALPHA_TO_COVERAGE
         | MAT_BOOL_SHADOW_CATCHER
         | MAT_BOOL_HEX_TILING;
-    let known_exts = MAT_EXT_DETAIL_MAP | MAT_EXT_PARALLAX | MAT_EXT_WEATHERING | MAT_EXT_STRAND;
+    let known_exts = MAT_EXT_DETAIL_MAP
+        | MAT_EXT_PARALLAX
+        | MAT_EXT_WEATHERING
+        | MAT_EXT_STRAND
+        | MAT_EXT_MARSCHNER_HAIR
+        | MAT_EXT_EYE;
     if (bools & !known_bools) != 0 || (ext_mask & !known_exts) != 0 {
         return Err(r.corrupt("unsupported material flags or extensions"));
     }
@@ -702,6 +740,38 @@ pub(super) fn decode_material(bytes: &[u8]) -> Result<StandardMaterial, BundleEr
             secondary_strength,
             velvet_fuzz,
             tangent_rotation,
+        );
+    }
+    if ext_mask & MAT_EXT_MARSCHNER_HAIR != 0 {
+        mat.marschner_hair = Some(
+            MarschnerHairParams {
+                melanin: r.read_f32()?,
+                melanin_redness: r.read_f32()?,
+                dye_color: r.read_f32_3()?,
+                roughness: r.read_f32()?,
+                azimuthal_roughness: r.read_f32()?,
+                cuticle_tilt: r.read_f32()?,
+                ior: r.read_f32()?,
+                multi_scatter: r.read_f32()?,
+            }
+            .clamped(),
+        );
+    }
+    if ext_mask & MAT_EXT_EYE != 0 {
+        mat.eye = Some(
+            EyeParams {
+                iris_color: r.read_f32_3()?,
+                iris_outer_color: r.read_f32_3()?,
+                sclera_color: r.read_f32_3()?,
+                pupil_radius: r.read_f32()?,
+                iris_radius: r.read_f32()?,
+                cornea_ior: r.read_f32()?,
+                iris_depth: r.read_f32()?,
+                limbus_darkness: r.read_f32()?,
+                caustic_intensity: r.read_f32()?,
+                wetness: r.read_f32()?,
+            }
+            .clamped(),
         );
     }
 

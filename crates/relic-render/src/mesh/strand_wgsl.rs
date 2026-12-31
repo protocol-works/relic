@@ -1,6 +1,10 @@
 //! Opt-in dual-lobe anisotropic strand (Kajiya–Kay / Marschner) and grazing Charlie microfiber
 //! velvet WGSL helpers and shader patching for [`InstancedMeshPass`](super::InstancedMeshPass).
 //!
+//! Full physically-based 3-lobe Marschner / Chiang 2016 (`R / TT / TRT`) hair and cornea/iris eye
+//! shading live in [`super::hair_eye_wgsl`] under their own dedicated [`super::MeshShadingProfile`]
+//! pipelines so standard and physical materials pay zero extra ALU or register cost.
+//!
 //! Compiled only when `--features pbr-strand` is enabled so default / slim `wasm32` builds pay
 //! zero shader or code-size overhead. Strand materials are routed exclusively to
 //! `MeshShadingProfile::FullPhysical`, so non-strand materials on `Lean*` / `CoatedSurface` pay

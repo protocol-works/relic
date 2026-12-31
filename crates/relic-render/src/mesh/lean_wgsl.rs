@@ -49,6 +49,14 @@ pub(crate) enum MeshShadingProfile {
     /// wetness, stochastic glints, shadow catchers, and optional `@group(2)` surface detail.
     #[default]
     FullPhysical,
+    /// Pipeline-specialized Marschner / Chiang 2016 3-lobe (`R / TT / TRT`) hair fiber shader
+    /// with eumelanin/pheomelanin + dye absorption, cuticle tilt shifts, azimuthal caustics,
+    /// backlit TT forward-scattering, and Zinke dual-scattering energy compensation.
+    MarschnerHair,
+    /// Pipeline-specialized anatomical cornea/iris eye shader with Snell corneal dome refraction,
+    /// recessed iris anterior-chamber parallax, dilated pupil masking, radial iris stroma fibers,
+    /// limbus darkening, key-light concave iris bowl caustics, and wet tear-film meniscus.
+    CorneaEye,
     /// Coated and micro-surface PBR shader supporting clearcoat, wetness, Charlie velvet sheen,
     /// stochastic glints, custom dielectric IOR, and optional `@group(2)` `DetailMap` /
     /// `Parallax` / `hex_tiling`, dropping `transmission_grab`, Beer–Lambert volume absorption,

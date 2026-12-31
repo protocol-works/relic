@@ -16,6 +16,7 @@ mod biome_scatter;
 mod camera_rigs;
 mod character_lab;
 mod character_rig;
+mod character_shading;
 mod cine_sequencer;
 mod cloud_godrays;
 mod destruction;
@@ -83,6 +84,7 @@ pub use biome_scatter::BiomeScatterVista;
 pub use camera_rigs::{CameraRigs, RigKind};
 pub use character_lab::{CharacterArchetype, CharacterLab};
 pub use character_rig::CharacterRig;
+pub use character_shading::{CharacterIrisPreset, CharacterShading};
 pub use cine_sequencer::{CineSequencerScene, CineViewMode};
 pub use cloud_godrays::CloudGodRaysSanctuary;
 pub use destruction::{DestructionMaterial, VoronoiDestruction};
@@ -389,6 +391,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: NaniteVisbufCourtyard::INFO,
         build: || Box::new(NaniteVisbufCourtyard::new()),
+    },
+    FeatureEntry {
+        info: CharacterShading::INFO,
+        build: || Box::new(CharacterShading::new()),
     },
 ];
 

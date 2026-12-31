@@ -24,6 +24,7 @@ use crate::light_clusters::{LIGHT_CLUSTER_BINDING, cluster_texture_entry};
 use crate::texture::sampled_texture_entry;
 
 use super::depth_wgsl::{DEPTH_INSTANCE_ATTRS, DEPTH_VERTEX_ATTRS, MeshColorMode, OpaqueColorMode};
+use super::hair_eye_wgsl::{build_cornea_eye_mesh_wgsl_with, build_marschner_hair_mesh_wgsl_with};
 #[cfg(feature = "xr")]
 use super::lean_wgsl::coated::build_coated_surface_mesh_wgsl_with;
 use super::lean_wgsl::coated::{
@@ -72,7 +73,10 @@ pub(crate) const fn lit_layout_kind(
         | MeshShadingProfile::LeanTextured
         | MeshShadingProfile::LeanTranslucent
         | MeshShadingProfile::LeanTransmissive => LitPipelineLayoutKind::Standard,
-        MeshShadingProfile::CoatedSurface | MeshShadingProfile::FullPhysical => {
+        MeshShadingProfile::CoatedSurface
+        | MeshShadingProfile::MarschnerHair
+        | MeshShadingProfile::CorneaEye
+        | MeshShadingProfile::FullPhysical => {
             if key.surface_detail {
                 LitPipelineLayoutKind::Detail
             } else {
@@ -102,6 +106,10 @@ pub(crate) struct SharedMeshResources {
     /// Coated & micro-surface PBR shader variants (`MeshShadingProfile::CoatedSurface`), indexed
     /// by [`shader_index`].
     coated_shaders: [OnceLock<wgpu::ShaderModule>; 6],
+    /// Pipeline-specialized Marschner / Chiang 2016 hair shaders (`MeshShadingProfile::MarschnerHair`).
+    marschner_hair_shaders: [OnceLock<wgpu::ShaderModule>; 6],
+    /// Pipeline-specialized Snell cornea/iris eye shaders (`MeshShadingProfile::CorneaEye`).
+    cornea_eye_shaders: [OnceLock<wgpu::ShaderModule>; 6],
     /// Lean untextured `StandardMaterial` shaders indexed by `solid as usize`.
     lean_untextured_shaders: [OnceLock<wgpu::ShaderModule>; 2],
     /// Lean textured `StandardMaterial` shaders indexed by `if solid { 2 } else { coverage as usize }`.
@@ -115,11 +123,10 @@ pub(crate) struct SharedMeshResources {
     /// Lazily-allocated LTC area-light shader variants for `CoatedSurface`, `LeanUntextured`, and
     /// `LeanTextured` (untouched when no area lights exist in the scene).
     ltc_shaders: OnceLock<Box<LtcMeshShaders>>,
-    /// Patched `VK_KHR_multiview` lit shader variants across all 7 [`MeshShadingProfile`]s
-    /// (`6 + 6 + 2 + 3 + 3 + 3 + 3 = 26` slots), compiled at most once per process and shared
-    /// across pipeline permutations and runtime MSAA sample-count switches.
+    /// Patched `VK_KHR_multiview` lit shader variants across all 9 [`MeshShadingProfile`]s
+    /// (`6 + 6 + 2 + 3 + 3 + 3 + 3 + 6 + 6 = 38` slots), compiled at most once per process.
     #[cfg(feature = "xr")]
-    multiview_shaders: [OnceLock<wgpu::ShaderModule>; 26],
+    multiview_shaders: [OnceLock<wgpu::ShaderModule>; 38],
 }
 
 #[derive(Debug)]
@@ -165,6 +172,8 @@ const fn multiview_shader_slot(
         MeshShadingProfile::LeanTranslucent => 17 + tri_slot,
         MeshShadingProfile::LeanTransmissive => 20 + tri_slot,
         MeshShadingProfile::Unlit => 23 + tri_slot,
+        MeshShadingProfile::MarschnerHair => 26 + shader_index(solid, coverage, detail),
+        MeshShadingProfile::CorneaEye => 32 + shader_index(solid, coverage, detail),
     }
 }
 
@@ -292,6 +301,8 @@ impl SharedMeshResources {
             detail_layout,
             shaders: std::array::from_fn(|_| OnceLock::new()),
             coated_shaders: std::array::from_fn(|_| OnceLock::new()),
+            marschner_hair_shaders: std::array::from_fn(|_| OnceLock::new()),
+            cornea_eye_shaders: std::array::from_fn(|_| OnceLock::new()),
             lean_untextured_shaders: std::array::from_fn(|_| OnceLock::new()),
             lean_textured_shaders: std::array::from_fn(|_| OnceLock::new()),
             lean_translucent_shaders: std::array::from_fn(|_| OnceLock::new()),
@@ -393,6 +404,12 @@ impl SharedMeshResources {
                 MeshShadingProfile::CoatedSurface => {
                     build_coated_surface_mesh_wgsl_with(solid, coverage, detail, caps)
                 }
+                MeshShadingProfile::MarschnerHair => {
+                    build_marschner_hair_mesh_wgsl_with(solid, coverage, detail, caps)
+                }
+                MeshShadingProfile::CorneaEye => {
+                    build_cornea_eye_mesh_wgsl_with(solid, coverage, detail, caps)
+                }
                 MeshShadingProfile::LeanTextured => {
                     build_lean_textured_mesh_wgsl_with(solid, coverage, caps)
                 }
@@ -429,6 +446,10 @@ impl SharedMeshResources {
         match profile {
             MeshShadingProfile::FullPhysical => self.shader(solid, coverage, detail),
             MeshShadingProfile::CoatedSurface => self.coated_shader(solid, coverage, detail, ltc),
+            MeshShadingProfile::MarschnerHair => {
+                self.marschner_hair_shader(solid, coverage, detail)
+            }
+            MeshShadingProfile::CorneaEye => self.cornea_eye_shader(solid, coverage, detail),
             MeshShadingProfile::LeanTextured => {
                 self.lean_textured_shader(solid, coverage, area_lights)
             }
@@ -490,6 +511,38 @@ impl SharedMeshResources {
                 ltc,
             );
             crate::shader_module::create(&self.device, label, &src, self.hook_shader(), None)
+        })
+    }
+
+    fn marschner_hair_shader(
+        &self,
+        solid: bool,
+        coverage: bool,
+        detail: bool,
+    ) -> &wgpu::ShaderModule {
+        self.marschner_hair_shaders[shader_index(solid, coverage, detail)].get_or_init(|| {
+            let src =
+                build_marschner_hair_mesh_wgsl_with(solid, coverage, detail, self.shader_caps());
+            crate::shader_module::create(
+                &self.device,
+                "relic-mesh-marschner-hair-shader",
+                &src,
+                self.hook_shader(),
+                None,
+            )
+        })
+    }
+
+    fn cornea_eye_shader(&self, solid: bool, coverage: bool, detail: bool) -> &wgpu::ShaderModule {
+        self.cornea_eye_shaders[shader_index(solid, coverage, detail)].get_or_init(|| {
+            let src = build_cornea_eye_mesh_wgsl_with(solid, coverage, detail, self.shader_caps());
+            crate::shader_module::create(
+                &self.device,
+                "relic-mesh-cornea-eye-shader",
+                &src,
+                self.hook_shader(),
+                None,
+            )
         })
     }
 
@@ -586,12 +639,14 @@ impl SharedMeshResources {
 
 const STANDARD_PIPELINE_SLOTS: usize = 4 * MeshPipelineKey::KEY_COUNT;
 const SOLID_PIPELINE_SLOTS: usize = 12;
-const COATED_BASE_SLOT: usize = STANDARD_PIPELINE_SLOTS + SOLID_PIPELINE_SLOTS;
+const DETAIL_SET_SLOTS: usize = STANDARD_PIPELINE_SLOTS + SOLID_PIPELINE_SLOTS;
+const COATED_BASE_SLOT: usize = DETAIL_SET_SLOTS;
+const MARSCHNER_HAIR_BASE_SLOT: usize = COATED_BASE_SLOT + DETAIL_SET_SLOTS;
+const CORNEA_EYE_BASE_SLOT: usize = MARSCHNER_HAIR_BASE_SLOT + DETAIL_SET_SLOTS;
 const LEAN_TEXTURED_PIPELINE_SLOTS: usize = 2 * MeshPipelineKey::KEY_COUNT;
 const LEAN_SOLID_PIPELINE_SLOTS: usize = 6;
 const LEAN_SET_SLOTS: usize = LEAN_TEXTURED_PIPELINE_SLOTS + LEAN_SOLID_PIPELINE_SLOTS;
-const LEAN_TEXTURED_BASE_SLOT: usize =
-    COATED_BASE_SLOT + STANDARD_PIPELINE_SLOTS + SOLID_PIPELINE_SLOTS;
+const LEAN_TEXTURED_BASE_SLOT: usize = CORNEA_EYE_BASE_SLOT + DETAIL_SET_SLOTS;
 const LEAN_TRANSLUCENT_BASE_SLOT: usize = LEAN_TEXTURED_BASE_SLOT + LEAN_SET_SLOTS;
 const LEAN_TRANSMISSIVE_BASE_SLOT: usize = LEAN_TRANSLUCENT_BASE_SLOT + LEAN_SET_SLOTS;
 const UNLIT_BASE_SLOT: usize = LEAN_TRANSMISSIVE_BASE_SLOT + LEAN_SET_SLOTS;
@@ -599,6 +654,48 @@ const LEAN_UNTEXTURED_PIPELINE_SLOTS: usize = MeshPipelineKey::KEY_COUNT;
 const LEAN_UNTEXTURED_BASE_SLOT: usize = UNLIT_BASE_SLOT + LEAN_SET_SLOTS;
 const TOTAL_LIT_PIPELINE_SLOTS: usize =
     LEAN_UNTEXTURED_BASE_SLOT + LEAN_UNTEXTURED_PIPELINE_SLOTS + LEAN_SOLID_PIPELINE_SLOTS;
+
+#[derive(Debug)]
+struct DetailPipelineSet {
+    standard: [OnceLock<wgpu::RenderPipeline>; STANDARD_PIPELINE_SLOTS],
+    solid: [OnceLock<wgpu::RenderPipeline>; SOLID_PIPELINE_SLOTS],
+}
+
+impl DetailPipelineSet {
+    fn new() -> Self {
+        Self {
+            standard: std::array::from_fn(|_| OnceLock::new()),
+            solid: std::array::from_fn(|_| OnceLock::new()),
+        }
+    }
+
+    fn compiled_count(&self) -> usize {
+        self.standard.iter().filter(|s| s.get().is_some()).count()
+            + self.solid.iter().filter(|s| s.get().is_some()).count()
+    }
+
+    fn slot(base: usize, key: MeshPipelineKey, opaque: OpaqueColorMode, coverage: bool) -> usize {
+        match opaque {
+            OpaqueColorMode::Standard => {
+                base + key.index()
+                    + shader_index(false, coverage, key.surface_detail) * MeshPipelineKey::KEY_COUNT
+            }
+            solid => base + STANDARD_PIPELINE_SLOTS + SharedMeshPipelines::solid_slot(key, solid),
+        }
+    }
+
+    fn has(&self, key: MeshPipelineKey, opaque: OpaqueColorMode, coverage: bool) -> bool {
+        match opaque {
+            OpaqueColorMode::Standard => self.standard[key.index()
+                + shader_index(false, coverage, key.surface_detail) * MeshPipelineKey::KEY_COUNT]
+                .get()
+                .is_some(),
+            solid => self.solid[SharedMeshPipelines::solid_slot(key, solid)]
+                .get()
+                .is_some(),
+        }
+    }
+}
 
 #[derive(Debug)]
 struct LeanPipelineSet {
@@ -705,6 +802,10 @@ pub(crate) struct SharedMeshPipelines {
     coated_pipelines: [OnceLock<wgpu::RenderPipeline>; STANDARD_PIPELINE_SLOTS],
     /// `CoatedSurface` solid pipelines (`(mode << 2) | (detail << 1) | double_sided`).
     coated_solid_pipelines: [OnceLock<wgpu::RenderPipeline>; SOLID_PIPELINE_SLOTS],
+    /// Pipeline-specialized Marschner hair pipelines (`MeshShadingProfile::MarschnerHair`).
+    marschner_hair: DetailPipelineSet,
+    /// Pipeline-specialized Snell cornea/iris eye pipelines (`MeshShadingProfile::CorneaEye`).
+    cornea_eye: DetailPipelineSet,
     /// Lean textured `StandardMaterial` pipelines (`coverage` × `KEY_COUNT` + solid).
     lean_textured: LeanPipelineSet,
     /// Lean translucent `StandardMaterial` pipelines (`coverage` × `KEY_COUNT` + solid).
@@ -768,6 +869,8 @@ impl SharedMeshPipelines {
             solid_pipelines: std::array::from_fn(|_| OnceLock::new()),
             coated_pipelines: std::array::from_fn(|_| OnceLock::new()),
             coated_solid_pipelines: std::array::from_fn(|_| OnceLock::new()),
+            marschner_hair: DetailPipelineSet::new(),
+            cornea_eye: DetailPipelineSet::new(),
             lean_textured: LeanPipelineSet::new(),
             lean_translucent: LeanPipelineSet::new(),
             lean_transmissive: LeanPipelineSet::new(),
@@ -793,6 +896,8 @@ impl SharedMeshPipelines {
             + count(&self.solid_pipelines)
             + count(&self.coated_pipelines)
             + count(&self.coated_solid_pipelines)
+            + self.marschner_hair.compiled_count()
+            + self.cornea_eye.compiled_count()
             + self.lean_textured.compiled_count()
             + self.lean_translucent.compiled_count()
             + self.lean_transmissive.compiled_count()
@@ -848,6 +953,12 @@ impl SharedMeshPipelines {
                         COATED_BASE_SLOT + STANDARD_PIPELINE_SLOTS + Self::solid_slot(key, solid)
                     }
                 },
+                MeshShadingProfile::MarschnerHair => {
+                    DetailPipelineSet::slot(MARSCHNER_HAIR_BASE_SLOT, key, mode.opaque, coverage)
+                }
+                MeshShadingProfile::CorneaEye => {
+                    DetailPipelineSet::slot(CORNEA_EYE_BASE_SLOT, key, mode.opaque, coverage)
+                }
                 MeshShadingProfile::LeanTextured => {
                     LeanPipelineSet::slot(LEAN_TEXTURED_BASE_SLOT, key, mode.opaque, coverage)
                 }
@@ -933,6 +1044,10 @@ impl SharedMeshPipelines {
                     .get()
                     .is_some(),
             },
+            MeshShadingProfile::MarschnerHair => {
+                self.marschner_hair.has(key, mode.opaque, coverage)
+            }
+            MeshShadingProfile::CorneaEye => self.cornea_eye.has(key, mode.opaque, coverage),
             MeshShadingProfile::LeanTextured => self.lean_textured.has(key, mode.opaque, coverage),
             MeshShadingProfile::LeanTranslucent => {
                 self.lean_translucent.has(key, mode.opaque, coverage)
@@ -1156,6 +1271,59 @@ impl SharedMeshPipelines {
                     }
                 }
             }
+            MeshShadingProfile::MarschnerHair | MeshShadingProfile::CorneaEye => {
+                let (set, label, solid_label, prepass_label) = match mode.profile {
+                    MeshShadingProfile::MarschnerHair => (
+                        &self.marschner_hair,
+                        "relic-mesh-marschner-hair-pipeline",
+                        "relic-mesh-marschner-hair-solid-pipeline",
+                        "relic-mesh-marschner-hair-solid-prepass-pipeline",
+                    ),
+                    _ => (
+                        &self.cornea_eye,
+                        "relic-mesh-cornea-eye-pipeline",
+                        "relic-mesh-cornea-eye-solid-pipeline",
+                        "relic-mesh-cornea-eye-solid-prepass-pipeline",
+                    ),
+                };
+                let detail = key.surface_detail;
+                match mode.opaque {
+                    OpaqueColorMode::Standard => {
+                        let idx = key.index()
+                            + shader_index(false, coverage, detail) * MeshPipelineKey::KEY_COUNT;
+                        set.standard[idx].get_or_init(|| {
+                            let (blend, multisample) = self.standard_blend_and_msaa(key, coverage);
+                            self.build_lit_pipeline(
+                                label,
+                                mode,
+                                detail,
+                                blend,
+                                multisample,
+                                key.double_sided,
+                                key.depth_write,
+                                wgpu::CompareFunction::LessEqual,
+                            )
+                        })
+                    }
+                    solid => {
+                        let idx = Self::solid_slot(key, solid);
+                        set.solid[idx].get_or_init(|| {
+                            let (depth_write, compare, lbl) =
+                                Self::solid_depth_and_label(solid, solid_label, prepass_label);
+                            self.build_lit_pipeline(
+                                lbl,
+                                mode,
+                                detail,
+                                Self::solid_blend(key, solid),
+                                self.formats.multisample(),
+                                key.double_sided,
+                                depth_write,
+                                compare,
+                            )
+                        })
+                    }
+                }
+            }
             MeshShadingProfile::LeanTextured
             | MeshShadingProfile::LeanTranslucent
             | MeshShadingProfile::LeanTransmissive
@@ -1292,6 +1460,8 @@ impl SharedMeshPipelines {
         use MeshShadingProfile as Profile;
         for profile in [
             Profile::FullPhysical,
+            Profile::MarschnerHair,
+            Profile::CorneaEye,
             Profile::CoatedSurface,
             Profile::LeanTranslucent,
             Profile::LeanTransmissive,
@@ -1462,7 +1632,9 @@ impl SharedMeshPipelines {
                 (&self.resources.layout, &lean_transmissive_buffers)
             }
             MeshShadingProfile::CoatedSurface => (detail_or_std, &coated_buffers),
-            MeshShadingProfile::FullPhysical => (detail_or_std, &full_buffers),
+            MeshShadingProfile::MarschnerHair
+            | MeshShadingProfile::CorneaEye
+            | MeshShadingProfile::FullPhysical => (detail_or_std, &full_buffers),
         };
         let cull_mode = if double_sided {
             None

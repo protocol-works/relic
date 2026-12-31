@@ -60,6 +60,9 @@ pub(crate) fn patch_mesh_wgsl_for_multiview(src: &str) -> String {
 mod tests {
     use super::patch_mesh_wgsl_for_multiview;
     use crate::light_clusters::MeshShaderCaps;
+    use crate::mesh::hair_eye_wgsl::{
+        build_cornea_eye_mesh_wgsl_with, build_marschner_hair_mesh_wgsl_with,
+    };
     use crate::mesh::lean_wgsl::{
         build_lean_textured_mesh_wgsl_with, build_lean_untextured_mesh_wgsl_with,
         coated::build_coated_surface_mesh_wgsl_with,
@@ -97,6 +100,14 @@ mod tests {
                 (
                     "coated",
                     build_coated_surface_mesh_wgsl_with(true, false, true, caps),
+                ),
+                (
+                    "marschner_hair",
+                    build_marschner_hair_mesh_wgsl_with(true, false, true, caps),
+                ),
+                (
+                    "cornea_eye",
+                    build_cornea_eye_mesh_wgsl_with(true, false, true, caps),
                 ),
                 (
                     "full_physical",

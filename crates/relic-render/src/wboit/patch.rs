@@ -143,6 +143,14 @@ pub(super) fn build_raw_mesh_wgsl(
         MeshShadingProfile::FullPhysical => {
             crate::mesh::wgsl::build_mesh_wgsl_mode_with(false, false, detail, caps)
         }
+        MeshShadingProfile::MarschnerHair => {
+            crate::mesh::hair_eye_wgsl::build_marschner_hair_mesh_wgsl_with(
+                false, false, detail, caps,
+            )
+        }
+        MeshShadingProfile::CorneaEye => {
+            crate::mesh::hair_eye_wgsl::build_cornea_eye_mesh_wgsl_with(false, false, detail, caps)
+        }
         MeshShadingProfile::CoatedSurface => {
             crate::mesh::lean_wgsl::coated::build_coated_surface_mesh_wgsl_with(
                 false, false, detail, caps,
@@ -204,6 +212,22 @@ pub fn cross_backend_wgsl_sources() -> Vec<(&'static str, String)> {
             "wboit/mesh_coated_f32",
             patch(&build_raw_mesh_wgsl(
                 MeshShadingProfile::CoatedSurface,
+                false,
+                f32_caps,
+            )),
+        ),
+        (
+            "wboit/mesh_marschner_hair_f32",
+            patch(&build_raw_mesh_wgsl(
+                MeshShadingProfile::MarschnerHair,
+                false,
+                f32_caps,
+            )),
+        ),
+        (
+            "wboit/mesh_cornea_eye_f32",
+            patch(&build_raw_mesh_wgsl(
+                MeshShadingProfile::CorneaEye,
                 false,
                 f32_caps,
             )),
