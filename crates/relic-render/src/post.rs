@@ -67,6 +67,8 @@ mod rain;
 #[cfg(feature = "weather-rain")]
 mod rain_wgsl;
 mod render_pass;
+pub(crate) mod sdf_reflections;
+mod sdf_reflections_wgsl;
 mod sgsr_f16_wgsl;
 pub(crate) mod sgsr_wgsl;
 mod shaders;
@@ -94,6 +96,10 @@ pub(crate) fn ssr_surface_wgsl_sources() -> Vec<(&'static str, String)> {
             ssr_surface_wgsl::build_ssr_surface_wgsl(true),
         ),
     ]
+}
+#[cfg(test)]
+pub(crate) fn sdf_reflections_wgsl_sources() -> Vec<(&'static str, String)> {
+    sdf_reflections::cross_backend_wgsl_sources()
 }
 mod ssr_wgsl;
 #[cfg(feature = "pbr-sss")]
@@ -157,6 +163,7 @@ pub(crate) use render_pass::RenderPasses;
 pub use render_pass::{
     RenderPassFrame, RenderPassHook, RenderPassId, RenderPassSetup, RenderPassStage,
 };
+pub use sdf_reflections::{MAX_SDF_REFLECTION_STEPS, SdfReflectionsConfig};
 pub(crate) use shaders::TONEMAP_AGX_WGSL;
 pub use shafts::{
     LightShaftConfig, LightShaftLights, LightShaftSources, MAX_LIGHT_SHAFT_LIGHTS,

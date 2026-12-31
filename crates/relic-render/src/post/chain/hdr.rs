@@ -14,7 +14,7 @@ use super::SSS_BIT;
 use super::VOLUMETRIC_FOG_BIT;
 #[cfg(feature = "postfx-extended")]
 use super::{BOKEH_BIT, SHAFT_BIT, SSR_BIT};
-use super::{EffectComposer, LazyStages, OCCLUSION_BIT, TAA_BIT, TSR_BIT};
+use super::{EffectComposer, LazyStages, OCCLUSION_BIT, SDF_REFLECTIONS_BIT, TAA_BIT, TSR_BIT};
 #[cfg(feature = "compute")]
 use super::{FROXEL_BIT, RADIANCE_CASCADES_BIT};
 
@@ -22,6 +22,7 @@ use crate::post::PostProcessConfig;
 use crate::post::color_hook::FedHook;
 use crate::post::contact::OcclusionStage;
 use crate::post::render_pass::RenderPassStage;
+use crate::post::sdf_reflections::SdfReflectionsStage;
 use crate::post::stage::StageCx;
 use crate::post::taa_stage::TaaStage;
 use crate::post::tsr_stage::TsrStage;
@@ -60,6 +61,7 @@ struct HdrChainPlan {
     rc: bool,
     #[cfg(feature = "postfx-extended")]
     ssr: bool,
+    sdf_reflections: bool,
     #[cfg(feature = "postfx-extended")]
     shafts: bool,
     #[cfg(feature = "compute")]
@@ -161,13 +163,20 @@ impl EffectComposer {
         let contact = cfg.contact_shadows.active() && self.lazy.light_dir.is_some();
 
         #[cfg(feature = "postfx-extended")]
-        let ssr =
-            cfg.ssr.active() && stamped && self.lazy.ssr.as_ref().is_some_and(|s| s.has_surface());
+        let has_surface = self.lazy.ssr.as_ref().is_some_and(|s| s.has_surface());
         #[cfg(not(feature = "postfx-extended"))]
-        let ssr = {
-            let _ = stamped;
-            false
-        };
+        let has_surface = self
+            .lazy
+            .sdf_reflections
+            .as_ref()
+            .is_some_and(|s| s.has_fallback_surface());
+
+        #[cfg(feature = "postfx-extended")]
+        let ssr = cfg.ssr.active() && stamped && has_surface;
+        #[cfg(not(feature = "postfx-extended"))]
+        let ssr = false;
+
+        let sdf_reflections = cfg.sdf_reflections.active() && stamped && has_surface;
 
         // Shafts need a light with a shadow map: a light that casts no shadow forms none.
         #[cfg(feature = "postfx-extended")]
@@ -216,6 +225,7 @@ impl EffectComposer {
             || clouds
             || rc
             || ssr
+            || sdf_reflections
             || shafts
             || froxel
             || volumetric_fog
@@ -229,6 +239,7 @@ impl EffectComposer {
         let occlusion = contact || bent_gtso || (run_ssao && hdr_reader);
 
         let mask = (u16::from(occlusion) * OCCLUSION_BIT)
+            | (u16::from(sdf_reflections) * SDF_REFLECTIONS_BIT)
             | pass_bits
             | (u16::from(taa) * TAA_BIT)
             | (u16::from(tsr) * TSR_BIT);
@@ -265,6 +276,7 @@ impl EffectComposer {
             rc,
             #[cfg(feature = "postfx-extended")]
             ssr,
+            sdf_reflections,
             #[cfg(feature = "postfx-extended")]
             shafts,
             #[cfg(feature = "compute")]
@@ -418,10 +430,21 @@ fn release_inactive_hdr_stages(lazy: &mut LazyStages, plan: &HdrChainPlan) {
     release_if_inactive(plan.volumetric_fog, &mut lazy.froxel_fog, |s| s.release());
     #[cfg(feature = "postfx-extended")]
     {
-        release_if_inactive(plan.ssr, &mut lazy.ssr, |s| s.release());
+        if !plan.ssr {
+            if plan.sdf_reflections {
+                if let Some(ssr) = &mut lazy.ssr {
+                    ssr.release_trace_targets();
+                }
+            } else if let Some(ssr) = &mut lazy.ssr {
+                ssr.release();
+            }
+        }
         release_if_inactive(plan.shafts, &mut lazy.shafts, |s| s.release());
         release_if_inactive(plan.bokeh, &mut lazy.bokeh, |s| s.release());
     }
+    release_if_inactive(plan.sdf_reflections, &mut lazy.sdf_reflections, |s| {
+        s.release()
+    });
     #[cfg(feature = "weather-rain")]
     release_if_inactive(plan.rain, &mut lazy.rain, |s| s.release());
     release_if_inactive(plan.taa, &mut lazy.taa, |s| s.release());
@@ -528,6 +551,7 @@ fn prepare_lighting_stages(
     } else {
         color
     };
+    let pre_ssr_color = color.clone();
     #[cfg(feature = "postfx-extended")]
     let color = if plan.ssr {
         let taa_motion = if plan.tsr {
@@ -548,6 +572,48 @@ fn prepare_lighting_stages(
         } else {
             color
         }
+    } else {
+        color
+    };
+    let color = if plan.sdf_reflections {
+        let taa_motion = if plan.tsr {
+            lazy.tsr
+                .as_ref()
+                .and_then(|t| t.motion_views())
+                .map(|(v, d, _)| (v, d))
+        } else {
+            lazy.taa
+                .as_ref()
+                .and_then(|t| t.motion_views())
+                .map(|(v, d, _)| (v, d))
+        };
+        #[cfg(feature = "postfx-extended")]
+        let (surface_views, ssr_views) = match lazy.ssr.as_ref() {
+            Some(ssr) => (
+                ssr.surface_views(),
+                if plan.ssr {
+                    ssr.current_output_views(cfg.ssr.temporal)
+                } else {
+                    None
+                },
+            ),
+            None => (None, None),
+        };
+        #[cfg(not(feature = "postfx-extended"))]
+        let (surface_views, ssr_views) = (None, None);
+        let hook = cx.hook_binding();
+        lazy.sdf_reflections
+            .get_or_insert_with(|| Box::new(SdfReflectionsStage::new(cx.device, hook)))
+            .prepare(
+                cx,
+                &color,
+                &pre_ssr_color,
+                surface_views,
+                ssr_views,
+                cfg.sdf_reflections.temporal,
+                taa_motion,
+            )
+            .unwrap_or(color)
     } else {
         color
     };
@@ -756,6 +822,34 @@ fn encode_lighting_stages(
         };
         if let Some(stage) = &mut lazy.ssr {
             stage.encode(cx, encoder, belt.as_deref_mut(), &cfg.ssr, velocity_stamped);
+        }
+    }
+    if mask & SDF_REFLECTIONS_BIT != 0 {
+        let velocity_stamped = if mask & TSR_BIT != 0 {
+            lazy.tsr
+                .as_ref()
+                .and_then(|t| t.motion_views())
+                .is_some_and(|(_, _, stamped)| stamped)
+        } else {
+            lazy.taa
+                .as_ref()
+                .and_then(|t| t.motion_views())
+                .is_some_and(|(_, _, stamped)| stamped)
+        };
+        #[cfg(feature = "postfx-extended")]
+        let ssr_params = (mask & SSR_BIT != 0)
+            .then_some((cfg.ssr.max_roughness.clamp(1e-3, 1.0), cfg.ssr.thickness));
+        #[cfg(not(feature = "postfx-extended"))]
+        let ssr_params = None;
+        if let Some(stage) = &mut lazy.sdf_reflections {
+            stage.encode(
+                cx,
+                encoder,
+                belt.as_deref_mut(),
+                &cfg.sdf_reflections,
+                ssr_params,
+                velocity_stamped,
+            );
         }
     }
     #[cfg(feature = "volumetric-clouds")]

@@ -8,8 +8,9 @@ use std::sync::OnceLock;
 use relic_example_scenes::{
     AntiAliasing, ControlInput, ControlKind, Detail, FeatureBokeh, FeatureCinematic, FeatureDeck,
     FeatureDynamicBounce, FeatureFroxelFog, FeatureId, FeatureLensFlare, FeatureRain, FeatureScene,
-    FeatureSsao, FeatureSsr, FeatureStereoMode, FeatureSubsurface, FeatureToneMapping, FeatureTsr,
-    FeatureTsrPreset, FeatureVbgi, Gesture, HostSetup, LightShafts, SceneKind,
+    FeatureSdfReflections, FeatureSsao, FeatureSsr, FeatureStereoMode, FeatureSubsurface,
+    FeatureToneMapping, FeatureTsr, FeatureTsrPreset, FeatureVbgi, Gesture, HostSetup, LightShafts,
+    SceneKind,
 };
 use relic_rune::prelude::*;
 
@@ -232,6 +233,25 @@ fn with_bokeh(config: PostProcessConfig, bokeh: Option<FeatureBokeh>) -> PostPro
             .with_focal_length(b.focal_length_mm)
             .with_aperture_fstop(b.aperture_fstop)
             .with_max_blur(b.max_blur),
+    )
+}
+
+/// `config` with the World-Space SDF + Surface Radiance Cache reflections a feature scene asks for.
+fn with_sdf_reflections(
+    config: PostProcessConfig,
+    sdf: Option<FeatureSdfReflections>,
+) -> PostProcessConfig {
+    let Some(sdf) = sdf else {
+        return config;
+    };
+    config.with_sdf_reflections(
+        SdfReflectionsConfig::new()
+            .with_enabled(sdf.enabled && sdf.intensity > 0.0)
+            .with_intensity(sdf.intensity)
+            .with_max_distance(sdf.max_distance)
+            .with_max_steps(sdf.max_steps)
+            .with_roughness_cutoff(sdf.roughness_cutoff)
+            .with_sky_fallback(sdf.sky_fallback),
     )
 }
 
@@ -473,7 +493,8 @@ impl AppState {
                 let config = with_subsurface(config, scene.subsurface());
                 let config = with_rain(config, scene.rain());
                 let config = with_bokeh(config, scene.bokeh());
-                with_ssr(config, scene.ssr())
+                let config = with_ssr(config, scene.ssr());
+                with_sdf_reflections(config, scene.sdf_reflections())
             }
             _ => config,
         }

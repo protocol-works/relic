@@ -31,6 +31,7 @@ mod grass_meadow;
 mod instancing;
 mod light_shafts;
 mod living_water;
+mod lumen_reflections;
 mod meshlet_instanced;
 mod meshlet_lod;
 mod multilayer_pbr;
@@ -96,6 +97,7 @@ pub use grass_meadow::GrassMeadow;
 pub use instancing::Instancing;
 pub use light_shafts::LightShaftHall;
 pub use living_water::LivingWater;
+pub use lumen_reflections::LumenReflections;
 pub use meshlet_instanced::MeshletInstancedGarden;
 pub use meshlet_lod::MeshletLod;
 pub use multilayer_pbr::MultilayerPbrCourtyard;
@@ -377,6 +379,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: SdfShadowsPavilion::INFO,
         build: || Box::new(SdfShadowsPavilion::new()),
+    },
+    FeatureEntry {
+        info: LumenReflections::INFO,
+        build: || Box::new(LumenReflections::new()),
     },
 ];
 
@@ -823,6 +829,24 @@ pub struct FeatureBokeh {
     pub max_blur: f32,
 }
 
+/// World-Space SDF + Surface Radiance Cache specular reflection settings a feature scene asks its
+/// host to apply (see [`FeatureScene::sdf_reflections`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureSdfReflections {
+    /// Whether World-Space SDF reflections are enabled.
+    pub enabled: bool,
+    /// Specular reflection radiance multiplier.
+    pub intensity: f32,
+    /// Maximum world-space sphere-trace distance in metres.
+    pub max_distance: f32,
+    /// Maximum sphere-tracing step budget per ray.
+    pub max_steps: u32,
+    /// Perceptual roughness cutoff (`0.02..=1.0`).
+    pub roughness_cutoff: f32,
+    /// Sky / horizon fallback radiance multiplier on SDF miss.
+    pub sky_fallback: f32,
+}
+
 /// Opt-in screen-space anamorphic lens flare & chromatic ghosts settings a feature scene asks
 /// its host to apply (see [`FeatureScene::lens_flare`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1106,6 +1130,12 @@ pub trait FeatureScene {
 
     /// Physical thin-lens depth-of-field bokeh parameters the host should apply right now, if any.
     fn bokeh(&self) -> Option<FeatureBokeh> {
+        None
+    }
+
+    /// World-Space SDF + Surface Radiance Cache reflection parameters the host should apply right
+    /// now, if any.
+    fn sdf_reflections(&self) -> Option<FeatureSdfReflections> {
         None
     }
 

@@ -32,6 +32,7 @@ use crate::material::{
 };
 use crate::oit::OitMode;
 use crate::origin::WorldOrigin;
+use crate::radiance_cache::{SurfaceCacheConfig, SurfaceProxy};
 use crate::raycast::{Collider, ColliderShape, RayHit, Raycaster};
 use crate::restir_di::RestirDiConfig;
 use crate::scene::stamp::Stamped;
@@ -214,6 +215,10 @@ pub struct Scene {
     /// Optional baked 3D Global Signed Distance Field volume for sphere-traced soft shadows
     /// (DFSS), Distance Field Ambient Occlusion (DFAO), and real-time SDF iso-slice debugging.
     pub global_sdf: Option<GlobalSdfVolume>,
+    /// Optional World-Space SDF + multi-bounce Surface Radiance Cache configuration.
+    pub surface_cache: Option<SurfaceCacheConfig>,
+    /// Explicitly registered analytic world-space SDF surface proxies.
+    pub(crate) surface_proxies: Vec<SurfaceProxy>,
     /// Optional real-time spectral dispersion caustics configuration.
     pub caustics: Option<CausticConfig>,
     /// Registered refractive glass spheres, biconvex lenses, prisms, and water caustic emitters.
@@ -308,6 +313,8 @@ impl Scene {
             virtual_shadows: None,
             restir_di: None,
             global_sdf: None,
+            surface_cache: None,
+            surface_proxies: Vec::new(),
             caustics: None,
             caustic_emitters: Vec::new(),
             deformable_surface: None,

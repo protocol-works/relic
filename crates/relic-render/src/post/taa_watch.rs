@@ -18,7 +18,7 @@ use relic_core::{FogVolume, VolumetricFogConfig};
 use super::SubsurfaceConfig;
 use super::{
     BokehConfig, ContactShadowConfig, FroxelFogConfig, LightShaftConfig, PostProcessConfig,
-    RadianceCascadesConfig, SsaoConfig, SsrConfig, TaaConfig, TsrPreset,
+    RadianceCascadesConfig, SdfReflectionsConfig, SsaoConfig, SsrConfig, TaaConfig, TsrPreset,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,6 +42,7 @@ pub(super) struct UpstreamConfig {
     subsurface: SubsurfaceConfig,
     radiance_cascades: Option<RadianceCascadesConfig>,
     ssr: SsrConfig,
+    sdf_reflections: SdfReflectionsConfig,
     light_shafts: LightShaftConfig,
     froxel_fog: Option<FroxelFogConfig>,
     bokeh: BokehConfig,
@@ -61,6 +62,7 @@ impl UpstreamConfig {
             outline: _,
             contact_shadows,
             ssr,
+            sdf_reflections,
             light_shafts,
             bokeh,
             smaa: _,
@@ -88,6 +90,7 @@ impl UpstreamConfig {
             subsurface,
             radiance_cascades,
             ssr,
+            sdf_reflections,
             light_shafts,
             froxel_fog,
             bokeh,
@@ -161,6 +164,8 @@ pub(super) struct SceneWatch {
     virtual_shadows: Option<relic_core::VirtualShadowConfig>,
     restir_di: Option<relic_core::RestirDiConfig>,
     global_sdf: Option<(u64, relic_core::GlobalSdfConfig)>,
+    surface_cache: Option<relic_core::SurfaceCacheConfig>,
+    surface_proxies: Vec<relic_core::SurfaceProxy>,
     fog: Option<Fog>,
     extra_directional: Vec<DirectionalLight>,
     points: Vec<PointLight>,
@@ -257,6 +262,8 @@ impl SceneWatch {
             .as_ref()
             .map(|v| (v.content_id(), v.config));
         changed |= update(&mut self.global_sdf, global_sdf);
+        changed |= update(&mut self.surface_cache, scene.surface_cache);
+        changed |= update_list(&mut self.surface_proxies, scene.surface_proxies());
         changed |= update(&mut self.fog, scene.fog);
         changed |= update_list(
             &mut self.extra_directional,

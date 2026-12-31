@@ -115,6 +115,7 @@ pub mod origin;
 mod parallel;
 pub mod ply;
 pub mod png;
+pub mod radiance_cache;
 #[cfg(feature = "weather-rain")]
 pub mod rain;
 pub mod raycast;
@@ -306,6 +307,12 @@ pub use ply::{
     parse_ply_with_options,
 };
 pub use png::{MAX_PNG_PIXELS, decode_png, encode_png};
+pub use radiance_cache::{
+    DEFAULT_SURFACE_CACHE_DIMS, MAX_SURFACE_CACHE_AXIS, MAX_SURFACE_CACHE_MIPS,
+    MAX_SURFACE_CACHE_PROXIES, MAX_SURFACE_CACHE_VOXELS, MIN_SURFACE_CACHE_AXIS,
+    SurfaceCacheConfig, SurfaceCacheMip, SurfaceCacheVolume, SurfaceProxy, SurfaceProxyShape,
+    decode_sdf_f16, encode_sdf_f16,
+};
 #[cfg(feature = "weather-rain")]
 pub use rain::RainConfig;
 pub use raycast::{
