@@ -353,6 +353,10 @@ fn ibl_skybox_and_auxiliary_shaders_compile_to_msl_spv_and_hlsl() {
     for (label, src) in crate::impostor::cross_backend_wgsl_sources() {
         check_wgsl_all_backends(label, &src);
     }
+
+    for (label, src) in crate::deformable::cross_backend_wgsl_sources() {
+        check_wgsl_all_backends(label, src);
+    }
 }
 
 #[cfg(feature = "meshlets")]

@@ -213,6 +213,7 @@ pub(super) struct ContentWatch {
     decals: Vec<relic_core::DecalEntry>,
     vfx_emitters: Vec<(NodeId, u64)>,
     impostors: Vec<relic_core::OctahedralImpostorEntry>,
+    deformable: Option<(u64, relic_core::DeformableSurfaceConfig)>,
     ribbons: Vec<RibbonCurve>,
     lines: Vec<LineEntry>,
     points: Vec<PointsEntry>,
@@ -263,6 +264,14 @@ impl ContentWatch {
                 .map(|e| (e.node, e.emitter.revision())),
         );
         changed |= sync_entries(&mut self.impostors, scene.impostors());
+        let next_deformable = scene
+            .deformable_surface()
+            .filter(|f| f.config().enabled)
+            .map(|f| (f.revision(), *f.config()));
+        if self.deformable != next_deformable {
+            self.deformable = next_deformable;
+            changed = true;
+        }
         changed |= sync_entries(&mut self.ribbons, scene.ribbons());
         changed |= sync_keys(
             &mut self.lines,

@@ -391,6 +391,7 @@ impl Renderer {
                 .map_or(0, crate::points::PointsPass::compiled_pipeline_count)
             + usize::from(self.ribbons.is_some())
             + self.bindless_opaque.compiled_pipeline_count()
+            + usize::from(self.deformable.is_some())
             + self.vfx.compiled_pipeline_count()
             + caustics_pipelines
             + xr_pipelines;
@@ -645,6 +646,9 @@ impl Renderer {
         #[cfg(feature = "terrain-clipmaps")]
         if let Some(terrain) = &self.terrain {
             tally.add_uniform_pass(terrain.draw_count(), u64::from(terrain.triangle_count()));
+        }
+        if let Some(deformable) = &self.deformable {
+            tally.add_uniform_pass(deformable.draw_count(), deformable.triangle_count());
         }
         #[cfg(feature = "grass-blades")]
         if let Some(grass) = &self.grass {

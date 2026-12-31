@@ -43,6 +43,7 @@ mod rain_storm;
 mod reflections;
 mod restir_many_lights;
 mod sky_clouds;
+mod snow_trails;
 mod spatial_audio;
 mod spectral_caustics;
 mod spectral_materials;
@@ -106,6 +107,7 @@ pub use rain_storm::RainStorm;
 pub use reflections::Reflections;
 pub use restir_many_lights::RestirManyLights;
 pub use sky_clouds::SkyClouds;
+pub use snow_trails::SnowTrailsCourtyard;
 pub use spatial_audio::SpatialAudioGallery;
 pub use spectral_caustics::SpectralCausticsAtelier;
 pub use spectral_materials::SpectralMaterials;
@@ -365,6 +367,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: BiomeScatterVista::INFO,
         build: || Box::new(BiomeScatterVista::new()),
+    },
+    FeatureEntry {
+        info: SnowTrailsCourtyard::INFO,
+        build: || Box::new(SnowTrailsCourtyard::new()),
     },
 ];
 

@@ -75,6 +75,16 @@ impl Renderer {
                 device, formats, hook,
             ));
         }
+        if units.take(
+            self.deformable.is_none()
+                && scene
+                    .deformable_surface()
+                    .is_some_and(|d| d.config().enabled),
+        ) {
+            self.deformable = Some(crate::deformable::DeformableSurfacePass::with_hook(
+                device, formats, hook,
+            ));
+        }
         #[cfg(feature = "grass-blades")]
         if units.take(self.grass.is_none() && scene.grass.as_ref().is_some_and(|g| g.active())) {
             self.grass = Some(crate::grass::GrassPass::with_hook(device, formats, hook));
@@ -246,6 +256,9 @@ mod tests {
             scene.dynamic_gi = Some(relic_core::DynamicGiConfig::new());
         }
         scene.restir_di = Some(relic_core::RestirDiConfig::new());
+        scene.set_deformable_surface(Some(relic_core::DeformableSurfaceField::new(
+            relic_core::DeformableSurfaceConfig::fresh_snow().with_resolution(32),
+        )));
         #[cfg(feature = "water")]
         {
             scene.set_caustics(Some(relic_core::CausticConfig::new()));

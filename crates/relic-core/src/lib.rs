@@ -72,6 +72,7 @@ pub mod color_hook;
 pub mod cull;
 pub mod curve;
 pub mod decal;
+pub mod deformable;
 mod draws_like;
 #[cfg(feature = "dust-motes")]
 pub mod dust_motes;
@@ -200,6 +201,12 @@ pub use curve::{
 pub use decal::{
     DEFAULT_DECAL_NORMAL_OFFSET, Decal, DecalEntry, DecalGeometry, DecalMode, DecalProjector,
     decal_mesh,
+};
+pub use deformable::{
+    DEFAULT_DEFORMABLE_MESH_SUBDIVISIONS, DEFAULT_DEFORMABLE_RESOLUTION, DeformImprint,
+    DeformableSurfaceConfig, DeformableSurfaceField, DeformableSurfacePreset,
+    MAX_DEFORMABLE_MESH_SUBDIVISIONS, MAX_DEFORMABLE_RESOLUTION, MIN_DEFORMABLE_MESH_SUBDIVISIONS,
+    MIN_DEFORMABLE_RESOLUTION,
 };
 #[cfg(feature = "dust-motes")]
 pub use dust_motes::{

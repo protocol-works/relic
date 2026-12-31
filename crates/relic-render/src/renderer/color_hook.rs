@@ -133,6 +133,9 @@ impl Renderer {
         if let Some(terrain) = &mut self.terrain {
             terrain.ensure_formats(device, formats);
         }
+        if let Some(deformable) = &mut self.deformable {
+            deformable.ensure_formats(device, formats);
+        }
         #[cfg(feature = "grass-blades")]
         if let Some(grass) = &mut self.grass {
             grass.ensure_formats(device, formats);
@@ -187,6 +190,7 @@ impl Renderer {
         {
             self.terrain = None;
         }
+        self.deformable = None;
         #[cfg(feature = "grass-blades")]
         {
             self.grass = None;

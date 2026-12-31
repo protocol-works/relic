@@ -95,7 +95,9 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
             | "grass-meadow" | "dispersion-decals" | "subsurface-sss" | "velvet-strand"
             | "surface-weathering" | "spectral-materials" | "spectral-caustics"
-            | "multilayer-pbr" | "vfx-particles" | "wboit-impostors" => SceneCategory::Materials,
+            | "multilayer-pbr" | "vfx-particles" | "wboit-impostors" | "snow-trails" => {
+                SceneCategory::Materials
+            }
             "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod"
             | "meshlet-lod" | "meshlet-instanced" | "biome-scatter" => SceneCategory::Geometry,
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
@@ -149,6 +151,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "spectral-caustics" => "GPU spectral photon-splatted rainbow caustics",
             "vfx-particles" => "Flipbook fire, Beer-Lambert lit smoke & sparks",
             "wboit-impostors" => "WBOIT stained glass & octahedral grove",
+            "snow-trails" => "Deformable snow berms & crystal micro-glints",
             "neon-crt" => "Emissive ribbons & CRT phosphor pass",
             "primitives" => "Parametric solids & smooth normals",
             "geometry" => "Extrusions, lathes & spline sweeps",
@@ -218,6 +221,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "spectral-caustics",
             "vfx-particles",
             "wboit-impostors",
+            "snow-trails",
             "neon-crt",
         ],
         SceneCategory::Geometry => &[
@@ -727,7 +731,7 @@ mod tests {
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 16);
-        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 15);
+        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 16);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 9);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 14);
     }

@@ -67,6 +67,7 @@ pub mod compute;
 pub mod context;
 #[cfg(feature = "decals")]
 pub mod decal;
+pub mod deformable;
 mod depth_copy;
 #[cfg(feature = "dust-motes")]
 pub mod dust_motes;
@@ -166,6 +167,9 @@ pub use context::{
 };
 #[cfg(feature = "decals")]
 pub use decal::{DecalGpu, DecalPass, DecalUniforms};
+pub use deformable::{
+    DeformableSurfacePass, DeformableSurfaceUniforms, MAX_DEFORMABLE_LOCAL_LIGHTS,
+};
 #[cfg(feature = "dust-motes")]
 pub use dust_motes::{
     DUST_MOTE_TRIANGLES, DUST_MOTE_VERTICES, DustMotesPass, DustMotesUniforms, MAX_DUST_MOTE_SPOTS,
@@ -250,12 +254,16 @@ pub use relic_core::{
 pub use relic_core::{
     CAUSTIC_INV_LAMBDA_UM2, CAUSTIC_WAVELENGTH_NM, CausticConfig, CausticEmitter,
     CausticEmitterShape, DEFAULT_CAUSTIC_MAP_RESOLUTION, DEFAULT_CAUSTIC_PHOTON_GRID,
+    DEFAULT_DEFORMABLE_MESH_SUBDIVISIONS, DEFAULT_DEFORMABLE_RESOLUTION,
     DEFAULT_IMPOSTOR_GRID_SIZE, DEFAULT_IMPOSTOR_TILE_SIZE, DEFAULT_STREAMING_EVICT_AFTER_FRAMES,
     DEFAULT_STREAMING_MIN_RESIDENT_DIM, DEFAULT_STREAMING_UPLOAD_BUDGET_BYTES,
-    DEFAULT_STREAMING_VRAM_BUDGET_BYTES, FlipbookAtlas, ImpostorAtlas, ImpostorBakeConfig,
-    ImpostorBakePart, ImpostorInstance, MAX_CAUSTIC_EMITTERS, MAX_CAUSTIC_MAP_RESOLUTION,
-    MAX_CAUSTIC_PHOTON_GRID, MAX_IMPOSTOR_GRID_SIZE, MAX_IMPOSTOR_TILE_SIZE, MAX_VFX_CURVE_KEYS,
-    MAX_VFX_PARTICLES, MIN_CAUSTIC_MAP_RESOLUTION, MIN_CAUSTIC_PHOTON_GRID, MIN_IMPOSTOR_GRID_SIZE,
+    DEFAULT_STREAMING_VRAM_BUDGET_BYTES, DeformImprint, DeformableSurfaceConfig,
+    DeformableSurfaceField, DeformableSurfacePreset, FlipbookAtlas, ImpostorAtlas,
+    ImpostorBakeConfig, ImpostorBakePart, ImpostorInstance, MAX_CAUSTIC_EMITTERS,
+    MAX_CAUSTIC_MAP_RESOLUTION, MAX_CAUSTIC_PHOTON_GRID, MAX_DEFORMABLE_MESH_SUBDIVISIONS,
+    MAX_DEFORMABLE_RESOLUTION, MAX_IMPOSTOR_GRID_SIZE, MAX_IMPOSTOR_TILE_SIZE, MAX_VFX_CURVE_KEYS,
+    MAX_VFX_PARTICLES, MIN_CAUSTIC_MAP_RESOLUTION, MIN_CAUSTIC_PHOTON_GRID,
+    MIN_DEFORMABLE_MESH_SUBDIVISIONS, MIN_DEFORMABLE_RESOLUTION, MIN_IMPOSTOR_GRID_SIZE,
     MIN_IMPOSTOR_TILE_SIZE, OctahedralBlend, OctahedralImpostor, OctahedralImpostorEntry,
     OctahedralMode, OitMode, TextureStreamingConfig, TextureStreamingStats, VfxAlignment,
     VfxBlendMode, VfxColorCurve, VfxConfig, VfxEmitter, VfxEmitterEntry, VfxParticle, VfxSizeCurve,
