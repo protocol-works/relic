@@ -50,6 +50,7 @@ impl Renderer {
         self.backdrop = ActiveBackdrop::None;
         self.scene_capture = SceneCapture::None;
         self.decals.clear_draws();
+        self.vfx.clear_frame();
         self.opaque_line_draws.clear();
         self.transparent_line_draws.clear();
         #[cfg(feature = "wide-lines")]
@@ -251,9 +252,11 @@ impl Renderer {
                 cached.last_used = frame;
                 if cached.value.1 != generation {
                     let id = cached.value.0;
+                    let cache = self.pipeline_cache.as_wgpu();
                     self.shader_pass
                         .get_or_insert_with(|| {
                             ShaderPass::with_hook(device, formats, None, self.color_hook.as_ref())
+                                .with_pipeline_cache(cache)
                         })
                         .upload_mesh(device, id, morphed_mesh);
                     cached.value.1 = generation;
@@ -263,9 +266,11 @@ impl Renderer {
             None => {
                 let id = self.next_shader_mesh_id;
                 self.next_shader_mesh_id += 1;
+                let cache = self.pipeline_cache.as_wgpu();
                 self.shader_pass
                     .get_or_insert_with(|| {
                         ShaderPass::with_hook(device, formats, None, self.color_hook.as_ref())
+                            .with_pipeline_cache(cache)
                     })
                     .upload_mesh(device, id, morphed_mesh);
                 self.shader_meshes.insert(
@@ -341,6 +346,7 @@ impl Renderer {
         self.textures.evict(tex_fresh);
         self.offscreen.evict(fresh, &mut self.textures);
         self.decals.evict(fresh);
+        self.vfx.evict(fresh);
         #[cfg(feature = "vat")]
         self.evict_vat_caches(frame);
         let before_mat_bgs = self.material_bgs.len();
@@ -406,5 +412,32 @@ impl Renderer {
         self.evict_stale_gpu_cull();
         self.bindless_opaque
             .evict_stale(frame, &self.batches, &self.textures);
+    }
+
+    /// Current [`crate::upload::StagingBelt`] chunk size in bytes used for batched per-frame dynamic
+    /// buffer uploads.
+    #[inline]
+    pub fn staging_belt_chunk_size(&self) -> wgpu::BufferAddress {
+        self.staging_belt_chunk_size
+    }
+
+    /// Sets the [`crate::upload::StagingBelt`] chunk size in bytes for future dynamic buffer uploads
+    /// (clamped to at least 64 KiB and aligned to [`wgpu::COPY_BUFFER_ALIGNMENT`]).
+    pub fn set_staging_belt_chunk_size(&mut self, chunk_size: wgpu::BufferAddress) {
+        let sanitized = crate::upload::sanitize_chunk_size(chunk_size);
+        if sanitized != self.staging_belt_chunk_size {
+            self.staging_belt_chunk_size = sanitized;
+            self.staging_belt = crate::upload::StagingBelt::new(self.device.clone(), sanitized);
+        }
+    }
+
+    /// Recalls any finished staging-belt chunks back to the ring buffer.
+    ///
+    /// [`Self::encode_into`], [`Self::encode_with_composer`], [`Self::render`], and
+    /// [`Self::render_with_composer`] schedule automatic recall on submission via
+    /// `StagingBelt::finish_and_recall_on_submit`, so calling this explicitly is optional and
+    /// harmless.
+    pub fn recall_staging_belt(&mut self) {
+        self.staging_belt.recall();
     }
 }

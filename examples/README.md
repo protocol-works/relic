@@ -52,6 +52,8 @@ order: `7`–`9`, then `⌘A`, `⌘B`, … (`Ctrl` off macOS).
 | `vbgi-atmosphere` | A sunlit terracotta/cobalt pavilion and receding LOD monument avenue | Visibility-bitmask GI, GI bounce, atmosphere sky (`Golden Hour` / `Daylight`), sun height, froxel fog, LOD cross-fade |
 | `character-rig` | A cloaked wayfarer walks a courtyard loop, climbs stairs, idles and runs, with feet planted on the ground | Motion, dual-quaternion or linear skinning, foot IK, motion matching, speed, wind |
 | `character-lab` | A procedural person or creature, rebuilt live from its parameters, walks over a rolling courtyard | Archetype, build, height, femininity, age, hair, outfit, speed, skinning |
+| `navmesh-crowd` | Fifty-six opposing agents navigate a pillared courtyard and doorway bottlenecks on a baked `NavMesh` with A* + funnel paths and RVO2 / ORCA avoidance | Scenario, NavMesh wireframe, target paths, crowd speed, pause, reset |
+| `spatial-audio` | Four orbiting harmonic emitters in an architectural gallery with binaural ITD/ILD panning, live BVH occlusion rays against a movable baffle wall, and `Cathedral` / `Tunnel` reverb volumes | Move wall, orbit emitters, occlusion raycasts, reverb preset |
 
 Lettering needs a TrueType font and the repository ships none: pass `--font FONT.ttf`, or the first
 common system font found is used.

@@ -16,6 +16,7 @@
 //! | [`core`] | `relic-core` — keyed `Scene`, `NodeMut`, `SceneHost` / `Cx3d` (`.init_with` + `.sync_with` + `prune_scope`), `Mesh`, `VatMesh`, `GeometryVideo`, `SkinnedMesh`, `InstancedMesh`, `BatchedMesh`, `Lod`, `Bvh`, `Frustum`, `Curve` / `Shape2D` / `ExtrudeGeometry` / `TubeGeometry` / `LatheGeometry`, `Font` / `TextGeometry` / `SdfFontAtlas`, `AnimationMixer`, OBJ/glTF/GLB/`.hdr` loaders, `StandardMaterial` / `PhysicalMaterial`, `EnvironmentMap`, `TransformControls`, `DecalGeometry`, debug helpers, UI anchors, `ShaderMaterial`, `Texture2D`, lights, `Sprite`, `LineSegments`, `Points`, cameras, `Raycaster` | no |
 //! | [`physics`] | `relic-physics` — deterministic `PhysicsWorld` (`RigidBody`, `PhysicsShape`, `DistanceJoint`, `HingeJoint`, raycast/sweep/character/vehicle queries), 1D/3D damped springs, `SpringCamera`, and the `MapControls` / `ArcballControls` / `FlyControls` camera rigs | no |
 //! | `anim` | `relic-anim` (opt-in `feature = "anim"`) — topological `Rig`, `LocalPose` / `ModelPose`, `PoseClip` + `AnimEvent`, critically-damped `Inertializer`, `AnimStateMachine` + `BlendSpace1D` / `BlendSpace2D`, Two-Bone / FABRIK / Look-At IK, stride & orientation warping, `SpringBoneChain`, and `MotionDatabase` motion matching | no |
+//! | `audio` | `relic-audio` (opt-in `feature = "audio"`) — deterministic 3D `AudioWorld`, `AudioClip`, `AudioListener`, `AudioSource`, binaural Woodworth ITD + head-shadow ILD panning, Doppler pitch shift, BVH-raycasted acoustic occlusion, `ReverbZone` / `ReverbPreset` stereo feedback reverb, and zero-allocation `mix_stereo` | no |
 //! | [`render`] | `relic-render` — `Renderer`, `RenderStats`, `EmbeddedViewport`, `ViewportPool`, `IblCache` / `SkyboxPass` / `TransmissionGrabChain`, `EffectComposer` (+ `OutlineConfig`), `VatMeshPass`, `SkinnedMeshPass`, `InstancedMeshPass`, 16-tile CSM/omnidirectional `ShadowAtlas`, `ShaderPass`, `SpritePass`, `LinePass`, `PointsPass`, `SplatPass` (3D Gaussian splats), `RibbonPass`, `OffscreenTarget`, `BlitPass`, and opt-in `compute` (`GpuParticleSystem`, `GpuSpringCloth`) | yes |
 //!
 //! Most programs only need the [`prelude`]:
@@ -284,6 +285,11 @@
 /// and motion matching (the `relic-anim` crate; requires the `anim` cargo feature).
 #[cfg(feature = "anim")]
 pub use relic_anim as anim;
+/// Deterministic 3D spatial audio engine: binaural ITD/ILD panning, Doppler, BVH acoustic
+/// occlusion, reverb zones, and zero-allocation stereo mixing (the `relic-audio` crate; requires
+/// the `audio` cargo feature).
+#[cfg(feature = "audio")]
+pub use relic_audio as audio;
 /// Procedural SDF character & creature synthesis, Dual Surface Nets, Geodesic Voxel Binding skin
 /// weights, and morphology-agnostic IK locomotion (the `relic-character` crate; requires the
 /// `character` cargo feature).
@@ -328,6 +334,13 @@ pub mod prelude {
         apply_twist_chain, audit_clip, audit_clip_with_thresholds, audit_transitions,
         search_best_frame, solve_fabrik, solve_look_at_chain, solve_two_bone_ik,
     };
+    #[cfg(feature = "audio")]
+    pub use relic_audio::{
+        AttenuationModel, AudioClip, AudioListener, AudioMixStats, AudioSource, AudioSourceId,
+        AudioWorld, DEFAULT_SAMPLE_RATE, DEFAULT_SPEED_OF_SOUND, HEAD_RADIUS_METERS,
+        MAX_ITD_SECONDS, OcclusionRay, PlaybackState, ReverbParams, ReverbPreset, ReverbShape,
+        ReverbZone, ReverbZoneId,
+    };
     #[cfg(feature = "character")]
     pub use relic_character::{
         BoneSegment, BottomStyle, CharacterSceneInstance, CreatureAnimator, CreatureBlueprint,
@@ -345,33 +358,36 @@ pub mod prelude {
     #[cfg(feature = "foliage-wind")]
     pub use relic_core::WindConfig;
     pub use relic_core::color::{hex_rgb, linear_to_srgb, mix_rgb, shade_rgb, srgb_to_linear};
-    pub use relic_core::glam::{Mat4, Quat, Vec2, Vec3};
+    pub use relic_core::glam::{DVec3, Mat4, Quat, Vec2, Vec3};
     #[cfg(feature = "audio-reactive")]
     pub use relic_core::{AUDIO_FFT_SIZE, AUDIO_SPECTRUM_BINS, AudioSpectrum};
     pub use relic_core::{
         Aabb, AabbHit, ActionId, AmbientCube, AmbientLight, AnchorProjection, AnimationAction,
-        AnimationClip, AnimationMixer, ArcLengthTable, AssetError, AtmosphereConfig,
-        BackgroundClickHandler, BakeSettings, BatchedMesh, BatchedMeshEntry, Bevel, BlendMode,
-        BoxGeometry, BoxHelper, Bvh, BvhHelper, BvhStats, BvhTraverseStats, CAUSTIC_INV_LAMBDA_UM2,
-        CAUSTIC_WAVELENGTH_NM, Camera, CameraView, CapsuleGeometry, CatmullRomCurve,
-        CatmullRomCurve2, CatmullRomCurve3, CatmullRomKind, CausticConfig, CausticEmitter,
-        CausticEmitterShape, ClipId, Collider, ColliderShape, ColorHookValues, CompressedFamily,
-        CompressedFormat, CompressedTexture, ConeGeometry, CubeCamera, CubeCameraId,
-        CubicBezierCurve, CubicBezierCurve2, CubicBezierCurve3, CubicKeyframes, CubicMorphValues,
-        Curve, Curve2, Curve3, CurveFrames, CurvePath, CurvePath2, CurvePath3, CurvePoint, Cx3d,
-        CylinderGeometry, DEFAULT_ALPHA_MIP_SCALE, DEFAULT_ARC_DIVISIONS,
-        DEFAULT_CAUSTIC_MAP_RESOLUTION, DEFAULT_CAUSTIC_PHOTON_GRID, DEFAULT_CREASE_ANGLE,
-        DEFAULT_CURVE_SEGMENTS, DEFAULT_DECAL_NORMAL_OFFSET, DEFAULT_IMPOSTOR_GRID_SIZE,
-        DEFAULT_IMPOSTOR_TILE_SIZE, DEFAULT_STREAMING_EVICT_AFTER_FRAMES,
-        DEFAULT_STREAMING_MIN_RESIDENT_DIM, DEFAULT_STREAMING_UPLOAD_BUDGET_BYTES,
-        DEFAULT_STREAMING_VRAM_BUDGET_BYTES, DEFAULT_TEXT_CURVE_SEGMENTS, DEFAULT_XR_FAR,
-        DEFAULT_XR_IPD_METERS, DEFAULT_XR_NEAR, Decal, DecalEntry, DecalGeometry, DecalMode,
-        DecalProjector, DetailMap, DirectionalLight, DiscAreaLight, EllipseCurve, EnvPreset,
-        EnvironmentConfig, EnvironmentMap, ExtrudeGeometry, ExtrudeOptions, FillRule, Fog, Font,
-        FontError, Frustum, FrustumPlane, GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X, GIZMO_COLOR_XYZ,
-        GIZMO_COLOR_Y, GIZMO_COLOR_Z, GaussianSplat, GaussianSplatCloud, Geometry, GeometryVideo,
-        GeometryVideoConfig, GeometryVideoDecodeScratch, GeometryVideoError, GizmoAxis, GizmoMode,
-        GizmoSpace, GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfExporter, GltfImageFormat,
+        AnimationClip, AnimationMixer, ArcLengthTable, AssetBundle, AssetError, AtmosphereConfig,
+        BUNDLE_FLAG_HAS_MESHLETS, BUNDLE_MAGIC, BUNDLE_VERSION, BackgroundClickHandler,
+        BakeSettings, BatchedMesh, BatchedMeshEntry, Bevel, BlendMode, BoxGeometry, BoxHelper,
+        BundleCookOptions, BundleEntry, BundleEntryKind, BundleError, BundleNode, BundlePrimitive,
+        BundleReader, BundleScene, BundleSceneInstance, BundleWriter, Bvh, BvhHelper, BvhStats,
+        BvhTraverseStats, CAUSTIC_INV_LAMBDA_UM2, CAUSTIC_WAVELENGTH_NM, Camera, CameraView,
+        CapsuleGeometry, CatmullRomCurve, CatmullRomCurve2, CatmullRomCurve3, CatmullRomKind,
+        CausticConfig, CausticEmitter, CausticEmitterShape, ClipId, Collider, ColliderShape,
+        ColorHookValues, CompressedFamily, CompressedFormat, CompressedTexture, ConeGeometry,
+        CookedBvh, CookedBvhNode, CubeCamera, CubeCameraId, CubicBezierCurve, CubicBezierCurve2,
+        CubicBezierCurve3, CubicKeyframes, CubicMorphValues, Curve, Curve2, Curve3, CurveFrames,
+        CurvePath, CurvePath2, CurvePath3, CurvePoint, Cx3d, CylinderGeometry,
+        DEFAULT_ALPHA_MIP_SCALE, DEFAULT_ARC_DIVISIONS, DEFAULT_CAUSTIC_MAP_RESOLUTION,
+        DEFAULT_CAUSTIC_PHOTON_GRID, DEFAULT_CREASE_ANGLE, DEFAULT_CURVE_SEGMENTS,
+        DEFAULT_DECAL_NORMAL_OFFSET, DEFAULT_IMPOSTOR_GRID_SIZE, DEFAULT_IMPOSTOR_TILE_SIZE,
+        DEFAULT_STREAMING_EVICT_AFTER_FRAMES, DEFAULT_STREAMING_MIN_RESIDENT_DIM,
+        DEFAULT_STREAMING_UPLOAD_BUDGET_BYTES, DEFAULT_STREAMING_VRAM_BUDGET_BYTES,
+        DEFAULT_TEXT_CURVE_SEGMENTS, DEFAULT_XR_FAR, DEFAULT_XR_IPD_METERS, DEFAULT_XR_NEAR, Decal,
+        DecalEntry, DecalGeometry, DecalMode, DecalProjector, DetailMap, DirectionalLight,
+        DiscAreaLight, EllipseCurve, EnvPreset, EnvironmentConfig, EnvironmentMap, ExtrudeGeometry,
+        ExtrudeOptions, FillRule, FlipbookAtlas, Fog, Font, FontError, Frustum, FrustumPlane,
+        GIZMO_COLOR_HIGHLIGHT, GIZMO_COLOR_X, GIZMO_COLOR_XYZ, GIZMO_COLOR_Y, GIZMO_COLOR_Z,
+        GaussianSplat, GaussianSplatCloud, Geometry, GeometryVideo, GeometryVideoConfig,
+        GeometryVideoDecodeScratch, GeometryVideoError, GizmoAxis, GizmoMode, GizmoSpace,
+        GlbBuilder, GltfAnimatedInstance, GltfAsset, GltfExporter, GltfImageFormat,
         GltfLoadOptions, GltfSceneInstance, GlyphId, GlyphOutline, GlyphPoint, Group,
         HemisphereLight, HitEvent, HitHandler, HoverChangeHandler, ImageDecoder, ImportedAlphaMode,
         ImportedAnimation, ImportedAnimationChannel, ImportedChannelProperty, ImportedImage,
@@ -379,36 +395,40 @@ pub mod prelude {
         ImportedPrimitive, ImportedScene, ImportedSkin, ImportedTexture, ImpostorAtlas,
         ImpostorBakeConfig, ImpostorBakePart, ImpostorInstance, InstanceBvh, InstancedMesh,
         InstancedMeshEntry, Interpolation, IrradianceVolume, Key3d, KeyframeTrack, LatheGeometry,
-        LatheOptions, LayoutGlyph, LightHelper, Lightmap, LightmapBake, LightmapFilter,
-        LightmapPlacement, LineCurve, LineCurve2, LineCurve3, LineEntry, LineSegments,
-        LineVertexData, Lod, LodEntry, LodLevel, LodSelection, LodThreshold, LoopMode,
-        MAX_ANISOTROPY, MAX_CAUSTIC_EMITTERS, MAX_CAUSTIC_MAP_RESOLUTION, MAX_CAUSTIC_PHOTON_GRID,
+        LatheOptions, LayerBlendMode as MaterialLayerBlendMode, LayoutGlyph, LightHelper, Lightmap,
+        LightmapBake, LightmapFilter, LightmapPlacement, LineCurve, LineCurve2, LineCurve3,
+        LineEntry, LineSegments, LineVertexData, Lod, LodEntry, LodLevel, LodSelection,
+        LodThreshold, LoopMode, MAX_ANISOTROPY, MAX_BUNDLE_ENTRIES, MAX_BUNDLE_NAME_LEN,
+        MAX_CAUSTIC_EMITTERS, MAX_CAUSTIC_MAP_RESOLUTION, MAX_CAUSTIC_PHOTON_GRID,
         MAX_CURVE_SEGMENTS, MAX_IMPOSTOR_GRID_SIZE, MAX_IMPOSTOR_TILE_SIZE,
-        MAX_IRRADIANCE_ATLAS_EXTENT, MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES,
-        MIN_CAUSTIC_MAP_RESOLUTION, MIN_CAUSTIC_PHOTON_GRID, MIN_IMPOSTOR_GRID_SIZE,
-        MIN_IMPOSTOR_TILE_SIZE, Material, Mesh, MeshData, MeshEntry, MeshPhysicalMaterial,
-        MorphTarget, NodeId, NodeMut, ObjAsset, ObjObject, ObjSubmesh, OctahedralBlend,
-        OctahedralImpostor, OctahedralImpostorEntry, OctahedralMode, OitMode, OrbitSpec,
-        OrthographicCamera, Parallax, Path2D, PerspectiveCamera, PhysicalMaterial, PlaneGeometry,
-        PlyAsset, PlyError, PlyFormat, PlyHeader, PlyLoadOptions, PointLight, PointerOutcome,
-        Points, PointsEntry, PointsMaterial, Projection, QuadraticBezierCurve,
-        QuadraticBezierCurve2, QuadraticBezierCurve3, Ray, RayHit, Raycaster, RectAreaLight,
-        Reflector, ReflectorEntry, RefreshPolicy, RenderTarget, RenderTargetId, RestirDiConfig,
-        RibbonCurve, Scene, SceneGraph, SceneHost, SceneNode, SdfAtlasConfig, SdfFontAtlas,
-        SdfGlyph, SdfTextGeometry, ShaderMaterial, ShadowMaterial, Shape2D, ShapeGeometry,
-        ShapePoints, Skeleton, SkeletonHelper, SkinnedMesh, SkinnedMeshEntry, SphereGeometry,
-        SplatDepthSorter, SplatTransparencyMode, SpotLight, Sprite, SpriteEntry, StandardMaterial,
-        SurfaceWeathering, SweepOptions, TextAlign, TextGeometry, TextGlyph, TextLayout, TextMesh,
-        TextOptions, Texture2D, TextureFilter, TextureId, TextureStreamingConfig,
-        TextureStreamingStats, TextureWrap, TorusGeometry, TrackTarget, TrackValues, Transform,
-        TransformControls, TriangleHit, TubeAreaLight, TubeGeometry, TubeOptions, UnwrapOptions,
-        VatMesh, VatMeshEntry, VatSource, Vertex, Water, WaterCourse, WaterEntry, WaterSection,
-        WaterSurface, WaveLayer, XrButtons, XrControllerState, XrEye, XrFov, XrHand, XrPose,
-        XrStereoViews, XrView, bake_irradiance_volume, bake_lightmaps, bake_scene_lightmaps,
-        bounding_sphere_of_aabb, box_mesh, capsule_mesh, cauchy_ior_rgb, cone_mesh,
+        MAX_IRRADIANCE_ATLAS_EXTENT, MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES, MAX_VFX_CURVE_KEYS,
+        MAX_VFX_PARTICLES, MIN_CAUSTIC_MAP_RESOLUTION, MIN_CAUSTIC_PHOTON_GRID,
+        MIN_IMPOSTOR_GRID_SIZE, MIN_IMPOSTOR_TILE_SIZE, Material, MaterialLayer,
+        MaterialLayerBlend, Mesh, MeshData, MeshEncoding, MeshEntry, MeshPhysicalMaterial,
+        MeshSectionInfo, MeshletSummary, MorphTarget, NodeId, NodeMut, ObjAsset, ObjObject,
+        ObjSubmesh, OctahedralBlend, OctahedralImpostor, OctahedralImpostorEntry, OctahedralMode,
+        OitMode, OrbitSpec, OrthographicCamera, Parallax, Path2D, PerspectiveCamera,
+        PhysicalMaterial, PlaneGeometry, PlyAsset, PlyError, PlyFormat, PlyHeader, PlyLoadOptions,
+        PointLight, PointerOutcome, Points, PointsEntry, PointsMaterial, Projection,
+        QuadraticBezierCurve, QuadraticBezierCurve2, QuadraticBezierCurve3, Ray, RayHit, Raycaster,
+        RectAreaLight, Reflector, ReflectorEntry, RefreshPolicy, RenderTarget, RenderTargetId,
+        RestirDiConfig, RibbonCurve, Scene, SceneGraph, SceneHost, SceneNode, SdfAtlasConfig,
+        SdfFontAtlas, SdfGlyph, SdfTextGeometry, ShaderMaterial, ShadowMaterial, Shape2D,
+        ShapeGeometry, ShapePoints, Skeleton, SkeletonHelper, SkinnedMesh, SkinnedMeshEntry,
+        SphereGeometry, SplatDepthSorter, SplatTransparencyMode, SpotLight, Sprite, SpriteEntry,
+        StandardMaterial, SurfaceWeathering, SweepOptions, TextAlign, TextGeometry, TextGlyph,
+        TextLayout, TextMesh, TextOptions, Texture2D, TextureFilter, TextureId, TextureSectionInfo,
+        TextureStreamingConfig, TextureStreamingStats, TextureWrap, TorusGeometry, TrackTarget,
+        TrackValues, Transform, TransformControls, TriangleHit, TubeAreaLight, TubeGeometry,
+        TubeOptions, UnwrapOptions, VatMesh, VatMeshEntry, VatSource, Vertex, VfxAlignment,
+        VfxBlendMode, VfxColorCurve, VfxConfig, VfxEmitter, VfxEmitterEntry, VfxParticle,
+        VfxSizeCurve, Water, WaterCourse, WaterEntry, WaterSection, WaterSurface, WaveLayer,
+        WorldOrigin, XrButtons, XrControllerState, XrEye, XrFov, XrHand, XrPose, XrStereoViews,
+        XrView, bake_irradiance_volume, bake_lightmaps, bake_scene_lightmaps,
+        bounding_sphere_of_aabb, box_mesh, capsule_mesh, cauchy_ior_rgb, cone_mesh, crc32_checksum,
         cubemap_face_direction, cylinder_mesh, dct2_orthonormal, decal_mesh, decode_png,
         desired_mip_level, encode_png, evaluate_morph_vertices, extrude_along_mesh, extrude_mesh,
-        full_mip_level_count, generate_lightmap_uvs, hemi_oct_decode, hemi_oct_encode,
+        fnv1a_64, full_mip_level_count, generate_lightmap_uvs, hemi_oct_decode, hemi_oct_encode,
         idct2_orthonormal, impostor_cell_basis, lathe_mesh, load_font_from_path,
         load_glb_from_path, load_glb_from_path_with_options, load_gltf_from_path,
         load_gltf_from_path_with_options, load_hdr_from_path, load_obj_from_path,
@@ -442,13 +462,19 @@ pub mod prelude {
     pub use relic_physics::{
         ArcballControls, ArcballDrag, BodyType, CachedTriangle, CharacterController,
         CharacterControllerConfig, CharacterMoveInput, CharacterMoveResult, ColliderMaterial,
-        ContactManifold, ContactPoint, ContactRefresh, DEFAULT_FATTEN_MARGIN, DistanceJoint,
-        DynamicAabbTree, DynamicBvh, DynamicBvhProxyId, DynamicBvhUpdate, FlyControls, FlyInput,
-        HingeJoint, JointId, KinematicCharacterController, MAX_MANIFOLD_POINTS, MapControls,
-        MapDrag, POSITION_BETA, POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld,
-        PointerButton, PointerEvent, RigidBody, RigidBodyId, SpringCamera, SpringValue, SpringVec3,
-        SweepHit, TriBvhNode, TriMeshBvh, WheelSuspensionSample, arcball_point,
-        closest_point_on_triangle, closest_points_segment_segment, collide_bodies, collide_shapes,
+        ConeTwistJoint, ContactManifold, ContactPoint, ContactRefresh, CrowdAgent,
+        CrowdAgentConfig, CrowdAgentId, CrowdAgentState, CrowdObstacleSegment, CrowdSimulator,
+        DEFAULT_FATTEN_MARGIN, DistanceJoint, DynamicAabbTree, DynamicBvh, DynamicBvhProxyId,
+        DynamicBvhUpdate, FlyControls, FlyInput, FootGroundOutput, FootGroundSample,
+        FootGroundSolver, HUMANOID_STANDING_PELVIS_HEIGHT, HingeJoint, HumanoidRagdollBone,
+        JointId, KinematicCharacterController, MAX_MANIFOLD_POINTS, MapControls, MapDrag, NavMesh,
+        NavMeshBuilder, NavMeshConfig, NavNearestPoint, NavPath, NavPoly, NavPolyId, NavRayHit,
+        NavWaypointKind, OffMeshLink, OffMeshLinkId, POSITION_BETA, POSITION_SLOP, PhysicsRayHit,
+        PhysicsShape, PhysicsWorld, PointerButton, PointerEvent, Ragdoll, RagdollBone,
+        RagdollBuilder, RagdollJointLimit, RagdollMode, RigidBody, RigidBodyId, SpringCamera,
+        SpringValue, SpringVec3, SweepHit, TriBvhNode, TriMeshBvh, WheelSuspensionSample,
+        arcball_point, closest_point_on_triangle, closest_points_segment_segment, collide_bodies,
+        collide_shapes,
     };
     #[cfg(feature = "weather-rain")]
     pub use relic_render::RainConfig;
@@ -487,27 +513,29 @@ pub mod prelude {
         MAX_TAA_SETTLE_FRAMES, MIN_RADIANCE_CASCADES, MIN_RESTIR_INITIAL_CANDIDATES,
         MIN_RESTIR_SPATIAL_TAPS, MULTI_DRAW_INDIRECT_COUNT_FEATURES, MULTISAMPLE_ARRAY_FEATURES,
         MULTIVIEW_FEATURES, MaterialBindGroup, MeshPipelineKey, MipGenerator, OUTLINE_MASK_FORMAT,
-        OcclusionIblSources, OffscreenTarget, OutlineConfig, OutlineMaskPipeline, PointInstance,
-        PointsPass, PointsUniforms, PostProcessConfig, PrimBlendMode, RadianceCascadesConfig,
-        RelicModel, RelicScene, RenderError, RenderPassFrame, RenderPassHook, RenderPassId,
-        RenderPassSetup, RenderPassStage, RenderStats, Renderer, Reservoir, RestirDiPass,
-        RestirDiStats, RestirUniforms, RibbonPass, RibbonVertex, SHADER_PRELUDE_WGSL,
-        SHADER_PROBE_LIGHT_WGSL, SHADOW_ATLAS_SIZE, STBN_LUT_FORMAT, STBN_LUT_SIZE, SceneLighting,
-        SceneRenderer, SceneUniforms, ShaderDrawCall, ShaderPass, ShadowAtlas, ShadowPass,
-        ShadowQuality, ShadowTile, SkyboxParams, SkyboxPass, SmaaConfig, SpatialUpscalePass,
-        SpriteInstance, SpritePass, SpriteUniforms, SsaoConfig, SsrConfig, SsrSurfacePipeline,
+        OcclusionIblSources, OffscreenTarget, OutlineConfig, OutlineMaskPipeline,
+        PIPELINE_CACHE_FEATURES, PointInstance, PointsPass, PointsUniforms, PostProcessConfig,
+        PrimBlendMode, RadianceCascadesConfig, RelicModel, RelicPipelineCache, RelicScene,
+        RenderError, RenderPassFrame, RenderPassHook, RenderPassId, RenderPassSetup,
+        RenderPassStage, RenderStats, Renderer, Reservoir, RestirDiPass, RestirDiStats,
+        RestirUniforms, RibbonPass, RibbonVertex, SHADER_PRELUDE_WGSL, SHADER_PROBE_LIGHT_WGSL,
+        SHADOW_ATLAS_SIZE, STBN_LUT_FORMAT, STBN_LUT_SIZE, SceneLighting, SceneRenderer,
+        SceneUniforms, ShaderDrawCall, ShaderPass, ShadowAtlas, ShadowPass, ShadowQuality,
+        ShadowTile, SkyboxParams, SkyboxPass, SmaaConfig, SpatialUpscalePass, SpriteInstance,
+        SpritePass, SpriteUniforms, SsaoConfig, SsrConfig, SsrSurfacePipeline,
         TAA_REACTIVE_MASK_FORMAT, TEXTURE_COMPRESSION_FEATURES, TRANSMISSION_GRAB_MIPS, TaaConfig,
         TargetFormats, TextureBudget, ToneMapping, TransmissionGrabChain, UpscaleConfig,
-        UpscaleFilter, ViewportPool, VignetteConfig, WBOIT_ACCUM_FORMAT, WBOIT_REVEAL_FORMAT,
-        WarmBudget, WarmProgress, WboitTargets, bent_specular_occlusion, csm_directional_matrices,
-        directional_shadow_matrix, normalize_multiview_samples, point_light_shadow_matrices,
-        push_polyline_ribbon, push_ribbon, push_transformed_segments, specular_occlusion,
-        spot_shadow_matrix, stbn_tile_rgba8, supported_bindless_texture_features,
-        supported_gpu_timing_features, supported_multi_draw_indirect_count_features,
-        supported_multisample_array_features, supported_multiview_features,
+        UpscaleFilter, VfxInstance, VfxPass, VfxUniforms, ViewportPool, VignetteConfig,
+        WBOIT_ACCUM_FORMAT, WBOIT_REVEAL_FORMAT, WarmBudget, WarmProgress, WboitTargets,
+        bent_specular_occlusion, csm_directional_matrices, directional_shadow_matrix,
+        normalize_multiview_samples, point_light_shadow_matrices, push_polyline_ribbon,
+        push_ribbon, push_transformed_segments, specular_occlusion, spot_shadow_matrix,
+        stbn_tile_rgba8, supported_bindless_texture_features, supported_gpu_timing_features,
+        supported_multi_draw_indirect_count_features, supported_multisample_array_features,
+        supported_multiview_features, supported_pipeline_cache_features,
         supported_texture_compression, supports_bindless_textures, supports_compressed_format,
         supports_gpu_timings, supports_multi_draw_indirect_count, supports_multisample_array,
-        supports_multiview, supports_multiview_samples,
+        supports_multiview, supports_multiview_samples, supports_pipeline_cache,
     };
     #[cfg(feature = "water")]
     pub use relic_render::{
@@ -685,5 +713,79 @@ mod compute_prelude_tests {
         let _fn_ptr: fn(&wgpu::Device) -> bool = supports_compute;
         let _sys_opt: Option<GpuParticleSystem> = None;
         let _cloth_opt: Option<GpuSpringCloth> = None;
+    }
+}
+
+#[cfg(all(test, feature = "audio"))]
+mod audio_prelude_tests {
+    use crate::prelude::*;
+
+    #[test]
+    fn prelude_reexports_spatial_audio_types() {
+        let mut world = AudioWorld::new();
+        world.set_listener(AudioListener::new());
+        let zone = world.add_reverb_zone(ReverbZone::box_centered(
+            Vec3::ZERO,
+            Vec3::splat(6.0),
+            ReverbPreset::Cathedral,
+        ));
+        let clip = AudioClip::sine_tone(440.0, 0.05, DEFAULT_SAMPLE_RATE);
+        let src = world.add_source(
+            AudioSource::new(clip)
+                .with_xyz(-2.0, 0.0, -2.0)
+                .with_attenuation(AttenuationModel::InverseDistance),
+        );
+        let mut buf = [0.0_f32; 128];
+        world.mix_stereo(DEFAULT_SAMPLE_RATE, &mut buf);
+        assert_eq!(world.stats().active_zone, Some(zone));
+        assert!(world.stats().left_rms > world.stats().right_rms);
+        assert_eq!(
+            world.source(src).expect("src").state,
+            PlaybackState::Playing
+        );
+    }
+}
+
+#[cfg(all(test, feature = "physics"))]
+mod physics_prelude_tests {
+    use crate::prelude::*;
+
+    #[test]
+    fn prelude_reexports_wave35a_ragdoll_and_foot_ik_types() {
+        let mut world = PhysicsWorld::new();
+        let ragdoll =
+            Ragdoll::humanoid_preset(Vec3::new(0.0, HUMANOID_STANDING_PELVIS_HEIGHT, 0.0))
+                .with_mode(RagdollMode::default())
+                .build(&mut world);
+        assert_eq!(ragdoll.bone_count(), HumanoidRagdollBone::ALL.len());
+        let _limit = RagdollJointLimit::cone(Vec3::Y, 0.5, -0.3, 0.3);
+        let mut foot_ik = FootGroundSolver::new();
+        let out = foot_ik.solve(
+            &world,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            ragdoll.body_ids(),
+            1.0 / 60.0,
+        );
+        assert!(!out.left.grounded);
+    }
+
+    #[test]
+    fn prelude_reexports_navmesh_and_crowd_types() {
+        let floor = plane_mesh(10.0, 10.0);
+        let navmesh = NavMeshBuilder::with_config(NavMeshConfig::default())
+            .with_mesh(&floor)
+            .with_off_mesh_link(OffMeshLink::new(Vec3::ZERO, Vec3::X))
+            .build();
+        let path: NavPath = navmesh
+            .find_path(Vec3::new(-2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0))
+            .expect("path");
+        assert!(!path.is_empty());
+
+        let mut crowd = CrowdSimulator::new();
+        let id: CrowdAgentId = crowd.add_agent(Vec3::ZERO, CrowdAgentConfig::default());
+        crowd.set_agent_path(id, path);
+        crowd.step(1.0 / 60.0);
+        assert_eq!(crowd.agent_count(), 1);
     }
 }

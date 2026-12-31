@@ -17,8 +17,10 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 
 use super::composite::CompositeUniforms;
+#[cfg(test)]
+use super::create_fullscreen_pipeline;
 use super::shaders::{CompositeKey, build_composite_wgsl};
-use super::{EffectComposer, create_fullscreen_pipeline};
+use super::{EffectComposer, create_fullscreen_pipeline_cached};
 use crate::context::uniform_entry;
 use crate::texture::sampled_texture_entry;
 
@@ -47,6 +49,7 @@ pub(super) struct FusedCompositeBgCache {
 #[derive(Debug)]
 pub(super) struct FusedCompositePipelines {
     multisampled: bool,
+    cache: Option<wgpu::PipelineCache>,
     pub(super) bgl: wgpu::BindGroupLayout,
     pl: wgpu::PipelineLayout,
     shaders: HashMap<CompositeKey, wgpu::ShaderModule>,
@@ -54,7 +57,16 @@ pub(super) struct FusedCompositePipelines {
 }
 
 impl FusedCompositePipelines {
+    #[cfg(test)]
     pub(super) fn new(device: &wgpu::Device, multisampled: bool) -> Self {
+        Self::new_with_cache(device, multisampled, None)
+    }
+
+    pub(super) fn new_with_cache(
+        device: &wgpu::Device,
+        multisampled: bool,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-fused-composite-bgl"),
             entries: &[
@@ -89,11 +101,16 @@ impl FusedCompositePipelines {
         });
         Self {
             multisampled,
+            cache: cache.cloned(),
             bgl,
             pl,
             shaders: HashMap::new(),
             pipelines: HashMap::new(),
         }
+    }
+
+    pub(super) fn set_cache(&mut self, cache: Option<&wgpu::PipelineCache>) {
+        self.cache = cache.cloned();
     }
 
     pub(super) fn get(
@@ -111,7 +128,7 @@ impl FusedCompositePipelines {
         key: CompositeKey,
     ) -> (Option<wgpu::ShaderModule>, wgpu::RenderPipeline) {
         if let Some(shader) = self.shaders.get(&key) {
-            let pipeline = create_fullscreen_pipeline(
+            let pipeline = create_fullscreen_pipeline_cached(
                 device,
                 "relic-fused-composite-pipeline",
                 &self.pl,
@@ -119,6 +136,7 @@ impl FusedCompositePipelines {
                 "fs_composite",
                 format,
                 None,
+                self.cache.as_ref(),
             );
             (None, pipeline)
         } else {
@@ -127,7 +145,7 @@ impl FusedCompositePipelines {
                 label: Some("relic-fused-composite-shader"),
                 source: wgpu::ShaderSource::Wgsl(wgsl.into()),
             });
-            let pipeline = create_fullscreen_pipeline(
+            let pipeline = create_fullscreen_pipeline_cached(
                 device,
                 "relic-fused-composite-pipeline",
                 &self.pl,
@@ -135,6 +153,7 @@ impl FusedCompositePipelines {
                 "fs_composite",
                 format,
                 None,
+                self.cache.as_ref(),
             );
             (Some(shader), pipeline)
         }
@@ -161,6 +180,7 @@ impl FusedCompositePipelines {
     ) -> &wgpu::RenderPipeline {
         let multisampled = self.multisampled;
         let pl = &self.pl;
+        let cache = self.cache.as_ref();
         let shaders = &mut self.shaders;
         self.pipelines.entry((format, key)).or_insert_with(|| {
             let shader = shaders.entry(key).or_insert_with(|| {
@@ -170,7 +190,7 @@ impl FusedCompositePipelines {
                     source: wgpu::ShaderSource::Wgsl(wgsl.into()),
                 })
             });
-            create_fullscreen_pipeline(
+            create_fullscreen_pipeline_cached(
                 device,
                 "relic-fused-composite-pipeline",
                 pl,
@@ -178,6 +198,7 @@ impl FusedCompositePipelines {
                 "fs_composite",
                 format,
                 None,
+                cache,
             )
         })
     }
@@ -435,12 +456,14 @@ impl EffectComposer {
         &mut self,
         device: &wgpu::Device,
     ) -> &mut FusedCompositePipelines {
+        let cache = self.pipeline_cache.as_ref();
         if self.hdr_target.samples() > 1 {
             self.fused_composite_msaa
-                .get_or_insert_with(|| FusedCompositePipelines::new(device, true))
+                .get_or_insert_with(|| FusedCompositePipelines::new_with_cache(device, true, cache))
         } else {
-            self.fused_composite_1x
-                .get_or_insert_with(|| FusedCompositePipelines::new(device, false))
+            self.fused_composite_1x.get_or_insert_with(|| {
+                FusedCompositePipelines::new_with_cache(device, false, cache)
+            })
         }
     }
 
@@ -460,10 +483,15 @@ impl EffectComposer {
             }
         }
         let multisampled = self.hdr_target.samples() > 1;
+        let pcache = self.pipeline_cache.as_ref();
         if multisampled && self.fused_composite_msaa.is_none() {
-            self.fused_composite_msaa = Some(FusedCompositePipelines::new(device, true));
+            self.fused_composite_msaa = Some(FusedCompositePipelines::new_with_cache(
+                device, true, pcache,
+            ));
         } else if !multisampled && self.fused_composite_1x.is_none() {
-            self.fused_composite_1x = Some(FusedCompositePipelines::new(device, false));
+            self.fused_composite_1x = Some(FusedCompositePipelines::new_with_cache(
+                device, false, pcache,
+            ));
         }
         let bgl = if multisampled {
             &self

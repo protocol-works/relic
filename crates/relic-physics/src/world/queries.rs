@@ -25,6 +25,20 @@ impl PhysicsWorld {
         max_distance: f32,
         exclude: Option<RigidBodyId>,
     ) -> Option<PhysicsRayHit> {
+        self.raycast_filter(ray, max_distance, |id| exclude != Some(id))
+    }
+
+    /// Casts `ray` up to `max_distance` against all rigid bodies accepted by `accept`, returning
+    /// the closest [`PhysicsRayHit`].
+    pub fn raycast_filter<F>(
+        &self,
+        ray: &Ray,
+        max_distance: f32,
+        mut accept: F,
+    ) -> Option<PhysicsRayHit>
+    where
+        F: FnMut(RigidBodyId) -> bool,
+    {
         if !max_distance.is_finite() || max_distance < 0.0 || ray.dir.length_squared() < 1e-12 {
             return None;
         }
@@ -33,7 +47,7 @@ impl PhysicsWorld {
         let mut best: Option<PhysicsRayHit> = None;
 
         if self.live_bodies >= QUERY_BVH_MIN_BODIES {
-            return self.raycast_bvh(&unit_ray, max_distance, exclude);
+            return self.raycast_bvh_filter(&unit_ray, max_distance, accept);
         }
 
         for (i, entry) in self.slots.iter().enumerate() {
@@ -41,7 +55,7 @@ impl PhysicsWorld {
                 continue;
             };
             let id = RigidBodyId::from_parts(i as u32, entry.generation);
-            if exclude == Some(id) {
+            if !accept(id) {
                 continue;
             }
             if let Some((dist, point, normal)) = raycast_shape(
@@ -82,6 +96,23 @@ impl PhysicsWorld {
         max_distance: f32,
         exclude: Option<RigidBodyId>,
     ) -> Option<SweepHit> {
+        self.sweep_sphere_filter(origin, radius, dir, max_distance, |id| exclude != Some(id))
+    }
+
+    /// Continuously sweeps a sphere of `radius` from `origin` along `dir` up to `max_distance`
+    /// against all rigid bodies accepted by `accept`, returning the earliest time-of-impact
+    /// [`SweepHit`].
+    pub fn sweep_sphere_filter<F>(
+        &self,
+        origin: Vec3,
+        radius: f32,
+        dir: Vec3,
+        max_distance: f32,
+        mut accept: F,
+    ) -> Option<SweepHit>
+    where
+        F: FnMut(RigidBodyId) -> bool,
+    {
         if !max_distance.is_finite() || max_distance < 0.0 {
             return None;
         }
@@ -96,7 +127,7 @@ impl PhysicsWorld {
         let mut best: Option<SweepHit> = None;
 
         if self.live_bodies >= QUERY_BVH_MIN_BODIES {
-            return self.sweep_sphere_bvh(origin, r, unit_dir, max_distance, exclude);
+            return self.sweep_sphere_bvh_filter(origin, r, unit_dir, max_distance, accept);
         }
 
         for (i, entry) in self.slots.iter().enumerate() {
@@ -104,7 +135,7 @@ impl PhysicsWorld {
                 continue;
             };
             let id = RigidBodyId::from_parts(i as u32, entry.generation);
-            if exclude == Some(id) {
+            if !accept(id) {
                 continue;
             }
             if let Some((dist, point, normal)) = sweep_sphere_shape(

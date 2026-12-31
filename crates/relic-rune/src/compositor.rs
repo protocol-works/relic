@@ -140,6 +140,13 @@ impl<S: 'static> RelicCompositor<S> {
         self.slots.get(&slot).and_then(|s| s.orbit_rig.as_ref())
     }
 
+    /// Latest [`crate::SlotPerfSnapshot`] recorded for the retained 3D viewport `viewport_key`, if
+    /// mounted.
+    pub fn slot_perf(&self, viewport_key: impl Into<Key3d>) -> Option<crate::SlotPerfSnapshot> {
+        let slot = lookup_slot_key(&viewport_key.into())?;
+        self.slots.get(&slot).map(|s| s.perf)
+    }
+
     /// Evaluates one frame of Rune UI layout, 3D input routing, damped `.orbit(...)` camera
     /// springs, retained [`relic::prelude::SceneHost`] synchronization, and 2D
     /// [`crate::scene_anchor`] projections headlessly on `rt` without requiring a GPU device or
@@ -263,7 +270,8 @@ impl<S: 'static> RelicCompositor<S> {
             }),
         );
 
-        let (mut frame_hook_animating, mut frame_hook_invalidate_ui) = (false, false);
+        let (mut frame_hook_animating, mut frame_hook_invalidate_ui, mut frame_hook_sync_now) =
+            (false, false, false);
         for hook in [
             self.config.on_frame.as_mut(),
             self.config.on_prewarm.as_mut(),
@@ -283,10 +291,12 @@ impl<S: 'static> RelicCompositor<S> {
                 mounted_slots: &mounted,
                 animating: false,
                 invalidate_ui: false,
+                invalidate_ui_now: false,
             };
             hook(&mut f.rt.state, &mut rframe);
             frame_hook_animating |= rframe.animating;
             frame_hook_invalidate_ui |= rframe.invalidate_ui;
+            frame_hook_sync_now |= rframe.invalidate_ui_now;
         }
 
         self.pool.evict_unused(IDLE_SLOT_EVICT_FRAMES);
@@ -298,7 +308,10 @@ impl<S: 'static> RelicCompositor<S> {
             .is_some_and(|pred| pred(&f.rt.state));
         self.active = outcome.any_animating || frame_hook_animating || pred_animating;
 
-        if outcome.needs_ui_sync {
+        if outcome.needs_ui_sync
+            || frame_hook_sync_now
+            || (rune::is_headless() && frame_hook_invalidate_ui)
+        {
             f.rt.invalidate();
             f.rt.frame(0.0);
             self.consume_ui_sync_registrations(&mounted);

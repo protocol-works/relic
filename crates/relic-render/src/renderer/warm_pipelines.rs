@@ -63,6 +63,7 @@ enum WarmPipelineResult {
 
 struct WarmCompileContext<'a> {
     device: &'a wgpu::Device,
+    pipeline_cache: Option<&'a wgpu::PipelineCache>,
     mesh_shared: &'a SharedMeshPipelines,
     points_pass: Option<&'a crate::PointsPass>,
     color_hook: Option<&'a crate::color_hook::ColorHookBinding>,
@@ -139,9 +140,9 @@ impl WarmCompileContext<'_> {
             WarmPipelineTask::WaterRippleSim => WarmPipelineResult::WaterRippleSim(
                 super::water::WaterState::build_ripple_sim(self.device),
             ),
-            WarmPipelineTask::ShadowPass => {
-                WarmPipelineResult::ShadowPass(Box::new(ShadowPass::new(self.device)))
-            }
+            WarmPipelineTask::ShadowPass => WarmPipelineResult::ShadowPass(Box::new(
+                ShadowPass::with_cache(self.device, self.pipeline_cache),
+            )),
             #[cfg(feature = "atmosphere")]
             WarmPipelineTask::AtmosphereSky => {
                 WarmPipelineResult::AtmosphereSky(AtmosphereState::build_sky(
@@ -207,6 +208,7 @@ impl Renderer {
         }
         let ctx = WarmCompileContext {
             device,
+            pipeline_cache: self.pipeline_cache.as_wgpu(),
             mesh_shared: &self.mesh_shared,
             points_pass: self.points.as_ref(),
             color_hook: self.color_hook.as_ref(),

@@ -407,7 +407,7 @@ impl DynamicGiPass {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        scene: &Scene,
+        (scene, worlds, render_origin): (&Scene, &[glam::Mat4], glam::DVec3),
         config: &DynamicGiConfig,
         camera: &Camera,
         formats: TargetFormats,
@@ -463,7 +463,7 @@ impl DynamicGiPass {
             self.bound_target_size = size;
         }
 
-        let lighting = self.extractor.extract(scene);
+        let lighting = self.extractor.extract(scene, worlds, render_origin);
         let proxy_count = self.extractor.proxies().len() as u32;
 
         #[cfg(feature = "compute")]

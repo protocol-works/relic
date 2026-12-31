@@ -17,6 +17,10 @@
 //! * [`SpringCamera`] — smooth damped orbit, pan, and zoom camera controller.
 //! * [`MapControls`] / [`ArcballControls`] / [`FlyControls`] — ground-plane map, free-rotation
 //!   arcball, and free-flight camera rigs ([`controls`]).
+//! * [`NavMesh`] & [`CrowdSimulator`] — walkable triangle-soup / [`relic_core::MeshData`] navmesh
+//!   baking with `O(log N)` BVH nearest-point & surface raycasting, A* + Simple Stupid Funnel
+//!   string-pulling ([`NavPath`]) with [`OffMeshLink`] support, and RVO2 / ORCA multi-agent crowd
+//!   avoidance ([`nav`]).
 //!
 //! Everything here is a pure function of the `dt` inputs you feed it: no clocks, no global RNG.
 //!
@@ -63,7 +67,9 @@ pub mod dynamic_bvh;
 pub mod joints;
 pub mod kcc;
 mod manifold;
+pub mod nav;
 pub mod query;
+pub mod ragdoll;
 pub mod solver;
 pub mod spring;
 pub mod world;
@@ -82,9 +88,18 @@ pub use controls::{
 pub use dynamic_bvh::{
     DEFAULT_FATTEN_MARGIN, DynamicAabbTree, DynamicBvh, DynamicBvhProxyId, DynamicBvhUpdate,
 };
-pub use joints::{DistanceJoint, HingeJoint, JointId};
+pub use joints::{ConeTwistJoint, DistanceJoint, HingeJoint, JointId};
 pub use kcc::KinematicCharacterController;
+pub use nav::{
+    CrowdAgent, CrowdAgentConfig, CrowdAgentId, CrowdAgentState, CrowdObstacleSegment,
+    CrowdSimulator, NavMesh, NavMeshBuilder, NavMeshConfig, NavNearestPoint, NavPath, NavPoly,
+    NavPolyId, NavRayHit, NavWaypointKind, OffMeshLink, OffMeshLinkId,
+};
 pub use query::{CharacterMoveResult, PhysicsRayHit, SweepHit, WheelSuspensionSample};
+pub use ragdoll::{
+    FootGroundOutput, FootGroundSample, FootGroundSolver, HUMANOID_STANDING_PELVIS_HEIGHT,
+    HumanoidRagdollBone, Ragdoll, RagdollBone, RagdollBuilder, RagdollJointLimit, RagdollMode,
+};
 pub use solver::{POSITION_BETA, POSITION_SLOP};
 pub use spring::{SpringCamera, SpringValue, SpringVec3};
 pub use world::{ContactRefresh, PhysicsWorld};

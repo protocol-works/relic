@@ -34,7 +34,7 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: Option<&mut wgpu::CommandEncoder>,
-        scene: &Scene,
+        (scene, worlds): (&Scene, &[glam::Mat4]),
         camera: &Camera,
         right_camera: Option<&Camera>,
         target_size: Option<[u32; 2]>,
@@ -85,7 +85,7 @@ impl Renderer {
                 self.populate_shadow_draws_and_cache(
                     device,
                     queue,
-                    scene,
+                    (scene, worlds),
                     frame,
                     &shadow_frustums,
                     scratch,
@@ -94,7 +94,14 @@ impl Renderer {
                 let mut lit = lit;
                 #[cfg(feature = "virtual-shadows")]
                 self.prepare_virtual_shadows(
-                    device, queue, encoder, scene, shadow_cam, frame, &mut lit, scratch,
+                    device,
+                    queue,
+                    encoder,
+                    (scene, worlds),
+                    shadow_cam,
+                    frame,
+                    &mut lit,
+                    scratch,
                 );
                 #[cfg(feature = "meshlets")]
                 {
@@ -123,7 +130,7 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mut encoder: Option<&mut wgpu::CommandEncoder>,
-        scene: &Scene,
+        (scene, worlds): (&Scene, &[glam::Mat4]),
         camera: &Camera,
         right_camera: Option<&Camera>,
         lighting: &SceneLighting,
@@ -209,9 +216,13 @@ impl Renderer {
         let main_view = self.offscreen.pass.is_none();
         #[cfg(feature = "water-ripples")]
         if main_view && let Some(enc) = encoder.as_deref_mut() {
-            self.offscreen
-                .water
-                .step_ripples(device, &mut self.staging_belt, enc, scene, frame);
+            self.offscreen.water.step_ripples(
+                device,
+                &mut self.staging_belt,
+                enc,
+                (scene, worlds),
+                frame,
+            );
         }
 
         let mut uploader =
@@ -219,7 +230,7 @@ impl Renderer {
         self.offscreen.water.upload(
             device,
             &mut uploader,
-            scene,
+            (scene, worlds),
             camera,
             main_view,
             water::WaterFrame {
@@ -235,7 +246,7 @@ impl Renderer {
         self.decals.upload(
             device,
             &mut uploader,
-            scene,
+            (scene, worlds),
             camera,
             &self.textures,
             &self.mesh_shared.resources().defaults,
@@ -616,8 +627,10 @@ impl Renderer {
             crate::upload::BufferUploader::new(&mut self.staging_belt, encoder, queue);
         let formats = self.formats;
         let multiview_mask = self.multiview_mask;
+        let cache = self.pipeline_cache.as_wgpu();
         let shader_pass = self.shader_pass.get_or_insert_with(|| {
             ShaderPass::with_hook(device, formats, multiview_mask, self.color_hook.as_ref())
+                .with_pipeline_cache(cache)
         });
         shader_pass.ensure_formats_with_multiview(formats, multiview_mask);
         #[cfg(feature = "audio-reactive")]
@@ -643,6 +656,14 @@ impl Renderer {
         scene: &Scene,
         camera: &Camera,
     ) {
+        let shift = scene.world_origin.0 - self.floating_origin.active_origin.0;
+        let shift_pt = |p: glam::Vec3| {
+            if shift == glam::DVec3::ZERO {
+                p
+            } else {
+                (p.as_dvec3() + shift).as_vec3()
+            }
+        };
         for curve in scene.ribbons() {
             match curve {
                 RibbonCurve::Bezier {
@@ -654,9 +675,9 @@ impl Renderer {
                     segments,
                 } => push_ribbon(
                     &mut self.ribbon_verts,
-                    *p0,
-                    *ctrl,
-                    *p1,
+                    shift_pt(*p0),
+                    shift_pt(*ctrl),
+                    shift_pt(*p1),
                     *width,
                     *color,
                     *segments,
@@ -667,14 +688,29 @@ impl Renderer {
                     closed,
                     width,
                     color,
-                } => push_polyline_ribbon(
-                    &mut self.ribbon_verts,
-                    points,
-                    *closed,
-                    *width,
-                    *color,
-                    camera.eye,
-                ),
+                } => {
+                    if shift == glam::DVec3::ZERO {
+                        push_polyline_ribbon(
+                            &mut self.ribbon_verts,
+                            points,
+                            *closed,
+                            *width,
+                            *color,
+                            camera.eye,
+                        );
+                    } else {
+                        let shifted: Vec<glam::Vec3> =
+                            points.iter().map(|p| shift_pt(*p)).collect();
+                        push_polyline_ribbon(
+                            &mut self.ribbon_verts,
+                            &shifted,
+                            *closed,
+                            *width,
+                            *color,
+                            camera.eye,
+                        );
+                    }
+                }
             }
         }
         let mut uploader =

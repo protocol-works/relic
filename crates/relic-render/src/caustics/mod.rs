@@ -307,7 +307,7 @@ impl SpectralCausticsPass {
     pub(crate) fn prepare(
         &mut self,
         device: &wgpu::Device,
-        scene: &Scene,
+        (scene, worlds): (&Scene, &[glam::Mat4]),
         config: &CausticConfig,
         camera: &Camera,
         lighting: &SceneLighting,
@@ -328,7 +328,7 @@ impl SpectralCausticsPass {
             return;
         }
 
-        let extracted = extract::extract_scene_caustics(scene, &cfg);
+        let extracted = extract::extract_scene_caustics(scene, worlds, &cfg);
         if extracted.emitter_count == 0 {
             self.clear_frame();
             return;

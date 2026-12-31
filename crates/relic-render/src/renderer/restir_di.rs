@@ -64,10 +64,12 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &Scene,
+        worlds: &[glam::Mat4],
         camera: &relic_core::Camera,
         target_size: [u32; 2],
     ) {
         if let Some(cfg) = scene.restir_di.as_ref().filter(|c| c.active()) {
+            let render_origin = self.floating_origin.active_origin.0;
             let pass = self.restir_di.get_or_insert_with(|| {
                 crate::restir_di::RestirDiPass::with_hook(
                     device,
@@ -82,7 +84,7 @@ impl Renderer {
             pass.prepare(
                 device,
                 queue,
-                scene,
+                (scene, worlds, render_origin),
                 bounce,
                 cfg,
                 camera,

@@ -3,7 +3,8 @@
 use std::fmt;
 
 use relic::prelude::{
-    OutlineConfig, PostProcessConfig, TargetFormats, TextureBudget, ViewportPool, wgpu,
+    GPU_TIMING_FEATURES, OutlineConfig, PostProcessConfig, TargetFormats, TextureBudget,
+    ViewportPool, wgpu,
 };
 use relic::render::{
     BINDLESS_TEXTURE_FEATURES, HDR_COMPACT_FEATURES, MULTI_DRAW_INDIRECT_COUNT_FEATURES,
@@ -195,6 +196,20 @@ impl<S: 'static> RelicConfig<S> {
         } else {
             self.features
                 .remove(BINDLESS_TEXTURE_FEATURES | MULTI_DRAW_INDIRECT_COUNT_FEATURES);
+        }
+        self
+    }
+
+    /// Opts into (`true`) or out of (`false`) per-pass GPU timestamp queries
+    /// ([`GPU_TIMING_FEATURES`]), allowing profiler HUDs to enable coarse or detailed
+    /// [`relic::prelude::GpuTimings`] at runtime on adapters that support `TIMESTAMP_QUERY` while
+    /// degrading gracefully on adapters without timestamp support.
+    #[must_use]
+    pub fn with_gpu_timings(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.features |= GPU_TIMING_FEATURES;
+        } else {
+            self.features.remove(GPU_TIMING_FEATURES);
         }
         self
     }

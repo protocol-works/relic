@@ -21,8 +21,8 @@ use super::NodeAttachment;
 /// retained 3D scene node returned by [`Scene::node_mut`] and [`Scene::upsert_mesh`] et al.
 #[derive(Debug)]
 pub struct NodeMut<'a> {
-    pub(in super::super) scene: &'a mut Scene,
-    pub(in super::super) id: NodeId,
+    pub(crate) scene: &'a mut Scene,
+    pub(crate) id: NodeId,
 }
 
 impl NodeMut<'_> {

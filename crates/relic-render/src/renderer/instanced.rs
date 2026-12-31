@@ -530,7 +530,7 @@ impl Renderer {
     pub(super) fn collect_instanced(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
-        (scene, camera, camera_frustum): (&Scene, &Camera, &Frustum),
+        (scene, worlds, camera, camera_frustum): (&Scene, &[Mat4], &Camera, &Frustum),
         use_gpu_cull: bool,
         (caster_bounds, plane_bounds): (&mut Bounds, &mut Bounds),
         (sorted, transmissive): (&mut Vec<SortedItem>, &mut Vec<TransmissiveItem>),
@@ -547,7 +547,6 @@ impl Renderer {
         let frame = self.frame;
         let frustum = *camera_frustum;
         let forward = camera.forward();
-        let worlds = scene.graph().world_matrices_slice();
         let visible_nodes = scene.graph().world_visibility_slice();
         let has_outlines = !scene.outlined_nodes().is_empty();
         let mut ranges = std::mem::take(&mut self.instanced.ranges);
@@ -940,13 +939,13 @@ impl Renderer {
     pub(super) fn assign_instanced_shadow_draws(
         &mut self,
         scene: &Scene,
+        worlds: &[Mat4],
         shadow_frustums: &[Frustum; MAX_SHADOW_MAPS],
     ) {
         if self.shadow_count == 0 || self.instanced.casters.is_empty() {
             return;
         }
         let casters = std::mem::take(&mut self.instanced.casters);
-        let worlds = scene.graph().world_matrices_slice();
         let mut ranges = std::mem::take(&mut self.instanced.ranges);
         for caster in &casters {
             let Some((mesh, frustum_culled)) = instances_of(scene, caster.key) else {

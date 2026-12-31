@@ -2,8 +2,8 @@
 //! eviction for [`super::RelicCompositor`].
 
 use relic::prelude::{
-    Camera, Key3d, OrbitSpec, PostProcessConfig, RenderStats, SceneHost, SpringCamera, Vec2, Vec3,
-    ViewportPool, wgpu,
+    Camera, Key3d, OrbitSpec, PostProcessConfig, SceneHost, SpringCamera, Vec2, Vec3, ViewportPool,
+    wgpu,
 };
 
 use super::frame::{MountedSlotInfo, taa_wants_frames};
@@ -13,6 +13,7 @@ use crate::mailbox::{
     PulledSlotFrame, SceneInitFn, SceneSlotSpec, SceneSyncFn, SlotInput, is_retained_slot,
     prune_evicted_slots, publish_slot_snapshot, pull_slot_frame_into,
 };
+use crate::perf::{GpuTimingMode, SlotPerfSnapshot, apply_viewport_gpu_timing_mode};
 
 pub(super) struct RetainedSlotState<S: 'static> {
     pub(super) host: SceneHost<S>,
@@ -24,6 +25,8 @@ pub(super) struct RetainedSlotState<S: 'static> {
     pub(super) postfx_override: Option<Option<PostProcessConfig>>,
     pub(super) ui_observes_hover: bool,
     pub(super) ui_queries_3d_projection: bool,
+    pub(super) gpu_timing_mode: GpuTimingMode,
+    pub(super) perf: SlotPerfSnapshot,
     pub(super) last_published_vp: Option<[f32; 16]>,
     pub(super) last_published_rect: Option<[f32; 4]>,
     pub(super) initialized: bool,
@@ -42,6 +45,8 @@ impl<S: 'static> Default for RetainedSlotState<S> {
             postfx_override: None,
             ui_observes_hover: false,
             ui_queries_3d_projection: false,
+            gpu_timing_mode: GpuTimingMode::Off,
+            perf: SlotPerfSnapshot::default(),
             last_published_vp: None,
             last_published_rect: None,
             initialized: false,
@@ -82,6 +87,7 @@ impl<S: 'static> RetainedSlotState<S> {
             self.ui_observes_hover |= pulled.ui_observes_hover;
             self.ui_queries_3d_projection |= pulled.ui_queries_3d_projection;
         }
+        self.gpu_timing_mode = pulled.gpu_timing_mode;
     }
 
     /// Runs `.init` and initial `.sync` once on first mount so Frame-0 anchors and picking work.
@@ -314,10 +320,14 @@ fn encode_slot_on_gpu<S: 'static>(
     slot_state: &RetainedSlotState<S>,
     camera: &Camera,
     headless: bool,
-) -> (Option<RenderStats>, bool) {
+) -> (Option<SlotPerfSnapshot>, bool) {
     match slot_state.postfx_override {
         Some(ov) => pool.set_slot_post_processing(info.mark, ov),
         None => pool.clear_slot_post_processing_override(info.mark),
+    }
+    if slot_state.gpu_timing_mode.is_enabled() || pool.has_slot(info.mark) {
+        let vp = pool.viewport_mut(gpu.device, info.mark);
+        let _ = apply_viewport_gpu_timing_mode(vp, gpu.queue, slot_state.gpu_timing_mode);
     }
     // A headless capture is one frame: converge temporal anti-aliasing first.
     if headless {
@@ -345,7 +355,10 @@ fn encode_slot_on_gpu<S: 'static>(
         pool.prepare_slot_blit(info.mark, gpu.device, gpu.layer_format);
     }
     let taa_anim = taa_wants_frames(pool, info.mark, headless);
-    (pool.slot_stats(info.mark), taa_anim)
+    let perf = pool
+        .viewport(info.mark)
+        .map(|vp| SlotPerfSnapshot::from_viewport(vp, gpu.device, slot_state.perf.last_stall));
+    (perf, taa_anim)
 }
 
 impl<S: 'static> RelicCompositor<S> {
@@ -444,11 +457,14 @@ impl<S: 'static> RelicCompositor<S> {
 
         // 6. Encode 3D frame on GPU.
         let camera = slot_state.host.camera();
-        let recorded_stats = if let Some(gpu) = gpu_ctx {
-            let (stats, taa_anim) =
+        let recorded_perf = if let Some(gpu) = gpu_ctx {
+            let (perf, taa_anim) =
                 encode_slot_on_gpu(&mut self.pool, gpu, info, slot_state, &camera, headless);
             outcome.any_animating |= taa_anim;
-            stats
+            if let Some(pf) = perf {
+                slot_state.perf = pf;
+            }
+            perf
         } else {
             None
         };
@@ -487,7 +503,7 @@ impl<S: 'static> RelicCompositor<S> {
             hovered_any,
             host_observes_hover,
             hovered_slice,
-            recorded_stats,
+            recorded_perf,
         );
     }
 

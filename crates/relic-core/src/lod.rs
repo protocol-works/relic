@@ -452,6 +452,9 @@ pub struct Lod {
     pub material: StandardMaterial,
     /// Local transform relative to parent group (or world root).
     pub transform: Transform,
+    /// Optional double-precision (`f64`) floating-origin world coordinate anchor (default
+    /// [`crate::WorldOrigin::ZERO`], zero cost when zero).
+    pub world_origin: crate::WorldOrigin,
     /// Optional distance deadband (`>= 0.0`, default `0.0`) preventing rapid tier oscillation near
     /// switching thresholds when a previous tier index is tracked.
     pub hysteresis: f32,
@@ -481,6 +484,7 @@ impl Lod {
             levels: Vec::new(),
             material,
             transform: Transform::IDENTITY,
+            world_origin: crate::WorldOrigin::ZERO,
             hysteresis: 0.0,
             cross_fade: 0.0,
             cast_shadow: true,

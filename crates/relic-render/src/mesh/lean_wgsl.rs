@@ -1243,6 +1243,22 @@ mod tests {
             wgsl_enable_directives_for_target(MeshShaderCaps::default(), true),
             ""
         );
+        assert_eq!(
+            wgsl_enable_directives_for_target(MeshShaderCaps::default(), false),
+            ""
+        );
+        let sg_only = MeshShaderCaps {
+            shader_f16: false,
+            subgroups: true,
+        };
+        assert_eq!(
+            wgsl_enable_directives_for_target(sg_only, true),
+            "enable subgroups;\n"
+        );
+        assert_eq!(
+            wgsl_enable_directives_for_target(sg_only, false),
+            "enable subgroups;\n"
+        );
         let both = MeshShaderCaps {
             shader_f16: true,
             subgroups: true,
