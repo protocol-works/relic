@@ -54,6 +54,12 @@ pub struct OutlineMaskPipeline {
 impl OutlineMaskPipeline {
     /// Compiles both the instanced static-mesh and 4-bone skeletal-mesh silhouette mask pipelines.
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::with_cache(device, None)
+    }
+
+    /// Like [`Self::new`], forwarding an optional driver [`wgpu::PipelineCache`] into each
+    /// silhouette mask pipeline descriptor.
+    pub fn with_cache(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let inst_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("relic-outline-mask-instanced-shader"),
             source: wgpu::ShaderSource::Wgsl(OUTLINE_MASK_INSTANCED_WGSL.into()),
@@ -130,7 +136,7 @@ impl OutlineMaskPipeline {
             depth_stencil: depth_stencil.clone(),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
 
         #[cfg(feature = "skinned")]
@@ -164,7 +170,7 @@ impl OutlineMaskPipeline {
                 depth_stencil,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
 

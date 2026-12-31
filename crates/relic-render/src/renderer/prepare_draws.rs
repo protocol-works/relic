@@ -252,6 +252,7 @@ impl Renderer {
             solid: false,
             world_aabb: None,
             gpu_indirect: opaque::GpuIndirectKind::Direct,
+            bindless_collapsed: false,
         })
     }
 

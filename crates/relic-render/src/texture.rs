@@ -537,7 +537,10 @@ impl GpuTexture2D {
 }
 
 /// Creates the sampler for `desc`, returning it with the anisotropy ratio actually requested.
-fn create_sampler(device: &wgpu::Device, desc: &GpuTextureDesc<'_>) -> (wgpu::Sampler, u8) {
+pub(crate) fn create_sampler(
+    device: &wgpu::Device,
+    desc: &GpuTextureDesc<'_>,
+) -> (wgpu::Sampler, u8) {
     let addr = desc.wrap.to_wgpu();
     let flt = desc.filter.to_wgpu();
     // Anisotropic filtering is only valid when every filter is linear; `wgpu` further limits

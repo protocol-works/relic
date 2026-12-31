@@ -133,7 +133,7 @@ pub(crate) const LEAN_TEXTURED_INSTANCE_ATTRS: [wgpu::VertexAttribute; 8] = [
     },
 ];
 
-const LEAN_SCENE_HEADER_WGSL: &str = r#"
+pub(crate) const LEAN_SCENE_HEADER_WGSL: &str = r#"
 const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
 const DIELEC_F0_1_5: f32 = (0.5 / 2.5) * (0.5 / 2.5);
@@ -621,7 +621,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
 "#;
 
-const LEAN_FRAGMENT_MID_WGSL: &str = r#"
+pub(crate) const LEAN_FRAGMENT_MID_WGSL: &str = r#"
         var post_direct = vec3<f32>(0.0);
         let ms_comp = vec3<f32>(1.0) + f0 * ms_k;
         if rim_global > 0.0 && env_scale > 0.0 && studio_fill > 0.0 {
@@ -874,7 +874,7 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
 
 "#;
 
-const LEAN_FRAGMENT_MID_F16_WGSL: &str = r#"
+pub(crate) const LEAN_FRAGMENT_MID_F16_WGSL: &str = r#"
         var post_direct = vec3<f32>(0.0);
         let ms_comp_h = vec3<f16>(1.0h) + surf.f0 * surf.ms_k;
         if ((rim_global > 0.0) && (env_scale > 0.0) && (studio_fill > 0.0)) {
@@ -1243,6 +1243,22 @@ mod tests {
             wgsl_enable_directives_for_target(MeshShaderCaps::default(), true),
             ""
         );
+        assert_eq!(
+            wgsl_enable_directives_for_target(MeshShaderCaps::default(), false),
+            ""
+        );
+        let sg_only = MeshShaderCaps {
+            shader_f16: false,
+            subgroups: true,
+        };
+        assert_eq!(
+            wgsl_enable_directives_for_target(sg_only, true),
+            "enable subgroups;\n"
+        );
+        assert_eq!(
+            wgsl_enable_directives_for_target(sg_only, false),
+            "enable subgroups;\n"
+        );
         let both = MeshShaderCaps {
             shader_f16: true,
             subgroups: true,
@@ -1253,7 +1269,7 @@ mod tests {
         );
         assert_eq!(
             wgsl_enable_directives_for_target(both, false),
-            "enable f16;\n"
+            "enable f16;\nenable subgroups;\n"
         );
 
         for shader_f16 in [false, true] {
@@ -1286,6 +1302,7 @@ mod tests {
                         "{name} (f16={shader_f16}, sg={subgroups}) has unreplaced marker"
                     );
                     assert_eq!(src.starts_with("enable f16;\n"), shader_f16, "{name}");
+                    assert_eq!(src.contains("enable subgroups;\n"), subgroups, "{name}");
                     assert_eq!(src.contains("vec3<f16>"), shader_f16, "{name}");
                     if shader_f16 {
                         assert!(

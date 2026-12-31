@@ -1,5 +1,6 @@
-//! Rigid-body joint constraints ([`JointId`], [`DistanceJoint`], [`HingeJoint`]) solved inside the
-//! projected Gauss–Seidel velocity and nonlinear position solvers.
+//! Rigid-body joint constraints ([`JointId`], [`DistanceJoint`], [`HingeJoint`],
+//! [`ConeTwistJoint`]) solved inside the projected Gauss–Seidel velocity and nonlinear position
+//! solvers.
 
 use glam::{Mat3, Mat3A, Quat, Vec2, Vec3, Vec3A};
 
@@ -7,8 +8,11 @@ use crate::body::{RigidBodyId, normalize_quat_safe};
 use crate::collide::any_perpendicular_unit;
 use crate::solver::{SolverMass, SolverPosBody};
 
+mod cone_twist;
 mod velocity;
 
+pub use cone_twist::ConeTwistJoint;
+pub(crate) use cone_twist::{PreparedConeTwist, StoredConeTwist, solve_cone_twist_position};
 pub(crate) use velocity::PreparedJoints;
 
 /// Stable generational handle identifying a joint added to a [`crate::PhysicsWorld`].
@@ -275,6 +279,7 @@ pub(crate) enum StoredJoint {
         ref_perp_a2: Vec3,
         ref_perp_b1: Vec3,
     },
+    ConeTwist(StoredConeTwist),
 }
 
 impl StoredJoint {
@@ -299,11 +304,16 @@ impl StoredJoint {
         }
     }
 
+    pub(crate) fn new_cone_twist(spec: ConeTwistJoint, rot_a: Quat, rot_b: Quat) -> Self {
+        Self::ConeTwist(StoredConeTwist::new(spec, rot_a, rot_b))
+    }
+
     #[inline]
     pub(crate) fn bodies(&self) -> (RigidBodyId, RigidBodyId) {
         match self {
             Self::Distance { spec } => (spec.body_a, spec.body_b),
             Self::Hinge { spec, .. } => (spec.body_a, spec.body_b),
+            Self::ConeTwist(stored) => (stored.spec.body_a, stored.spec.body_b),
         }
     }
 
@@ -312,6 +322,7 @@ impl StoredJoint {
         match self {
             Self::Distance { spec } => !spec.collide_connected,
             Self::Hinge { spec, .. } => !spec.collide_connected,
+            Self::ConeTwist(stored) => !stored.spec.collide_connected,
         }
     }
 }
@@ -392,6 +403,7 @@ enum PositionJointKind {
         ref_perp_a2: Vec3,
         ref_perp_b1: Vec3,
     },
+    ConeTwist(StoredConeTwist),
 }
 
 impl PreparedPositionJoint {
@@ -437,6 +449,7 @@ impl PreparedPositionJoint {
                 ref_perp_a2: *ref_perp_a2,
                 ref_perp_b1: *ref_perp_b1,
             },
+            StoredJoint::ConeTwist(stored) => PositionJointKind::ConeTwist(*stored),
         };
         Some(Self {
             slot_a: slot_a as u32,
@@ -456,6 +469,18 @@ impl PreparedPositionJoint {
         let ia = self.slot_a as usize;
         let ib = self.slot_b as usize;
         if ia >= pos_bodies.len() || ib >= pos_bodies.len() {
+            return;
+        }
+        if let PositionJointKind::ConeTwist(ref stored) = self.kind {
+            solve_cone_twist_position(
+                stored,
+                ia,
+                ib,
+                self.inv_ma,
+                self.inv_mb,
+                pos_bodies,
+                inertia_cache,
+            );
             return;
         }
         let pa = pos_bodies[ia];
@@ -643,6 +668,7 @@ impl PreparedPositionJoint {
                     );
                 }
             }
+            PositionJointKind::ConeTwist(_) => return,
         }
 
         if pos_a != pa.position || rot_a != pa.rotation {

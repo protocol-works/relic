@@ -37,6 +37,7 @@ use crate::context::{CameraBinding, SceneUniforms, TargetFormats};
 use crate::ibl::{IblCache, SkyboxPass, TransmissionGrabChain};
 use crate::line::{LineBlend, LinePass, LineVertex};
 use crate::mesh::{MeshPipelineKey, MeshShadingProfile, SharedLitScene, SharedMeshPipelines};
+use crate::pipeline_cache::RelicPipelineCache;
 use crate::points::{PointInstance, PointsPass};
 use crate::post::LightShaftLights;
 use crate::ribbon::{RibbonPass, RibbonVertex};
@@ -138,6 +139,7 @@ struct MeshDraw {
     solid: bool,
     world_aabb: Option<relic_core::Aabb>,
     gpu_indirect: opaque::GpuIndirectKind,
+    bindless_collapsed: bool,
 }
 
 impl MeshDraw {
@@ -206,6 +208,7 @@ enum SortedDraw {
 #[derive(Debug)]
 pub struct Renderer {
     device: wgpu::Device,
+    pipeline_cache: RelicPipelineCache,
     formats: TargetFormats,
     multiview_mask: Option<std::num::NonZeroU32>,
     formats_generation: u64,
@@ -288,10 +291,12 @@ pub struct Renderer {
     points: Option<PointsPass>,
     ribbons: Option<RibbonPass>,
     decals: decals::DecalState,
+    vfx: vfx::VfxState,
     opaque_draws: Vec<MeshDraw>,
     solid_opaque_count: usize,
     coverage_opaque_end: usize,
     opaque_bundle: bundles::OpaqueBundleCache,
+    bindless_opaque: bindless_opaque::BindlessOpaqueState,
     opaque_shader_count: usize,
     transmissive_draws: Vec<TransmissiveDraw>,
     sorted_draws: Vec<SortedDraw>,
@@ -367,13 +372,19 @@ impl Renderer {
         ribbon_vertex_capacity: usize,
     ) -> Self {
         rune_wgsl_gpu::install();
+        let pipeline_cache = RelicPipelineCache::new(device);
         let camera_binding = CameraBinding::new(device);
-        let mesh_shared = Arc::new(SharedMeshPipelines::new(device, formats));
+        let mesh_shared = Arc::new(SharedMeshPipelines::new_with_cache(
+            device,
+            formats,
+            pipeline_cache.as_wgpu(),
+        ));
         let depth_camera_bg = mesh_shared
             .resources()
             .create_depth_bind_group(&camera_binding.buffer);
         Self {
             device: device.clone(),
+            pipeline_cache,
             formats,
             multiview_mask: None,
             formats_generation: 0,
@@ -456,10 +467,12 @@ impl Renderer {
             points: None,
             ribbons: None,
             decals: decals::DecalState::default(),
+            vfx: vfx::VfxState::default(),
             opaque_draws: Vec::new(),
             solid_opaque_count: 0,
             coverage_opaque_end: 0,
             opaque_bundle: bundles::OpaqueBundleCache::default(),
+            bindless_opaque: bindless_opaque::BindlessOpaqueState::default(),
             opaque_shader_count: 0,
             transmissive_draws: Vec::new(),
             sorted_draws: Vec::new(),
@@ -528,31 +541,26 @@ impl Renderer {
         &self.frame_trace
     }
 
-    /// Current [`crate::upload::StagingBelt`] chunk size in bytes used for batched per-frame dynamic
-    /// buffer uploads.
+    /// Safe driver pipeline cache owned by this renderer ([`RelicPipelineCache`]).
     #[inline]
-    pub fn staging_belt_chunk_size(&self) -> wgpu::BufferAddress {
-        self.staging_belt_chunk_size
+    pub fn pipeline_cache(&self) -> &RelicPipelineCache {
+        &self.pipeline_cache
     }
 
-    /// Sets the [`crate::upload::StagingBelt`] chunk size in bytes for future dynamic buffer uploads
-    /// (clamped to at least 64 KiB and aligned to [`wgpu::COPY_BUFFER_ALIGNMENT`]).
-    pub fn set_staging_belt_chunk_size(&mut self, chunk_size: wgpu::BufferAddress) {
-        let sanitized = crate::upload::sanitize_chunk_size(chunk_size);
-        if sanitized != self.staging_belt_chunk_size {
-            self.staging_belt_chunk_size = sanitized;
-            self.staging_belt = crate::upload::StagingBelt::new(self.device.clone(), sanitized);
-        }
+    /// Returns `true` when this renderer owns an active driver [`wgpu::PipelineCache`] (created
+    /// safely via [`wgpu::Device::create_empty_pipeline_cache`] when
+    /// [`crate::supports_pipeline_cache`] is `true` on `device`).
+    #[inline]
+    pub fn has_pipeline_cache(&self) -> bool {
+        self.pipeline_cache.is_active()
     }
 
-    /// Recalls any finished staging-belt chunks back to the ring buffer.
-    ///
-    /// [`Self::encode_into`], [`Self::encode_with_composer`], [`Self::render`], and
-    /// [`Self::render_with_composer`] schedule automatic recall on submission via
-    /// `StagingBelt::finish_and_recall_on_submit`, so calling this explicitly is optional and
-    /// harmless.
-    pub fn recall_staging_belt(&mut self) {
-        self.staging_belt.recall();
+    /// Extracts serialized driver pipeline-cache bytes accumulated so far, or `None` when pipeline
+    /// caching is inactive or when the active backend manages pipeline caches transparently without
+    /// exposing raw bytes.
+    #[inline]
+    pub fn pipeline_cache_data(&self) -> Option<Vec<u8>> {
+        self.pipeline_cache.get_data()
     }
 
     /// Target formats this renderer is currently compiled for.
@@ -934,6 +942,17 @@ impl Renderer {
         let water_captures =
             self.collect_water(device, queue, scene, worlds, camera, target_size.is_some());
         self.collect_decals(device, queue, scene, worlds, camera, target_size);
+        self.collect_vfx(
+            device,
+            queue,
+            scene,
+            camera,
+            &camera_frustum,
+            worlds,
+            visible_nodes,
+            target_size,
+            frame,
+        );
         self.scene_capture = SceneCapture::of(
             !self.transmissive_draws.is_empty(),
             transmissive_needs_mips,
@@ -1002,7 +1021,8 @@ impl Renderer {
             &lit,
             &mut scratch,
         );
-        self.upload_ribbons(device, queue, encoder, scene, camera);
+        self.upload_ribbons(device, queue, encoder.as_deref_mut(), scene, camera);
+        self.upload_vfx(device, queue, encoder, scene, camera);
         if !is_secondary_eye {
             self.evict_stale();
         }
@@ -1231,6 +1251,7 @@ impl Renderer {
         let wboit_active = self.wboit_active_for(scene);
         if self.scene_capture.any()
             || self.decals.has_draws()
+            || self.vfx.needs_depth_copy()
             || has_dust_motes
             || has_dynamic_gi
             || has_restir_di
@@ -1278,6 +1299,7 @@ impl Renderer {
             }
             self.offscreen.water.capture_depth(device, encoder, target);
             self.decals.capture_depth(device, encoder, target);
+            self.vfx.capture_depth(device, encoder, target);
             #[cfg(feature = "dust-motes")]
             if let Some(dust_motes) = &mut self.dust_motes {
                 dust_motes.capture_depth(device, encoder, target);
@@ -1383,6 +1405,7 @@ impl Renderer {
 
 mod atmosphere;
 mod batch_arena;
+mod bindless_opaque;
 mod bundles;
 mod cache_ops;
 #[cfg(feature = "water")]
@@ -1435,6 +1458,7 @@ mod taa_signature;
 mod texture_cache;
 #[cfg(feature = "vat")]
 mod vat_encode;
+mod vfx;
 mod viewport;
 #[cfg(feature = "virtual-shadows")]
 mod virtual_shadows;

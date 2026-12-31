@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [features]
+default = ["audio"]
 wide-lines = ["relic-core/wide-lines"]
 foliage-wind = ["relic-core/foliage-wind"]
 water-caustics = ["relic-core/water-caustics"]
@@ -30,12 +31,14 @@ volumetric-fog = ["relic-core/volumetric-fog"]
 dynamic-gi = ["relic-core/dynamic-gi"]
 virtual-shadows = ["relic-core/virtual-shadows"]
 anim = ["dep:relic-anim"]
+audio = ["dep:relic-audio"]
 character = ["dep:relic-character", "anim"]
 
 [dependencies]
 relic-core = { path = "../../crates/relic-core" }
 relic-physics = { path = "../../crates/relic-physics" }
 relic-anim = { path = "../../crates/relic-anim", optional = true }
+relic-audio = { path = "../../crates/relic-audio", optional = true }
 relic-character = { path = "../../crates/relic-character", optional = true }
 
 [lints.rust]

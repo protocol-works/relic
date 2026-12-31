@@ -47,7 +47,7 @@ pub(crate) struct SharedMeshStatics {
     pub(super) no_detail_bg: wgpu::BindGroup,
     /// `@group(0)` layout of the vertex-only camera depth pre-pass (`view_proj` uniform).
     pub(super) depth_bgl: wgpu::BindGroupLayout,
-    pub(super) depth_layout: wgpu::PipelineLayout,
+    pub(crate) depth_layout: wgpu::PipelineLayout,
     pub(super) depth_shader: OnceLock<wgpu::ShaderModule>,
 }
 

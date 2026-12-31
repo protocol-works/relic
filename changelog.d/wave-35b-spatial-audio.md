@@ -1,0 +1,6 @@
+### Spatial 3D Audio Engine (`relic-audio`)
+
+- Added GPU-, UI-, and OS-free workspace crate `relic-audio` (`relic::audio`, opt-in `--features audio` re-exported in `relic::prelude`) depending solely on `glam` and `relic-core` (`#![forbid(unsafe_code)]`, 100% deterministic across desktop, headless CI, and `wasm32`).
+- Added `AudioClip` (4-point cubic Hermite sub-sample resampling + deterministic `sine_tone`, `harmonic_tone`, `white_noise`, `tone_burst`, `unit_impulse`, and `chime_loop` generators), `AudioListener`, and `AudioSource` / `AudioSourceId` (`AttenuationModel::{InverseDistance, Linear, Exponential, None}` + Galilean-consistent Doppler pitch shift).
+- Implemented Woodworth spherical-head binaural ITD (sub-sample 4-point Lagrange fractional delay up to `~0.65 ms`) + ILD panning with contralateral head-shadow low-pass filtering, BVH-raycasted scene acoustic occlusion (`AudioWorld::update_occlusion_from_scene`), `ReverbZone` / `ReverbPreset` (`Room`, `Hall`, `Cathedral`, `Tunnel`) Moorer/Schroeder stereo feedback reverb with smooth crossfading, and zero-allocation block mixing (`AudioWorld::mix_stereo`).
+- Added interactive feature demo scene `spatial-audio` (`SpatialAudioGallery`) in `relic-example-scenes` and `rune-embed`.

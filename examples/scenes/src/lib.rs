@@ -43,17 +43,19 @@ pub mod tier4_arena;
 
 pub use catalog::{SceneGroup, SceneShortcut};
 pub use feature::{
-    AerialGtso, AntiAliasing, AreaLights, AudioPulse, CameraRigs, CharacterArchetype, CharacterLab,
-    CharacterRig, Control, ControlInput, ControlKind, CrowdScenario, DestructionMaterial, Detail,
-    DustMotesAtrium, DynamicBounce, FEATURES, FeatureCinematic, FeatureDeck, FeatureDynamicBounce,
-    FeatureEntry, FeatureFroxelFog, FeatureId, FeatureInfo, FeatureLensFlare, FeatureRain,
-    FeatureScene, FeatureSsao, FeatureSsr, FeatureStereo, FeatureStereoMode, FeatureSubsurface,
-    FeatureToneMapping, FeatureVbgi, FileExport, FineDetail, FroxelFogHall, GaussianSplats,
-    Gesture, GltfRoundTrip, GrassMeadow, HostSetup, LightShaftHall, LightShafts, LivingWater,
-    MeshletLod, MultilayerPbrCourtyard, NavMeshCrowd, NeonCrt, PbrPapers, Primitives,
-    ProceduralGeometry, RainStorm, Readout, RigKind, SkyClouds, SplatLayer, StereoXr,
-    SubsurfaceSss, SurfaceDetail, SynthPattern, TerrainCdlod, Typography, VbgiAtmosphere,
-    VirtualShadowColonnade, VoronoiDestruction, WetReflections, find_system_font,
+    AerialGtso, AntiAliasing, AreaLights, AudioPulse, BindlessMdiGallery, CameraRigs,
+    CharacterArchetype, CharacterLab, CharacterRig, Control, ControlInput, ControlKind,
+    CrowdScenario, DestructionMaterial, Detail, DustMotesAtrium, DynamicBounce, FEATURES,
+    FeatureCinematic, FeatureDeck, FeatureDynamicBounce, FeatureEntry, FeatureFroxelFog, FeatureId,
+    FeatureInfo, FeatureLensFlare, FeatureRain, FeatureScene, FeatureSsao, FeatureSsr,
+    FeatureStereo, FeatureStereoMode, FeatureSubsurface, FeatureToneMapping, FeatureVbgi,
+    FileExport, FineDetail, FroxelFogHall, GalleryLayout, GaussianSplats, Gesture, GltfRoundTrip,
+    GrassMeadow, HostSetup, LightShaftHall, LightShafts, LivingWater, MeshletLod,
+    MultilayerPbrCourtyard, NavMeshCrowd, NeonCrt, PbrPapers, Primitives, ProceduralGeometry,
+    RagdollDemoMode, RagdollPhysics, RainStorm, Readout, RigKind, SkyClouds, SpatialAudioGallery,
+    SplatLayer, StereoXr, SubsurfaceSss, SurfaceDetail, SynthPattern, TerrainCdlod, Typography,
+    VbgiAtmosphere, VfxParticlesCourtyard, VirtualShadowColonnade, VoronoiDestruction,
+    WetReflections, find_system_font,
 };
 pub use materials::{
     ALBEDO_TINTS, MATERIALS_BG_HEX, MaterialSwatch, MaterialsStudio, PbrParam, SwatchSpec,

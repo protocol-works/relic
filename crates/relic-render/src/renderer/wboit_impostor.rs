@@ -424,6 +424,7 @@ impl Renderer {
                 fog: scene.fog,
                 hdr_output: self.hdr_output,
                 direct_exposure: self.direct_exposure,
+                blend_views: entry.blend_views,
             };
             let uniform_slot = slot_uniforms.len();
             slot_uniforms.push(build_uniforms(

@@ -359,6 +359,7 @@ impl OpaqueRun {
                 solid: res.solid,
                 world_aabb: None,
                 gpu_indirect: GpuIndirectKind::Direct,
+                bindless_collapsed: false,
             },
             res,
             cutout: res
@@ -752,6 +753,7 @@ impl OpaqueEmitState<'_> {
                 solid: item.solid,
                 world_aabb: item_bounds,
                 gpu_indirect: GpuIndirectKind::Direct,
+                bindless_collapsed: false,
             }),
         }
     }

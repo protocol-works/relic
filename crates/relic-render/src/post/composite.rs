@@ -6,7 +6,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 
 use super::config::PostProcessConfig;
-use super::create_fullscreen_pipeline;
+use super::create_fullscreen_pipeline_cached;
 use super::shaders::{CompositeKey, build_composite_wgsl};
 use crate::context::uniform_entry;
 use crate::texture::sampled_texture_entry;
@@ -129,6 +129,7 @@ impl CompositeUniforms {
 #[derive(Debug)]
 pub(super) struct CompositePipelines {
     multisampled: bool,
+    cache: Option<wgpu::PipelineCache>,
     pub(super) bgl: wgpu::BindGroupLayout,
     pl: wgpu::PipelineLayout,
     shaders: HashMap<CompositeKey, wgpu::ShaderModule>,
@@ -136,7 +137,16 @@ pub(super) struct CompositePipelines {
 }
 
 impl CompositePipelines {
+    #[cfg(test)]
     pub(super) fn new(device: &wgpu::Device, multisampled: bool) -> Self {
+        Self::new_with_cache(device, multisampled, None)
+    }
+
+    pub(super) fn new_with_cache(
+        device: &wgpu::Device,
+        multisampled: bool,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("relic-composite-bgl"),
             entries: &[
@@ -170,11 +180,16 @@ impl CompositePipelines {
         });
         Self {
             multisampled,
+            cache: cache.cloned(),
             bgl,
             pl,
             shaders: HashMap::new(),
             pipelines: HashMap::new(),
         }
+    }
+
+    pub(super) fn set_cache(&mut self, cache: Option<&wgpu::PipelineCache>) {
+        self.cache = cache.cloned();
     }
 
     pub(super) fn get(
@@ -192,7 +207,7 @@ impl CompositePipelines {
         key: CompositeKey,
     ) -> (Option<wgpu::ShaderModule>, wgpu::RenderPipeline) {
         if let Some(shader) = self.shaders.get(&key) {
-            let pipeline = create_fullscreen_pipeline(
+            let pipeline = create_fullscreen_pipeline_cached(
                 device,
                 "relic-composite-pipeline",
                 &self.pl,
@@ -200,6 +215,7 @@ impl CompositePipelines {
                 "fs_composite",
                 format,
                 None,
+                self.cache.as_ref(),
             );
             (None, pipeline)
         } else {
@@ -208,7 +224,7 @@ impl CompositePipelines {
                 label: Some("relic-composite-shader"),
                 source: wgpu::ShaderSource::Wgsl(wgsl.into()),
             });
-            let pipeline = create_fullscreen_pipeline(
+            let pipeline = create_fullscreen_pipeline_cached(
                 device,
                 "relic-composite-pipeline",
                 &self.pl,
@@ -216,6 +232,7 @@ impl CompositePipelines {
                 "fs_composite",
                 format,
                 None,
+                self.cache.as_ref(),
             );
             (Some(shader), pipeline)
         }
@@ -242,6 +259,7 @@ impl CompositePipelines {
     ) -> &wgpu::RenderPipeline {
         let multisampled = self.multisampled;
         let pl = &self.pl;
+        let cache = self.cache.as_ref();
         let shaders = &mut self.shaders;
         self.pipelines.entry((format, key)).or_insert_with(|| {
             let shader = shaders.entry(key).or_insert_with(|| {
@@ -251,7 +269,7 @@ impl CompositePipelines {
                     source: wgpu::ShaderSource::Wgsl(wgsl.into()),
                 })
             });
-            create_fullscreen_pipeline(
+            create_fullscreen_pipeline_cached(
                 device,
                 "relic-composite-pipeline",
                 pl,
@@ -259,6 +277,7 @@ impl CompositePipelines {
                 "fs_composite",
                 format,
                 None,
+                cache,
             )
         })
     }
