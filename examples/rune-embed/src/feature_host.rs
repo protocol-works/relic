@@ -493,6 +493,11 @@ impl AppState {
                 let config = with_subsurface(config, scene.subsurface());
                 let config = with_rain(config, scene.rain());
                 let config = with_bokeh(config, scene.bokeh());
+                let config = if !scene.scene().outlined_nodes().is_empty() {
+                    config.with_outline(OutlineConfig::gold(2.4))
+                } else {
+                    config
+                };
                 let config = with_ssr(config, scene.ssr());
                 with_sdf_reflections(config, scene.sdf_reflections())
             }

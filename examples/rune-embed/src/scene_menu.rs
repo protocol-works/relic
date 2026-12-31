@@ -91,7 +91,8 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
             "area-lights" | "light-shafts" | "baked-light" | "vbgi-atmosphere" | "sky-clouds"
             | "wet-reflections" | "lumen-reflections" | "aerial-gtso" | "rain-storm"
             | "dynamic-bounce" | "dust-motes" | "froxel-fog" | "dynamic-gi" | "virtual-shadows"
-            | "restir-many-lights" | "cloud-godrays" | "tsr-upscale" | "sdf-shadows" => {
+            | "restir-many-lights" | "cloud-godrays" | "tsr-upscale" | "sdf-shadows"
+            | "weather-director" => {
                 SceneCategory::Lighting
             }
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
@@ -107,7 +108,7 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
             | "stereo-xr" | "character-rig" | "character-lab" | "navmesh-crowd"
             | "ragdoll-physics" | "spatial-audio" | "bindless-mdi" | "cine-sequencer"
-            | "destruction" => {
+            | "destruction" | "water-buoyancy" | "prefab-editor" => {
                 SceneCategory::Systems
             }
             _ => SceneCategory::Systems,
@@ -143,6 +144,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "cloud-godrays" => "Cloud-shadowed froxel god-rays & STBN",
             "tsr-upscale" => "Motion-vector TSR upscaling & HDR RCAS",
             "sdf-shadows" => "3D SDF soft shadows, DFAO & iso-slice",
+            "weather-director" => "Dynamic solar arc, monsoon, blizzard & night",
             "fine-detail" => "Micro-normal & parallax relief detail",
             "surface-detail" => "Layered roughness & normal maps",
             "pbr-papers" => "Sheen, anisotropy & iridescence BRDFs",
@@ -187,6 +189,8 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "bindless-mdi" => "72 unique textures in 1 bindless MDI draw",
             "cine-sequencer" => "3-shot spline camera rail, slow-mo & shake",
             "destruction" => "3D Voronoi fracturing & bond destruction",
+            "water-buoyancy" => "2D shallow-water wakes & Archimedes buoyancy",
+            "prefab-editor" => ".relicscene prefabs, 3D gizmo & undo/redo",
             _ => id.info().summary,
         },
     }
@@ -218,6 +222,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "cloud-godrays",
             "tsr-upscale",
             "sdf-shadows",
+            "weather-director",
         ],
         SceneCategory::Materials => &[
             "fine-detail",
@@ -268,6 +273,8 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "bindless-mdi",
             "cine-sequencer",
             "destruction",
+            "water-buoyancy",
+            "prefab-editor",
         ],
     };
     let mut out = Vec::with_capacity(ordered_ids.len());
@@ -748,10 +755,10 @@ mod tests {
             );
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
-        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 18);
+        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 19);
         assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 17);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 13);
-        assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 14);
+        assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 16);
     }
 
     #[test]
