@@ -7,7 +7,7 @@ use glam::{Quat, Vec3};
 
 use crate::geometry::{Geometry, MeshData};
 use crate::lightmap::Lightmap;
-use crate::material::{ShaderMaterial, StandardMaterial};
+use crate::material::{ShaderMaterial, StandardMaterial, SurfaceWeathering};
 use crate::offscreen::CubeCameraId;
 use crate::origin::WorldOrigin;
 use crate::raycast::Aabb;
@@ -273,5 +273,41 @@ impl MeshEntry {
             &mut vertices,
         );
         Some(MeshData::new(vertices, base.indices).with_lightmap_uvs(base.lightmap_uvs))
+    }
+}
+
+#[inline]
+fn weather_eligible(material: &StandardMaterial) -> bool {
+    material.emissive <= 0.01 && !material.is_transparent() && !material.is_transmissive()
+}
+
+impl super::Scene {
+    /// Propagates `wetness` and `weathering` onto all opaque, non-emissive PBR materials without
+    /// touching [`Self::meshes_stamp`] when every material already holds those exact values.
+    pub(crate) fn apply_weather_to_materials(
+        &mut self,
+        wetness: f32,
+        weathering: Option<SurfaceWeathering>,
+    ) {
+        let meshes_dirty = self.meshes.iter().any(|entry| {
+            entry.shader.is_none()
+                && weather_eligible(&entry.material)
+                && (entry.material.wetness.to_bits() != wetness.to_bits()
+                    || entry.material.weathering != weathering)
+        });
+        if meshes_dirty {
+            for entry in &mut *self.meshes {
+                if entry.shader.is_none() && weather_eligible(&entry.material) {
+                    entry.material.wetness = wetness;
+                    entry.material.weathering = weathering;
+                }
+            }
+        }
+        for instanced in &mut self.instanced_meshes {
+            if weather_eligible(&instanced.mesh.material) {
+                instanced.mesh.material.wetness = wetness;
+                instanced.mesh.material.weathering = weathering;
+            }
+        }
     }
 }

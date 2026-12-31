@@ -142,6 +142,7 @@ pub mod virtual_shadows;
 #[cfg(feature = "volumetric-fog")]
 pub mod volumetric_fog;
 pub mod water;
+pub mod weather_director;
 #[cfg(feature = "foliage-wind")]
 pub mod wind;
 pub mod world;
@@ -417,6 +418,10 @@ pub use water::{DEFAULT_RIPPLE_DAMPING, WaterRippleImpulse};
 pub use water::{
     DEFAULT_TAA_REACTIVITY, Water, WaterCourse, WaterEntry, WaterSection, WaterSurface, WaveLayer,
     ripple_normal_map,
+};
+pub use weather_director::{
+    DEFAULT_WEATHER_LATITUDE_RAD, DEFAULT_WEATHER_STIFFNESS, EvaluatedEnvironment, LightingPhase,
+    WeatherPreset, WeatherState, WorldEnvironmentDirector, kelvin_to_linear_rgb,
 };
 #[cfg(feature = "foliage-wind")]
 pub use wind::WindConfig;
