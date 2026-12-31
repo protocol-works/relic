@@ -138,6 +138,7 @@ pub mod water;
 #[cfg(feature = "foliage-wind")]
 pub mod wind;
 pub mod world;
+pub mod world_partition;
 pub mod xr;
 
 pub use animation::{
@@ -368,6 +369,14 @@ pub use world::{
     AnchorProjection, BatchedMeshEntry, Group, InstancedMeshEntry, LineEntry, LineSegments,
     LineVertexData, Mesh, MeshEntry, NodeMut, Points, PointsEntry, PointsMaterial, RibbonCurve,
     Scene, Sprite, SpriteEntry, VatMesh, VatMeshEntry, VatSource,
+};
+pub use world_partition::{
+    CellAssetRef, CellCoord, CellState, CellStepBudget, CellTransition, DEFAULT_CAMERA_CONE_BIAS,
+    DEFAULT_MAX_LOADS_PER_STEP, DEFAULT_MAX_UNLOADS_PER_STEP, DEFAULT_PARTITION_CELL_SIZE,
+    DEFAULT_PARTITION_HLOD_DISTANCE, DEFAULT_PARTITION_LOAD_RADIUS,
+    DEFAULT_PARTITION_UNLOAD_RADIUS, MIN_PARTITION_CELL_SIZE, RegisteredCell, WorldPartition,
+    WorldPartitionConfig, WorldPartitionStats, compute_cell_priority, spawn_bundle_entry_anchored,
+    step_cell_state,
 };
 pub use xr::{
     DEFAULT_XR_FAR, DEFAULT_XR_IPD_METERS, DEFAULT_XR_NEAR, XrButtons, XrControllerState, XrEye,

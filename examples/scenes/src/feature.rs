@@ -58,6 +58,7 @@ mod vfx_particles;
 mod virtual_shadows;
 mod wboit_impostors;
 mod wet_reflections;
+mod world_partition;
 
 use std::path::Path;
 
@@ -117,6 +118,7 @@ pub use vfx_particles::VfxParticlesCourtyard;
 pub use virtual_shadows::VirtualShadowColonnade;
 pub use wboit_impostors::WboitImpostorPavilion;
 pub use wet_reflections::WetReflections;
+pub use world_partition::{PartitionCameraView, WorldPartitionShowcase};
 
 /// Static description of a feature scene, shown in menus and the info panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -347,6 +349,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: GpuDrivenWorld::INFO,
         build: || Box::new(GpuDrivenWorld::new()),
+    },
+    FeatureEntry {
+        info: WorldPartitionShowcase::INFO,
+        build: || Box::new(WorldPartitionShowcase::new()),
     },
 ];
 
