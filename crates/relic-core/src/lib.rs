@@ -115,6 +115,7 @@ pub mod origin;
 mod parallel;
 pub mod ply;
 pub mod png;
+pub mod prefab;
 pub mod radiance_cache;
 #[cfg(feature = "weather-rain")]
 pub mod rain;
@@ -124,6 +125,7 @@ pub mod scatter;
 pub mod scene;
 pub mod sdf_volume;
 pub mod sequencer;
+pub mod shallow_water;
 pub mod shape;
 pub mod skin;
 pub mod splat;
@@ -141,6 +143,7 @@ pub mod virtual_shadows;
 #[cfg(feature = "volumetric-fog")]
 pub mod volumetric_fog;
 pub mod water;
+pub mod weather_director;
 #[cfg(feature = "foliage-wind")]
 pub mod wind;
 pub mod world;
@@ -309,6 +312,12 @@ pub use ply::{
     parse_ply_with_options,
 };
 pub use png::{MAX_PNG_PIXELS, decode_png, encode_png};
+pub use prefab::{
+    DEFAULT_EDITOR_HISTORY_LIMIT, EditorCommand, EditorHistory, MAX_PREFAB_DEPTH,
+    NodeSubtreeSnapshot, PREFAB_FORMAT_VERSION, PrefabCamera, PrefabDocument, PrefabError,
+    PrefabInstance, PrefabLight, PrefabMaterial, PrefabMesh, PrefabNode, PrefabPrimitive,
+    SavedNodeEntry,
+};
 pub use radiance_cache::{
     DEFAULT_SURFACE_CACHE_DIMS, MAX_SURFACE_CACHE_AXIS, MAX_SURFACE_CACHE_MIPS,
     MAX_SURFACE_CACHE_PROXIES, MAX_SURFACE_CACHE_VOXELS, MIN_SURFACE_CACHE_AXIS,
@@ -347,6 +356,12 @@ pub use sequencer::{
     CameraShake, CameraShakeSample, CineEvent, CineKeyframe, CinePlayback, CinePose, CineSequencer,
     CineShot, CineStepOutput, DEFAULT_CINE_F_STOP, DEFAULT_CINE_FOV_RAD, DEFAULT_SHAKE_DECAY_RATE,
     DEFAULT_SHAKE_FREQUENCY_HZ, TimeDilationKey, frustum_line_segments,
+};
+pub use shallow_water::{
+    DEFAULT_SHALLOW_WATER_DAMPING, DEFAULT_SHALLOW_WATER_FOAM_DECAY, DEFAULT_SHALLOW_WATER_GRID,
+    DEFAULT_SHALLOW_WATER_MAX_AMPLITUDE, DEFAULT_SHALLOW_WATER_REST_EPSILON,
+    DEFAULT_SHALLOW_WATER_WAVE_SPEED, DEFAULT_SHALLOW_WATER_WORLD_SIZE, MAX_SHALLOW_WATER_GRID,
+    MIN_SHALLOW_WATER_GRID, ShallowWaterBoundary, ShallowWaterConfig, ShallowWaterField,
 };
 pub use shape::{
     DEFAULT_CURVE_SEGMENTS, FillRule, MAX_CURVE_SEGMENTS, Path2D, Shape2D, ShapeGeometry,
@@ -410,6 +425,10 @@ pub use water::{DEFAULT_RIPPLE_DAMPING, WaterRippleImpulse};
 pub use water::{
     DEFAULT_TAA_REACTIVITY, Water, WaterCourse, WaterEntry, WaterSection, WaterSurface, WaveLayer,
     ripple_normal_map,
+};
+pub use weather_director::{
+    DEFAULT_WEATHER_LATITUDE_RAD, DEFAULT_WEATHER_STIFFNESS, EvaluatedEnvironment, LightingPhase,
+    WeatherPreset, WeatherState, WorldEnvironmentDirector, kelvin_to_linear_rgb,
 };
 #[cfg(feature = "foliage-wind")]
 pub use wind::WindConfig;
