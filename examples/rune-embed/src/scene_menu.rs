@@ -89,8 +89,8 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
         | SceneKind::Tier4Arena => SceneCategory::Showcase,
         SceneKind::Feature(id) => match id.info().id {
             "area-lights" | "light-shafts" | "baked-light" | "vbgi-atmosphere" | "sky-clouds"
-            | "wet-reflections" | "aerial-gtso" | "rain-storm" | "dynamic-bounce"
-            | "dust-motes" | "froxel-fog" | "dynamic-gi" | "virtual-shadows"
+            | "wet-reflections" | "lumen-reflections" | "aerial-gtso" | "rain-storm"
+            | "dynamic-bounce" | "dust-motes" | "froxel-fog" | "dynamic-gi" | "virtual-shadows"
             | "restir-many-lights" | "cloud-godrays" => SceneCategory::Lighting,
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
             | "grass-meadow" | "dispersion-decals" | "subsurface-sss" | "velvet-strand"
@@ -122,6 +122,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "vbgi-atmosphere" => "1-bounce VBGI, physical sky & LOD",
             "sky-clouds" => "Raymarched volumetric cloudscape",
             "wet-reflections" => "Rain-slicked puddles & stochastic SSR",
+            "lumen-reflections" => "Off-screen 3D SDF & Surface Cache reflections",
             "aerial-gtso" => "Bent-normal GTSO & 32³ aerial LUT",
             "rain-storm" => "Depth-occluded rain streaks & puddle ripples",
             "dynamic-bounce" => "1-bounce flashlight & spotlight VPL GI",
@@ -184,6 +185,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "vbgi-atmosphere",
             "sky-clouds",
             "wet-reflections",
+            "lumen-reflections",
             "aerial-gtso",
             "rain-storm",
             "dynamic-bounce",
@@ -713,7 +715,7 @@ mod tests {
             );
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
-        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 15);
+        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 16);
         assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 15);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 8);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 11);

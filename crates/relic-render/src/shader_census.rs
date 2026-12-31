@@ -279,6 +279,7 @@ fn screen_space_stages() {
         SsrSurfacePipeline::with_hook(device, hook).compile_every_shader();
         for msaa in [false, true] {
             crate::post::compile_every_occlusion_shader(device, msaa, hook);
+            crate::post::sdf_reflections::compile_every_sdf_reflections_shader(device, msaa, hook);
         }
     });
 }

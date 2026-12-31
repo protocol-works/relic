@@ -58,14 +58,19 @@ impl FedHook {
 }
 
 impl LazyStages {
+    pub(super) fn hook_binding_any(&self) -> Option<&ColorHookBinding> {
+        self.color_hook.as_ref().map(|hook| &hook.binding)
+    }
+
     #[cfg(feature = "postfx-extended")]
     pub(super) fn hook_binding(&self) -> Option<&ColorHookBinding> {
-        self.color_hook.as_ref().map(|hook| &hook.binding)
+        self.hook_binding_any()
     }
 
     /// Drops the stages that are woven with the hook.
     fn drop_hooked(&mut self) {
         self.occlusion = None;
+        self.sdf_reflections = None;
         #[cfg(feature = "aerial-perspective")]
         {
             self.aerial = None;

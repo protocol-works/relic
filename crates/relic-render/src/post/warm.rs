@@ -22,6 +22,7 @@ use super::outline::OutlineOverlayPipelines;
 use super::outline_mask::OutlineMaskPipeline;
 #[cfg(feature = "compute")]
 use super::radiance_cascades::{RadianceCascadesStage, supports_radiance_cascades_compute};
+use super::sdf_reflections::SdfReflectionsStage;
 use super::shaders::CompositeKey;
 #[cfg(feature = "postfx-extended")]
 use super::shafts::ShaftStage;
@@ -85,6 +86,11 @@ enum LazyWarmTask {
     #[cfg(feature = "postfx-extended")]
     Ssr {
         existing: Option<Box<SsrStage>>,
+        multisampled: bool,
+        hdr_format: wgpu::TextureFormat,
+    },
+    SdfReflections {
+        existing: Option<Box<SdfReflectionsStage>>,
         multisampled: bool,
         hdr_format: wgpu::TextureFormat,
     },
@@ -156,6 +162,7 @@ enum LazyWarmResult {
     RadianceCascades(Box<RadianceCascadesStage>),
     #[cfg(feature = "postfx-extended")]
     Ssr(Box<SsrStage>),
+    SdfReflections(Box<SdfReflectionsStage>),
     #[cfg(feature = "postfx-extended")]
     Shafts(Box<ShaftStage>),
     #[cfg(feature = "compute")]
@@ -242,7 +249,6 @@ struct WarmCompileCx<'a> {
     fxaa_pl: &'a wgpu::PipelineLayout,
     fxaa_shader: &'a wgpu::ShaderModule,
     bloom_bgl: &'a wgpu::BindGroupLayout,
-    #[cfg(feature = "postfx-extended")]
     color_hook: Option<&'a crate::color_hook::ColorHookBinding>,
 }
 
@@ -367,6 +373,16 @@ impl WarmCompileCx<'_> {
                     existing.unwrap_or_else(|| Box::new(SsrStage::new(device, self.color_hook)));
                 stage.warm_pipelines(device, multisampled, hdr_format);
                 LazyWarmResult::Ssr(stage)
+            }
+            LazyWarmTask::SdfReflections {
+                existing,
+                multisampled,
+                hdr_format,
+            } => {
+                let mut stage = existing
+                    .unwrap_or_else(|| Box::new(SdfReflectionsStage::new(device, self.color_hook)));
+                stage.warm_pipelines(device, multisampled, hdr_format, self.color_hook);
+                LazyWarmResult::SdfReflections(stage)
             }
             #[cfg(feature = "postfx-extended")]
             LazyWarmTask::Shafts {
@@ -539,8 +555,7 @@ impl EffectComposer {
             fxaa_pl: &self.fxaa_pl,
             fxaa_shader: &self.fxaa_shader,
             bloom_bgl: &self.bloom_bgl,
-            #[cfg(feature = "postfx-extended")]
-            color_hook: self.lazy.hook_binding(),
+            color_hook: self.lazy.hook_binding_any(),
         };
 
         let results = if parallel {
@@ -771,6 +786,24 @@ impl EffectComposer {
         #[cfg(not(feature = "compute"))]
         let _ = (device, multisampled);
 
+        {
+            let hdr_format = self.hdr_format();
+            let hook = self.lazy.hook_binding_any();
+            let need_sdf = cfg.sdf_reflections.active()
+                && !self
+                    .lazy
+                    .sdf_reflections
+                    .as_ref()
+                    .is_some_and(|s| s.has_pipelines_for(multisampled, hdr_format, hook));
+            plan.push_if(need_sdf, || {
+                PostWarmTask::Lazy(LazyWarmTask::SdfReflections {
+                    existing: self.lazy.sdf_reflections.take(),
+                    multisampled,
+                    hdr_format,
+                })
+            });
+        }
+
         #[cfg(feature = "postfx-extended")]
         {
             let hdr_format = self.hdr_format();
@@ -953,6 +986,7 @@ impl EffectComposer {
             LazyWarmResult::RadianceCascades(stage) => self.lazy.radiance_cascades = Some(stage),
             #[cfg(feature = "postfx-extended")]
             LazyWarmResult::Ssr(stage) => self.lazy.ssr = Some(stage),
+            LazyWarmResult::SdfReflections(stage) => self.lazy.sdf_reflections = Some(stage),
             #[cfg(feature = "postfx-extended")]
             LazyWarmResult::Shafts(stage) => self.lazy.shafts = Some(stage),
             #[cfg(feature = "compute")]

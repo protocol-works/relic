@@ -285,6 +285,9 @@ fn ibl_skybox_and_auxiliary_shaders_compile_to_msl_spv_and_hlsl() {
     for (label, src) in crate::post::ssr_surface_wgsl_sources() {
         check_wgsl_all_backends(label, &src);
     }
+    for (label, src) in crate::post::sdf_reflections_wgsl_sources() {
+        check_wgsl_all_backends(label, &src);
+    }
 
     #[cfg(feature = "virtual-shadows")]
     {

@@ -32,6 +32,7 @@ use crate::material::{
 };
 use crate::oit::OitMode;
 use crate::origin::WorldOrigin;
+use crate::radiance_cache::{SurfaceCacheConfig, SurfaceProxy};
 use crate::raycast::{Collider, ColliderShape, RayHit, Raycaster};
 use crate::restir_di::RestirDiConfig;
 use crate::scene::stamp::Stamped;
@@ -209,6 +210,10 @@ pub struct Scene {
     /// Optional Spatiotemporal Reservoir Resampling Direct Illumination (`RestirDiPass`,
     /// up to 2,048 dynamic lights in `O(1)` per pixel).
     pub restir_di: Option<RestirDiConfig>,
+    /// Optional World-Space SDF + multi-bounce Surface Radiance Cache configuration.
+    pub surface_cache: Option<SurfaceCacheConfig>,
+    /// Explicitly registered analytic world-space SDF surface proxies.
+    pub(crate) surface_proxies: Vec<SurfaceProxy>,
     /// Optional real-time spectral dispersion caustics configuration.
     pub caustics: Option<CausticConfig>,
     /// Registered refractive glass spheres, biconvex lenses, prisms, and water caustic emitters.
@@ -300,6 +305,8 @@ impl Scene {
             #[cfg(feature = "virtual-shadows")]
             virtual_shadows: None,
             restir_di: None,
+            surface_cache: None,
+            surface_proxies: Vec::new(),
             caustics: None,
             caustic_emitters: Vec::new(),
             oit_mode: OitMode::Sorted,

@@ -6,6 +6,7 @@ use super::bokeh::BokehConfig;
 use super::cinematic::CinematicPostConfig;
 use super::contact::ContactShadowConfig;
 use super::film::{FilmGrainConfig, VignetteConfig};
+use super::sdf_reflections::SdfReflectionsConfig;
 use super::shafts::LightShaftConfig;
 use super::smaa::SmaaConfig;
 use super::ssr::SsrConfig;
@@ -510,6 +511,9 @@ pub struct PostProcessConfig {
     pub contact_shadows: ContactShadowConfig,
     /// Screen-space reflections (`enabled = false` by default).
     pub ssr: SsrConfig,
+    /// World-Space SDF + Surface Radiance Cache specular reflections (`enabled = false` by
+    /// default).
+    pub sdf_reflections: SdfReflectionsConfig,
     /// Volumetric light shafts from shadow-casting lights (`enabled = false` by default).
     pub light_shafts: LightShaftConfig,
     /// Physical depth-of-field bokeh (`enabled = false` by default).
@@ -597,6 +601,7 @@ impl PostProcessConfig {
             outline: OutlineConfig::disabled(),
             contact_shadows: ContactShadowConfig::disabled(),
             ssr: SsrConfig::disabled(),
+            sdf_reflections: SdfReflectionsConfig::disabled(),
             light_shafts: LightShaftConfig::disabled(),
             bokeh: BokehConfig::disabled(),
             smaa: SmaaConfig::disabled(),
@@ -711,6 +716,23 @@ impl PostProcessConfig {
     #[must_use]
     pub const fn with_ssr(mut self, ssr: SsrConfig) -> Self {
         self.ssr = ssr;
+        self
+    }
+
+    /// Replaces the World-Space SDF + Surface Radiance Cache [`SdfReflectionsConfig`].
+    #[inline]
+    #[must_use]
+    pub const fn with_sdf_reflections(mut self, sdf_reflections: SdfReflectionsConfig) -> Self {
+        self.sdf_reflections = sdf_reflections;
+        self
+    }
+
+    /// Disables World-Space SDF + Surface Radiance Cache reflections
+    /// (`sdf_reflections.enabled = false`).
+    #[inline]
+    #[must_use]
+    pub const fn without_sdf_reflections(mut self) -> Self {
+        self.sdf_reflections.enabled = false;
         self
     }
 
@@ -951,6 +973,7 @@ impl PostProcessConfig {
             && !(self.outline.enabled && self.outline.thickness_px > 0.0)
             && !self.contact_shadows.active()
             && !self.ssr.active()
+            && !self.sdf_reflections.active()
             && !self.light_shafts.active()
             && !self.bokeh.active()
             && !self.film_grain.active()

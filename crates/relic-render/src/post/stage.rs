@@ -7,13 +7,7 @@ use wgpu::util::DeviceExt;
 
 use super::shaders::{FULLSCREEN_VS_WGSL, SSAO_DEPTH_1X_DECL, SSAO_DEPTH_MSAA_DECL};
 use super::{create_2d_attachment, create_fullscreen_pipeline_cached};
-use crate::color_hook::ColorHookBinding;
-#[cfg(any(
-    feature = "aerial-perspective",
-    feature = "volumetric-clouds",
-    feature = "volumetric-fog"
-))]
-use crate::color_hook::HookShader;
+use crate::color_hook::{ColorHookBinding, HookShader};
 #[cfg(any(feature = "compute", feature = "volumetric-fog"))]
 use crate::timing::sub_compute_pass_writes;
 use crate::timing::{PassTimer, pass_writes, sub_pass_writes};
@@ -220,11 +214,6 @@ pub(crate) fn fullscreen_shader(
 }
 
 /// Like [`fullscreen_shader`], woven with `hook`.
-#[cfg(any(
-    feature = "aerial-perspective",
-    feature = "volumetric-clouds",
-    feature = "volumetric-fog"
-))]
 pub(crate) fn hooked_fullscreen_shader(
     device: &wgpu::Device,
     label: &str,

@@ -32,6 +32,7 @@ use super::radiance_cascades::{RadianceCascadesStage, supports_radiance_cascades
 #[cfg(feature = "weather-rain")]
 use super::rain::RainStage;
 use super::render_pass::RenderPasses;
+use super::sdf_reflections::SdfReflectionsStage;
 use super::shafts::LightShaftSources;
 #[cfg(feature = "postfx-extended")]
 use super::shafts::ShaftStage;
@@ -70,6 +71,7 @@ const RAIN_BIT: u16 = 1 << 10;
 // `render_pass.rs` uses `1 << 11` and `1 << 12`.
 #[cfg(feature = "volumetric-fog")]
 const VOLUMETRIC_FOG_BIT: u16 = 1 << 13;
+const SDF_REFLECTIONS_BIT: u16 = 1 << 14;
 
 /// Lazily created stage state owned by [`EffectComposer`].
 #[derive(Debug, Default)]
@@ -83,6 +85,7 @@ pub(super) struct LazyStages {
     pub(super) radiance_cascades: Option<Box<RadianceCascadesStage>>,
     #[cfg(feature = "postfx-extended")]
     pub(super) ssr: Option<Box<SsrStage>>,
+    pub(super) sdf_reflections: Option<Box<SdfReflectionsStage>>,
     #[cfg(feature = "postfx-extended")]
     pub(super) shafts: Option<Box<ShaftStage>>,
     #[cfg(feature = "compute")]
@@ -161,6 +164,9 @@ impl LazyStages {
         if let Some(stage) = &mut self.ssr {
             stage.release();
         }
+        if let Some(stage) = &mut self.sdf_reflections {
+            stage.release();
+        }
         #[cfg(feature = "postfx-extended")]
         if let Some(stage) = &mut self.shafts {
             stage.release();
@@ -213,6 +219,7 @@ impl LazyStages {
     /// Estimated GPU bytes of every allocated lazy target.
     pub(super) fn bytes(&self) -> u64 {
         let base = self.occlusion.as_ref().map_or(0, |s| s.bytes())
+            + self.sdf_reflections.as_ref().map_or(0, |s| s.bytes())
             + self.taa.as_ref().map_or(0, |s| s.bytes())
             + self.upscale.as_ref().map_or(0, |s| s.bytes())
             + self.passes.bytes();
@@ -389,6 +396,7 @@ impl EffectComposer {
             || self.config.ssao.bent_normals_active()
             || self.radiance_cascades_active()
             || self.config.ssr.active()
+            || self.config.sdf_reflections.active()
             || self.config.light_shafts.active()
             || self.froxel_fog_active()
             || self.config.bokeh.active()
@@ -408,12 +416,12 @@ impl EffectComposer {
     /// Call once per frame before [`Self::begin_ssr_surface`]; reflections are skipped on frames
     /// where the prepass was not prepared.
     pub fn prepare_ssr_surface(&mut self, device: &wgpu::Device) -> bool {
+        if !self.config.ssr.active() && !self.config.sdf_reflections.active() {
+            return false;
+        }
+        let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
         #[cfg(feature = "postfx-extended")]
         {
-            if !self.config.ssr.active() {
-                return false;
-            }
-            let (w, h) = (self.hdr_target.width(), self.hdr_target.height());
             let hook = self.lazy.hook_binding().cloned();
             self.lazy
                 .ssr
@@ -430,8 +438,16 @@ impl EffectComposer {
         }
         #[cfg(not(feature = "postfx-extended"))]
         {
-            let _ = device;
-            false
+            if !self.config.sdf_reflections.active() {
+                return false;
+            }
+            let hook = self.lazy.hook_binding_any().cloned();
+            self.lazy
+                .sdf_reflections
+                .get_or_insert_with(|| Box::new(SdfReflectionsStage::new(device, hook.as_ref())))
+                .prepare_fallback_surface(device, w, h);
+            self.lazy.ssr_surface_stamped = true;
+            true
         }
     }
 
@@ -443,7 +459,10 @@ impl EffectComposer {
         }
         #[cfg(not(feature = "postfx-extended"))]
         {
-            None
+            self.lazy
+                .sdf_reflections
+                .as_ref()
+                .map(|s| s.surface_pipeline())
         }
     }
 
@@ -461,8 +480,11 @@ impl EffectComposer {
         }
         #[cfg(not(feature = "postfx-extended"))]
         {
-            let _ = encoder;
-            None
+            let timer = self.pass_timer.as_ref();
+            self.lazy
+                .sdf_reflections
+                .as_ref()?
+                .begin_fallback_surface(encoder, timer)
         }
     }
 
@@ -564,8 +586,10 @@ impl EffectComposer {
     /// bokeh, SMAA, TAA) has been created and compiled its pipelines. A composer whose config
     /// never enabled one returns `false`.
     pub fn has_lazy_stage_pipelines(&self) -> bool {
-        let base =
-            self.lazy.occlusion.is_some() || self.lazy.taa.is_some() || self.lazy.upscale.is_some();
+        let base = self.lazy.occlusion.is_some()
+            || self.lazy.sdf_reflections.is_some()
+            || self.lazy.taa.is_some()
+            || self.lazy.upscale.is_some();
         #[cfg(feature = "postfx-extended")]
         let extended = self.lazy.ssr.is_some()
             || self.lazy.shafts.is_some()
@@ -652,6 +676,7 @@ impl EffectComposer {
 
         let hdr_reader = rc_active
             || cfg.ssr.active()
+            || cfg.sdf_reflections.active()
             || cfg.light_shafts.active()
             || froxel_active
             || cfg.bokeh.active()
@@ -705,12 +730,21 @@ impl EffectComposer {
         }
         #[cfg(feature = "postfx-extended")]
         {
-            chain_freed |= release_if_disabled(
-                cfg.ssr.active(),
-                &mut self.lazy.ssr,
-                |s| s.has_attachments(),
-                |s| s.release(),
-            );
+            if cfg.sdf_reflections.active() && !cfg.ssr.active() {
+                if let Some(ssr) = &mut self.lazy.ssr
+                    && ssr.has_attachments()
+                {
+                    ssr.release_trace_targets();
+                    chain_freed = true;
+                }
+            } else {
+                chain_freed |= release_if_disabled(
+                    cfg.ssr.active(),
+                    &mut self.lazy.ssr,
+                    |s| s.has_attachments(),
+                    |s| s.release(),
+                );
+            }
             chain_freed |= release_if_disabled(
                 cfg.light_shafts.active(),
                 &mut self.lazy.shafts,
@@ -771,6 +805,12 @@ impl EffectComposer {
                 |s| s.release(),
             );
         }
+        chain_freed |= release_if_disabled(
+            cfg.sdf_reflections.active(),
+            &mut self.lazy.sdf_reflections,
+            |s| s.has_attachments(),
+            |s| s.release(),
+        );
         chain_freed |= release_if_disabled(
             cfg.taa.enabled,
             &mut self.lazy.taa,
