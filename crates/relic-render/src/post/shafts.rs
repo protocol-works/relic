@@ -30,7 +30,7 @@ use self::f16_wgsl::{SHAFT_BLUR_F16_WGSL, SHAFT_BLUR_TEMPORAL_F16_WGSL, SHAFT_CO
 #[cfg(feature = "postfx-extended")]
 use super::shafts_wgsl::{
     SHAFT_BLUR_TEMPORAL_WGSL, SHAFT_BLUR_WGSL, SHAFT_COMMON_WGSL, SHAFT_COMPOSITE_WGSL,
-    SHAFT_MARCH_WGSL,
+    SHAFT_MARCH_FAST_WGSL, SHAFT_MARCH_WGSL,
 };
 #[cfg(feature = "postfx-extended")]
 use super::stage::{
@@ -97,6 +97,7 @@ struct ShaftPipelines {
     hdr_format: wgpu::TextureFormat,
     march_bgl: wgpu::BindGroupLayout,
     march: wgpu::RenderPipeline,
+    march_fast: wgpu::RenderPipeline,
     blur_bgl: wgpu::BindGroupLayout,
     blur_h: wgpu::RenderPipeline,
     blur_v: wgpu::RenderPipeline,
@@ -424,11 +425,35 @@ impl ShaftStage {
             0,
             bytemuck::bytes_of(&uniforms),
         );
+        let can_use_fast_march = cloud_shadow.is_none()
+            && !has_gobo_tex
+            && lights[..count].iter().all(|l| {
+                if l.pos_kind[3] >= 0.5 {
+                    return true;
+                }
+                let cascades = (l.spot_shadow[0] + 0.5).clamp(1.0, 4.0) as usize;
+                if cascades > 3 {
+                    return false;
+                }
+                let base_slot = (l.spot_shadow[2].max(0.0) + 0.5) as usize;
+                (0..cascades).all(|c| {
+                    let m = &sources.lights.slots[(base_slot + c).min(MAX_SHADOW_MAPS - 1)]
+                        .light_view_proj;
+                    m[0][3].abs() < 1e-4
+                        && m[1][3].abs() < 1e-4
+                        && m[2][3].abs() < 1e-4
+                        && (m[3][3] - 1.0).abs() < 1e-4
+                })
+            });
         fullscreen_pass(
             encoder,
             "relic-shafts-march-pass",
             &targets.march.view,
-            &pipes.march,
+            if can_use_fast_march {
+                &pipes.march_fast
+            } else {
+                &pipes.march
+            },
             &groups.march,
             cx.sub_timestamps("light shafts", "shafts:march"),
         );
@@ -593,6 +618,8 @@ impl ShaftStage {
         );
         let composite_bgl = depth_layout("relic-shafts-composite-bgl", &[sampled_texture_entry(2)]);
         let march_shader = depth_shader("relic-shafts-march-shader", SHAFT_MARCH_WGSL);
+        let march_fast_shader =
+            depth_shader("relic-shafts-march-fast-shader", SHAFT_MARCH_FAST_WGSL);
         let blur_shader = nodepth_shader_opt_f16(
             "relic-shafts-blur-shader",
             SHAFT_BLUR_WGSL,
@@ -642,6 +669,12 @@ impl ShaftStage {
                 &march_bgl,
                 &march_shader,
                 "fs_march",
+            ),
+            march_fast: half_pipeline(
+                "relic-shafts-march-fast-pipeline",
+                &march_bgl,
+                &march_fast_shader,
+                "fs_march_fast",
             ),
             blur_h: half_pipeline(
                 "relic-shafts-blur-h-pipeline",

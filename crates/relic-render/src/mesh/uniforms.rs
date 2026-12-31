@@ -145,14 +145,17 @@ impl MeshUniforms {
         } else {
             1.0
         };
+        let has_area_lights = lights[..unshadowed_point_start]
+            .iter()
+            .any(|l| l.pos_kind[3] >= 3.5);
+        let packed_pt_start = if has_area_lights {
+            -(unshadowed_point_start as f32)
+        } else {
+            unshadowed_point_start as f32
+        };
         let fwd = camera.forward();
         let vp = camera.view_proj().to_cols_array_2d();
-        let cam_pos = [
-            camera.eye.x,
-            camera.eye.y,
-            camera.eye.z,
-            unshadowed_point_start as f32,
-        ];
+        let cam_pos = [camera.eye.x, camera.eye.y, camera.eye.z, packed_pt_start];
         Self {
             view_proj: vp,
             camera_pos: cam_pos,

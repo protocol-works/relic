@@ -580,7 +580,8 @@ impl Renderer {
         mode: OpaqueColorMode,
         state: &mut ActiveMeshDrawState,
     ) {
-        let color_mode = MeshColorMode::new(mode, draw.profile);
+        let color_mode =
+            MeshColorMode::new(mode, draw.profile).with_area_lights(self.lit_frame.has_area_lights);
         #[cfg(feature = "compute")]
         if draw.is_gpu_indirect() {
             self.draw_gpu_indirect_mesh_with_state(pass, draw, color_mode, state);

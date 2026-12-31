@@ -58,6 +58,12 @@ struct SsaoUniforms {
     ao_dims: vec4<f32>,
     temporal: vec4<f32>,
     prev_depth_proj: vec4<f32>,
+    depth_proj: vec4<f32>,
+    unproj_z: vec4<f32>,
+    unproj_c: vec4<f32>,
+    proj_ao: vec4<f32>,
+    proj_ao_3: vec4<f32>,
+    pyr_info: vec4<f32>,
 };
 
 struct SsaoBentOut {
@@ -327,6 +333,12 @@ struct SsaoUniforms {
     ao_dims: vec4<f32>,
     temporal: vec4<f32>,
     prev_depth_proj: vec4<f32>,
+    depth_proj: vec4<f32>,
+    unproj_z: vec4<f32>,
+    unproj_c: vec4<f32>,
+    proj_ao: vec4<f32>,
+    proj_ao_3: vec4<f32>,
+    pyr_info: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SsaoUniforms;
@@ -490,6 +502,12 @@ struct SsaoUniforms {
     ao_dims: vec4<f32>,
     temporal: vec4<f32>,
     prev_depth_proj: vec4<f32>,
+    depth_proj: vec4<f32>,
+    unproj_z: vec4<f32>,
+    unproj_c: vec4<f32>,
+    proj_ao: vec4<f32>,
+    proj_ao_3: vec4<f32>,
+    pyr_info: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SsaoUniforms;
