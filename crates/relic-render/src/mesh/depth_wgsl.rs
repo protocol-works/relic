@@ -37,6 +37,9 @@ pub(crate) struct MeshColorMode {
     pub(crate) opaque: OpaqueColorMode,
     pub(crate) profile: MeshShadingProfile,
     pub(crate) area_lights: bool,
+    /// Whether the shader has only the filter of [`crate::ShadowQuality::Low`]: one tap, which
+    /// needs neither the per-pixel rotation nor the blocker search of the others.
+    pub(crate) single_tap_shadows: bool,
 }
 
 impl OpaqueColorMode {
@@ -55,6 +58,7 @@ impl MeshColorMode {
         opaque: OpaqueColorMode::Standard,
         profile: MeshShadingProfile::FullPhysical,
         area_lights: true,
+        single_tap_shadows: false,
     };
 
     #[inline]
@@ -63,12 +67,19 @@ impl MeshColorMode {
             opaque,
             profile,
             area_lights: false,
+            single_tap_shadows: false,
         }
     }
 
     #[inline]
     pub(crate) const fn with_area_lights(mut self, area_lights: bool) -> Self {
         self.area_lights = area_lights;
+        self
+    }
+
+    #[inline]
+    pub(crate) const fn with_single_tap_shadows(mut self, single_tap: bool) -> Self {
+        self.single_tap_shadows = single_tap;
         self
     }
 

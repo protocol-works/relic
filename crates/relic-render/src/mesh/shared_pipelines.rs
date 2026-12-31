@@ -209,6 +209,8 @@ pub(crate) struct SharedMeshPipelines {
     /// Vertex-only camera depth pre-pass pipelines (`fragment: None`, `CompareFunction::Less`),
     /// indexed by `double_sided as usize`.
     depth_pipelines: [OnceLock<wgpu::RenderPipeline>; 2],
+    /// The lit pipelines of [`MeshColorMode::single_tap_shadows`], from the first that is asked for.
+    single_tap: OnceLock<Box<Self>>,
 }
 
 impl SharedMeshPipelines {
@@ -264,7 +266,26 @@ impl SharedMeshPipelines {
             lean_untextured_solid_pipelines: std::array::from_fn(|_| OnceLock::new()),
             ltc_pipelines: OnceLock::new(),
             depth_pipelines: std::array::from_fn(|_| OnceLock::new()),
+            single_tap: OnceLock::new(),
         }
+    }
+
+    /// Whether `mode` is drawn with the pipelines of [`Self::single_tap`].
+    fn takes_single_tap(&self, mode: MeshColorMode) -> bool {
+        mode.single_tap_shadows
+            && !self.resources.single_tap_shadows
+            && !matches!(mode.profile, MeshShadingProfile::Unlit)
+    }
+
+    fn single_tap(&self) -> &Self {
+        self.single_tap.get_or_init(|| {
+            Box::new(Self::with_resources_multiview_and_cache(
+                Arc::new(self.resources.single_tap()),
+                self.formats,
+                self.multiview_mask,
+                self.pipeline_cache.as_ref(),
+            ))
+        })
     }
 
     #[inline]
@@ -291,6 +312,10 @@ impl SharedMeshPipelines {
             + count(&self.lean_untextured_solid_pipelines)
             + self.ltc_pipelines.get().map_or(0, |l| l.compiled_count())
             + count(&self.depth_pipelines)
+            + self
+                .single_tap
+                .get()
+                .map_or(0, |set| set.compiled_pipeline_count())
     }
 
     #[inline]
@@ -317,7 +342,13 @@ impl SharedMeshPipelines {
         } else {
             0
         };
-        ltc_offset
+        let single_tap_offset = if self.takes_single_tap(mode) {
+            2 * (TOTAL_LIT_PIPELINE_SLOTS + 2)
+        } else {
+            0
+        };
+        single_tap_offset
+            + ltc_offset
             + match mode.profile {
                 MeshShadingProfile::FullPhysical => match mode.opaque {
                     OpaqueColorMode::Standard => {
@@ -374,6 +405,9 @@ impl SharedMeshPipelines {
 
     #[inline]
     pub(crate) fn has_pipeline_for_mode(&self, key: MeshPipelineKey, mode: MeshColorMode) -> bool {
+        if self.takes_single_tap(mode) {
+            return (self.single_tap.get()).is_some_and(|set| set.has_pipeline_for_mode(key, mode));
+        }
         let coverage = key.covers(self.formats.samples);
         if uses_ltc_split(mode) {
             let Some(ltc) = self.ltc_pipelines.get() else {
@@ -562,6 +596,9 @@ impl SharedMeshPipelines {
         key: MeshPipelineKey,
         mode: MeshColorMode,
     ) -> &wgpu::RenderPipeline {
+        if self.takes_single_tap(mode) {
+            return self.single_tap().pipeline_for_mode(key, mode);
+        }
         let coverage = key.covers(self.formats.samples);
         match mode.profile {
             MeshShadingProfile::FullPhysical => match mode.opaque {
@@ -858,8 +895,10 @@ impl SharedMeshPipelines {
                 let [solid, coverage, detail] = [1, 2, 4].map(|bit| variant & bit != 0);
                 #[cfg(feature = "xr")]
                 if self.multiview_mask.is_some() {
-                    self.resources
-                        .multiview_shader(profile, solid, coverage, detail);
+                    for ltc in [AreaLightLtc::Excluded, AreaLightLtc::Included] {
+                        self.resources
+                            .multiview_shader(profile, solid, coverage, detail, ltc);
+                    }
                     continue;
                 }
                 self.resources.monocular_shader(
@@ -879,6 +918,9 @@ impl SharedMeshPipelines {
             }
             let mode = MeshColorMode::new(OpaqueColorMode::Solid, profile);
             self.pipeline_for_mode(MeshPipelineKey::OPAQUE, mode);
+        }
+        if !self.resources.single_tap_shadows {
+            self.single_tap().compile_every_shader();
         }
     }
 
@@ -1031,7 +1073,7 @@ impl SharedMeshPipelines {
         #[cfg(feature = "xr")]
         let module = if self.multiview_mask.is_some() {
             self.resources
-                .multiview_shader(profile, solid, coverage, detail)
+                .multiview_shader(profile, solid, coverage, detail, ltc)
         } else {
             self.resources
                 .monocular_shader(profile, solid, coverage, detail, ltc)

@@ -26,8 +26,6 @@ use crate::light_clusters::{LIGHT_CLUSTER_BINDING, cluster_texture_entry};
 use crate::texture::sampled_texture_entry;
 
 use super::hair_eye_wgsl::{build_cornea_eye_mesh_wgsl_with, build_marschner_hair_mesh_wgsl_with};
-#[cfg(feature = "xr")]
-use super::lean_wgsl::coated::build_coated_surface_mesh_wgsl_with;
 use super::lean_wgsl::coated::{AreaLightLtc, build_coated_surface_mesh_wgsl_for};
 use super::lean_wgsl::translucent::build_lean_translucent_mesh_wgsl_with;
 use super::lean_wgsl::transmissive::build_lean_transmissive_mesh_wgsl_with;
@@ -35,8 +33,6 @@ use super::lean_wgsl::unlit::build_unlit_mesh_wgsl;
 use super::lean_wgsl::{
     MeshShadingProfile, build_lean_textured_mesh_wgsl_for, build_lean_untextured_mesh_wgsl_for,
 };
-#[cfg(feature = "xr")]
-use super::lean_wgsl::{build_lean_textured_mesh_wgsl_with, build_lean_untextured_mesh_wgsl_with};
 #[cfg(feature = "xr")]
 use super::multiview_wgsl::patch_mesh_wgsl_for_multiview;
 use super::{MeshPipelineKey, SPOT_GOBO_BINDING, SPOT_GOBO_SAMPLER_BINDING, wgsl};
@@ -83,6 +79,8 @@ pub(crate) struct SharedMeshResources {
     statics: Arc<SharedMeshStatics>,
     /// The renderer's colour hook, which every lit shader is woven with.
     pub(crate) hook: Option<ColorHookBinding>,
+    /// Whether the lit shaders have only the one-tap shadow filter (see [`Self::single_tap`]).
+    single_tap_shadows: bool,
     pub(crate) scene_bgl: wgpu::BindGroupLayout,
     /// `@group(0)`-only pipeline layout used by [`MeshShadingProfile::LeanUntextured`].
     lean_untextured_layout: wgpu::PipelineLayout,
@@ -114,9 +112,10 @@ pub(crate) struct SharedMeshResources {
     /// `LeanTextured` (untouched when no area lights exist in the scene).
     ltc_shaders: OnceLock<Box<LtcMeshShaders>>,
     /// Patched `VK_KHR_multiview` lit shader variants across all 9 [`MeshShadingProfile`]s
-    /// (`6 + 6 + 2 + 3 + 3 + 3 + 3 + 6 + 6 = 38` slots), compiled at most once per process.
+    /// (`6 + 6 + 2 + 3 + 3 + 3 + 3 + 6 + 6 = 38` slots), without and with area lights, compiled at
+    /// most once per process.
     #[cfg(feature = "xr")]
-    multiview_shaders: [OnceLock<wgpu::ShaderModule>; 38],
+    multiview_shaders: [OnceLock<wgpu::ShaderModule>; 2 * MULTIVIEW_SHADER_SLOTS],
 }
 
 #[derive(Debug)]
@@ -145,6 +144,9 @@ const fn shader_index(solid: bool, coverage: bool, detail: bool) -> usize {
         (coverage as usize) | ((detail as usize) << 1)
     }
 }
+
+#[cfg(feature = "xr")]
+const MULTIVIEW_SHADER_SLOTS: usize = 38;
 
 #[cfg(feature = "xr")]
 const fn multiview_shader_slot(
@@ -281,10 +283,43 @@ impl SharedMeshResources {
             ],
             immediate_size: 0,
         });
-        Self {
-            device: device.clone(),
+        Self::with_layouts(
             statics,
             hook,
+            false,
+            scene_bgl,
+            [lean_untextured_layout, layout, detail_layout],
+        )
+    }
+
+    /// The same layouts and textures with lit shaders of their own, whose only shadow filter is
+    /// that of [`crate::ShadowQuality::Low`].
+    fn single_tap(&self) -> Self {
+        Self::with_layouts(
+            Arc::clone(&self.statics),
+            self.hook.clone(),
+            true,
+            self.scene_bgl.clone(),
+            [
+                self.lean_untextured_layout.clone(),
+                self.layout.clone(),
+                self.detail_layout.clone(),
+            ],
+        )
+    }
+
+    fn with_layouts(
+        statics: Arc<SharedMeshStatics>,
+        hook: Option<ColorHookBinding>,
+        single_tap_shadows: bool,
+        scene_bgl: wgpu::BindGroupLayout,
+        [lean_untextured_layout, layout, detail_layout]: [wgpu::PipelineLayout; 3],
+    ) -> Self {
+        Self {
+            device: statics.device.clone(),
+            statics,
+            hook,
+            single_tap_shadows,
             scene_bgl,
             lean_untextured_layout,
             layout,
@@ -376,6 +411,20 @@ impl SharedMeshResources {
         })
     }
 
+    /// The module of a lit shader, with the shadow filters that this set has.
+    fn lit_module(
+        &self,
+        label: &str,
+        src: &str,
+        patch: Option<&dyn Fn(&str) -> String>,
+    ) -> wgpu::ShaderModule {
+        let single = self
+            .single_tap_shadows
+            .then(|| super::shadow_wgsl::with_single_tap_shadows(src));
+        let src = single.as_deref().unwrap_or(src);
+        crate::shader_module::create(&self.device, label, src, self.hook_shader(), patch)
+    }
+
     #[cfg(feature = "xr")]
     fn multiview_shader(
         &self,
@@ -383,8 +432,11 @@ impl SharedMeshResources {
         solid: bool,
         coverage: bool,
         detail: bool,
+        ltc: AreaLightLtc,
     ) -> &wgpu::ShaderModule {
-        let slot = multiview_shader_slot(profile, solid, coverage, detail);
+        let area_lights = ltc.is_included();
+        let slot = multiview_shader_slot(profile, solid, coverage, detail)
+            + usize::from(area_lights) * MULTIVIEW_SHADER_SLOTS;
         self.multiview_shaders[slot].get_or_init(|| {
             let caps = self.shader_caps();
             let src = match profile {
@@ -392,7 +444,7 @@ impl SharedMeshResources {
                     wgsl::build_mesh_wgsl_mode_with(solid, coverage, detail, caps)
                 }
                 MeshShadingProfile::CoatedSurface => {
-                    build_coated_surface_mesh_wgsl_with(solid, coverage, detail, caps)
+                    build_coated_surface_mesh_wgsl_for(solid, coverage, detail, caps, ltc)
                 }
                 MeshShadingProfile::MarschnerHair => {
                     build_marschner_hair_mesh_wgsl_with(solid, coverage, detail, caps)
@@ -401,7 +453,7 @@ impl SharedMeshResources {
                     build_cornea_eye_mesh_wgsl_with(solid, coverage, detail, caps)
                 }
                 MeshShadingProfile::LeanTextured => {
-                    build_lean_textured_mesh_wgsl_with(solid, coverage, caps)
+                    build_lean_textured_mesh_wgsl_for(solid, coverage, caps, area_lights)
                 }
                 MeshShadingProfile::LeanTranslucent => {
                     build_lean_translucent_mesh_wgsl_with(solid, coverage, caps)
@@ -410,15 +462,13 @@ impl SharedMeshResources {
                     build_lean_transmissive_mesh_wgsl_with(solid, coverage, caps)
                 }
                 MeshShadingProfile::LeanUntextured => {
-                    build_lean_untextured_mesh_wgsl_with(solid, caps)
+                    build_lean_untextured_mesh_wgsl_for(solid, caps, area_lights)
                 }
                 MeshShadingProfile::Unlit => build_unlit_mesh_wgsl(solid, coverage),
             };
-            crate::shader_module::create(
-                &self.device,
+            self.lit_module(
                 "relic-mesh-multiview-shader",
                 &src,
-                self.hook_shader(),
                 Some(&patch_mesh_wgsl_for_multiview),
             )
         })
@@ -465,7 +515,7 @@ impl SharedMeshResources {
         self.shaders[shader_index(solid, coverage, detail)].get_or_init(|| {
             let mesh_wgsl =
                 wgsl::build_mesh_wgsl_mode_with(solid, coverage, detail, self.shader_caps());
-            crate::shader_module::create(&self.device, label, &mesh_wgsl, self.hook_shader(), None)
+            self.lit_module(label, &mesh_wgsl, None)
         })
     }
 
@@ -500,7 +550,7 @@ impl SharedMeshResources {
                 self.shader_caps(),
                 ltc,
             );
-            crate::shader_module::create(&self.device, label, &src, self.hook_shader(), None)
+            self.lit_module(label, &src, None)
         })
     }
 
@@ -513,26 +563,14 @@ impl SharedMeshResources {
         self.marschner_hair_shaders[shader_index(solid, coverage, detail)].get_or_init(|| {
             let src =
                 build_marschner_hair_mesh_wgsl_with(solid, coverage, detail, self.shader_caps());
-            crate::shader_module::create(
-                &self.device,
-                "relic-mesh-marschner-hair-shader",
-                &src,
-                self.hook_shader(),
-                None,
-            )
+            self.lit_module("relic-mesh-marschner-hair-shader", &src, None)
         })
     }
 
     fn cornea_eye_shader(&self, solid: bool, coverage: bool, detail: bool) -> &wgpu::ShaderModule {
         self.cornea_eye_shaders[shader_index(solid, coverage, detail)].get_or_init(|| {
             let src = build_cornea_eye_mesh_wgsl_with(solid, coverage, detail, self.shader_caps());
-            crate::shader_module::create(
-                &self.device,
-                "relic-mesh-cornea-eye-shader",
-                &src,
-                self.hook_shader(),
-                None,
-            )
+            self.lit_module("relic-mesh-cornea-eye-shader", &src, None)
         })
     }
 
@@ -552,7 +590,7 @@ impl SharedMeshResources {
         };
         slots[usize::from(solid)].get_or_init(|| {
             let src = build_lean_untextured_mesh_wgsl_for(solid, self.shader_caps(), area_lights);
-            crate::shader_module::create(&self.device, label, &src, self.hook_shader(), None)
+            self.lit_module(label, &src, None)
         })
     }
 
@@ -580,7 +618,7 @@ impl SharedMeshResources {
         slots[idx].get_or_init(|| {
             let src =
                 build_lean_textured_mesh_wgsl_for(solid, coverage, self.shader_caps(), area_lights);
-            crate::shader_module::create(&self.device, label, &src, self.hook_shader(), None)
+            self.lit_module(label, &src, None)
         })
     }
 
@@ -588,13 +626,7 @@ impl SharedMeshResources {
         let idx = if solid { 2 } else { usize::from(coverage) };
         self.lean_translucent_shaders[idx].get_or_init(|| {
             let src = build_lean_translucent_mesh_wgsl_with(solid, coverage, self.shader_caps());
-            crate::shader_module::create(
-                &self.device,
-                "relic-mesh-lean-translucent-shader",
-                &src,
-                self.hook_shader(),
-                None,
-            )
+            self.lit_module("relic-mesh-lean-translucent-shader", &src, None)
         })
     }
 
@@ -602,13 +634,7 @@ impl SharedMeshResources {
         let idx = if solid { 2 } else { usize::from(coverage) };
         self.lean_transmissive_shaders[idx].get_or_init(|| {
             let src = build_lean_transmissive_mesh_wgsl_with(solid, coverage, self.shader_caps());
-            crate::shader_module::create(
-                &self.device,
-                "relic-mesh-lean-transmissive-shader",
-                &src,
-                self.hook_shader(),
-                None,
-            )
+            self.lit_module("relic-mesh-lean-transmissive-shader", &src, None)
         })
     }
 
@@ -616,13 +642,7 @@ impl SharedMeshResources {
         let idx = if solid { 2 } else { usize::from(coverage) };
         self.unlit_shaders[idx].get_or_init(|| {
             let src = build_unlit_mesh_wgsl(solid, coverage);
-            crate::shader_module::create(
-                &self.device,
-                "relic-mesh-unlit-shader",
-                &src,
-                self.hook_shader(),
-                None,
-            )
+            self.lit_module("relic-mesh-unlit-shader", &src, None)
         })
     }
 }

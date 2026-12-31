@@ -985,4 +985,46 @@ mod tests {
             "26 m single-cascade frustum fit must cull the 300 m valley caster from the shadow pass"
         );
     }
+
+    /// The shaders of [`crate::ShadowQuality::Low`] leave out filters that the tier never reaches,
+    /// so the ones with every filter must draw the same picture, with area lights and without.
+    #[test]
+    fn single_tap_shaders_draw_what_the_low_tier_draws_with_every_filter() {
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let formats = TargetFormats::single_sample();
+        let target = OffscreenTarget::new(&gpu.device, 160, 120, formats);
+        let cam = PerspectiveCamera::new(0.8, 4.0 / 3.0, 0.1, 100.0)
+            .look_at(Vec3::new(0.0, 3.5, 6.0), Vec3::ZERO);
+        let sun = DirectionalLight::new(Vec3::new(0.6, 1.0, 0.3), 2.0).with_cast_shadow(true);
+        let mut scene = Scene::new().with_directional_light(sun);
+        let ceramic = StandardMaterial::ceramic();
+        scene.add_mesh(Mesh::new(PlaneGeometry::new(12.0, 12.0), ceramic));
+        for (size, x) in [(1.4, -1.2), (0.9, 1.4)] {
+            scene.add_mesh(Mesh::new(BoxGeometry::cube(size), ceramic).with_xyz(x, 0.7, 0.0));
+        }
+        let picture = |scene: &Scene, quality, single_tap| {
+            let mut renderer = Renderer::new(&gpu.device, formats);
+            renderer.set_shadow_quality(quality);
+            renderer.single_tap_shadows = single_tap;
+            renderer.render(&gpu.device, &gpu.queue, scene, &cam, &target);
+            target.read_rgba(&gpu.device, &gpu.queue)
+        };
+        use crate::ShadowQuality::{High, Low};
+        for area_lights in [false, true] {
+            if area_lights {
+                scene.add_rect_area_light(relic_core::RectAreaLight::default());
+            }
+            let every_filter = picture(&scene, Low, false);
+            assert!(
+                every_filter == picture(&scene, Low, true),
+                "area {area_lights}"
+            );
+            assert!(
+                every_filter != picture(&scene, High, false),
+                "no shadow edge in view"
+            );
+        }
+    }
 }

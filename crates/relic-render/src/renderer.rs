@@ -220,6 +220,10 @@ pub struct Renderer {
     light_culling: bool,
     depth_prepass: bool,
     shadow_quality: ShadowQuality,
+    /// Whether meshes are drawn with shaders that have only the filter of [`ShadowQuality::Low`]:
+    /// so as long as that is what the renderer is set to. Probe faces of a renderer set higher
+    /// borrow the tier for a moment, and use the shaders that are there.
+    single_tap_shadows: bool,
     direct_exposure: f32,
     direct_exposure_configured: bool,
     water_scene_capture: bool,
@@ -398,6 +402,7 @@ impl Renderer {
             light_culling: true,
             depth_prepass: true,
             shadow_quality: ShadowQuality::High,
+            single_tap_shadows: false,
             direct_exposure: 1.0,
             direct_exposure_configured: false,
             water_scene_capture: true,
