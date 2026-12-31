@@ -58,6 +58,7 @@ mod vfx_particles;
 mod virtual_shadows;
 mod virtual_terrain;
 mod wboit_impostors;
+mod weather_director;
 mod wet_reflections;
 mod world_partition;
 
@@ -119,6 +120,7 @@ pub use vfx_particles::VfxParticlesCourtyard;
 pub use virtual_shadows::VirtualShadowColonnade;
 pub use virtual_terrain::VirtualTerrain;
 pub use wboit_impostors::WboitImpostorPavilion;
+pub use weather_director::WeatherDirectorShowcase;
 pub use wet_reflections::WetReflections;
 pub use world_partition::{PartitionCameraView, WorldPartitionShowcase};
 
@@ -359,6 +361,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: VirtualTerrain::INFO,
         build: || Box::new(VirtualTerrain::new()),
+    },
+    FeatureEntry {
+        info: WeatherDirectorShowcase::INFO,
+        build: || Box::new(WeatherDirectorShowcase::new()),
     },
 ];
 

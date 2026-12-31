@@ -91,7 +91,9 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
             "area-lights" | "light-shafts" | "baked-light" | "vbgi-atmosphere" | "sky-clouds"
             | "wet-reflections" | "aerial-gtso" | "rain-storm" | "dynamic-bounce"
             | "dust-motes" | "froxel-fog" | "dynamic-gi" | "virtual-shadows"
-            | "restir-many-lights" | "cloud-godrays" => SceneCategory::Lighting,
+            | "restir-many-lights" | "cloud-godrays" | "weather-director" => {
+                SceneCategory::Lighting
+            }
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
             | "grass-meadow" | "dispersion-decals" | "subsurface-sss" | "velvet-strand"
             | "surface-weathering" | "spectral-materials" | "spectral-caustics"
@@ -132,6 +134,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "virtual-shadows" => "Demand-paged clipmap virtual shadow maps",
             "restir-many-lights" => "576+ dynamic lanterns in O(1)/px via ReSTIR DI",
             "cloud-godrays" => "Cloud-shadowed froxel god-rays & STBN",
+            "weather-director" => "Dynamic solar arc, monsoon, blizzard & night",
             "fine-detail" => "Micro-normal & parallax relief detail",
             "surface-detail" => "Layered roughness & normal maps",
             "pbr-papers" => "Sheen, anisotropy & iridescence BRDFs",
@@ -198,6 +201,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "virtual-shadows",
             "restir-many-lights",
             "cloud-godrays",
+            "weather-director",
         ],
         SceneCategory::Materials => &[
             "fine-detail",
@@ -722,7 +726,7 @@ mod tests {
             );
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
-        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 15);
+        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 16);
         assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 15);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 11);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 12);
