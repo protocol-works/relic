@@ -50,11 +50,12 @@ pub use feature::{
     FeatureRain, FeatureScene, FeatureSsao, FeatureSsr, FeatureStereo, FeatureStereoMode,
     FeatureSubsurface, FeatureToneMapping, FeatureVbgi, FileExport, FineDetail, FroxelFogHall,
     GalleryLayout, GaussianSplats, Gesture, GltfRoundTrip, GrassMeadow, HostSetup, LightShaftHall,
-    LightShafts, LivingWater, MeshletLod, MultilayerPbrCourtyard, NavMeshCrowd, NeonCrt, PbrPapers,
-    Primitives, ProceduralGeometry, RagdollDemoMode, RagdollPhysics, RainStorm, Readout, RigKind,
-    SkyClouds, SpatialAudioGallery, SplatLayer, StereoXr, SubsurfaceSss, SurfaceDetail,
-    SynthPattern, TerrainCdlod, Typography, VbgiAtmosphere, VfxParticlesCourtyard,
-    VirtualShadowColonnade, WetReflections, find_system_font,
+    LightShafts, LivingWater, MeshletLod, MultilayerPbrCourtyard, NavMeshCrowd, NeonCrt,
+    PartitionCameraView, PbrPapers, Primitives, ProceduralGeometry, RagdollDemoMode,
+    RagdollPhysics, RainStorm, Readout, RigKind, SkyClouds, SpatialAudioGallery, SplatLayer,
+    StereoXr, SubsurfaceSss, SurfaceDetail, SynthPattern, TerrainCdlod, Typography, VbgiAtmosphere,
+    VfxParticlesCourtyard, VirtualShadowColonnade, WetReflections, WorldPartitionShowcase,
+    find_system_font,
 };
 pub use materials::{
     ALBEDO_TINTS, MATERIALS_BG_HEX, MaterialSwatch, MaterialsStudio, PbrParam, SwatchSpec,
