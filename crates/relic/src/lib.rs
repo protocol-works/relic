@@ -449,16 +449,19 @@ pub mod prelude {
     pub use relic_physics::{
         ArcballControls, ArcballDrag, BodyType, CachedTriangle, CharacterController,
         CharacterControllerConfig, CharacterMoveInput, CharacterMoveResult, ColliderMaterial,
-        ContactManifold, ContactPoint, ContactRefresh, CrowdAgent, CrowdAgentConfig, CrowdAgentId,
-        CrowdAgentState, CrowdObstacleSegment, CrowdSimulator, DEFAULT_FATTEN_MARGIN,
-        DistanceJoint, DynamicAabbTree, DynamicBvh, DynamicBvhProxyId, DynamicBvhUpdate,
-        FlyControls, FlyInput, HingeJoint, JointId, KinematicCharacterController,
-        MAX_MANIFOLD_POINTS, MapControls, MapDrag, NavMesh, NavMeshBuilder, NavMeshConfig,
-        NavNearestPoint, NavPath, NavPoly, NavPolyId, NavRayHit, NavWaypointKind, OffMeshLink,
-        OffMeshLinkId, POSITION_BETA, POSITION_SLOP, PhysicsRayHit, PhysicsShape, PhysicsWorld,
-        PointerButton, PointerEvent, RigidBody, RigidBodyId, SpringCamera, SpringValue, SpringVec3,
-        SweepHit, TriBvhNode, TriMeshBvh, WheelSuspensionSample, arcball_point,
-        closest_point_on_triangle, closest_points_segment_segment, collide_bodies, collide_shapes,
+        ConeTwistJoint, ContactManifold, ContactPoint, ContactRefresh, CrowdAgent,
+        CrowdAgentConfig, CrowdAgentId, CrowdAgentState, CrowdObstacleSegment, CrowdSimulator,
+        DEFAULT_FATTEN_MARGIN, DistanceJoint, DynamicAabbTree, DynamicBvh, DynamicBvhProxyId,
+        DynamicBvhUpdate, FlyControls, FlyInput, FootGroundOutput, FootGroundSample,
+        FootGroundSolver, HUMANOID_STANDING_PELVIS_HEIGHT, HingeJoint, HumanoidRagdollBone,
+        JointId, KinematicCharacterController, MAX_MANIFOLD_POINTS, MapControls, MapDrag, NavMesh,
+        NavMeshBuilder, NavMeshConfig, NavNearestPoint, NavPath, NavPoly, NavPolyId, NavRayHit,
+        NavWaypointKind, OffMeshLink, OffMeshLinkId, POSITION_BETA, POSITION_SLOP, PhysicsRayHit,
+        PhysicsShape, PhysicsWorld, PointerButton, PointerEvent, Ragdoll, RagdollBone,
+        RagdollBuilder, RagdollJointLimit, RagdollMode, RigidBody, RigidBodyId, SpringCamera,
+        SpringValue, SpringVec3, SweepHit, TriBvhNode, TriMeshBvh, WheelSuspensionSample,
+        arcball_point, closest_point_on_triangle, closest_points_segment_segment, collide_bodies,
+        collide_shapes,
     };
     #[cfg(feature = "weather-rain")]
     pub use relic_render::RainConfig;
@@ -701,8 +704,28 @@ mod compute_prelude_tests {
 }
 
 #[cfg(all(test, feature = "physics"))]
-mod physics_nav_prelude_tests {
+mod physics_prelude_tests {
     use crate::prelude::*;
+
+    #[test]
+    fn prelude_reexports_wave35a_ragdoll_and_foot_ik_types() {
+        let mut world = PhysicsWorld::new();
+        let ragdoll =
+            Ragdoll::humanoid_preset(Vec3::new(0.0, HUMANOID_STANDING_PELVIS_HEIGHT, 0.0))
+                .with_mode(RagdollMode::default())
+                .build(&mut world);
+        assert_eq!(ragdoll.bone_count(), HumanoidRagdollBone::ALL.len());
+        let _limit = RagdollJointLimit::cone(Vec3::Y, 0.5, -0.3, 0.3);
+        let mut foot_ik = FootGroundSolver::new();
+        let out = foot_ik.solve(
+            &world,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            ragdoll.body_ids(),
+            1.0 / 60.0,
+        );
+        assert!(!out.left.grounded);
+    }
 
     #[test]
     fn prelude_reexports_navmesh_and_crowd_types() {

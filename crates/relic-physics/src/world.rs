@@ -12,7 +12,8 @@ use crate::broadphase::{BROADPHASE_AABB_MARGIN, WorldDynamicBroadphase};
 use crate::bvh::TriMeshBvh;
 use crate::collide::{ContactManifold, TriContactScratch};
 use crate::joints::{
-    DistanceJoint, HingeJoint, JointId, PreparedJoints, PreparedPositionJoint, StoredJoint,
+    ConeTwistJoint, DistanceJoint, HingeJoint, JointId, PreparedJoints, PreparedPositionJoint,
+    StoredJoint,
 };
 use crate::solver::{
     BodyArenaAccess, PreparedContacts, SolverMass, SolverPosBody, SolverVel, WarmStartCache,
@@ -568,6 +569,25 @@ impl PhysicsWorld {
             s.body.wake_up();
         }
         self.insert_joint(StoredJoint::new_hinge(joint, rot_a, rot_b))
+    }
+
+    /// Attaches a [`ConeTwistJoint`] (3-DOF ball-and-socket pivot with optional swing-cone and
+    /// axial twist limits, capturing the current relative orientation as rest pose) and returns
+    /// its generational [`JointId`].
+    pub fn add_cone_twist_joint(&mut self, joint: ConeTwistJoint) -> JointId {
+        let rot_a = self
+            .body(joint.body_a)
+            .map_or(Quat::IDENTITY, |b| b.rotation);
+        let rot_b = self
+            .body(joint.body_b)
+            .map_or(Quat::IDENTITY, |b| b.rotation);
+        if let Some(s) = self.slot_mut(joint.body_a) {
+            s.body.wake_up();
+        }
+        if let Some(s) = self.slot_mut(joint.body_b) {
+            s.body.wake_up();
+        }
+        self.insert_joint(StoredJoint::new_cone_twist(joint, rot_a, rot_b))
     }
 
     /// Removes a joint by [`JointId`], returning `true` if it was present.

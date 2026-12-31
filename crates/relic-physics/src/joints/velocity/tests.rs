@@ -124,6 +124,7 @@ fn solve_reference(
                 solve_hinge_velocity(spec, basis, &mut motor, &mut limit, limit_state, ba, bb, h);
             }
         }
+        StoredJoint::ConeTwist(_) => {}
     }
 }
 
