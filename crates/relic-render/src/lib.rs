@@ -132,7 +132,9 @@ pub use atmosphere_lut::AerialPerspectiveSources;
 pub use audio_spectrum::{GpuAudioSpectrum, RelicAudioUniform, SHADER_AUDIO_WGSL};
 pub use bindless::{
     BINDLESS_TEXTURE_SLOTS, BindlessDrawBatch, BindlessDrawInstance, BindlessLighting,
-    BindlessMeshId, BindlessMeshPass, BindlessTextureTable, MAX_BINDLESS_TEXTURE_SLOTS,
+    BindlessMeshId, BindlessMeshPass, BindlessTextureTable, DEFAULT_BINDLESS_LOD_DISTANCES,
+    GpuCullBounds, GpuDrivenBindlessConfig, GpuDrivenBindlessCuller, GpuDrivenBindlessStats,
+    MAX_BINDLESS_LOD_LEVELS, MAX_BINDLESS_TEXTURE_SLOTS,
 };
 pub use blit::{BlitPass, BlitSource};
 #[cfg(all(feature = "water", feature = "compute"))]

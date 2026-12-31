@@ -26,11 +26,23 @@ const INITIAL_INDIRECT_CAPACITY: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BindlessMeshId(usize);
 
+impl BindlessMeshId {
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        self.0
+    }
+
+    #[inline]
+    pub(crate) const fn from_raw(index: usize) -> Self {
+        Self(index)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BindlessMeshSlice {
-    first_index: u32,
-    index_count: u32,
-    base_vertex: i32,
+pub(crate) struct BindlessMeshSlice {
+    pub(crate) first_index: u32,
+    pub(crate) index_count: u32,
+    pub(crate) base_vertex: i32,
 }
 
 /// Per-instance GPU vertex record (`112` bytes, 16-byte aligned) pairing a world transform, linear
@@ -381,6 +393,12 @@ impl BindlessDrawBatch {
         self.geometry_revision
     }
 
+    #[cfg(feature = "compute")]
+    #[inline]
+    pub(crate) fn mesh_slices(&self) -> &[BindlessMeshSlice] {
+        &self.meshes
+    }
+
     /// Number of indirect sub-draw commands queued since the last [`Self::clear_draws`].
     #[inline]
     pub fn draw_count(&self) -> u32 {
@@ -525,6 +543,7 @@ impl BindlessMeshPass {
             },
         );
 
+        let storage_flag = Self::storage_usage_flag(device);
         let vertex_buf = alloc_buffer::<GpuVertex>(
             device,
             "relic-bindless-vertices",
@@ -541,18 +560,21 @@ impl BindlessMeshPass {
             device,
             "relic-bindless-instances",
             INITIAL_INSTANCE_CAPACITY,
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | storage_flag,
         );
         let indirect_buf = alloc_buffer::<wgpu::DrawIndexedIndirectArgs>(
             device,
             "relic-bindless-indirect-args",
             INITIAL_INDIRECT_CAPACITY,
-            wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST | storage_flag,
         );
         let count_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-bindless-draw-count"),
             contents: bytemuck::bytes_of(&0_u32),
-            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC
+                | storage_flag,
         });
 
         Some(Self {
@@ -594,18 +616,20 @@ impl BindlessMeshPass {
         self.active_draw_count
     }
 
-    /// Uploads camera/lighting uniforms, any newly registered geometry in `batch`, and the
-    /// active frame's per-instance records + indirect draw arguments.
-    ///
-    /// Steady-state frames whose vertex, index, instance, and draw counts fit within existing GPU
-    /// buffer capacities perform zero buffer reallocations and zero CPU heap allocations.
-    pub fn upload(
-        &mut self,
-        device: &wgpu::Device,
+    #[inline]
+    pub(super) fn storage_usage_flag(device: &wgpu::Device) -> wgpu::BufferUsages {
+        if device.limits().max_storage_buffers_per_shader_stage >= 4 {
+            wgpu::BufferUsages::STORAGE
+        } else {
+            wgpu::BufferUsages::empty()
+        }
+    }
+
+    pub(super) fn write_scene_uniforms(
+        &self,
         queue: &wgpu::Queue,
         camera: &Camera,
         lighting: BindlessLighting,
-        batch: &BindlessDrawBatch,
     ) {
         let uniforms = BindlessSceneUniforms {
             view_proj: camera.view_proj().to_cols_array_2d(),
@@ -623,6 +647,22 @@ impl BindlessMeshPass {
             ],
         };
         queue.write_buffer(&self.scene_buf, 0, bytemuck::bytes_of(&uniforms));
+    }
+
+    /// Uploads camera/lighting uniforms, any newly registered geometry in `batch`, and the
+    /// active frame's per-instance records + indirect draw arguments.
+    ///
+    /// Steady-state frames whose vertex, index, instance, and draw counts fit within existing GPU
+    /// buffer capacities perform zero buffer reallocations and zero CPU heap allocations.
+    pub fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &Camera,
+        lighting: BindlessLighting,
+        batch: &BindlessDrawBatch,
+    ) {
+        self.write_scene_uniforms(queue, camera, lighting);
 
         self.ensure_and_write_batch(device, batch, |buf, bytes| {
             queue.write_buffer(buf, 0, bytes);

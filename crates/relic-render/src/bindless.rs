@@ -14,11 +14,22 @@ use std::num::NonZeroU32;
 use crate::context::supports_bindless_textures;
 use crate::texture::{GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode, create_sampler};
 
+mod gpu_cull;
+#[cfg(feature = "compute")]
+mod gpu_cull_compute;
+#[cfg(any(feature = "compute", test))]
+mod gpu_cull_wgsl;
 mod lit_pass;
 pub(crate) mod lit_wgsl;
 mod pass;
 mod wgsl;
 
+pub use gpu_cull::{
+    DEFAULT_BINDLESS_LOD_DISTANCES, GpuCullBounds, GpuDrivenBindlessConfig,
+    GpuDrivenBindlessCuller, GpuDrivenBindlessStats, MAX_BINDLESS_LOD_LEVELS,
+};
+#[cfg(test)]
+pub(crate) use gpu_cull_wgsl::cross_backend_gpu_cull_wgsl_sources;
 pub(crate) use lit_pass::BindlessLitPipelines;
 pub use pass::{
     BindlessDrawBatch, BindlessDrawInstance, BindlessLighting, BindlessMeshId, BindlessMeshPass,

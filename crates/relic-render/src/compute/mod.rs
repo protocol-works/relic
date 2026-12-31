@@ -138,7 +138,7 @@ pub(super) fn next_ring_offset(cursor: &AtomicU32, stride: u64) -> u32 {
     slot * (stride as u32)
 }
 
-pub(super) fn read_gpu_pod_slice<T: Pod>(
+pub(crate) fn read_gpu_pod_slice<T: Pod>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     src: &wgpu::Buffer,
