@@ -7,7 +7,7 @@ mod config;
 #[cfg(test)]
 mod tests;
 
-use glam::{Mat3, Vec2, Vec3};
+use glam::{Mat3, Quat, Vec2, Vec3};
 use relic_core::ShallowWaterField;
 
 use crate::body::{BodyType, PhysicsShape, RigidBody, normalize_quat_safe};
@@ -197,6 +197,13 @@ fn apply_buoyancy_internal(
         let body_lin_vel = body_ref.linear_velocity;
         let body_ang_vel = body_ref.angular_velocity;
         let body_sleeping = body_ref.sleeping;
+        // The force found here is held for the whole of `dt`, so it is the force where the hull is
+        // halfway through it. Taken where the step begins it lags the motion and feeds it: a light
+        // flat hull, whose waterline is stiff for its mass, then bobs for ever on calm water.
+        let mid_pos = body_pos + body_lin_vel * (0.5 * dt);
+        let mid_mat = Mat3::from_quat(normalize_quat_safe(
+            Quat::from_scaled_axis(body_ang_vel * (0.5 * dt)) * body_rot,
+        ));
         let inv_mass = body_ref.inv_mass();
         let world_inv_i = body_ref.world_inv_inertia();
 
@@ -209,7 +216,7 @@ fn apply_buoyancy_internal(
         for p in pontoons {
             let norm_w = p.volume_weight.max(1e-5) * inv_weight_total;
             let (world_p, sub) =
-                sample_pontoon_submergence(body_pos, &rot_mat, up, p, water, cfg.water_level);
+                sample_pontoon_submergence(mid_pos, &mid_mat, up, p, water, cfg.water_level);
             if sub <= 0.0 {
                 continue;
             }
@@ -226,7 +233,7 @@ fn apply_buoyancy_internal(
             let horiz_slope = Vec3::new(wave_normal.x, 0.0, wave_normal.z) * 0.75;
             let f_buoy = up * buoy_mag + horiz_slope * buoy_mag;
 
-            let lever = world_p - body_pos;
+            let lever = world_p - mid_pos;
             total_force += f_buoy;
             total_torque += lever.cross(f_buoy);
 
