@@ -53,6 +53,7 @@ mod surface_detail;
 mod surface_weathering;
 mod terrain_cdlod;
 mod text;
+mod tsr_upscale;
 mod vbgi_atmosphere;
 mod velvet_strand;
 mod vfx_particles;
@@ -113,6 +114,7 @@ pub use surface_detail::SurfaceDetail;
 pub use surface_weathering::SurfaceWeatheringShowcase;
 pub use terrain_cdlod::TerrainCdlod;
 pub use text::Typography;
+pub use tsr_upscale::{FeatureTsr, FeatureTsrPreset, TsrUpscaleAtrium};
 pub use vbgi_atmosphere::VbgiAtmosphere;
 pub use velvet_strand::VelvetStrand;
 pub use vfx_particles::VfxParticlesCourtyard;
@@ -353,6 +355,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: VoronoiDestruction::INFO,
         build: || Box::new(VoronoiDestruction::new()),
+    },
+    FeatureEntry {
+        info: TsrUpscaleAtrium::INFO,
+        build: || Box::new(TsrUpscaleAtrium::new()),
     },
 ];
 
@@ -1039,6 +1045,12 @@ pub trait FeatureScene {
     /// The anti-aliasing mode the host should use right now, or `None` for the host's own
     /// choice. Hosts without post-processing ignore it.
     fn anti_aliasing(&self) -> Option<AntiAliasing> {
+        None
+    }
+
+    /// Temporal Super-Resolution (`TSR`) preset and `RCAS` sharpness the host should apply right
+    /// now, or `None` to leave TSR disabled.
+    fn tsr(&self) -> Option<FeatureTsr> {
         None
     }
 

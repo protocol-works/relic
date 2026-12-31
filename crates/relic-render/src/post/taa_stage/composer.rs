@@ -24,6 +24,9 @@ impl EffectComposer {
     /// Overlays that must not wobble, such as gizmos drawn on the final image, use the original
     /// camera.
     pub fn taa_jittered_camera(&mut self, camera: &Camera) -> Camera {
+        if self.config.tsr.enabled {
+            return self.tsr_jittered_camera(camera);
+        }
         let cfg = self.config.taa;
         if !cfg.enabled {
             return *camera;
@@ -47,6 +50,9 @@ impl EffectComposer {
     /// quiet frame that ends it (at most [`crate::MAX_TAA_SETTLE_FRAMES`] in all, upscaled or
     /// not).
     pub fn taa_settling(&self) -> bool {
+        if self.config.tsr.enabled {
+            return self.tsr_settling();
+        }
         self.config.taa.enabled
             && !self
                 .lazy
@@ -65,6 +71,10 @@ impl EffectComposer {
     /// compared every frame without this call (ARCHITECTURE.md lists what is compared). Does
     /// nothing while TAA is off.
     pub fn note_taa_content_changed(&mut self) {
+        if self.config.tsr.enabled {
+            self.note_tsr_content_changed();
+            return;
+        }
         if let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) {
             stage.external_change = true;
         }
@@ -76,6 +86,7 @@ impl EffectComposer {
     /// the automatic check misses, such as switching to an unrelated scene under a camera that
     /// did not move.
     pub fn reset_taa_history(&mut self) {
+        self.reset_tsr_history();
         if let Some(stage) = &mut self.lazy.taa {
             stage.history.reset();
             stage.prev_camera = None;
@@ -121,6 +132,7 @@ impl EffectComposer {
             self.reset_taa_history();
             return;
         }
+        self.shift_tsr_origin(prev_origin, new_origin);
         if let Some(stage) = &mut self.lazy.taa
             && let Some(prev_cam) = &mut stage.prev_camera
         {
@@ -148,6 +160,15 @@ impl EffectComposer {
         objects_moved: bool,
         content_changed: bool,
     ) -> bool {
+        if self.config.tsr.enabled {
+            return self.prepare_tsr_velocity_with(
+                device,
+                uploader,
+                camera,
+                objects_moved,
+                content_changed,
+            );
+        }
         let input = (self.hdr_target.width(), self.hdr_target.height());
         let output = self.taa_output_size();
         let hdr_format = self.hdr_format();
@@ -177,6 +198,10 @@ impl EffectComposer {
     /// max_y]` around all stamped dynamic motion silhouettes so TAA skips `motion_depth` gathers on
     /// guaranteed-static background pixels.
     pub(crate) fn set_taa_motion_rect(&mut self, rect: [f32; 4]) {
+        if self.config.tsr.enabled {
+            self.set_tsr_motion_rect(rect);
+            return;
+        }
         if let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) {
             stage.motion_rect = rect;
         }
@@ -184,6 +209,9 @@ impl EffectComposer {
 
     /// Returns the previous resolved TAA camera's unjittered view-projection matrix, if any.
     pub(crate) fn taa_prev_view_proj(&self) -> Option<glam::Mat4> {
+        if self.config.tsr.enabled {
+            return self.tsr_prev_view_proj();
+        }
         self.lazy
             .taa
             .as_ref()
@@ -199,6 +227,10 @@ impl EffectComposer {
         } else {
             self.outline_scissor = OutlineScissorState::Empty;
         }
+        if self.config.tsr.enabled {
+            self.note_tsr_scene(scene);
+            return;
+        }
         let hooked = self.lazy.color_hook.is_some();
         let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) else {
             return;
@@ -210,6 +242,9 @@ impl EffectComposer {
     /// upscaling) and returns `true` while TAA is enabled, so [`Self::begin_taa_reactive_mask`]
     /// can open it.
     pub(crate) fn prepare_taa_reactive_mask(&mut self, device: &wgpu::Device) -> bool {
+        if self.config.tsr.enabled {
+            return self.prepare_tsr_reactive_mask(device);
+        }
         let input = (self.hdr_target.width(), self.hdr_target.height());
         let output = self.taa_output_size();
         let hdr_format = self.hdr_format();
@@ -226,6 +261,9 @@ impl EffectComposer {
         &'e self,
         encoder: &'e mut wgpu::CommandEncoder,
     ) -> Option<wgpu::RenderPass<'e>> {
+        if self.config.tsr.enabled {
+            return self.begin_tsr_reactive_mask(encoder);
+        }
         let stage = self.lazy.taa.as_ref()?;
         let t = stage.targets.as_ref()?;
         if stage.reactive_last {
@@ -264,6 +302,9 @@ impl EffectComposer {
         &mut self,
         encoder: &'e mut wgpu::CommandEncoder,
     ) -> Option<wgpu::RenderPass<'e>> {
+        if self.config.tsr.enabled {
+            return self.begin_tsr_last_reactive_mask(encoder);
+        }
         let stage = self.lazy.taa.as_mut()?;
         let t = stage.targets.as_ref()?;
         let load = if std::mem::replace(&mut stage.reactive_last, true) {
@@ -294,6 +335,9 @@ impl EffectComposer {
         &self,
         jittered_camera: &Camera,
     ) -> Option<ReactiveMotion<'_>> {
+        if self.config.tsr.enabled {
+            return self.tsr_reactive_motion(jittered_camera);
+        }
         let stage = self.lazy.taa.as_ref()?;
         let slot = stage.active_motion_depth_slot & 1;
         let view_proj = jittered_camera.view_proj();
@@ -313,6 +357,10 @@ impl EffectComposer {
     /// built-in reactive surfaces (`builtin_marked`, reducing history persistence during active
     /// camera or scene motion without forcing a content restart) wrote into TAA's reactive mask.
     pub(crate) fn note_taa_reactive_masks(&mut self, custom_marked: bool, builtin_marked: bool) {
+        if self.config.tsr.enabled {
+            self.note_tsr_reactive_masks(custom_marked, builtin_marked);
+            return;
+        }
         if let Some(stage) = self.lazy.taa.as_mut().filter(|_| self.config.taa.enabled) {
             stage.reactive = custom_marked;
             stage.builtin_reactive = builtin_marked;
@@ -325,6 +373,9 @@ impl EffectComposer {
     /// motion, and `false` on converged/still frames so scenes at rest pay `0.000 ms` and converge
     /// to exact supersampling.
     pub(crate) fn taa_wants_builtin_reactive(&self, jittered_camera: &Camera) -> bool {
+        if self.config.tsr.enabled {
+            return self.tsr_wants_builtin_reactive(jittered_camera);
+        }
         if !self.config.taa.enabled {
             return false;
         }
@@ -348,6 +399,9 @@ impl EffectComposer {
     /// `@group(2)` bind-group layout for previous-frame skeletal joint palettes in the velocity
     /// prepass, when TAA is active.
     pub(crate) fn taa_prev_skin_bgl(&self) -> Option<wgpu::BindGroupLayout> {
+        if self.config.tsr.enabled {
+            return self.tsr_prev_skin_bgl();
+        }
         #[cfg(feature = "skinned")]
         {
             if !self.config.taa.enabled {
@@ -366,6 +420,9 @@ impl EffectComposer {
 
     /// The velocity prepass pipeline, once TAA has been enabled.
     pub(crate) fn taa_velocity_pipeline(&self) -> Option<&TaaVelocityPipeline> {
+        if self.config.tsr.enabled {
+            return self.tsr_velocity_pipeline();
+        }
         self.lazy.taa.as_ref().map(|s| &s.velocity)
     }
 
@@ -376,6 +433,9 @@ impl EffectComposer {
         &'e mut self,
         encoder: &'e mut wgpu::CommandEncoder,
     ) -> Option<(&'e TaaVelocityPipeline, wgpu::RenderPass<'e>)> {
+        if self.config.tsr.enabled {
+            return self.begin_tsr_prev_motion_depth(encoder);
+        }
         let stage = self.lazy.taa.as_mut()?;
         if !stage.stamped || stage.stamped_last || stage.prev_camera.is_none() {
             return None;
@@ -407,6 +467,9 @@ impl EffectComposer {
         &'e self,
         encoder: &'e mut wgpu::CommandEncoder,
     ) -> Option<wgpu::RenderPass<'e>> {
+        if self.config.tsr.enabled {
+            return self.begin_tsr_velocity(encoder);
+        }
         let stage = self.lazy.taa.as_ref()?;
         let t = stage.targets.as_ref()?;
         let md_slot = stage.motion_depth_slot & 1;

@@ -1378,8 +1378,9 @@ fn sanitize_stereo_post(mut cfg: PostProcessConfig) -> PostProcessConfig {
     // Sub-pixel TAA jitter across preview composites needs multi-frame convergence; disable TAA on
     // split-screen / anaglyph composite previews so single-frame `--snap` captures stay razor-sharp
     // while preserving SSAO/VBGI, Bloom, ToneMapping, SSR, Light Shafts, and FXAA/SMAA.
-    if cfg.taa.enabled {
+    if cfg.taa.enabled || cfg.tsr.enabled {
         cfg.taa.enabled = false;
+        cfg.tsr.enabled = false;
         cfg.fxaa = true;
     }
     cfg

@@ -206,17 +206,20 @@ pub use points::{PointInstance, PointsPass, PointsUniforms};
 pub use post::RainConfig;
 pub use post::{
     BOKEH_SENSOR_HEIGHT_M, BloomConfig, BokehConfig, CLOUD_SHADOW_MAP_FORMAT,
-    CLOUD_SHADOW_MAP_SIZE, ContactShadowConfig, DEFAULT_UPSCALE_SHARPNESS, EffectComposer,
-    FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z, FilmGrainConfig, FroxelFogConfig, FroxelFogLights,
-    FroxelFogSources, LightShaftConfig, LightShaftLights, LightShaftSources, MAX_BLOOM_MIPS,
-    MAX_CONTACT_SHADOW_STEPS, MAX_FROXEL_LIGHTS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS,
-    MAX_RADIANCE_CASCADES, MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS, MAX_TAA_SAMPLES,
-    MAX_TAA_SETTLE_FRAMES, MIN_RADIANCE_CASCADES, OUTLINE_MASK_FORMAT, OcclusionIblSources,
-    OutlineConfig, OutlineMaskPipeline, PostProcessConfig, RadianceCascadesConfig, RenderPassFrame,
-    RenderPassHook, RenderPassId, RenderPassSetup, RenderPassStage, STBN_LUT_FORMAT, STBN_LUT_SIZE,
-    SmaaConfig, SpatialUpscalePass, SsaoConfig, SsrConfig, SsrSurfacePipeline,
-    TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping, UpscaleConfig, UpscaleFilter, VignetteConfig,
-    bent_specular_occlusion, specular_occlusion, stbn_tile_rgba8,
+    CLOUD_SHADOW_MAP_SIZE, ContactShadowConfig, DEFAULT_TSR_BASE_JITTER_PHASES,
+    DEFAULT_TSR_DISOCCLUSION_BOOST, DEFAULT_TSR_HISTORY_CLAMP_GAMMA, DEFAULT_TSR_SHARPNESS,
+    DEFAULT_UPSCALE_SHARPNESS, EffectComposer, FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z,
+    FilmGrainConfig, FroxelFogConfig, FroxelFogLights, FroxelFogSources, LightShaftConfig,
+    LightShaftLights, LightShaftSources, MAX_BLOOM_MIPS, MAX_CONTACT_SHADOW_STEPS,
+    MAX_FROXEL_LIGHTS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS, MAX_RADIANCE_CASCADES,
+    MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS, MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES,
+    MAX_TSR_JITTER_PHASES, MIN_RADIANCE_CASCADES, MIN_TSR_RENDER_SCALE, OUTLINE_MASK_FORMAT,
+    OcclusionIblSources, OutlineConfig, OutlineMaskPipeline, PostProcessConfig,
+    RadianceCascadesConfig, RenderPassFrame, RenderPassHook, RenderPassId, RenderPassSetup,
+    RenderPassStage, STBN_LUT_FORMAT, STBN_LUT_SIZE, SmaaConfig, SpatialUpscalePass, SsaoConfig,
+    SsrConfig, SsrSurfacePipeline, TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping, TsrConfig,
+    TsrPreset, TsrStage, UpscaleConfig, UpscaleFilter, VignetteConfig, bent_specular_occlusion,
+    specular_occlusion, stbn_tile_rgba8,
 };
 #[cfg(feature = "postfx-cinematic")]
 pub use post::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};

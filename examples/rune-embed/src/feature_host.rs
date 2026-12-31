@@ -8,8 +8,8 @@ use std::sync::OnceLock;
 use relic_example_scenes::{
     AntiAliasing, ControlInput, ControlKind, Detail, FeatureBokeh, FeatureCinematic, FeatureDeck,
     FeatureDynamicBounce, FeatureFroxelFog, FeatureId, FeatureLensFlare, FeatureRain, FeatureScene,
-    FeatureSsao, FeatureSsr, FeatureStereoMode, FeatureSubsurface, FeatureToneMapping, FeatureVbgi,
-    Gesture, HostSetup, LightShafts, SceneKind,
+    FeatureSsao, FeatureSsr, FeatureStereoMode, FeatureSubsurface, FeatureToneMapping, FeatureTsr,
+    FeatureTsrPreset, FeatureVbgi, Gesture, HostSetup, LightShafts, SceneKind,
 };
 use relic_rune::prelude::*;
 
@@ -41,6 +41,21 @@ fn with_anti_aliasing(config: PostProcessConfig, mode: Option<AntiAliasing>) -> 
         .with_fxaa(mode == AntiAliasing::Fxaa)
         .with_smaa(SmaaConfig::new().with_enabled(mode == AntiAliasing::Smaa))
         .with_taa(TaaConfig::new().with_enabled(mode == AntiAliasing::Taa))
+}
+
+/// `config` with the Temporal Super-Resolution (`TSR`) preset and `RCAS` sharpness a feature scene
+/// asks for.
+fn with_tsr(config: PostProcessConfig, tsr: Option<FeatureTsr>) -> PostProcessConfig {
+    let Some(tsr) = tsr else {
+        return config;
+    };
+    let preset = match tsr.preset {
+        FeatureTsrPreset::Native => TsrPreset::Native,
+        FeatureTsrPreset::Quality => TsrPreset::Quality,
+        FeatureTsrPreset::Balanced => TsrPreset::Balanced,
+        FeatureTsrPreset::Performance => TsrPreset::Performance,
+    };
+    config.with_tsr(TsrConfig::from_preset(preset).with_sharpness(tsr.sharpness))
 }
 
 /// `config` with the tone mapping operator a feature scene asks for.
@@ -448,6 +463,7 @@ impl AppState {
                 let scene = self.features.get(id);
                 let config = with_light_shafts(config, scene.light_shafts());
                 let config = with_anti_aliasing(config, scene.anti_aliasing());
+                let config = with_tsr(config, scene.tsr());
                 let config = with_tone_mapping(config, scene.tone_mapping());
                 let config = with_vbgi(config, scene.vbgi());
                 let config = with_ssao(config, scene.ssao());

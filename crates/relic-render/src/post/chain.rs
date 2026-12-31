@@ -43,6 +43,7 @@ use super::ssr_surface::SsrSurfacePipeline;
 #[cfg(feature = "pbr-sss")]
 use super::sss::SssStage;
 use super::taa_stage::TaaStage;
+use super::tsr_stage::TsrStage;
 use super::upscale::SpatialUpscaleStage;
 #[cfg(feature = "aerial-perspective")]
 use crate::atmosphere_lut::{AerialPerspectiveSources, AerialPerspectiveStage};
@@ -70,6 +71,7 @@ const RAIN_BIT: u16 = 1 << 10;
 // `render_pass.rs` uses `1 << 11` and `1 << 12`.
 #[cfg(feature = "volumetric-fog")]
 const VOLUMETRIC_FOG_BIT: u16 = 1 << 13;
+const TSR_BIT: u16 = 1 << 14;
 
 /// Lazily created stage state owned by [`EffectComposer`].
 #[derive(Debug, Default)]
@@ -102,6 +104,7 @@ pub(super) struct LazyStages {
     #[cfg(feature = "weather-rain")]
     pub(super) rain: Option<Box<RainStage>>,
     pub(super) taa: Option<Box<TaaStage>>,
+    pub(super) tsr: Option<Box<TsrStage>>,
     pub(super) upscale: Option<Box<SpatialUpscaleStage>>,
     /// The project's own passes.
     pub(super) passes: RenderPasses,
@@ -200,6 +203,9 @@ impl LazyStages {
         if let Some(stage) = &mut self.taa {
             stage.release();
         }
+        if let Some(stage) = &mut self.tsr {
+            stage.release();
+        }
         if let Some(stage) = &mut self.upscale {
             stage.release();
         }
@@ -214,6 +220,7 @@ impl LazyStages {
     pub(super) fn bytes(&self) -> u64 {
         let base = self.occlusion.as_ref().map_or(0, |s| s.bytes())
             + self.taa.as_ref().map_or(0, |s| s.bytes())
+            + self.tsr.as_ref().map_or(0, |s| s.bytes())
             + self.upscale.as_ref().map_or(0, |s| s.bytes())
             + self.passes.bytes();
         #[cfg(feature = "postfx-extended")]
@@ -392,7 +399,7 @@ impl EffectComposer {
             || self.config.light_shafts.active()
             || self.froxel_fog_active()
             || self.config.bokeh.active()
-            || self.config.taa.enabled
+            || self.config.temporal_active()
             || self.lazy.passes.read_depth()
             || cin_depth
             || clouds_depth
@@ -564,8 +571,10 @@ impl EffectComposer {
     /// bokeh, SMAA, TAA) has been created and compiled its pipelines. A composer whose config
     /// never enabled one returns `false`.
     pub fn has_lazy_stage_pipelines(&self) -> bool {
-        let base =
-            self.lazy.occlusion.is_some() || self.lazy.taa.is_some() || self.lazy.upscale.is_some();
+        let base = self.lazy.occlusion.is_some()
+            || self.lazy.taa.is_some()
+            || self.lazy.tsr.is_some()
+            || self.lazy.upscale.is_some();
         #[cfg(feature = "postfx-extended")]
         let extended = self.lazy.ssr.is_some()
             || self.lazy.shafts.is_some()
@@ -655,7 +664,7 @@ impl EffectComposer {
             || cfg.light_shafts.active()
             || froxel_active
             || cfg.bokeh.active()
-            || cfg.taa.enabled
+            || cfg.temporal_active()
             || self.lazy.passes.any_active()
             || clouds_active
             || aerial_active
@@ -772,8 +781,14 @@ impl EffectComposer {
             );
         }
         chain_freed |= release_if_disabled(
-            cfg.taa.enabled,
+            cfg.taa.enabled && !cfg.tsr.enabled,
             &mut self.lazy.taa,
+            |s| s.has_attachments(),
+            |s| s.release(),
+        );
+        chain_freed |= release_if_disabled(
+            cfg.tsr.enabled,
+            &mut self.lazy.tsr,
             |s| s.has_attachments(),
             |s| s.release(),
         );

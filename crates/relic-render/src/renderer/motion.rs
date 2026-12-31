@@ -608,7 +608,7 @@ fn opaque_mark(draw: &MeshDraw, windy: bool) -> Option<ReactiveMesh> {
 impl Renderer {
     /// Starts motion tracking for a frame rendered through `composer`.
     pub(super) fn begin_motion_frame(&mut self, composer: &EffectComposer, scene_id: u64) {
-        let on = composer.config().taa.enabled;
+        let on = composer.config().temporal_active();
         if !on {
             self.motion.reactive_mask.release_attachments();
         }

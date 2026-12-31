@@ -10,6 +10,7 @@ use super::shafts::LightShaftConfig;
 use super::smaa::SmaaConfig;
 use super::ssr::SsrConfig;
 use super::taa::TaaConfig;
+use super::tsr::TsrConfig;
 use super::upscale::UpscaleConfig;
 #[cfg(feature = "lens-flare")]
 use relic_core::LensFlareConfig;
@@ -520,6 +521,10 @@ pub struct PostProcessConfig {
     /// Temporal anti-aliasing (`enabled = false` by default; replaces FXAA and SMAA when
     /// enabled).
     pub taa: TaaConfig,
+    /// Temporal Super-Resolution (`TSR` / `FSR 2`-grade motion-vector temporal upscaler + HDR
+    /// `RCAS` sharpening; `enabled = false` by default, supersedes TAA, SMAA, and FXAA when
+    /// enabled).
+    pub tsr: TsrConfig,
     /// Single-pass directional edge-aware spatial upscaling (`SGSR 1`) and anti-ringing
     /// contrast-adaptive sharpening (`FSR RCAS`; disabled by default).
     pub upscale: UpscaleConfig,
@@ -601,6 +606,7 @@ impl PostProcessConfig {
             bokeh: BokehConfig::disabled(),
             smaa: SmaaConfig::disabled(),
             taa: TaaConfig::disabled(),
+            tsr: TsrConfig::disabled(),
             upscale: UpscaleConfig::disabled(),
             film_grain: FilmGrainConfig::disabled(),
             vignette: VignetteConfig::disabled(),
@@ -746,6 +752,31 @@ impl PostProcessConfig {
         self
     }
 
+    /// Replaces the Temporal Super-Resolution [`TsrConfig`] (TSR drives internal render resolution
+    /// and supersedes TAA, SMAA, and FXAA while enabled).
+    #[inline]
+    #[must_use]
+    pub const fn with_tsr(mut self, tsr: TsrConfig) -> Self {
+        self.tsr = tsr;
+        self
+    }
+
+    /// Disables Temporal Super-Resolution (`tsr.enabled = false`).
+    #[inline]
+    #[must_use]
+    pub const fn without_tsr(mut self) -> Self {
+        self.tsr.enabled = false;
+        self
+    }
+
+    /// Whether either Temporal Super-Resolution ([`TsrConfig::enabled`]) or Temporal Anti-Aliasing
+    /// ([`TaaConfig::enabled`]) is active.
+    #[inline]
+    #[must_use]
+    pub const fn temporal_active(&self) -> bool {
+        self.tsr.enabled || self.taa.enabled
+    }
+
     /// Replaces the single-pass spatial upscaling and `RCAS` sharpening [`UpscaleConfig`].
     #[inline]
     #[must_use]
@@ -762,26 +793,27 @@ impl PostProcessConfig {
         self
     }
 
-    /// Whether either temporal ([`TaaConfig::upscales`]) or single-pass spatial
-    /// ([`UpscaleConfig::upscales`]) upscaling is enabled.
+    /// Whether Temporal Super-Resolution ([`TsrConfig::upscales`]), TAA temporal upscaling
+    /// ([`TaaConfig::upscales`]), or single-pass spatial upscaling ([`UpscaleConfig::upscales`])
+    /// is enabled.
     #[inline]
     #[must_use]
     pub const fn upscales(&self) -> bool {
-        self.taa.upscales() || self.upscale.upscales()
+        self.tsr.upscales() || self.taa.upscales() || self.upscale.upscales()
     }
 
-    /// Whether SMAA runs: enabled, and not superseded by TAA.
+    /// Whether SMAA runs: enabled, and not superseded by TAA or TSR.
     #[inline]
     #[must_use]
     pub const fn smaa_active(&self) -> bool {
-        self.smaa.enabled && !self.taa.enabled
+        self.smaa.enabled && !self.temporal_active()
     }
 
-    /// Whether FXAA runs: enabled, and not superseded by SMAA or TAA.
+    /// Whether FXAA runs: enabled, and not superseded by SMAA, TAA, or TSR.
     #[inline]
     #[must_use]
     pub const fn fxaa_active(&self) -> bool {
-        self.fxaa && !self.smaa.enabled && !self.taa.enabled
+        self.fxaa && !self.smaa.enabled && !self.temporal_active()
     }
 
     /// Replaces the [`FilmGrainConfig`].
@@ -947,6 +979,7 @@ impl PostProcessConfig {
             && !self.fxaa_active()
             && !self.smaa_active()
             && !self.taa.enabled
+            && !self.tsr.enabled
             && !self.upscale.active()
             && !(self.outline.enabled && self.outline.thickness_px > 0.0)
             && !self.contact_shadows.active()

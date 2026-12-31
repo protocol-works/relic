@@ -1,7 +1,9 @@
 //! Per-scene post-processing presets and the CLI switches for the opt-in effects.
 
 use relic::prelude::*;
-use relic_example_scenes::{AntiAliasing, DEFAULT_TIER2_EXPOSURE, LightShafts, SceneKind};
+use relic_example_scenes::{
+    AntiAliasing, DEFAULT_TIER2_EXPOSURE, FeatureTsr, FeatureTsrPreset, LightShafts, SceneKind,
+};
 
 use super::DemoWorld;
 
@@ -145,15 +147,31 @@ pub(crate) fn with_anti_aliasing(
     }
 }
 
+pub(crate) fn with_tsr(config: PostProcessConfig, tsr: Option<FeatureTsr>) -> PostProcessConfig {
+    let Some(tsr) = tsr else {
+        return config;
+    };
+    let preset = match tsr.preset {
+        FeatureTsrPreset::Native => TsrPreset::Native,
+        FeatureTsrPreset::Quality => TsrPreset::Quality,
+        FeatureTsrPreset::Balanced => TsrPreset::Balanced,
+        FeatureTsrPreset::Performance => TsrPreset::Performance,
+    };
+    config.with_tsr(TsrConfig::from_preset(preset).with_sharpness(tsr.sharpness))
+}
+
 impl DemoWorld {
     /// `config` with the effects the active scene itself asks for.
     pub(crate) fn scene_postfx(&self, config: PostProcessConfig) -> PostProcessConfig {
         match self.scene {
             SceneKind::Feature(id) => {
                 let scene = self.features.get(id);
-                with_anti_aliasing(
-                    with_light_shafts(config, scene.light_shafts()),
-                    scene.anti_aliasing(),
+                with_tsr(
+                    with_anti_aliasing(
+                        with_light_shafts(config, scene.light_shafts()),
+                        scene.anti_aliasing(),
+                    ),
+                    scene.tsr(),
                 )
             }
             _ => config,
