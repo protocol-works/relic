@@ -454,6 +454,43 @@ fn bvh_raycast_occlusion_attenuates_rms_and_high_frequencies() {
 }
 
 #[test]
+fn occlusion_traced_elsewhere_sounds_exactly_like_occlusion_traced_in_the_world() {
+    let sr = DEFAULT_SAMPLE_RATE;
+    let (ear, at) = (Vec3::new(0.0, 1.5, 4.0), Vec3::new(0.0, 1.5, -4.0));
+    let mut scene = Scene::new();
+    scene.add(Mesh::new(
+        BoxGeometry::new(6.0, 4.0, 0.2),
+        StandardMaterial::obsidian(),
+    ));
+
+    let mut inside = AudioWorld::new();
+    inside.set_listener(AudioListener::look_at(ear, at, Vec3::Y));
+    let source = AudioSource::new(AudioClip::sine_tone(440.0, 0.5, sr))
+        .with_position(at)
+        .with_looping(true);
+    let id = inside.add_source(source);
+    let mut outside = inside.clone();
+
+    let (mut a, mut b) = (vec![0.0_f32; 1600], vec![0.0_f32; 1600]);
+    for _ in 0..12 {
+        inside.update_occlusion_from_scene(&scene, 1.0 / 60.0);
+        let traced = AudioWorld::trace_occlusion(&scene, ear, at);
+        assert!(outside.set_source_occlusion(id, traced, 1.0 / 60.0));
+        inside.mix_stereo(sr, &mut a);
+        outside.mix_stereo(sr, &mut b);
+        assert_eq!(a, b);
+    }
+    assert!(outside.source_occlusion(id).expect("occ") > 0.8);
+
+    // What is not a number and what is gone change nothing.
+    let before = outside.source_occlusion(id);
+    assert!(!outside.set_source_occlusion(id, f32::NAN, 0.1));
+    assert_eq!(outside.source_occlusion(id), before);
+    assert!(outside.remove_source(id));
+    assert!(!outside.set_source_occlusion(id, 1.0, 0.1));
+}
+
+#[test]
 fn cathedral_reverb_zone_produces_decaying_stereo_tail() {
     let sr = DEFAULT_SAMPLE_RATE;
     // Short 40 ms burst inside a 0.05 s non-looping clip.
