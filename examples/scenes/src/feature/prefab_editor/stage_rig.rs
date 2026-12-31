@@ -150,7 +150,7 @@ impl PrefabMaterialPreset {
         Self::Marble,
     ];
 
-    /// Choice index in [`PRESET_NAMES`].
+    /// Choice index in `PRESET_NAMES`.
     pub const fn index(self) -> usize {
         match self {
             Self::Gold => 0,
