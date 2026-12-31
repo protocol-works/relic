@@ -577,6 +577,7 @@ impl LeanPipelineSet {
 #[derive(Debug)]
 pub(crate) struct SharedMeshPipelines {
     resources: Arc<SharedMeshResources>,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     formats: TargetFormats,
     multiview_mask: Option<NonZeroU32>,
     /// Full-physical (cutout / coverage / translucent) pipelines: one per
@@ -609,24 +610,42 @@ pub(crate) struct SharedMeshPipelines {
 }
 
 impl SharedMeshPipelines {
+    #[cfg(test)]
     pub(crate) fn new(device: &wgpu::Device, formats: TargetFormats) -> Self {
-        Self::with_resources(Arc::new(SharedMeshResources::new(device)), formats)
+        Self::new_with_cache(device, formats, None)
     }
 
-    pub(crate) fn with_resources(
-        resources: Arc<SharedMeshResources>,
+    pub(crate) fn new_with_cache(
+        device: &wgpu::Device,
         formats: TargetFormats,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
-        Self::with_resources_multiview(resources, formats, None)
+        Self::with_resources_multiview_and_cache(
+            Arc::new(SharedMeshResources::new(device)),
+            formats,
+            None,
+            cache,
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_resources_multiview(
         resources: Arc<SharedMeshResources>,
         formats: TargetFormats,
         multiview_mask: Option<NonZeroU32>,
     ) -> Self {
+        Self::with_resources_multiview_and_cache(resources, formats, multiview_mask, None)
+    }
+
+    pub(crate) fn with_resources_multiview_and_cache(
+        resources: Arc<SharedMeshResources>,
+        formats: TargetFormats,
+        multiview_mask: Option<NonZeroU32>,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         Self {
             resources,
+            pipeline_cache: cache.cloned(),
             formats,
             multiview_mask,
             pipelines: std::array::from_fn(|_| OnceLock::new()),
@@ -834,7 +853,7 @@ impl SharedMeshPipelines {
                     depth_stencil: self.formats.depth_state(true, wgpu::CompareFunction::Less),
                     multisample: self.formats.multisample(),
                     multiview_mask: None,
-                    cache: None,
+                    cache: self.pipeline_cache.as_ref(),
                 })
         })
     }
@@ -1286,7 +1305,7 @@ impl SharedMeshPipelines {
                 depth_stencil: self.formats.depth_state(depth_write, compare),
                 multisample,
                 multiview_mask: self.multiview_mask,
-                cache: None,
+                cache: self.pipeline_cache.as_ref(),
             },
         )
     }

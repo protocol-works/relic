@@ -286,11 +286,22 @@ impl IrradianceVolumeCache {
     ///
     /// The cache holds one atlas: a renderer that alternates between scenes with different
     /// volumes uploads on every switch.
+    #[cfg(feature = "compute")]
     pub(crate) fn update(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         volume: Option<&IrradianceVolume>,
+    ) -> Option<IrradianceVolumeBinding> {
+        self.update_shifted(device, queue, volume, glam::DVec3::ZERO)
+    }
+
+    pub(crate) fn update_shifted(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        volume: Option<&IrradianceVolume>,
+        origin_shift: glam::DVec3,
     ) -> Option<IrradianceVolumeBinding> {
         let Some(volume) = volume else {
             self.atlas = None;
@@ -330,7 +341,11 @@ impl IrradianceVolumeCache {
                 0.0
             }
         };
-        let min = volume.min();
+        let min = if origin_shift == glam::DVec3::ZERO {
+            volume.min()
+        } else {
+            (volume.min().as_dvec3() + origin_shift).as_vec3()
+        };
         let signed_slice_rows = if has_mean_face {
             slice_rows as f32
         } else {

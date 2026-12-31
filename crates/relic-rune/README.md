@@ -121,6 +121,11 @@ fn main() {
   for viewports offset inside split panes.
 - **`occlude_orbit(panel)`** (and `occlude_orbit_and_hover`) stops pointer input on a floating HUD
   panel from reaching the camera underneath.
+- **`scene_perf(viewport)`** (and `RelicFrame::slot_perf` / `RelicCompositor::slot_perf`) returns a
+  `Copy`, zero-allocation `SlotPerfSnapshot` combining `RenderStats`, disjoint `CpuPhaseBreakdown`,
+  categorized `GpuTimings` pass breakdowns (`set_scene_gpu_timing_mode` /
+  `RelicFrame::set_slot_gpu_timing_mode` on `RelicConfig::with_gpu_timings(true)`), and sticky
+  `FrameTrace` stall summaries while preserving `Compositor::animating() == false` at rest.
 
 ## React Three Fiber → relic-rune
 

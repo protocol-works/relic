@@ -26,7 +26,7 @@ use super::stage::{
     view_entry,
 };
 use super::taa::is_camera_cut;
-use super::{EffectComposer, create_2d_attachment, create_fullscreen_pipeline};
+use super::{EffectComposer, create_2d_attachment, create_fullscreen_pipeline_cached};
 use crate::context::{color_target, uniform_entry};
 use crate::texture::sampled_texture_entry;
 
@@ -112,7 +112,11 @@ pub(super) struct VbgiPipelines {
 }
 
 impl VbgiPipelines {
-    pub(super) fn new(device: &wgpu::Device, multisampled: bool) -> Self {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        multisampled: bool,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let depth_decl = if multisampled {
             SSAO_DEPTH_MSAA_DECL
         } else {
@@ -294,7 +298,7 @@ impl VbgiPipelines {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         let mip1_gi_targets = [
             color_target(SSAO_DEPTH_PYR_FORMAT, None)[0].clone(),
@@ -324,9 +328,9 @@ impl VbgiPipelines {
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
-        let depth_down_pipeline = create_fullscreen_pipeline(
+        let depth_down_pipeline = create_fullscreen_pipeline_cached(
             device,
             "relic-vbgi-depth-down-pipeline",
             &depth_down_pl,
@@ -334,8 +338,9 @@ impl VbgiPipelines {
             "fs_vbgi_depth_down",
             SSAO_DEPTH_PYR_FORMAT,
             None,
+            cache,
         );
-        let raymarch_pipeline = create_fullscreen_pipeline(
+        let raymarch_pipeline = create_fullscreen_pipeline_cached(
             device,
             "relic-vbgi-raymarch-pipeline",
             &raymarch_pl,
@@ -343,8 +348,9 @@ impl VbgiPipelines {
             "fs_vbgi_raymarch",
             VBGI_GI_FORMAT,
             None,
+            cache,
         );
-        let blur_h_pipeline = create_fullscreen_pipeline(
+        let blur_h_pipeline = create_fullscreen_pipeline_cached(
             device,
             "relic-vbgi-blur-h-pipeline",
             &blur_pl,
@@ -352,8 +358,9 @@ impl VbgiPipelines {
             "fs_vbgi_blur_h",
             VBGI_GI_FORMAT,
             None,
+            cache,
         );
-        let blur_v_pipeline = create_fullscreen_pipeline(
+        let blur_v_pipeline = create_fullscreen_pipeline_cached(
             device,
             "relic-vbgi-blur-v-pipeline",
             &blur_pl,
@@ -361,8 +368,9 @@ impl VbgiPipelines {
             "fs_vbgi_blur_v",
             VBGI_GI_FORMAT,
             None,
+            cache,
         );
-        let temporal_pipeline = create_fullscreen_pipeline(
+        let temporal_pipeline = create_fullscreen_pipeline_cached(
             device,
             "relic-vbgi-temporal-pipeline",
             &temporal_pl,
@@ -370,6 +378,7 @@ impl VbgiPipelines {
             "fs_vbgi_temporal",
             VBGI_GI_FORMAT,
             None,
+            cache,
         );
 
         Self {
@@ -463,12 +472,13 @@ pub(super) struct VbgiAttachments {
 impl EffectComposer {
     #[inline]
     pub(super) fn active_vbgi_pipelines(&self, device: &wgpu::Device) -> &VbgiPipelines {
+        let cache = self.pipeline_cache.as_ref();
         if self.hdr_target.samples() > 1 {
             self.vbgi_msaa
-                .get_or_init(|| VbgiPipelines::new(device, true))
+                .get_or_init(|| VbgiPipelines::new(device, true, cache))
         } else {
             self.vbgi_1x
-                .get_or_init(|| VbgiPipelines::new(device, false))
+                .get_or_init(|| VbgiPipelines::new(device, false, cache))
         }
     }
 

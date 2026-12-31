@@ -154,7 +154,7 @@ impl DecalState {
         &mut self,
         device: &wgpu::Device,
         uploader: &mut crate::upload::BufferUploader<'_>,
-        scene: &Scene,
+        (scene, worlds): (&Scene, &[glam::Mat4]),
         camera: &Camera,
         textures: &TextureCache,
         defaults: &DefaultTextures,
@@ -174,7 +174,10 @@ impl DecalState {
             let Some(entry) = scene.decals().iter().find(|d| d.node == node) else {
                 continue;
             };
-            let world = scene.world_matrix(node);
+            let world = worlds
+                .get(node.index())
+                .copied()
+                .unwrap_or(glam::Mat4::IDENTITY);
             let uniforms = DecalUniforms::new(entry, world, scene, camera, hdr_output);
             let (albedo_view, albedo_sampler) = match textures.get(tex_key) {
                 Some(gpu_tex) => (gpu_tex.view(), gpu_tex.sampler()),
@@ -238,7 +241,7 @@ impl DecalState {
         &mut self,
         _device: &wgpu::Device,
         _uploader: &mut crate::upload::BufferUploader<'_>,
-        _scene: &Scene,
+        _scene_and_worlds: (&Scene, &[glam::Mat4]),
         _camera: &Camera,
         _textures: &TextureCache,
         _defaults: &DefaultTextures,
@@ -257,6 +260,7 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &Scene,
+        worlds: &[glam::Mat4],
         camera: &Camera,
         target_size: Option<[u32; 2]>,
     ) {
@@ -271,7 +275,6 @@ impl Renderer {
         let frustum = Frustum::from_camera(camera);
         let frame = self.frame;
         let half = Vec3::splat(0.5);
-        let worlds = scene.graph().world_matrices_slice();
         let visible_nodes = scene.graph().world_visibility_slice();
 
         for entry in scene.decals() {
@@ -334,6 +337,7 @@ impl Renderer {
         _device: &wgpu::Device,
         _queue: &wgpu::Queue,
         _scene: &Scene,
+        _worlds: &[glam::Mat4],
         _camera: &Camera,
         _target_size: Option<[u32; 2]>,
     ) {

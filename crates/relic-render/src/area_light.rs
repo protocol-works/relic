@@ -262,11 +262,29 @@ impl GpuLight {
 
 /// Appends all active, well-formed [`relic_core::RectAreaLight`]s, [`relic_core::DiscAreaLight`]s,
 /// and [`relic_core::TubeAreaLight`]s from `scene` onto `out` up to `max_lights`.
+#[cfg(test)]
 pub(crate) fn collect_scene_area_lights(
     scene: &relic_core::Scene,
     out: &mut Vec<GpuLight>,
     max_lights: usize,
 ) {
+    collect_scene_area_lights_shifted(scene, glam::DVec3::ZERO, out, max_lights);
+}
+
+/// Like `collect_scene_area_lights`, shifting emitter centres in `f64` by `origin_shift`.
+pub(crate) fn collect_scene_area_lights_shifted(
+    scene: &relic_core::Scene,
+    origin_shift: glam::DVec3,
+    out: &mut Vec<GpuLight>,
+    max_lights: usize,
+) {
+    let shift_pos = |pos: Vec3| {
+        if origin_shift == glam::DVec3::ZERO {
+            pos
+        } else {
+            (pos.as_dvec3() + origin_shift).as_vec3()
+        }
+    };
     for light in scene.rect_area_lights() {
         if out.len() >= max_lights {
             return;
@@ -279,7 +297,7 @@ pub(crate) fn collect_scene_area_lights(
             && half_height.is_finite();
         if light.intensity > 0.0 && light.intensity.is_finite() && well_formed {
             out.push(GpuLight::rect_area(
-                light.position,
+                shift_pos(light.position),
                 half_width,
                 half_height,
                 light.color,
@@ -299,7 +317,7 @@ pub(crate) fn collect_scene_area_lights(
             && half_y.is_finite();
         if light.intensity > 0.0 && light.intensity.is_finite() && well_formed {
             out.push(GpuLight::disc_area(
-                light.position,
+                shift_pos(light.position),
                 half_x,
                 half_y,
                 light.color,
@@ -320,7 +338,7 @@ pub(crate) fn collect_scene_area_lights(
             && light.axis.is_finite();
         if light.intensity > 0.0 && light.intensity.is_finite() && well_formed {
             out.push(GpuLight::tube_area(
-                light.position,
+                shift_pos(light.position),
                 light.unit_axis(),
                 light.length * 0.5,
                 light.radius,

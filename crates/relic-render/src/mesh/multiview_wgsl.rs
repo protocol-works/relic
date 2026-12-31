@@ -123,16 +123,13 @@ mod tests {
                         "{name}: missing u.camera_pos_right.xyz in fragment stage"
                     );
                 }
-                if !caps.subgroups {
-                    // `rune-wgsl` validates core WebGPU `@builtin`s (no native `@builtin(view_index)`).
-                    rune_wgsl::parse_and_validate_with_caps(
-                        &mv,
-                        rune_wgsl::WgslCapabilities::MULTIVIEW,
-                    )
-                    .unwrap_or_else(|e| {
-                        panic!("{name} (caps={caps:?}): failed to validate multiview WGSL: {e}")
-                    });
+                let mut wgsl_caps = rune_wgsl::WgslCapabilities::MULTIVIEW;
+                if caps.subgroups {
+                    wgsl_caps = wgsl_caps | rune_wgsl::WgslCapabilities::SUBGROUPS;
                 }
+                rune_wgsl::parse_and_validate_with_caps(&mv, wgsl_caps).unwrap_or_else(|e| {
+                    panic!("{name} (caps={caps:?}): failed to validate multiview WGSL: {e}")
+                });
             }
         }
     }

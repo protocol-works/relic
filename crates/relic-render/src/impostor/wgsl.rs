@@ -41,7 +41,7 @@ struct ImpostorUniforms {
     hemi_ground_env: vec4<f32>,
     // rgb = linear fog color, w = fog near.
     fog_color_near: vec4<f32>,
-    // x = fog range (0 = off), y = CSM slot count, z = shadow atlas size, w = reserved.
+    // x = fog range (0 = off), y = CSM slot count, z = shadow atlas size, w = 1.0 for nearest cell.
     fog_range_shadow: vec4<f32>,
     csm_splits: vec4<f32>,
     shadow_slots: array<ShadowSlot, 4>,
@@ -207,6 +207,12 @@ fn vs_main(v: VertIn) -> VertOut {
     } else {
         c1 = vec2<u32>(bx, by + 1u);
         w = vec3<f32>(1.0 - fy, fy - fx, fx);
+    }
+    if (u.fog_range_shadow.w >= 0.5) {
+        let nx = min(u32(max(floor(scaled.x + 0.5), 0.0)), grid_n - 1u);
+        let ny = min(u32(max(floor(scaled.y + 0.5), 0.0)), grid_n - 1u);
+        c0 = vec2<u32>(nx, ny);
+        w = vec3<f32>(1.0, 0.0, 0.0);
     }
 
     var out: VertOut;

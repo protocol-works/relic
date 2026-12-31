@@ -348,7 +348,7 @@ impl RestirDiPass {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        scene: &Scene,
+        (scene, worlds, render_origin): (&Scene, &[glam::Mat4], glam::DVec3),
         dynamic_bounce_lights: &[PointLight],
         config: &RestirDiConfig,
         camera: &Camera,
@@ -365,7 +365,7 @@ impl RestirDiPass {
         }
 
         self.extractor.extract(
-            scene,
+            (scene, worlds, render_origin),
             dynamic_bounce_lights,
             cfg.include_emissive_meshes,
             cfg.visibility_reuse,

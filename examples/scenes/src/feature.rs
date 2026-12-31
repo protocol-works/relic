@@ -29,9 +29,12 @@ mod light_shafts;
 mod living_water;
 mod meshlet_instanced;
 mod meshlet_lod;
+mod multilayer_pbr;
+mod navmesh_crowd;
 mod neon_crt;
 mod pbr_papers;
 mod primitives;
+mod ragdoll_physics;
 mod rain_storm;
 mod reflections;
 mod restir_many_lights;
@@ -49,7 +52,9 @@ mod terrain_cdlod;
 mod text;
 mod vbgi_atmosphere;
 mod velvet_strand;
+mod vfx_particles;
 mod virtual_shadows;
+mod wboit_impostors;
 mod wet_reflections;
 
 use std::path::Path;
@@ -82,9 +87,12 @@ pub use light_shafts::LightShaftHall;
 pub use living_water::LivingWater;
 pub use meshlet_instanced::MeshletInstancedGarden;
 pub use meshlet_lod::MeshletLod;
+pub use multilayer_pbr::MultilayerPbrCourtyard;
+pub use navmesh_crowd::{CrowdScenario, NavMeshCrowd};
 pub use neon_crt::NeonCrt;
 pub use pbr_papers::PbrPapers;
 pub use primitives::Primitives;
+pub use ragdoll_physics::{RagdollDemoMode, RagdollPhysics};
 pub use rain_storm::RainStorm;
 pub use reflections::Reflections;
 pub use restir_many_lights::RestirManyLights;
@@ -101,7 +109,9 @@ pub use terrain_cdlod::TerrainCdlod;
 pub use text::Typography;
 pub use vbgi_atmosphere::VbgiAtmosphere;
 pub use velvet_strand::VelvetStrand;
+pub use vfx_particles::VfxParticlesCourtyard;
 pub use virtual_shadows::VirtualShadowColonnade;
+pub use wboit_impostors::WboitImpostorPavilion;
 pub use wet_reflections::WetReflections;
 
 /// Static description of a feature scene, shown in menus and the info panel.
@@ -301,6 +311,26 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: CloudGodRaysSanctuary::INFO,
         build: || Box::new(CloudGodRaysSanctuary::new()),
+    },
+    FeatureEntry {
+        info: MultilayerPbrCourtyard::INFO,
+        build: || Box::new(MultilayerPbrCourtyard::new()),
+    },
+    FeatureEntry {
+        info: NavMeshCrowd::INFO,
+        build: || Box::new(NavMeshCrowd::new()),
+    },
+    FeatureEntry {
+        info: VfxParticlesCourtyard::INFO,
+        build: || Box::new(VfxParticlesCourtyard::new()),
+    },
+    FeatureEntry {
+        info: WboitImpostorPavilion::INFO,
+        build: || Box::new(WboitImpostorPavilion::new()),
+    },
+    FeatureEntry {
+        info: RagdollPhysics::INFO,
+        build: || Box::new(RagdollPhysics::new()),
     },
     FeatureEntry {
         info: SpatialAudioGallery::INFO,

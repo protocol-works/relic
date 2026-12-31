@@ -15,6 +15,11 @@ use super::{MeshletCluster, MeshletDag, MeshletGroup};
 
 static NEXT_MESHLET_DAG_ID: AtomicU64 = AtomicU64::new(1);
 
+#[inline]
+pub(crate) fn next_meshlet_dag_id() -> u64 {
+    NEXT_MESHLET_DAG_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Maximum hierarchy levels built above LOD-0 leaf clusters (`4^14` > `250M` clusters).
 const MAX_DAG_LEVELS: u32 = 14;
 /// Target number of adjacent clusters merged into each [`MeshletGroup`] before interior QEM

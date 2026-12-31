@@ -12,7 +12,7 @@ use super::shaders::{
 };
 use super::ssao_bent::SsaoBentPipelines;
 use super::stage::{
-    buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline, fullscreen_shader,
+    buffer_entry, depth_entry, fullscreen_pass, fullscreen_pipeline_cached, fullscreen_shader,
     fullscreen_shader_maybe_f16, sampler_bind, sampler_entry, view_entry,
 };
 use super::taa::is_camera_cut;
@@ -133,7 +133,11 @@ pub(super) struct SsaoPipelines {
 }
 
 impl SsaoPipelines {
-    pub(super) fn new(device: &wgpu::Device, multisampled: bool) -> Self {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        multisampled: bool,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let use_f16 = crate::context::supports_shader_f16(device);
         let mip0_shader = fullscreen_shader(
             device,
@@ -230,53 +234,59 @@ impl SsaoPipelines {
         });
 
         Self {
-            depth_mip0_pipeline: fullscreen_pipeline(
+            depth_mip0_pipeline: fullscreen_pipeline_cached(
                 device,
                 "relic-ssao-depth-mip0-pipeline",
                 &depth_mip0_bgl,
                 &mip0_shader,
                 "fs_ssao_depth_mip0",
                 SSAO_DEPTH_PYR_FORMAT,
+                cache,
             ),
-            depth_down_pipeline: fullscreen_pipeline(
+            depth_down_pipeline: fullscreen_pipeline_cached(
                 device,
                 "relic-ssao-depth-down-pipeline",
                 &depth_down_bgl,
                 &down_shader,
                 "fs_ssao_depth_down",
                 SSAO_DEPTH_PYR_FORMAT,
+                cache,
             ),
-            ssao_pipeline: fullscreen_pipeline(
+            ssao_pipeline: fullscreen_pipeline_cached(
                 device,
                 "relic-ssao-pipeline",
                 &ssao_bgl,
                 &ssao_shader,
                 "fs_ssao",
                 AO_RAW_FORMAT,
+                cache,
             ),
-            blur_h_pipeline: fullscreen_pipeline(
+            blur_h_pipeline: fullscreen_pipeline_cached(
                 device,
                 "relic-ssao-blur-h-pipeline",
                 &blur_bgl,
                 &blur_shader,
                 "fs_ssao_blur_h",
                 AO_COLOR_FORMAT,
+                cache,
             ),
-            blur_v_pipeline: fullscreen_pipeline(
+            blur_v_pipeline: fullscreen_pipeline_cached(
                 device,
                 "relic-ssao-blur-v-pipeline",
                 &blur_bgl,
                 &blur_shader,
                 "fs_ssao_blur_v",
                 AO_COLOR_FORMAT,
+                cache,
             ),
-            temporal_pipeline: fullscreen_pipeline(
+            temporal_pipeline: fullscreen_pipeline_cached(
                 device,
                 "relic-ssao-temporal-pipeline",
                 &temporal_bgl,
                 &temporal_shader,
                 "fs_ssao_temporal",
                 AO_COLOR_FORMAT,
+                cache,
             ),
             depth_mip0_bgl,
             depth_down_bgl,
@@ -355,23 +365,25 @@ pub(super) struct SsaoAttachments {
 impl EffectComposer {
     #[inline]
     pub(super) fn active_ssao_pipelines(&self, device: &wgpu::Device) -> &SsaoPipelines {
+        let cache = self.pipeline_cache.as_ref();
         if self.hdr_target.samples() > 1 {
             self.ssao_msaa
-                .get_or_init(|| SsaoPipelines::new(device, true))
+                .get_or_init(|| SsaoPipelines::new(device, true, cache))
         } else {
             self.ssao_1x
-                .get_or_init(|| SsaoPipelines::new(device, false))
+                .get_or_init(|| SsaoPipelines::new(device, false, cache))
         }
     }
 
     #[inline]
     pub(super) fn active_ssao_bent_pipelines(&self, device: &wgpu::Device) -> &SsaoBentPipelines {
+        let cache = self.pipeline_cache.as_ref();
         if self.hdr_target.samples() > 1 {
             self.ssao_bent_msaa
-                .get_or_init(|| SsaoBentPipelines::new(device, true))
+                .get_or_init(|| SsaoBentPipelines::new(device, true, cache))
         } else {
             self.ssao_bent_1x
-                .get_or_init(|| SsaoBentPipelines::new(device, false))
+                .get_or_init(|| SsaoBentPipelines::new(device, false, cache))
         }
     }
 
