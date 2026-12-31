@@ -121,6 +121,14 @@ impl StrandParams {
         }
     }
 
+    /// Derives a dual-lobe Kajiya–Kay [`StrandParams`] approximation from physically-based
+    /// [`super::MarschnerHairParams`] (`-2 * cuticle_tilt` primary `R` shift and `+4 * cuticle_tilt`
+    /// pigment-absorbed secondary `TRT` shift).
+    #[inline]
+    pub fn from_marschner(hair: super::MarschnerHairParams) -> Self {
+        hair.to_strand_params()
+    }
+
     /// Sets the primary lobe tangent shift in `-1.0..=1.0`.
     #[inline]
     #[must_use]

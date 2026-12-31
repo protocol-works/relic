@@ -94,8 +94,10 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
             | "restir-many-lights" | "cloud-godrays" => SceneCategory::Lighting,
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
             | "grass-meadow" | "dispersion-decals" | "subsurface-sss" | "velvet-strand"
-            | "surface-weathering" | "spectral-materials" | "spectral-caustics"
-            | "multilayer-pbr" | "vfx-particles" | "wboit-impostors" => SceneCategory::Materials,
+            | "character-shading" | "surface-weathering" | "spectral-materials"
+            | "spectral-caustics" | "multilayer-pbr" | "vfx-particles" | "wboit-impostors" => {
+                SceneCategory::Materials
+            }
             "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod"
             | "meshlet-lod" | "meshlet-instanced" => SceneCategory::Geometry,
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
@@ -140,6 +142,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "dispersion-decals" => "Spectral glass dispersion & weathering decals",
             "subsurface-sss" => "Separable screen-space subsurface scattering",
             "velvet-strand" => "Dual-lobe anisotropic strand & velvet fuzz",
+            "character-shading" => "Marschner R/TT/TRT hair & Snell cornea eyes",
             "surface-weathering" => "Procedural snow, moss, dust & bronze patina",
             "multilayer-pbr" => "4-layer height-blended PBR & DVec3 origin",
             "spectral-caustics" => "GPU spectral photon-splatted rainbow caustics",
@@ -204,6 +207,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "dispersion-decals",
             "subsurface-sss",
             "velvet-strand",
+            "character-shading",
             "surface-weathering",
             "multilayer-pbr",
             "spectral-caustics",
@@ -714,7 +718,7 @@ mod tests {
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 15);
-        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 15);
+        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 16);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 8);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 11);
     }

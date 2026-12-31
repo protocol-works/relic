@@ -14,6 +14,7 @@ mod batching;
 mod camera_rigs;
 mod character_lab;
 mod character_rig;
+mod character_shading;
 mod cloud_godrays;
 mod dispersion_decals;
 mod dust_motes;
@@ -72,6 +73,7 @@ pub use batching::Batching;
 pub use camera_rigs::{CameraRigs, RigKind};
 pub use character_lab::{CharacterArchetype, CharacterLab};
 pub use character_rig::CharacterRig;
+pub use character_shading::{CharacterIrisPreset, CharacterShading};
 pub use cloud_godrays::CloudGodRaysSanctuary;
 pub use dispersion_decals::DispersionDecals;
 pub use dust_motes::DustMotesAtrium;
@@ -335,6 +337,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: SpatialAudioGallery::INFO,
         build: || Box::new(SpatialAudioGallery::new()),
+    },
+    FeatureEntry {
+        info: CharacterShading::INFO,
+        build: || Box::new(CharacterShading::new()),
     },
 ];
 

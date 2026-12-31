@@ -1236,6 +1236,10 @@ impl Renderer {
             || material.ao_map.is_some();
         let profile = if is_unlit_material(material) {
             MeshShadingProfile::Unlit
+        } else if material.has_marschner_hair() {
+            MeshShadingProfile::MarschnerHair
+        } else if material.has_eye() {
+            MeshShadingProfile::CorneaEye
         } else if is_lean_standard_material(material) {
             if !any_map && !key.alpha_to_coverage && !material.is_alpha_masked() {
                 MeshShadingProfile::LeanUntextured

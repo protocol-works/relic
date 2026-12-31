@@ -93,6 +93,9 @@ pub(super) fn is_lean_translucent_material(material: &StandardMaterial) -> bool 
     if material.has_strand() {
         return false;
     }
+    if material.has_marschner_hair() || material.has_eye() {
+        return false;
+    }
     !material.has_surface_detail()
         && !material.shadow_catcher
         && (material.is_translucent() || material.translucency > 0.0)
@@ -121,6 +124,9 @@ pub(super) fn is_lean_transmissive_material(material: &StandardMaterial) -> bool
     if material.has_strand() {
         return false;
     }
+    if material.has_marschner_hair() || material.has_eye() {
+        return false;
+    }
     !material.has_surface_detail()
         && !material.shadow_catcher
         && !material.is_translucent()
@@ -140,6 +146,9 @@ pub(super) fn is_lean_transmissive_material(material: &StandardMaterial) -> bool
 pub(super) fn is_lean_standard_material(material: &StandardMaterial) -> bool {
     #[cfg(feature = "pbr-strand")]
     if material.has_strand() {
+        return false;
+    }
+    if material.has_marschner_hair() || material.has_eye() {
         return false;
     }
     !material.has_surface_detail()
@@ -166,6 +175,9 @@ pub(super) fn is_coated_surface_material(material: &StandardMaterial) -> bool {
     if material.has_strand() {
         return false;
     }
+    if material.has_marschner_hair() || material.has_eye() {
+        return false;
+    }
     !material.shadow_catcher
         && !material.is_translucent()
         && material.translucency <= 0.0
@@ -183,6 +195,10 @@ pub(super) fn mesh_shading_profile(
 ) -> MeshShadingProfile {
     if is_unlit_material(material) {
         MeshShadingProfile::Unlit
+    } else if material.has_marschner_hair() {
+        MeshShadingProfile::MarschnerHair
+    } else if material.has_eye() {
+        MeshShadingProfile::CorneaEye
     } else if is_lean_standard_material(material) {
         if tex == NO_TEXTURES
             && material.normal_map.is_none()
@@ -220,7 +236,9 @@ pub(super) const fn pipeline_bucket(
         MeshShadingProfile::LeanTranslucent => 3_u16,
         MeshShadingProfile::LeanTransmissive => 4_u16,
         MeshShadingProfile::CoatedSurface => 5_u16,
-        MeshShadingProfile::FullPhysical => 6_u16,
+        MeshShadingProfile::CorneaEye => 6_u16,
+        MeshShadingProfile::MarschnerHair => 7_u16,
+        MeshShadingProfile::FullPhysical => 8_u16,
     };
     let coverage = if key.covers(samples) { 1_u16 } else { 0_u16 };
     let detail = if key.surface_detail { 1_u16 } else { 0_u16 };
@@ -366,6 +384,12 @@ mod tests {
                 .with_strand(relic_core::StrandParams::hair(-0.15, 0.8, 0xffd070));
             assert_eq!(check(&hair), MeshShadingProfile::FullPhysical);
         }
+
+        let marschner = StandardMaterial::default()
+            .with_marschner_hair(relic_core::MarschnerHairParams::auburn());
+        assert_eq!(check(&marschner), MeshShadingProfile::MarschnerHair);
+        let eye = StandardMaterial::default().with_eye(relic_core::EyeParams::emerald());
+        assert_eq!(check(&eye), MeshShadingProfile::CorneaEye);
 
         assert!(
             pipeline_bucket(

@@ -214,6 +214,15 @@ fn build_point_tail_branch(body: &str) -> String {
     )
 }
 
+/// WGSL that shades the trailing unshadowed point-light slice `pt_start..light_count` using a
+/// specialized per-light `body` (such as Marschner hair or cornea/iris eye shading).
+pub(crate) fn custom_light_point_tail_loop_wgsl(body: &str) -> String {
+    format!(
+        "        if (pt_start < light_count) {{\n{}\n        }}\n",
+        build_point_tail_branch(body)
+    )
+}
+
 /// WGSL that shades the trailing unshadowed point-light slice `pt_start..light_count` for
 /// [`crate::mesh::MeshShadingProfile::CoatedSurface`] (taking the isotropic `plain_body` fast path
 /// when neither clearcoat nor sheen is active on the instance, e.g. `DetailMap` / `Parallax` /

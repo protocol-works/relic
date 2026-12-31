@@ -176,6 +176,11 @@ fn core_pbr_and_depth_shaders_compile_to_msl_spv_and_hlsl() {
         ),
     );
 
+    // Marschner hair & cornea/iris eye pipeline-specialized PBR variants.
+    for (label, src) in crate::mesh::hair_eye_wgsl::cross_backend_wgsl_sources() {
+        check_wgsl_all_backends(label, &src);
+    }
+
     // Unlit + depth prepass.
     check_wgsl_all_backends(
         "mesh/unlit_solid",
@@ -232,6 +237,24 @@ fn subgroup_clustered_pbr_shaders_compile_to_msl_and_spv() {
         &crate::mesh::lean_wgsl::coated::build_coated_surface_mesh_wgsl_with(
             true, false, true, f16_sg,
         ),
+    );
+    check_subgroup_wgsl_msl_and_spv(
+        "mesh/marschner_hair_solid_sg",
+        &crate::mesh::hair_eye_wgsl::build_marschner_hair_mesh_wgsl_with(
+            true, false, false, f32_sg,
+        ),
+    );
+    check_subgroup_wgsl_msl_and_spv(
+        "mesh/marschner_hair_detail_sg",
+        &crate::mesh::hair_eye_wgsl::build_marschner_hair_mesh_wgsl_with(true, false, true, f16_sg),
+    );
+    check_subgroup_wgsl_msl_and_spv(
+        "mesh/cornea_eye_solid_sg",
+        &crate::mesh::hair_eye_wgsl::build_cornea_eye_mesh_wgsl_with(true, false, false, f32_sg),
+    );
+    check_subgroup_wgsl_msl_and_spv(
+        "mesh/cornea_eye_detail_sg",
+        &crate::mesh::hair_eye_wgsl::build_cornea_eye_mesh_wgsl_with(true, false, true, f16_sg),
     );
 
     // Lean PBR subgroup variants (untextured, textured, translucent, transmissive).
