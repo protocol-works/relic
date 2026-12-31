@@ -12,7 +12,7 @@ use crate::color::{hex_rgb, srgb_to_linear};
 use crate::raycast::Aabb;
 use crate::scene::Transform;
 
-pub use bake::{decode_sdf_f16, encode_sdf_f16};
+pub use crate::sdf_volume::{decode_sdf_f16, encode_sdf_f16};
 
 static NEXT_SURFACE_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 

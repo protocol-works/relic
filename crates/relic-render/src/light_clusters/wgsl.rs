@@ -246,9 +246,20 @@ fn build_point_tail_branch(body: &str) -> String {
 /// WGSL that shades the trailing unshadowed point-light slice `pt_start..light_count` using a
 /// specialized per-light `body` (such as Marschner hair or cornea/iris eye shading).
 pub(crate) fn custom_light_point_tail_loop_wgsl(body: &str) -> String {
+    let tail_loop = build_point_tail_branch(body);
     format!(
-        "        if (pt_start < light_count) {{\n{}\n        }}\n",
-        build_point_tail_branch(body)
+        r"        if (pt_start < light_count) {{
+            let tail_mask = vec4<u32>(
+                mask_light_word(cluster_mask.x, 0u, pt_start, light_count),
+                mask_light_word(cluster_mask.y, 1u, pt_start, light_count),
+                mask_light_word(cluster_mask.z, 2u, pt_start, light_count),
+                mask_light_word(cluster_mask.w, 3u, pt_start, light_count),
+            );
+            if ((tail_mask.x | tail_mask.y | tail_mask.z | tail_mask.w) != 0u) {{
+{tail_loop}
+            }}
+        }}
+"
     )
 }
 

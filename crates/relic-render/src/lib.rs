@@ -225,8 +225,8 @@ pub use post::{
     RenderPassSetup, RenderPassStage, STBN_LUT_FORMAT, STBN_LUT_SIZE, SdfReflectionsConfig,
     SmaaConfig, SpatialUpscalePass, SsaoConfig, SsrConfig, SsrSurfacePipeline,
     TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping, TsrConfig, TsrPreset, TsrStage,
-    UpscaleConfig, UpscaleFilter, VignetteConfig, bent_specular_occlusion,
-    specular_occlusion, stbn_tile_rgba8,
+    UpscaleConfig, UpscaleFilter, VignetteConfig, bent_specular_occlusion, specular_occlusion,
+    stbn_tile_rgba8,
 };
 #[cfg(feature = "postfx-cinematic")]
 pub use post::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};

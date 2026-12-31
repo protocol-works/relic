@@ -6,84 +6,9 @@ use glam::{Quat, Vec3};
 
 use super::{MAX_SURFACE_CACHE_MIPS, SurfaceCacheMip, SurfaceProxy, SurfaceProxyShape};
 use crate::raycast::Aabb;
+use crate::sdf_volume::{decode_sdf_f16, encode_sdf_f16};
 
 const BRICK_SIZE: u32 = 4;
-
-/// Encodes an `f32` into IEEE-754 binary16 (`u16` bit pattern) using round-to-nearest-even.
-#[inline]
-#[must_use]
-pub fn encode_sdf_f16(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-
-    if exp == 255 {
-        return if mant != 0 {
-            sign | 0x7e00
-        } else {
-            sign | 0x7c00
-        };
-    }
-    if exp > 112 {
-        let h_exp = (exp - 112) as u32;
-        let round_bit = 0x1000_u32;
-        let sticky = mant & 0x0fff;
-        let q = mant >> 13;
-        let lsb = q & 1;
-        let rounded = q + u32::from((mant & round_bit) != 0 && (sticky != 0 || lsb != 0));
-        let combined = (h_exp << 10) + rounded;
-        if combined >= 0x7c00 {
-            return sign | 0x7c00;
-        }
-        return sign | (combined as u16);
-    }
-    if exp >= 102 {
-        let m = mant | 0x0080_0000;
-        let shift = (126 - exp) as u32;
-        let round_bit = 1_u32 << (shift - 1);
-        let sticky = m & (round_bit - 1);
-        let q = m >> shift;
-        let lsb = q & 1;
-        let rounded = q + u32::from((m & round_bit) != 0 && (sticky != 0 || lsb != 0));
-        return sign | (rounded as u16);
-    }
-    sign
-}
-
-/// Decodes an IEEE-754 binary16 `u16` bit pattern back to `f32`.
-#[inline]
-#[must_use]
-pub fn decode_sdf_f16(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let mant = u32::from(bits & 0x03ff);
-
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign);
-        }
-        let mut m = mant;
-        let mut e = 127_i32 - 14;
-        while (m & 0x0400) == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x03ff;
-        return f32::from_bits(sign | ((e as u32) << 23) | (m << 13));
-    }
-    if exp == 31 {
-        let f_mant = if mant != 0 {
-            (mant << 13) | 0x0040_0000
-        } else {
-            0
-        };
-        return f32::from_bits(sign | 0x7f80_0000 | f_mant);
-    }
-    let f_exp = (exp + (127 - 15)) << 23;
-    let f_mant = mant << 13;
-    f32::from_bits(sign | f_exp | f_mant)
-}
 
 #[derive(Clone, Copy)]
 struct PreppedProxy {

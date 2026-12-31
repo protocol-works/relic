@@ -312,7 +312,6 @@ pub use radiance_cache::{
     DEFAULT_SURFACE_CACHE_DIMS, MAX_SURFACE_CACHE_AXIS, MAX_SURFACE_CACHE_MIPS,
     MAX_SURFACE_CACHE_PROXIES, MAX_SURFACE_CACHE_VOXELS, MIN_SURFACE_CACHE_AXIS,
     SurfaceCacheConfig, SurfaceCacheMip, SurfaceCacheVolume, SurfaceProxy, SurfaceProxyShape,
-    decode_sdf_f16, encode_sdf_f16,
 };
 #[cfg(feature = "weather-rain")]
 pub use rain::RainConfig;
