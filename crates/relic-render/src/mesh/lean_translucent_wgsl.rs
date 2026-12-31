@@ -477,32 +477,34 @@ const LEAN_TRANSLUCENT_LIGHT_BODY_F32_WGSL: &str = r#"            let light = u.
                     hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
                     hemi_back += mix(light.spot_shadow.rgb, color_int.rgb, 1.0 - hemi_t) * color_int.w;
                 }
-            } else if (kind < 4.5) {
-                let color_int = light.color_intensity;
-                if (color_int.w > 0.0) {
-                    lo += eval_lean_rect_area_light(
-                        surf, roughness,
-                        pos_kind.xyz - in.world_pos, light.dir_range.xyz, light.spot_shadow.xyz,
-                        color_int.rgb * color_int.w,
-                    );
-                }
-            } else if (kind < 5.5) {
-                let color_int = light.color_intensity;
-                if (color_int.w > 0.0) {
-                    lo += eval_lean_disc_area_light(
-                        surf, roughness,
-                        pos_kind.xyz - in.world_pos, light.dir_range.xyz, light.spot_shadow.xyz,
-                        light.dir_range.w, color_int.rgb * color_int.w,
-                    );
-                }
-            } else {
-                let color_int = light.color_intensity;
-                if (color_int.w > 0.0) {
-                    lo += eval_lean_tube_area_light(
-                        surf, roughness,
-                        pos_kind.xyz - in.world_pos, light.dir_range.xyz, light.dir_range.w,
-                        light.spot_shadow.xyz, light.spot_shadow.w, color_int.rgb * color_int.w,
-                    );
+            } else if (has_area_lights) {
+                if (kind < 4.5) {
+                    let color_int = light.color_intensity;
+                    if (color_int.w > 0.0) {
+                        lo += eval_lean_rect_area_light(
+                            surf, roughness,
+                            pos_kind.xyz - in.world_pos, light.dir_range.xyz, light.spot_shadow.xyz,
+                            color_int.rgb * color_int.w,
+                        );
+                    }
+                } else if (kind < 5.5) {
+                    let color_int = light.color_intensity;
+                    if (color_int.w > 0.0) {
+                        lo += eval_lean_disc_area_light(
+                            surf, roughness,
+                            pos_kind.xyz - in.world_pos, light.dir_range.xyz, light.spot_shadow.xyz,
+                            light.dir_range.w, color_int.rgb * color_int.w,
+                        );
+                    }
+                } else {
+                    let color_int = light.color_intensity;
+                    if (color_int.w > 0.0) {
+                        lo += eval_lean_tube_area_light(
+                            surf, roughness,
+                            pos_kind.xyz - in.world_pos, light.dir_range.xyz, light.dir_range.w,
+                            light.spot_shadow.xyz, light.spot_shadow.w, color_int.rgb * color_int.w,
+                        );
+                    }
                 }
             }
 "#;
@@ -634,32 +636,34 @@ const LEAN_TRANSLUCENT_LIGHT_BODY_F16_WGSL: &str = r#"            let light = u.
                     hemi_extra += mix(light.spot_shadow.rgb, color_int.rgb, hemi_t) * color_int.w;
                     hemi_back += mix(light.spot_shadow.rgb, color_int.rgb, 1.0 - hemi_t) * color_int.w;
                 }
-            } else if (kind < 4.5) {
-                let color_int = light.color_intensity;
-                if (color_int.w > 0.0) {
-                    lo += eval_lean_rect_area_light_h(
-                        surf, roughness,
-                        pos_kind.xyz - in.world_pos, light.dir_range.xyz, light.spot_shadow.xyz,
-                        color_int.rgb * color_int.w,
-                    );
-                }
-            } else if (kind < 5.5) {
-                let color_int = light.color_intensity;
-                if (color_int.w > 0.0) {
-                    lo += eval_lean_disc_area_light_h(
-                        surf, roughness,
-                        pos_kind.xyz - in.world_pos, light.dir_range.xyz, light.spot_shadow.xyz,
-                        light.dir_range.w, color_int.rgb * color_int.w,
-                    );
-                }
-            } else {
-                let color_int = light.color_intensity;
-                if (color_int.w > 0.0) {
-                    lo += eval_lean_tube_area_light_h(
-                        surf, roughness,
-                        pos_kind.xyz - in.world_pos, light.dir_range.xyz, light.dir_range.w,
-                        light.spot_shadow.xyz, light.spot_shadow.w, color_int.rgb * color_int.w,
-                    );
+            } else if (has_area_lights) {
+                if (kind < 4.5) {
+                    let color_int = light.color_intensity;
+                    if (color_int.w > 0.0) {
+                        lo += eval_lean_rect_area_light_h(
+                            surf, roughness,
+                            pos_kind.xyz - in.world_pos, light.dir_range.xyz, light.spot_shadow.xyz,
+                            color_int.rgb * color_int.w,
+                        );
+                    }
+                } else if (kind < 5.5) {
+                    let color_int = light.color_intensity;
+                    if (color_int.w > 0.0) {
+                        lo += eval_lean_disc_area_light_h(
+                            surf, roughness,
+                            pos_kind.xyz - in.world_pos, light.dir_range.xyz, light.spot_shadow.xyz,
+                            light.dir_range.w, color_int.rgb * color_int.w,
+                        );
+                    }
+                } else {
+                    let color_int = light.color_intensity;
+                    if (color_int.w > 0.0) {
+                        lo += eval_lean_tube_area_light_h(
+                            surf, roughness,
+                            pos_kind.xyz - in.world_pos, light.dir_range.xyz, light.dir_range.w,
+                            light.spot_shadow.xyz, light.spot_shadow.w, color_int.rgb * color_int.w,
+                        );
+                    }
                 }
             }
 "#;

@@ -63,6 +63,7 @@ mod ccd;
 pub mod character;
 pub mod collide;
 pub mod controls;
+pub mod destructible;
 pub mod dynamic_bvh;
 pub mod joints;
 pub mod kcc;
@@ -84,6 +85,9 @@ pub use collide::{
 pub use controls::{
     ArcballControls, ArcballDrag, FlyControls, FlyInput, MapControls, MapDrag, PointerButton,
     PointerEvent, arcball_point,
+};
+pub use destructible::{
+    DestructibleBody, DestructibleConfig, DestructibleState, ImpactOutcome, ShardState,
 };
 pub use dynamic_bvh::{
     DEFAULT_FATTEN_MARGIN, DynamicAabbTree, DynamicBvh, DynamicBvhProxyId, DynamicBvhUpdate,

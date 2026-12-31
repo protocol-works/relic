@@ -6,10 +6,11 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use relic_example_scenes::{
-    AntiAliasing, ControlInput, ControlKind, Detail, FeatureCinematic, FeatureDeck,
+    AntiAliasing, ControlInput, ControlKind, Detail, FeatureBokeh, FeatureCinematic, FeatureDeck,
     FeatureDynamicBounce, FeatureFroxelFog, FeatureGpuDrivenBindless, FeatureId, FeatureLensFlare,
-    FeatureRain, FeatureScene, FeatureSsao, FeatureSsr, FeatureStereoMode, FeatureSubsurface,
-    FeatureToneMapping, FeatureVbgi, Gesture, HostSetup, LightShafts, SceneKind,
+    FeatureRain, FeatureScene, FeatureSdfReflections, FeatureSsao, FeatureSsr, FeatureStereoMode,
+    FeatureSubsurface, FeatureToneMapping, FeatureTsr, FeatureTsrPreset, FeatureVbgi, Gesture,
+    HostSetup, LightShafts, SceneKind,
 };
 use relic_rune::prelude::*;
 
@@ -41,6 +42,21 @@ fn with_anti_aliasing(config: PostProcessConfig, mode: Option<AntiAliasing>) -> 
         .with_fxaa(mode == AntiAliasing::Fxaa)
         .with_smaa(SmaaConfig::new().with_enabled(mode == AntiAliasing::Smaa))
         .with_taa(TaaConfig::new().with_enabled(mode == AntiAliasing::Taa))
+}
+
+/// `config` with the Temporal Super-Resolution (`TSR`) preset and `RCAS` sharpness a feature scene
+/// asks for.
+fn with_tsr(config: PostProcessConfig, tsr: Option<FeatureTsr>) -> PostProcessConfig {
+    let Some(tsr) = tsr else {
+        return config;
+    };
+    let preset = match tsr.preset {
+        FeatureTsrPreset::Native => TsrPreset::Native,
+        FeatureTsrPreset::Quality => TsrPreset::Quality,
+        FeatureTsrPreset::Balanced => TsrPreset::Balanced,
+        FeatureTsrPreset::Performance => TsrPreset::Performance,
+    };
+    config.with_tsr(TsrConfig::from_preset(preset).with_sharpness(tsr.sharpness))
 }
 
 /// `config` with the tone mapping operator a feature scene asks for.
@@ -202,6 +218,40 @@ fn with_ssr(config: PostProcessConfig, ssr: Option<FeatureSsr>) -> PostProcessCo
             .with_max_distance(ssr.max_distance)
             .with_max_roughness(ssr.max_roughness)
             .with_temporal(ssr.temporal),
+    )
+}
+
+/// `config` with the physical thin-lens depth-of-field bokeh a feature scene asks for.
+fn with_bokeh(config: PostProcessConfig, bokeh: Option<FeatureBokeh>) -> PostProcessConfig {
+    let Some(b) = bokeh else {
+        return config;
+    };
+    config.with_bokeh(
+        BokehConfig::new()
+            .with_enabled(b.max_blur > 0.0)
+            .with_focus_distance(b.focus_distance)
+            .with_focal_length(b.focal_length_mm)
+            .with_aperture_fstop(b.aperture_fstop)
+            .with_max_blur(b.max_blur),
+    )
+}
+
+/// `config` with the World-Space SDF + Surface Radiance Cache reflections a feature scene asks for.
+fn with_sdf_reflections(
+    config: PostProcessConfig,
+    sdf: Option<FeatureSdfReflections>,
+) -> PostProcessConfig {
+    let Some(sdf) = sdf else {
+        return config;
+    };
+    config.with_sdf_reflections(
+        SdfReflectionsConfig::new()
+            .with_enabled(sdf.enabled && sdf.intensity > 0.0)
+            .with_intensity(sdf.intensity)
+            .with_max_distance(sdf.max_distance)
+            .with_max_steps(sdf.max_steps)
+            .with_roughness_cutoff(sdf.roughness_cutoff)
+            .with_sky_fallback(sdf.sky_fallback),
     )
 }
 
@@ -433,6 +483,7 @@ impl AppState {
                 let scene = self.features.get(id);
                 let config = with_light_shafts(config, scene.light_shafts());
                 let config = with_anti_aliasing(config, scene.anti_aliasing());
+                let config = with_tsr(config, scene.tsr());
                 let config = with_tone_mapping(config, scene.tone_mapping());
                 let config = with_vbgi(config, scene.vbgi());
                 let config = with_ssao(config, scene.ssao());
@@ -441,7 +492,9 @@ impl AppState {
                 let config = with_lens_flare(config, scene.lens_flare());
                 let config = with_subsurface(config, scene.subsurface());
                 let config = with_rain(config, scene.rain());
-                with_ssr(config, scene.ssr())
+                let config = with_bokeh(config, scene.bokeh());
+                let config = with_ssr(config, scene.ssr());
+                with_sdf_reflections(config, scene.sdf_reflections())
             }
             _ => config,
         }

@@ -89,19 +89,27 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
         | SceneKind::Tier4Arena => SceneCategory::Showcase,
         SceneKind::Feature(id) => match id.info().id {
             "area-lights" | "light-shafts" | "baked-light" | "vbgi-atmosphere" | "sky-clouds"
-            | "wet-reflections" | "aerial-gtso" | "rain-storm" | "dynamic-bounce"
-            | "dust-motes" | "froxel-fog" | "dynamic-gi" | "virtual-shadows"
-            | "restir-many-lights" | "cloud-godrays" => SceneCategory::Lighting,
+            | "wet-reflections" | "lumen-reflections" | "aerial-gtso" | "rain-storm"
+            | "dynamic-bounce" | "dust-motes" | "froxel-fog" | "dynamic-gi" | "virtual-shadows"
+            | "restir-many-lights" | "cloud-godrays" | "tsr-upscale" | "sdf-shadows" => {
+                SceneCategory::Lighting
+            }
             "fine-detail" | "surface-detail" | "pbr-papers" | "living-water" | "neon-crt"
             | "grass-meadow" | "dispersion-decals" | "subsurface-sss" | "velvet-strand"
-            | "surface-weathering" | "spectral-materials" | "spectral-caustics"
-            | "multilayer-pbr" | "vfx-particles" | "wboit-impostors" => SceneCategory::Materials,
+            | "character-shading" | "surface-weathering" | "spectral-materials"
+            | "spectral-caustics" | "multilayer-pbr" | "vfx-particles" | "wboit-impostors"
+            | "snow-trails" => {
+                SceneCategory::Materials
+            }
             "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod"
-            | "virtual-terrain" | "meshlet-lod" | "meshlet-instanced" | "gpu-driven-world"
-            | "world-partition" => SceneCategory::Geometry,
+            | "virtual-terrain" | "meshlet-lod" | "meshlet-instanced" | "biome-scatter"
+            | "nanite-visbuf" | "gpu-driven-world" | "world-partition" => SceneCategory::Geometry,
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
             | "stereo-xr" | "character-rig" | "character-lab" | "navmesh-crowd"
-            | "ragdoll-physics" | "spatial-audio" | "bindless-mdi" => SceneCategory::Systems,
+            | "ragdoll-physics" | "spatial-audio" | "bindless-mdi" | "cine-sequencer"
+            | "destruction" => {
+                SceneCategory::Systems
+            }
             _ => SceneCategory::Systems,
         },
     }
@@ -123,6 +131,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "vbgi-atmosphere" => "1-bounce VBGI, physical sky & LOD",
             "sky-clouds" => "Raymarched volumetric cloudscape",
             "wet-reflections" => "Rain-slicked puddles & stochastic SSR",
+            "lumen-reflections" => "Off-screen 3D SDF & Surface Cache reflections",
             "aerial-gtso" => "Bent-normal GTSO & 32³ aerial LUT",
             "rain-storm" => "Depth-occluded rain streaks & puddle ripples",
             "dynamic-bounce" => "1-bounce flashlight & spotlight VPL GI",
@@ -132,6 +141,8 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "virtual-shadows" => "Demand-paged clipmap virtual shadow maps",
             "restir-many-lights" => "576+ dynamic lanterns in O(1)/px via ReSTIR DI",
             "cloud-godrays" => "Cloud-shadowed froxel god-rays & STBN",
+            "tsr-upscale" => "Motion-vector TSR upscaling & HDR RCAS",
+            "sdf-shadows" => "3D SDF soft shadows, DFAO & iso-slice",
             "fine-detail" => "Micro-normal & parallax relief detail",
             "surface-detail" => "Layered roughness & normal maps",
             "pbr-papers" => "Sheen, anisotropy & iridescence BRDFs",
@@ -141,11 +152,13 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "dispersion-decals" => "Spectral glass dispersion & weathering decals",
             "subsurface-sss" => "Separable screen-space subsurface scattering",
             "velvet-strand" => "Dual-lobe anisotropic strand & velvet fuzz",
+            "character-shading" => "Marschner R/TT/TRT hair & Snell cornea eyes",
             "surface-weathering" => "Procedural snow, moss, dust & bronze patina",
             "multilayer-pbr" => "4-layer height-blended PBR & DVec3 origin",
             "spectral-caustics" => "GPU spectral photon-splatted rainbow caustics",
             "vfx-particles" => "Flipbook fire, Beer-Lambert lit smoke & sparks",
             "wboit-impostors" => "WBOIT stained glass & octahedral grove",
+            "snow-trails" => "Deformable snow berms & crystal micro-glints",
             "neon-crt" => "Emissive ribbons & CRT phosphor pass",
             "primitives" => "Parametric solids & smooth normals",
             "geometry" => "Extrusions, lathes & spline sweeps",
@@ -156,6 +169,8 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "virtual-terrain" => "Toroidal clipmap VT, roads & triplanar cliffs",
             "meshlet-lod" => "Nanite-lite meshlet DAG LOD & GPU Hi-Z culling",
             "meshlet-instanced" => "128 instanced meshlets in 1 GPU indirect draw",
+            "biome-scatter" => "PCG foliage scatter & octahedral impostor LOD",
+            "nanite-visbuf" => "16x16 tile-classified multi-material VisBuffer",
             "gpu-driven-world" => "25K+ props: GPU Hi-Z culling & 1 bindless MDI",
             "world-partition" => "2.4 km cell streaming, DVec3 origin & HLOD",
             "camera-rigs" => "Orbit, map, fly & spring camera rigs",
@@ -170,6 +185,8 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "ragdoll-physics" => "Active PD ragdoll, hit reactions & Foot-IK",
             "spatial-audio" => "Binaural ITD/ILD, BVH occlusion & reverb",
             "bindless-mdi" => "72 unique textures in 1 bindless MDI draw",
+            "cine-sequencer" => "3-shot spline camera rail, slow-mo & shake",
+            "destruction" => "3D Voronoi fracturing & bond destruction",
             _ => id.info().summary,
         },
     }
@@ -189,6 +206,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "vbgi-atmosphere",
             "sky-clouds",
             "wet-reflections",
+            "lumen-reflections",
             "aerial-gtso",
             "rain-storm",
             "dynamic-bounce",
@@ -198,6 +216,8 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "virtual-shadows",
             "restir-many-lights",
             "cloud-godrays",
+            "tsr-upscale",
+            "sdf-shadows",
         ],
         SceneCategory::Materials => &[
             "fine-detail",
@@ -209,11 +229,13 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "dispersion-decals",
             "subsurface-sss",
             "velvet-strand",
+            "character-shading",
             "surface-weathering",
             "multilayer-pbr",
             "spectral-caustics",
             "vfx-particles",
             "wboit-impostors",
+            "snow-trails",
             "neon-crt",
         ],
         SceneCategory::Geometry => &[
@@ -226,6 +248,8 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "virtual-terrain",
             "meshlet-lod",
             "meshlet-instanced",
+            "biome-scatter",
+            "nanite-visbuf",
             "gpu-driven-world",
             "world-partition",
         ],
@@ -242,6 +266,8 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "ragdoll-physics",
             "spatial-audio",
             "bindless-mdi",
+            "cine-sequencer",
+            "destruction",
         ],
     };
     let mut out = Vec::with_capacity(ordered_ids.len());
@@ -722,10 +748,10 @@ mod tests {
             );
         }
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
-        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 15);
-        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 15);
-        assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 11);
-        assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 12);
+        assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 18);
+        assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 17);
+        assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 13);
+        assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 14);
     }
 
     #[test]

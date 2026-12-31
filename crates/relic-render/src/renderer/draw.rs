@@ -589,7 +589,8 @@ impl Renderer {
         mode: OpaqueColorMode,
         state: &mut ActiveMeshDrawState,
     ) {
-        let color_mode = MeshColorMode::new(mode, draw.profile);
+        let color_mode =
+            MeshColorMode::new(mode, draw.profile).with_area_lights(self.lit_frame.has_area_lights);
         #[cfg(feature = "compute")]
         if draw.is_gpu_indirect() {
             self.draw_gpu_indirect_mesh_with_state(pass, draw, color_mode, state);
@@ -698,6 +699,9 @@ impl Renderer {
         if let Some(terrain) = &self.terrain {
             terrain.draw(pass);
         }
+        if let Some(deformable) = &self.deformable {
+            deformable.draw(pass);
+        }
         #[cfg(feature = "grass-blades")]
         if let Some(grass) = &self.grass {
             grass.draw(pass);
@@ -730,6 +734,11 @@ impl Renderer {
             && let Some(restir_di) = &self.restir_di
         {
             restir_di.draw_resolve(pass);
+        }
+        if self.offscreen.pass.is_none()
+            && let Some(sdf_shadows) = &self.sdf_shadows
+        {
+            sdf_shadows.draw(pass);
         }
         self.decals.draw(pass);
         #[cfg(feature = "dynamic-gi")]

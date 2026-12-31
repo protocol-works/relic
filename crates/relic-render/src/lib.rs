@@ -67,6 +67,7 @@ pub mod compute;
 pub mod context;
 #[cfg(feature = "decals")]
 pub mod decal;
+pub mod deformable;
 mod depth_copy;
 #[cfg(feature = "dust-motes")]
 pub mod dust_motes;
@@ -94,6 +95,8 @@ pub mod reflector;
 pub mod renderer;
 pub mod restir_di;
 pub mod ribbon;
+pub mod sdf_shadows;
+pub mod sdf_shadows_wgsl;
 #[cfg(test)]
 mod shader_census;
 mod shader_module;
@@ -168,6 +171,9 @@ pub use context::{
 };
 #[cfg(feature = "decals")]
 pub use decal::{DecalGpu, DecalPass, DecalUniforms};
+pub use deformable::{
+    DeformableSurfacePass, DeformableSurfaceUniforms, MAX_DEFORMABLE_LOCAL_LIGHTS,
+};
 #[cfg(feature = "dust-motes")]
 pub use dust_motes::{
     DUST_MOTE_TRIANGLES, DUST_MOTE_VERTICES, DustMotesPass, DustMotesUniforms, MAX_DUST_MOTE_SPOTS,
@@ -208,17 +214,21 @@ pub use points::{PointInstance, PointsPass, PointsUniforms};
 pub use post::RainConfig;
 pub use post::{
     BOKEH_SENSOR_HEIGHT_M, BloomConfig, BokehConfig, CLOUD_SHADOW_MAP_FORMAT,
-    CLOUD_SHADOW_MAP_SIZE, ContactShadowConfig, DEFAULT_UPSCALE_SHARPNESS, EffectComposer,
-    FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z, FilmGrainConfig, FroxelFogConfig, FroxelFogLights,
-    FroxelFogSources, LightShaftConfig, LightShaftLights, LightShaftSources, MAX_BLOOM_MIPS,
-    MAX_CONTACT_SHADOW_STEPS, MAX_FROXEL_LIGHTS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS,
-    MAX_RADIANCE_CASCADES, MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS, MAX_TAA_SAMPLES,
-    MAX_TAA_SETTLE_FRAMES, MIN_RADIANCE_CASCADES, OUTLINE_MASK_FORMAT, OcclusionIblSources,
-    OutlineConfig, OutlineMaskPipeline, PostProcessConfig, RadianceCascadesConfig, RenderPassFrame,
-    RenderPassHook, RenderPassId, RenderPassSetup, RenderPassStage, STBN_LUT_FORMAT, STBN_LUT_SIZE,
+    CLOUD_SHADOW_MAP_SIZE, ContactShadowConfig, DEFAULT_TSR_BASE_JITTER_PHASES,
+    DEFAULT_TSR_DISOCCLUSION_BOOST, DEFAULT_TSR_HISTORY_CLAMP_GAMMA, DEFAULT_TSR_SHARPNESS,
+    DEFAULT_UPSCALE_SHARPNESS, EffectComposer, FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z,
+    FilmGrainConfig, FroxelFogConfig, FroxelFogLights, FroxelFogSources, LightShaftConfig,
+    LightShaftLights, LightShaftSources, MAX_BLOOM_MIPS, MAX_CONTACT_SHADOW_STEPS,
+    MAX_FROXEL_LIGHTS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS, MAX_RADIANCE_CASCADES,
+    MAX_SDF_REFLECTION_STEPS, MAX_SMAA_SEARCH_STEPS, MAX_SSR_STEPS, MAX_TAA_SAMPLES,
+    MAX_TAA_SETTLE_FRAMES, MAX_TSR_JITTER_PHASES, MIN_RADIANCE_CASCADES, MIN_TSR_RENDER_SCALE,
+    OUTLINE_MASK_FORMAT, OcclusionIblSources, OutlineConfig, OutlineMaskPipeline,
+    PostProcessConfig, RadianceCascadesConfig, RenderPassFrame, RenderPassHook, RenderPassId,
+    RenderPassSetup, RenderPassStage, STBN_LUT_FORMAT, STBN_LUT_SIZE, SdfReflectionsConfig,
     SmaaConfig, SpatialUpscalePass, SsaoConfig, SsrConfig, SsrSurfacePipeline,
-    TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping, UpscaleConfig, UpscaleFilter, VignetteConfig,
-    bent_specular_occlusion, specular_occlusion, stbn_tile_rgba8,
+    TAA_REACTIVE_MASK_FORMAT, TaaConfig, ToneMapping, TsrConfig, TsrPreset, TsrStage,
+    UpscaleConfig, UpscaleFilter, VignetteConfig, bent_specular_occlusion, specular_occlusion,
+    stbn_tile_rgba8,
 };
 #[cfg(feature = "postfx-cinematic")]
 pub use post::{CinematicPostConfig, MAX_MOTION_BLUR_SAMPLES, MIN_MOTION_BLUR_SAMPLES};
@@ -249,18 +259,28 @@ pub use relic_core::{
 pub use relic_core::{
     CAUSTIC_INV_LAMBDA_UM2, CAUSTIC_WAVELENGTH_NM, CausticConfig, CausticEmitter,
     CausticEmitterShape, DEFAULT_CAUSTIC_MAP_RESOLUTION, DEFAULT_CAUSTIC_PHOTON_GRID,
-    DEFAULT_IMPOSTOR_GRID_SIZE, DEFAULT_IMPOSTOR_TILE_SIZE, DEFAULT_STREAMING_EVICT_AFTER_FRAMES,
+    DEFAULT_DEFORMABLE_MESH_SUBDIVISIONS, DEFAULT_DEFORMABLE_RESOLUTION, DEFAULT_DFAO_STEPS,
+    DEFAULT_GLOBAL_SDF_RESOLUTION, DEFAULT_IMPOSTOR_GRID_SIZE, DEFAULT_IMPOSTOR_TILE_SIZE,
+    DEFAULT_SDF_TRACE_STEPS, DEFAULT_STREAMING_EVICT_AFTER_FRAMES,
     DEFAULT_STREAMING_MIN_RESIDENT_DIM, DEFAULT_STREAMING_UPLOAD_BUDGET_BYTES,
-    DEFAULT_STREAMING_VRAM_BUDGET_BYTES, FlipbookAtlas, ImpostorAtlas, ImpostorBakeConfig,
+    DEFAULT_STREAMING_VRAM_BUDGET_BYTES, DEFAULT_SURFACE_CACHE_DIMS, DeformImprint,
+    DeformableSurfaceConfig, DeformableSurfaceField, DeformableSurfacePreset, FlipbookAtlas,
+    GlobalSdfConfig, GlobalSdfPrimitive, GlobalSdfVolume, ImpostorAtlas, ImpostorBakeConfig,
     ImpostorBakePart, ImpostorInstance, MAX_CAUSTIC_EMITTERS, MAX_CAUSTIC_MAP_RESOLUTION,
-    MAX_CAUSTIC_PHOTON_GRID, MAX_IMPOSTOR_GRID_SIZE, MAX_IMPOSTOR_TILE_SIZE, MAX_VFX_CURVE_KEYS,
-    MAX_VFX_PARTICLES, MIN_CAUSTIC_MAP_RESOLUTION, MIN_CAUSTIC_PHOTON_GRID, MIN_IMPOSTOR_GRID_SIZE,
-    MIN_IMPOSTOR_TILE_SIZE, OctahedralBlend, OctahedralImpostor, OctahedralImpostorEntry,
-    OctahedralMode, OitMode, TextureStreamingConfig, TextureStreamingStats, VfxAlignment,
-    VfxBlendMode, VfxColorCurve, VfxConfig, VfxEmitter, VfxEmitterEntry, VfxParticle, VfxSizeCurve,
-    WorldOrigin, cauchy_ior_rgb, desired_mip_level, hemi_oct_decode, hemi_oct_encode,
-    impostor_cell_basis, oct_decode, oct_encode, projected_aabb_instance_footprint_px,
-    projected_texture_footprint_px,
+    MAX_CAUSTIC_PHOTON_GRID, MAX_DEFORMABLE_MESH_SUBDIVISIONS, MAX_DEFORMABLE_RESOLUTION,
+    MAX_GLOBAL_SDF_RESOLUTION, MAX_IMPOSTOR_GRID_SIZE, MAX_IMPOSTOR_TILE_SIZE, MAX_SDF_TRACE_STEPS,
+    MAX_SURFACE_CACHE_AXIS, MAX_SURFACE_CACHE_MIPS, MAX_SURFACE_CACHE_PROXIES,
+    MAX_SURFACE_CACHE_VOXELS, MAX_VFX_CURVE_KEYS, MAX_VFX_PARTICLES, MIN_CAUSTIC_MAP_RESOLUTION,
+    MIN_CAUSTIC_PHOTON_GRID, MIN_DEFORMABLE_MESH_SUBDIVISIONS, MIN_DEFORMABLE_RESOLUTION,
+    MIN_GLOBAL_SDF_RESOLUTION, MIN_IMPOSTOR_GRID_SIZE, MIN_IMPOSTOR_TILE_SIZE, MIN_SDF_TRACE_STEPS,
+    MIN_SURFACE_CACHE_AXIS, OctahedralBlend, OctahedralImpostor, OctahedralImpostorEntry,
+    OctahedralMode, OitMode, SdfPrimitiveShape, SurfaceCacheConfig, SurfaceCacheMip,
+    SurfaceCacheVolume, SurfaceProxy, SurfaceProxyShape, TextureStreamingConfig,
+    TextureStreamingStats, VfxAlignment, VfxBlendMode, VfxColorCurve, VfxConfig, VfxEmitter,
+    VfxEmitterEntry, VfxParticle, VfxSizeCurve, WorldOrigin, cauchy_ior_rgb, decode_sdf_f16,
+    desired_mip_level, encode_sdf_f16, extract_scene_sdf_primitives, hemi_oct_decode,
+    hemi_oct_encode, impostor_cell_basis, oct_decode, oct_encode,
+    projected_aabb_instance_footprint_px, projected_texture_footprint_px,
 };
 #[cfg(feature = "dust-motes")]
 pub use relic_core::{
@@ -275,10 +295,12 @@ pub use relic_core::{
 };
 #[cfg(feature = "meshlets")]
 pub use relic_core::{
-    DEFAULT_LOD_ERROR_THRESHOLD_PX, DagCutResult, MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES,
-    MeshletCluster, MeshletCullParams, MeshletDag, MeshletGroup, MeshletInstance, MeshletMesh,
-    MeshletMeshEntry, MeshletStats, MeshletVisibilityMode, build_meshlet_dag,
-    build_meshlet_dag_indexed, is_cluster_backfacing, projected_sphere_error_px, select_dag_cut,
+    DEFAULT_LOD_ERROR_THRESHOLD_PX, DagCutResult, GpuMeshletMaterial, MAX_MESHLET_TRIANGLES,
+    MAX_MESHLET_VERTICES, MeshletCluster, MeshletCullParams, MeshletDag, MeshletGroup,
+    MeshletInstance, MeshletMaterialClass, MeshletMesh, MeshletMeshEntry, MeshletMicroDetail,
+    MeshletStats, MeshletVisDebugMode, MeshletVisibilityMode, NUM_MESHLET_MATERIAL_CLASSES,
+    build_meshlet_dag, build_meshlet_dag_indexed, is_cluster_backfacing, projected_sphere_error_px,
+    select_dag_cut,
 };
 #[cfg(feature = "terrain-clipmaps")]
 pub use relic_core::{
@@ -321,6 +343,10 @@ pub use restir_di::{
 #[cfg(feature = "compute")]
 pub use restir_di::{RestirGbufferPipelines, supports_restir_di_compute};
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
+pub use sdf_shadows::{
+    GLOBAL_SDF_VOLUME_FORMAT, SdfShadowsPass, SdfShadowsStats, SdfShadowsUniforms,
+};
+pub use sdf_shadows_wgsl::build_sdf_shadows_wgsl;
 pub use shader_pass::{
     RelicModel, RelicScene, SHADER_PRELUDE_WGSL, SHADER_PROBE_LIGHT_WGSL, ShaderDrawCall,
     ShaderPass,

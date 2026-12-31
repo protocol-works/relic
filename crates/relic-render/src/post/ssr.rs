@@ -467,6 +467,36 @@ impl SsrStage {
         self.surface.is_some()
     }
 
+    /// Surface prepass `(normal_roughness, specular, depth)` views when prepared.
+    pub(super) fn surface_views(
+        &self,
+    ) -> Option<(&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView)> {
+        let s = self.surface.as_ref()?;
+        Some((&s.normal_roughness.view, &s.specular.view, &s.depth.view))
+    }
+
+    /// Current frame's `(trace_hit, refl_half)` views written by [`Self::encode`].
+    pub(super) fn current_output_views(
+        &self,
+        temporal_cfg: bool,
+    ) -> Option<(&wgpu::TextureView, &wgpu::TextureView)> {
+        let t = self.targets.as_ref()?;
+        let curr = if temporal_cfg && t.temporal_allocated {
+            self.history_idx & 1
+        } else {
+            0
+        };
+        Some((&t.trace_hit.view, &t.refl_half[curr].view))
+    }
+
+    /// Frees only SSR's Hi-Z, color pyramid, trace, and history targets while keeping the shared
+    /// surface prepass alive for [`super::sdf_reflections`].
+    pub(super) fn release_trace_targets(&mut self) {
+        self.targets = None;
+        self.bind_groups = None;
+        self.reset_history();
+    }
+
     /// Begins the surface prepass, clearing to "no receiver" (`roughness = 1, valid = 0`).
     pub(super) fn begin_surface<'e>(
         &'e self,

@@ -148,11 +148,17 @@ impl EffectComposer {
         let Some(src_view) = src_view else {
             return;
         };
-        let velocity_view = self
-            .lazy
-            .taa
-            .as_ref()
-            .and_then(|t| t.velocity_view().cloned());
+        let velocity_view = if self.config.tsr.enabled {
+            self.lazy
+                .tsr
+                .as_ref()
+                .and_then(|t| t.velocity_view().cloned())
+        } else {
+            self.lazy
+                .taa
+                .as_ref()
+                .and_then(|t| t.velocity_view().cloned())
+        };
         let (width, height) = self.scene_color_size();
         let depth_msaa = self.hdr_target.samples() > 1;
         let cfg = self.config.cinematic;

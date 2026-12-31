@@ -75,6 +75,16 @@ impl Renderer {
                 device, formats, hook,
             ));
         }
+        if units.take(
+            self.deformable.is_none()
+                && scene
+                    .deformable_surface()
+                    .is_some_and(|d| d.config().enabled),
+        ) {
+            self.deformable = Some(crate::deformable::DeformableSurfacePass::with_hook(
+                device, formats, hook,
+            ));
+        }
         #[cfg(feature = "grass-blades")]
         if units.take(self.grass.is_none() && scene.grass.as_ref().is_some_and(|g| g.active())) {
             self.grass = Some(crate::grass::GrassPass::with_hook(device, formats, hook));
@@ -101,6 +111,15 @@ impl Renderer {
             self.restir_di = Some(crate::restir_di::RestirDiPass::with_hook(
                 device, formats, hook,
             ));
+        }
+        if units.take(
+            self.sdf_shadows.is_none()
+                && scene
+                    .global_sdf
+                    .as_ref()
+                    .is_some_and(|v| v.config.sanitized().active()),
+        ) {
+            self.sdf_shadows = Some(crate::SdfShadowsPass::with_hook(device, formats, hook));
         }
         #[cfg(feature = "water")]
         if units.take(self.spectral_caustics.is_none() && scene.caustics_active()) {
@@ -246,6 +265,9 @@ mod tests {
             scene.dynamic_gi = Some(relic_core::DynamicGiConfig::new());
         }
         scene.restir_di = Some(relic_core::RestirDiConfig::new());
+        scene.set_deformable_surface(Some(relic_core::DeformableSurfaceField::new(
+            relic_core::DeformableSurfaceConfig::fresh_snow().with_resolution(32),
+        )));
         #[cfg(feature = "water")]
         {
             scene.set_caustics(Some(relic_core::CausticConfig::new()));

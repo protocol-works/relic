@@ -290,6 +290,7 @@ pub(super) struct GpuColliderState {
     pub(super) bvh_tri_count: u32,
     pub(super) primitive_count: u32,
     bank_shadow: Box<GpuPrimitiveBank>,
+    uploaded_bank_bytes: Vec<u8>,
     trimesh_fingerprint: TriMeshFingerprint,
     pub(super) bvh_upload_generations: u64,
 }
@@ -303,6 +304,7 @@ impl GpuColliderState {
             contents: bytemuck::bytes_of(&*bank_shadow),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let uploaded_bank_bytes = bytemuck::bytes_of(&*bank_shadow)[..48].to_vec();
         Self {
             bvh_nodes_buf,
             bvh_tris_buf,
@@ -311,6 +313,7 @@ impl GpuColliderState {
             bvh_tri_count: 0,
             primitive_count: 0,
             bank_shadow,
+            uploaded_bank_bytes,
             trimesh_fingerprint: TriMeshFingerprint::default(),
             bvh_upload_generations: 0,
         }
@@ -419,8 +422,12 @@ impl GpuColliderState {
         ];
         let active_bytes =
             48 + (self.primitive_count as usize) * std::mem::size_of::<GpuPrimitiveSlot>();
-        let raw = bytemuck::bytes_of(&*self.bank_shadow);
-        queue.write_buffer(&self.primitive_bank_buf, 0, &raw[..active_bytes]);
+        let raw = &bytemuck::bytes_of(&*self.bank_shadow)[..active_bytes];
+        if raw != self.uploaded_bank_bytes.as_slice() {
+            queue.write_buffer(&self.primitive_bank_buf, 0, raw);
+            self.uploaded_bank_bytes.clear();
+            self.uploaded_bank_bytes.extend_from_slice(raw);
+        }
     }
 
     fn pack_primitives(

@@ -1,19 +1,5 @@
-//! Accelerated 10-core 2D-spatial GPU PBD cloth kernels (`cs_predict_flagged`,
-//! `cs_project_flagged`, `cs_relax_flagged`, `cs_polish_tagged`, `cs_finalize_and_predict`,
-//! `cs_finalize_and_pack`) for [`super::cloth::GpuSpringCloth`].
-//!
-//! * Encodes a lossless 29-bit normal-float substep broadphase & contact tag inside
-//!   `prev_or_vel.w` (`0x2000_0000 | more_prims | (prim_mask18 << 10) | near_bvh | has_contact |
-//!   friction_u8`) once per substep in `cs_predict_flagged` / `cs_finalize_and_predict`.
-//!   Airborne vertices skip 100% of `TriMesh` BVH walks, uniform collider-bank fetches, and
-//!   primitive sweeps across all 20 PBD iterations, while collider-adjacent vertices test only
-//!   overlapping primitives via `countTrailingZeros` with single-site collider codegen.
-//! * Dispatches `cs_project_flagged` and `cs_relax_flagged` in `8×8` 2D spatial threadblocks
-//!   (`@workgroup_size(8, 8, 1)`), loading only `16 B` `.pos_inv_mass` neighbor vectors and
-//!   reusing structural neighbors in the 2D Laplacian anti-kink filter.
-//! * Adds a mathematically exact fixed-point early-out after iteration 0 of `cs_polish_tagged`
-//!   when zero edges in the `18×18` shared-memory tile exceed `1.01 × rest`, and fuses
-//!   inter-substep `finalize + predict` and final `finalize + pack_geom`.
+//! Accelerated 2D-spatial GPU PBD cloth kernels (`cs_predict_flagged`, `cs_project_flagged`,
+//! `cs_relax_flagged`, `cs_polish_tagged`, `cs_finalize_and_predict`) for [`super::cloth::GpuSpringCloth`].
 
 pub(in crate::compute) const CLOTH_TILED_WGSL: &str = r#"
 const CLOTH_TAG_MARKER: u32 = 0x20000000u;
@@ -44,7 +30,7 @@ fn compute_substep_broadphase_tag(
     let s_max = max(ref_pos, pred_pos);
     let skin = max(u.time_sweep.y, 0.025);
     if colliders.counts_pad.y > 0u && colliders.counts_pad.z > 0u {
-        let bp = vec3<f32>(skin + 0.55);
+        let bp = vec3<f32>(skin + 0.30);
         if bvh_any_leaf_overlaps(s_min - bp, s_max + bp) {
             bits = bits | CLOTH_TAG_BVH_BIT;
         }
@@ -52,7 +38,7 @@ fn compute_substep_broadphase_tag(
     let prim_count = colliders.counts_pad.x;
     if prim_count > 0u {
         let probe_skin = max(min(skin, 0.015), 0.0085) * 1.35;
-        let pp = vec3<f32>(0.48);
+        let pp = vec3<f32>(0.28);
         let p_min = s_min - pp;
         let p_max = s_max + pp;
         let u_min = colliders.union_min.xyz - vec3<f32>(probe_skin);
@@ -82,7 +68,7 @@ fn resolve_cloth_colliders_tagged(
     frame_dt: f32,
 ) -> vec4<f32> {
     let disp = in_pos - substep_start_pos;
-    let big_step = dot(disp, disp) > 0.09;
+    let big_step = dot(disp, disp) > 0.04;
     if ((tag & CLOTH_TAG_ANY_COLLIDER_MASK) == 0u) && !big_step {
         return vec4<f32>(in_pos, select(in_contact_f, in_contact_f + 100.0, in_has_contact));
     }
@@ -775,97 +761,5 @@ fn cs_polish_tagged(
         }
         dst_verts[g_idx] = out_vert;
     }
-}
-"#;
-
-pub(in crate::compute) const CLOTH_FINALIZE_PACK_WGSL: &str = r#"
-struct ClothSimNode {
-    pos_inv_mass: vec4<f32>,
-    prev_or_vel: vec4<f32>,
-};
-
-struct ClothSimUniforms {
-    grid_counts: vec4<u32>,
-    rest_stiff_damp: vec4<f32>,
-    gravity_dt: vec4<f32>,
-    wind_turb: vec4<f32>,
-    sphere: vec4<f32>,
-    time_sweep: vec4<f32>,
-    origin_frame_dt: vec4<f32>,
-    extent_pins: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> u: ClothSimUniforms;
-@group(0) @binding(1) var<storage, read> src_nodes: array<ClothSimNode>;
-@group(0) @binding(2) var<storage, read_write> dst_nodes: array<ClothSimNode>;
-@group(0) @binding(3) var<storage, read_write> dst_texels: array<vec4<f32>>;
-
-fn recover_vel(vert: ClothSimNode, inv_sub_dt: f32) -> vec3<f32> {
-    if vert.pos_inv_mass.w <= 0.0 {
-        return vec3<f32>(0.0);
-    }
-    return ((vert.pos_inv_mass.xyz - vert.prev_or_vel.xyz) * inv_sub_dt) * 0.68;
-}
-
-@compute @workgroup_size(64)
-fn cs_finalize_and_pack(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    let count = u.grid_counts.z;
-    if idx >= count {
-        return;
-    }
-    let cols_u = u.grid_counts.x;
-    let rows_u = u.grid_counts.y;
-    let row_stride = u.grid_counts.w >> 1u;
-    let cols = i32(cols_u);
-    let rows = i32(rows_u);
-    let c_u = idx % cols_u;
-    let r_u = idx / cols_u;
-    let c = i32(c_u);
-    let r = i32(r_u);
-
-    var v = src_nodes[idx];
-    if v.pos_inv_mass.w <= 0.0 {
-        v.prev_or_vel = vec4<f32>(0.0);
-        dst_nodes[idx] = v;
-        dst_texels[r_u * row_stride + c_u] = vec4<f32>(v.pos_inv_mass.xyz, 0.0);
-        return;
-    }
-
-    let inv_sub_dt = 1.0 / max(u.gravity_dt.w, 1e-5);
-    var nb_vel_sum = vec3<f32>(0.0);
-    var nb_count = 0.0;
-    if c > 0 {
-        nb_vel_sum += recover_vel(src_nodes[u32(r * cols + (c - 1))], inv_sub_dt);
-        nb_count += 1.0;
-    }
-    if (c + 1) < cols {
-        nb_vel_sum += recover_vel(src_nodes[u32(r * cols + (c + 1))], inv_sub_dt);
-        nb_count += 1.0;
-    }
-    if r > 0 {
-        nb_vel_sum += recover_vel(src_nodes[u32((r - 1) * cols + c)], inv_sub_dt);
-        nb_count += 1.0;
-    }
-    if (r + 1) < rows {
-        nb_vel_sum += recover_vel(src_nodes[u32((r + 1) * cols + c)], inv_sub_dt);
-        nb_count += 1.0;
-    }
-
-    let tag = bitcast<u32>(v.prev_or_vel.w);
-    let has_contact = (tag & 0x1FFu) != 0u;
-    let contact_friction = f32(tag & 0xFFu) * (1.0 / 255.0);
-    var raw_vel = recover_vel(v, inv_sub_dt);
-    if nb_count > 0.0 {
-        raw_vel = mix(raw_vel, nb_vel_sum / nb_count, 0.32);
-    }
-    if contact_friction > 0.0 {
-        raw_vel = raw_vel * clamp(1.0 - contact_friction * 0.18, 0.65, 0.98);
-    }
-    let vel = clamp(raw_vel, vec3<f32>(-15.0), vec3<f32>(15.0));
-    let support_flag = select(0.0, 1.0, has_contact);
-    v.prev_or_vel = vec4<f32>(vel, support_flag);
-    dst_nodes[idx] = v;
-    dst_texels[r_u * row_stride + c_u] = vec4<f32>(v.pos_inv_mass.xyz, support_flag);
 }
 "#;

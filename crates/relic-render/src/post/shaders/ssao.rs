@@ -41,43 +41,45 @@ struct SsaoUniforms {
     ao_dims: vec4<f32>,
     temporal: vec4<f32>,
     prev_depth_proj: vec4<f32>,
+    depth_proj: vec4<f32>,
+    unproj_z: vec4<f32>,
+    unproj_c: vec4<f32>,
+    proj_ao: vec4<f32>,
+    proj_ao_3: vec4<f32>,
+    pyr_info: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SsaoUniforms;
 
-fn clamp_px(px: vec2<i32>) -> vec2<i32> {
-    let max_px = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
-    return clamp(px, vec2<i32>(0), max_px);
-}
-
-fn px_to_uv(px: vec2<i32>) -> vec2<f32> {
-    return (vec2<f32>(px) + vec2<f32>(0.5)) * u.viewport.zw;
-}
-
-fn reconstruct_view_z_uv(uv: vec2<f32>, depth: f32) -> f32 {
-    if (abs(u.inv_proj[0].z) + abs(u.inv_proj[1].z) + abs(u.inv_proj[0].w) + abs(u.inv_proj[1].w)) <= 1e-7 {
-        let vz = depth * u.inv_proj[2].z + u.inv_proj[3].z;
-        let vw = depth * u.inv_proj[2].w + u.inv_proj[3].w;
-        return vz / max(vw, 1e-6);
-    }
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    let vz = dot(vec4<f32>(u.inv_proj[0].z, u.inv_proj[1].z, u.inv_proj[2].z, u.inv_proj[3].z), ndc);
-    let vw = dot(vec4<f32>(u.inv_proj[0].w, u.inv_proj[1].w, u.inv_proj[2].w, u.inv_proj[3].w), ndc);
-    return vz / max(vw, 1e-6);
-}
-
 @fragment
 fn fs_ssao_depth_mip0(in: FsOut) -> @location(0) vec4<f32> {
     let mip_px = vec2<i32>(in.position.xy);
-    let ao_dims_i = max(vec2<i32>(u.ao_dims.xy), vec2<i32>(1));
-    let ao_px = min(mip_px * 2, ao_dims_i - vec2<i32>(1));
-    let ao_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) / vec2<f32>(ao_dims_i);
-    let src_px = clamp_px(vec2<i32>(ao_uv * u.viewport.xy));
+    let max_vp_i = max(vec2<i32>(u.viewport.xy) - vec2<i32>(1), vec2<i32>(0));
+    var src_px = min(mip_px * 2, max_vp_i);
+    if u.pyr_info.w > 1.5 || u.pyr_info.w < 0.5 {
+        let ao_dims_i = max(vec2<i32>(u.ao_dims.xy), vec2<i32>(1));
+        let ao_px = min(mip_px * 2, ao_dims_i - vec2<i32>(1));
+        if u.pyr_info.w > 1.5 {
+            src_px = min(ao_px * 2, max_vp_i);
+        } else {
+            let ao_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * u.ao_dims.zw;
+            src_px = clamp(vec2<i32>(ao_uv * u.viewport.xy), vec2<i32>(0), max_vp_i);
+        }
+    }
     let d = load_depth(src_px);
     if d >= 0.99999 {
         return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
-    return vec4<f32>(reconstruct_view_z_uv(px_to_uv(src_px), d), 0.0, 0.0, 1.0);
+    if u.pyr_info.z < 1.5 {
+        let vz = d * u.depth_proj.x + u.depth_proj.y;
+        let vw = d * u.depth_proj.z + u.depth_proj.w;
+        return vec4<f32>(vz / max(vw, 1e-6), 0.0, 0.0, 1.0);
+    }
+    let uv = (vec2<f32>(src_px) + vec2<f32>(0.5)) * u.viewport.zw;
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
+    let vz = dot(vec4<f32>(u.inv_proj[0].z, u.inv_proj[1].z, u.inv_proj[2].z, u.inv_proj[3].z), ndc);
+    let vw = dot(vec4<f32>(u.inv_proj[0].w, u.inv_proj[1].w, u.inv_proj[2].w, u.inv_proj[3].w), ndc);
+    return vec4<f32>(vz / max(vw, 1e-6), 0.0, 0.0, 1.0);
 }
 "#;
 
@@ -151,42 +153,34 @@ struct SsaoUniforms {
     ao_dims: vec4<f32>,
     temporal: vec4<f32>,
     prev_depth_proj: vec4<f32>,
+    depth_proj: vec4<f32>,
+    unproj_z: vec4<f32>,
+    unproj_c: vec4<f32>,
+    proj_ao: vec4<f32>,
+    proj_ao_3: vec4<f32>,
+    pyr_info: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SsaoUniforms;
 @group(0) @binding(2) var depth_pyr_tex: texture_2d<f32>;
 
-const KERNEL_NEAR: vec3<f32> = vec3<f32>(0.044, 0.000, 0.125);
+const KERNEL_0: vec3<f32> = vec3<f32>( 0.135,  0.000, 0.155);
+const KERNEL_1: vec3<f32> = vec3<f32>(-0.145,  0.251, 0.260);
+const KERNEL_2: vec3<f32> = vec3<f32>(-0.270, -0.468, 0.430);
 
-// Unprojection terms that turn an integer scene pixel and a view depth into a view position.
-struct Unproject {
-    // Whether the near plane is oblique, so that view depth also depends on the pixel.
-    oblique: bool,
-    px_scale: vec2<f32>,
-    px_bias: vec2<f32>,
-    p2_xy: vec2<f32>,
-    p3_xy: vec2<f32>,
-};
-
-// Everything the depth-pyramid taps of one pixel share (uniform-backed dimensions are read
-// directly from `u` to keep VGPR pressure minimal across the 9-tap loop).
+// Minimal per-pixel state shared across the depth-pyramid taps; all uniform projection and
+// dimension constants are read directly from `u` to keep VGPR occupancy high.
 struct TapFrame {
     p_c: vec3<f32>,
     n: vec3<f32>,
-    // The shaded point, and the kernel axes scaled to the radius, in clip space as
-    // `(x * w, y * w, w)` with x and y in occlusion texels. Projection is linear before the
-    // divide, so a kernel offset is a sum of these.
-    c_h: vec3<f32>,
-    t_h: vec3<f32>,
-    b_h: vec3<f32>,
-    n_h: vec3<f32>,
     px: vec2<i32>,
-    pyr0_dims: vec2<i32>,
-    // The occlusion target has one texel per scene pixel.
-    same_res: bool,
+    pyr0_max: vec2<i32>,
+    pyr1_max: vec2<i32>,
+    max_vp_i: vec2<i32>,
     ao_center: vec2<f32>,
-    radius: f32,
     eff_bias: f32,
+    has_mip1: bool,
+    px_shift: u32,
 };
 
 fn px_to_ndc(px: vec2<i32>) -> vec2<f32> {
@@ -194,10 +188,10 @@ fn px_to_ndc(px: vec2<i32>) -> vec2<f32> {
     return vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 }
 
-fn reconstruct_view_z(px: vec2<i32>, depth: f32, oblique: bool) -> f32 {
-    var vz = depth * u.inv_proj[2].z + u.inv_proj[3].z;
-    var vw = depth * u.inv_proj[2].w + u.inv_proj[3].w;
-    if oblique {
+fn reconstruct_view_z(px: vec2<i32>, depth: f32) -> f32 {
+    var vz = depth * u.depth_proj.x + u.depth_proj.y;
+    var vw = depth * u.depth_proj.z + u.depth_proj.w;
+    if u.pyr_info.z > 1.5 {
         let ndc = px_to_ndc(px);
         vz += dot(vec2<f32>(u.inv_proj[0].z, u.inv_proj[1].z), ndc);
         vw += dot(vec2<f32>(u.inv_proj[0].w, u.inv_proj[1].w), ndc);
@@ -205,32 +199,63 @@ fn reconstruct_view_z(px: vec2<i32>, depth: f32, oblique: bool) -> f32 {
     return vz / max(vw, 1e-6);
 }
 
-// The view position seen at scene pixel `px` when its view depth is `z`.
-fn unproject_px(px: vec2<i32>, z: f32, up: Unproject) -> vec3<f32> {
-    let cw = z * u.proj[2].w + u.proj[3].w;
-    return vec3<f32>((vec2<f32>(px) * up.px_scale + up.px_bias) * cw - z * up.p2_xy - up.p3_xy, z);
+fn unproject_px(px: vec2<i32>, z: f32) -> vec3<f32> {
+    let px_f = vec2<f32>(px);
+    var xy = (px_f * u.unproj_z.xy + u.unproj_z.zw) * z;
+    if u.pyr_info.z > 0.5 {
+        xy += px_f * u.unproj_c.xy + u.unproj_c.zw;
+    }
+    return vec3<f32>(xy, z);
 }
 
-fn reconstruct_view_pos(px: vec2<i32>, depth: f32, up: Unproject) -> vec3<f32> {
-    if up.oblique {
+fn reconstruct_view_pos(px: vec2<i32>, depth: f32) -> vec3<f32> {
+    if u.pyr_info.z > 1.5 {
         let v = u.inv_proj * vec4<f32>(px_to_ndc(px), depth, 1.0);
         return v.xyz / max(v.w, 1e-6);
     }
-    return unproject_px(px, reconstruct_view_z(px, depth, false), up);
+    return unproject_px(px, reconstruct_view_z(px, depth));
 }
 
-// Smooth range falloff of an occluder at the offset `v` from the shaded point.
 fn occluder_falloff(v: vec3<f32>, radius: f32) -> f32 {
     let ratio = min(radius * inverseSqrt(max(dot(v, v), 1e-12)), 1.0);
     return ratio * ratio * (3.0 - 2.0 * ratio);
 }
 
-// Occlusion from one tap of the half-resolution linear view-Z pyramid, whose mip grows with the
-// distance from the shaded pixel so that the tap stays in the texture cache. The surface point is
-// rebuilt at the scene pixel the texel was taken from, so tilted slopes never occlude themselves
-// across pyramid cells.
-fn pyramid_tap(k: vec3<f32>, f: TapFrame, up: Unproject) -> f32 {
-    let s_h = f.c_h + f.t_h * k.x + f.b_h * k.y + f.n_h * k.z;
+fn pyr_sample_occlusion(s_ao: vec2<f32>, dist_ao_px: f32, kz: f32, f: TapFrame) -> f32 {
+    let use_m1 = (dist_ao_px >= 5.0) && f.has_mip1;
+    let mip = select(0, 1, use_m1);
+    let mip_u = select(0u, 1u, use_m1);
+    let mip_max = select(f.pyr0_max, f.pyr1_max, use_m1);
+    let inv_step_ao = select(0.5, 0.25, use_m1);
+    let s_mip_px = min(
+        vec2<i32>((s_ao - vec2<f32>(0.5)) * inv_step_ao + vec2<f32>(0.5)),
+        mip_max,
+    );
+    var s_px: vec2<i32>;
+    if f.px_shift > 0u {
+        s_px = min(s_mip_px << vec2<u32>(mip_u + f.px_shift), f.max_vp_i);
+    } else {
+        let max_ao_i = max(vec2<i32>(u.ao_dims.xy), vec2<i32>(1)) - vec2<i32>(1);
+        let ao_p = min(s_mip_px << vec2<u32>(mip_u + 1u), max_ao_i);
+        let ao_uv = (vec2<f32>(ao_p) + vec2<f32>(0.5)) * u.ao_dims.zw;
+        s_px = min(vec2<i32>(ao_uv * u.viewport.xy), f.max_vp_i);
+    }
+    if all(s_px == f.px) {
+        return 0.0;
+    }
+    let actual_z = textureLoad(depth_pyr_tex, s_mip_px, mip).r;
+    if actual_z >= 0.0 {
+        return 0.0;
+    }
+    let radius = u.params.x;
+    let v = unproject_px(s_px, actual_z) - f.p_c;
+    if dot(v, f.n) < kz * radius + f.eff_bias {
+        return 0.0;
+    }
+    return occluder_falloff(v, radius);
+}
+
+fn pyramid_tap(s_h: vec3<f32>, kz: f32, f: TapFrame) -> f32 {
     if s_h.z <= 1e-5 {
         return 0.0;
     }
@@ -240,40 +265,7 @@ fn pyramid_tap(k: vec3<f32>, f: TapFrame, up: Unproject) -> f32 {
         return 0.0;
     }
     let d_ao = abs(s_ao - f.ao_center);
-    let dist_ao_px = max(d_ao.x, d_ao.y);
-    let raw_mip = select(
-        select(0, 1, dist_ao_px >= 18.0),
-        select(2, 3, dist_ao_px >= 78.0),
-        dist_ao_px >= 38.0,
-    );
-    let mip = min(raw_mip, max(i32(u.temporal.w), 0));
-    let shift = vec2<u32>(u32(mip));
-    let mip_max = max((f.pyr0_dims >> shift) - vec2<i32>(1), vec2<i32>(0));
-    // 1 / (2 << mip) for mips 0 to 3.
-    let inv_step_ao = f32(8u >> u32(mip)) * 0.0625;
-    let s_mip_px = min(
-        vec2<i32>((s_ao - vec2<f32>(0.5)) * inv_step_ao + vec2<f32>(0.5)),
-        mip_max,
-    );
-    let max_ao_i = vec2<i32>(ao_dims_f) - vec2<i32>(1);
-    var s_px = min((s_mip_px << shift) * 2, max_ao_i);
-    if !f.same_res {
-        let max_vp_i = max(vec2<i32>(u.viewport.xy), vec2<i32>(1)) - vec2<i32>(1);
-        let ao_uv = (vec2<f32>(s_px) + vec2<f32>(0.5)) * u.ao_dims.zw;
-        s_px = min(vec2<i32>(ao_uv * u.viewport.xy), max_vp_i);
-    }
-    if all(s_px == f.px) {
-        return 0.0;
-    }
-    let actual_z = textureLoad(depth_pyr_tex, s_mip_px, mip).r;
-    if actual_z >= 0.0 {
-        return 0.0;
-    }
-    let v = unproject_px(s_px, actual_z, up) - f.p_c;
-    if dot(v, f.n) < k.z * f.radius + f.eff_bias {
-        return 0.0;
-    }
-    return occluder_falloff(v, f.radius);
+    return pyr_sample_occlusion(s_ao, max(d_ao.x, d_ao.y), kz, f);
 }
 
 @fragment
@@ -281,54 +273,60 @@ fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
     let ao_px = vec2<i32>(in.position.xy);
     let vp_dims_i = max(vec2<i32>(u.viewport.xy), vec2<i32>(1));
     let max_vp_i = vp_dims_i - vec2<i32>(1);
-    let ao_dims_f = max(u.ao_dims.xy, vec2<f32>(1.0));
-    let ao_dims_i = vec2<i32>(ao_dims_f);
-    let same_res = all(ao_dims_i == vp_dims_i);
     let ao_center = vec2<f32>(ao_px) + vec2<f32>(0.5);
-    let inv_ao_dims = vec2<f32>(1.0) / ao_dims_f;
+    let px_shift = u32(max(i32(u.pyr_info.w + 0.5), 0));
     var px = min(ao_px, max_vp_i);
-    if !same_res {
-        // Multiplied in the same order as in the blur: at half resolution the product falls on a
-        // pixel boundary, and rounding decides which pixel the texel stands for.
-        px = min(vec2<i32>((ao_center * inv_ao_dims) * u.viewport.xy), max_vp_i);
+    if px_shift != 1u {
+        let inv_ao = vec2<f32>(1.0) / max(vec2<f32>(vec2<i32>(u.ao_dims.xy)), vec2<f32>(1.0));
+        px = clamp(vec2<i32>((ao_center * inv_ao) * u.viewport.xy), vec2<i32>(0), max_vp_i);
     }
     let d_c = load_depth(px);
-    if d_c >= 0.99999 {
+    let is_sky = d_c >= 0.99999;
+    let p_c = reconstruct_view_pos(px, select(d_c, 0.5, is_sky));
+    let quad_dx = dpdx(p_c);
+    let quad_dy = -dpdy(p_c);
+    let sky_f = select(0.0, 1.0, is_sky);
+    let quad_sky_x = dpdx(sky_f);
+    let quad_sky_y = dpdy(sky_f);
+    if is_sky {
         return ao_with_depth(1.0, d_c);
     }
 
-    let inv_p = vec2<f32>(1.0 / u.proj[0].x, 1.0 / u.proj[1].y);
-    let p23 = u.proj[2].w;
-    let p33 = u.proj[3].w;
-    let up = Unproject(
-        (abs(u.inv_proj[0].z) + abs(u.inv_proj[1].z) + abs(u.inv_proj[0].w) + abs(u.inv_proj[1].w)) > 1e-7,
-        vec2<f32>(2.0, -2.0) * u.viewport.zw * inv_p,
-        vec2<f32>(u.viewport.z - 1.0, 1.0 - u.viewport.w) * inv_p,
-        u.proj[2].xy * inv_p,
-        u.proj[3].xy * inv_p,
-    );
-    let p_c = reconstruct_view_pos(px, d_c, up);
-
-    // Reconstruct view-space normal using minimum-depth-delta neighbors (evaluating only the two
-    // winning neighbors) so silhouettes never straddle depth discontinuities or produce halos.
-    let px_l = vec2<i32>(max(px.x - 1, 0), px.y);
-    let px_r = vec2<i32>(min(px.x + 1, max_vp_i.x), px.y);
-    let px_u = vec2<i32>(px.x, max(px.y - 1, 0));
-    let px_d = vec2<i32>(px.x, min(px.y + 1, max_vp_i.y));
-
-    let d_l = load_depth(px_l);
-    let d_r = load_depth(px_r);
-    let d_u = load_depth(px_u);
-    let d_d = load_depth(px_d);
-
-    let use_r = abs(d_r - d_c) < abs(d_c - d_l);
-    let use_u = abs(d_u - d_c) < abs(d_c - d_d);
-    let p_x = reconstruct_view_pos(select(px_l, px_r, use_r), select(d_l, d_r, use_r), up);
-    let p_y = reconstruct_view_pos(select(px_d, px_u, use_u), select(d_d, d_u, use_u), up);
-
-    let dp_dx = select(p_c - p_x, p_x - p_c, use_r);
-    // `px_u` (`y - 1`) is higher on screen (+Y in view space); `px_d` (`y + 1`) is lower (-Y).
-    let dp_dy = select(p_c - p_y, p_y - p_c, use_u);
+    let z_thr = 0.10 * abs(p_c.z);
+    var dp_dx = quad_dx;
+    var dp_dy = quad_dy;
+    let dx_len2 = dot(quad_dx, quad_dx);
+    let dy_len2 = dot(quad_dy, quad_dy);
+    let bad_x = quad_sky_x != 0.0 || abs(quad_dx.z) > z_thr || dx_len2 <= 1e-10;
+    let bad_y = quad_sky_y != 0.0 || abs(quad_dy.z) > z_thr || dy_len2 <= 1e-10;
+    if bad_x || bad_y {
+        if bad_x {
+            let odd_x = (ao_px.x & 1) != 0;
+            let opp_x = select(max(px.x - 1, 0), min(px.x + 1, max_vp_i.x), odd_x);
+            let px_opp = vec2<i32>(opp_x, px.y);
+            let d_opp = load_depth(px_opp);
+            if d_opp < 0.99999 {
+                let p_opp = reconstruct_view_pos(px_opp, d_opp);
+                let cand_dx = select(p_c - p_opp, p_opp - p_c, odd_x);
+                if quad_sky_x != 0.0 || dx_len2 <= 1e-10 || abs(cand_dx.z) < abs(quad_dx.z) {
+                    dp_dx = cand_dx;
+                }
+            }
+        }
+        if bad_y {
+            let odd_y = (ao_px.y & 1) != 0;
+            let opp_y = select(max(px.y - 1, 0), min(px.y + 1, max_vp_i.y), odd_y);
+            let px_opp = vec2<i32>(px.x, opp_y);
+            let d_opp = load_depth(px_opp);
+            if d_opp < 0.99999 {
+                let p_opp = reconstruct_view_pos(px_opp, d_opp);
+                let cand_dy = select(p_opp - p_c, p_c - p_opp, odd_y);
+                if quad_sky_y != 0.0 || dy_len2 <= 1e-10 || abs(cand_dy.z) < abs(quad_dy.z) {
+                    dp_dy = cand_dy;
+                }
+            }
+        }
+    }
 
     let raw_n = cross(dp_dx, dp_dy);
     let n_len2 = dot(raw_n, raw_n);
@@ -336,90 +334,61 @@ fn fs_ssao(in: FsOut) -> @location(0) vec4<f32> {
         return ao_with_depth(1.0, d_c);
     }
     var n = raw_n * inverseSqrt(n_len2);
-    let is_persp = p33 < 0.5;
-    let view_dir = select(
-        vec3<f32>(0.0, 0.0, 1.0),
-        -p_c * inverseSqrt(max(dot(p_c, p_c), 1e-12)),
-        is_persp,
-    );
-    if dot(n, view_dir) < 0.0 {
+    let p23 = u.proj_ao_3.z;
+    let p33 = u.proj_ao_3.w;
+    if select(n.z < 0.0, dot(n, p_c) > 0.0, p33 < 0.5) {
         n = -n;
     }
 
-    // Deterministic per-pixel Interleaved Gradient Noise (IGN) tangent-plane rotation
-    // (rotated per frame with Jimenez spatiotemporal offset when temporal accumulation is active).
-    let frame_f = u.temporal.x;
-    let px_t = vec2<f32>(ao_px) + vec2<f32>(5.588238 * frame_f);
+    let px_t = vec2<f32>(ao_px) + vec2<f32>(5.588238 * u.temporal.x);
     let ign = fract(52.9829189 * fract(0.06711056 * px_t.x + 0.00583715 * px_t.y));
-    let angle = ign * 6.2831853;
-    let ca = cos(angle);
-    let sa = sin(angle);
+    let s_rot = select(-1.0, 1.0, ign >= 0.5);
+    let t_rot = fract(ign * 2.0) * 2.0 - 1.0;
+    let t2_rot = t_rot * t_rot;
+    let inv_rot = s_rot / (1.0 + t2_rot);
+    let ca = (1.0 - t2_rot) * inv_rot;
+    let sa = (2.0 * t_rot) * inv_rot;
 
-    let ref_up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.z) > 0.9);
-    let t0 = normalize(cross(ref_up, n));
-    let b0 = cross(n, t0);
+    let sgn = select(-1.0, 1.0, n.z >= 0.0);
+    let a_onb = -1.0 / (sgn + n.z);
+    let b_onb = n.x * n.y * a_onb;
+    let t0 = vec3<f32>(1.0 + sgn * n.x * n.x * a_onb, sgn * b_onb, -sgn * n.x);
+    let b0 = vec3<f32>(b_onb, sgn + n.y * n.y * a_onb, -n.y);
 
-    let radius = max(u.params.x, 0.01);
-    let eff_bias = max(u.params.y, 0.0) + 5e-4 * abs(p_c.z);
-    let intensity = max(u.params.z, 0.0);
+    let radius = u.params.x;
+    let eff_bias = u.params.y + 5e-4 * abs(p_c.z);
     let t_r = (t0 * ca + b0 * sa) * radius;
     let b_r = (-t0 * sa + b0 * ca) * radius;
     let n_r = n * radius;
 
-    // View position to clip space with xy in pixels of the target times w: `xy = p.xy * proj_s
-    // + p.z * proj_2 + proj_3`, first as a fraction of the target.
-    let proj_s = vec2<f32>(u.proj[0].x, -u.proj[1].y) * 0.5;
-    let proj_2 = vec2<f32>(u.proj[2].x, -u.proj[2].y) * 0.5 + vec2<f32>(0.5 * p23);
-    let proj_3 = vec2<f32>(u.proj[3].x, -u.proj[3].y) * 0.5 + vec2<f32>(0.5 * p33);
-
-    var occlusion = 0.0;
-
-    // Tap 0: short-range full-resolution micro-contact tap (coherent within tile L1 cache).
-    let s_pos0 = p_c + t_r * KERNEL_NEAR.x + b_r * KERNEL_NEAR.y + n_r * KERNEL_NEAR.z;
-    let cw0 = s_pos0.z * p23 + p33;
-    if cw0 > 1e-5 {
-        let s_uv0 = (s_pos0.xy * proj_s + s_pos0.z * proj_2 + proj_3) * (1.0 / cw0);
-        if s_uv0.x >= 0.0 && s_uv0.x <= 1.0 && s_uv0.y >= 0.0 && s_uv0.y <= 1.0 {
-            let s_px0 = min(vec2<i32>(s_uv0 * u.viewport.xy), max_vp_i);
-            if any(s_px0 != px) {
-                let s_d0 = load_depth(s_px0);
-                if s_d0 < 0.99999 {
-                    let v0 = unproject_px(s_px0, reconstruct_view_z(s_px0, s_d0, up.oblique), up) - p_c;
-                    if dot(v0, n) >= KERNEL_NEAR.z * radius + eff_bias {
-                        occlusion += occluder_falloff(v0, radius);
-                    }
-                }
-            }
-        }
-    }
-
-    let ao_s = proj_s * ao_dims_f;
-    let ao_2 = proj_2 * ao_dims_f;
+    let ao_s = u.proj_ao.xy;
+    let ao_2 = u.proj_ao.zw;
+    let c_h = vec3<f32>(p_c.xy * ao_s + p_c.z * ao_2 + u.proj_ao_3.xy, p_c.z * p23 + p33);
+    let t_h = vec3<f32>(t_r.xy * ao_s + t_r.z * ao_2, t_r.z * p23);
+    let b_h = vec3<f32>(b_r.xy * ao_s + b_r.z * ao_2, b_r.z * p23);
+    let n_h = vec3<f32>(n_r.xy * ao_s + n_r.z * ao_2, n_r.z * p23);
+    let s_h0 = c_h + t_h * KERNEL_0.x + n_h * KERNEL_0.z;
+    let s_h1 = c_h + t_h * KERNEL_1.x + b_h * KERNEL_1.y + n_h * KERNEL_1.z;
+    let s_h2 = c_h + t_h * KERNEL_2.x + b_h * KERNEL_2.y + n_h * KERNEL_2.z;
+    let pyr0_dims = max(vec2<i32>(u.pyr_info.xy), vec2<i32>(1));
     let f = TapFrame(
         p_c,
         n,
-        vec3<f32>(p_c.xy * ao_s + p_c.z * ao_2 + proj_3 * ao_dims_f, p_c.z * p23 + p33),
-        vec3<f32>(t_r.xy * ao_s + t_r.z * ao_2, t_r.z * p23),
-        vec3<f32>(b_r.xy * ao_s + b_r.z * ao_2, b_r.z * p23),
-        vec3<f32>(n_r.xy * ao_s + n_r.z * ao_2, n_r.z * p23),
         px,
-        max(vec2<i32>(textureDimensions(depth_pyr_tex, 0)), vec2<i32>(1)),
-        same_res,
+        pyr0_dims - vec2<i32>(1),
+        max((pyr0_dims >> vec2<u32>(1u)) - vec2<i32>(1), vec2<i32>(0)),
+        max_vp_i,
         ao_center,
-        radius,
         eff_bias,
+        i32(u.temporal.w) > 0,
+        px_shift,
     );
-    occlusion += pyramid_tap(vec3<f32>(-0.063,  0.058, 0.145), f, up);
-    occlusion += pyramid_tap(vec3<f32>( 0.012, -0.132, 0.172), f, up);
-    occlusion += pyramid_tap(vec3<f32>( 0.112,  0.147, 0.200), f, up);
-    occlusion += pyramid_tap(vec3<f32>(-0.231, -0.041, 0.232), f, up);
-    occlusion += pyramid_tap(vec3<f32>( 0.244, -0.156, 0.268), f, up);
-    occlusion += pyramid_tap(vec3<f32>(-0.096,  0.357, 0.312), f, up);
-    occlusion += pyramid_tap(vec3<f32>(-0.211, -0.403, 0.365), f, up);
-    occlusion += pyramid_tap(vec3<f32>( 0.516,  0.188, 0.435), f, up);
-    occlusion += pyramid_tap(vec3<f32>(-0.425, -0.525, 0.535), f, up);
 
-    let ao = clamp(1.0 - (occlusion * 0.1) * intensity, 0.0, 1.0);
+    let occlusion = pyramid_tap(s_h0, KERNEL_0.z, f)
+        + pyramid_tap(s_h1, KERNEL_1.z, f)
+        + pyramid_tap(s_h2, KERNEL_2.z, f);
+
+    let ao = clamp(1.0 - (occlusion * (1.0 / 3.0)) * u.params.z, 0.0, 1.0);
     return ao_with_depth(ao, d_c);
 }
 "#
@@ -438,6 +407,12 @@ struct SsaoUniforms {
     ao_dims: vec4<f32>,
     temporal: vec4<f32>,
     prev_depth_proj: vec4<f32>,
+    depth_proj: vec4<f32>,
+    unproj_z: vec4<f32>,
+    unproj_c: vec4<f32>,
+    proj_ao: vec4<f32>,
+    proj_ao_3: vec4<f32>,
+    pyr_info: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SsaoUniforms;
@@ -461,10 +436,6 @@ fn reconstruct_view_z(px: vec2<i32>, depth: f32) -> f32 {
     return vz / max(vw, 1e-6);
 }
 
-fn has_oblique_proj() -> bool {
-    return (abs(u.inv_proj[0].z) + abs(u.inv_proj[1].z) + abs(u.inv_proj[0].w) + abs(u.inv_proj[1].w)) > 1e-7;
-}
-
 @fragment
 fn fs_ssao_blur_h(in: FsOut) -> @location(0) vec4<f32> {
     let ao_dims = max(vec2<i32>(u.ao_dims.xy), vec2<i32>(1));
@@ -478,7 +449,7 @@ fn fs_ssao_blur_h(in: FsOut) -> @location(0) vec4<f32> {
     }
 
     let base_depth_sigma = max(u.params.x * 0.15, 0.025);
-    if !has_oblique_proj() {
+    if u.pyr_info.z < 1.5 {
         let x_m2 = max(ao_px.x - 2, 0);
         let x_m1 = max(ao_px.x - 1, 0);
         let x_p1 = min(ao_px.x + 1, max_ao_px.x);
@@ -487,11 +458,17 @@ fn fs_ssao_blur_h(in: FsOut) -> @location(0) vec4<f32> {
         let t_m1 = textureLoad(ao_depth_tex, vec2<i32>(x_m1, ao_px.y), 0);
         let t_p1 = textureLoad(ao_depth_tex, vec2<i32>(x_p1, ao_px.y), 0);
         let t_p2 = textureLoad(ao_depth_tex, vec2<i32>(x_p2, ao_px.y), 0);
+        let tap_ao = vec4<f32>(t_m2.r, t_m1.r, t_p1.r, t_p2.r);
+        let min_ao = min(c_packed.r, min(min(tap_ao.x, tap_ao.y), min(tap_ao.z, tap_ao.w)));
+        let max_ao = max(c_packed.r, max(max(tap_ao.x, tap_ao.y), max(tap_ao.z, tap_ao.w)));
+        if min_ao == max_ao {
+            return vec4<f32>(c_packed.r, 0.0, 0.0, 1.0);
+        }
 
-        let p2z = u.inv_proj[2].z;
-        let p3z = u.inv_proj[3].z;
-        let p2w = u.inv_proj[2].w;
-        let p3w = u.inv_proj[3].w;
+        let p2z = u.depth_proj.x;
+        let p3z = u.depth_proj.y;
+        let p2w = u.depth_proj.z;
+        let p3w = u.depth_proj.w;
         let z_c = (d_c * p2z + p3z) / max(d_c * p2w + p3w, 1e-6);
         let neg_inv_sigma_log2 = -LOG2_E_SSAO_BLUR / max(base_depth_sigma, 0.025 * abs(z_c));
 
@@ -504,7 +481,6 @@ fn fs_ssao_blur_h(in: FsOut) -> @location(0) vec4<f32> {
         let valid = tap_d < vec4<f32>(0.99999);
         let tap_z = (tap_d * p2z + vec4<f32>(p3z)) / max(tap_d * p2w + vec4<f32>(p3w), vec4<f32>(1e-6));
         let w = select(vec4<f32>(0.0), SPATIAL_4 * exp2(max(abs(tap_z - vec4<f32>(z_c)) * neg_inv_sigma_log2, vec4<f32>(-24.0))), valid);
-        let tap_ao = vec4<f32>(t_m2.r, t_m1.r, t_p1.r, t_p2.r);
         let sum_ao = c_packed.r + dot(tap_ao, w);
         let sum_w = 1.0 + dot(w, vec4<f32>(1.0));
         return vec4<f32>(sum_ao / sum_w, 0.0, 0.0, 1.0);
@@ -539,6 +515,21 @@ fn fs_ssao_blur_v(in: FsOut) -> @location(0) vec4<f32> {
     let max_ao_px = ao_dims - vec2<i32>(1);
     let ao_px = clamp(vec2<i32>(in.position.xy), vec2<i32>(0), max_ao_px);
 
+    let y_m2 = max(ao_px.y - 2, 0);
+    let y_m1 = max(ao_px.y - 1, 0);
+    let y_p1 = min(ao_px.y + 1, max_ao_px.y);
+    let y_p2 = min(ao_px.y + 2, max_ao_px.y);
+    let c_ao = textureLoad(ao_src_tex, ao_px, 0).r;
+    let ao_m2 = textureLoad(ao_src_tex, vec2<i32>(ao_px.x, y_m2), 0).r;
+    let ao_m1 = textureLoad(ao_src_tex, vec2<i32>(ao_px.x, y_m1), 0).r;
+    let ao_p1 = textureLoad(ao_src_tex, vec2<i32>(ao_px.x, y_p1), 0).r;
+    let ao_p2 = textureLoad(ao_src_tex, vec2<i32>(ao_px.x, y_p2), 0).r;
+    let min_ao = min(c_ao, min(min(ao_m2, ao_m1), min(ao_p1, ao_p2)));
+    let max_ao = max(c_ao, max(max(ao_m2, ao_m1), max(ao_p1, ao_p2)));
+    if min_ao == max_ao {
+        return vec4<f32>(c_ao, 0.0, 0.0, 1.0);
+    }
+
     let c_packed = textureLoad(ao_depth_tex, ao_px, 0);
     let d_c = unpack_depth(c_packed);
     if d_c >= 0.99999 {
@@ -546,25 +537,16 @@ fn fs_ssao_blur_v(in: FsOut) -> @location(0) vec4<f32> {
     }
 
     let base_depth_sigma = max(u.params.x * 0.15, 0.025);
-    if !has_oblique_proj() {
-        let y_m2 = max(ao_px.y - 2, 0);
-        let y_m1 = max(ao_px.y - 1, 0);
-        let y_p1 = min(ao_px.y + 1, max_ao_px.y);
-        let y_p2 = min(ao_px.y + 2, max_ao_px.y);
+    if u.pyr_info.z < 1.5 {
         let t_m2 = textureLoad(ao_depth_tex, vec2<i32>(ao_px.x, y_m2), 0);
         let t_m1 = textureLoad(ao_depth_tex, vec2<i32>(ao_px.x, y_m1), 0);
         let t_p1 = textureLoad(ao_depth_tex, vec2<i32>(ao_px.x, y_p1), 0);
         let t_p2 = textureLoad(ao_depth_tex, vec2<i32>(ao_px.x, y_p2), 0);
-        let c_ao = textureLoad(ao_src_tex, ao_px, 0).r;
-        let ao_m2 = textureLoad(ao_src_tex, vec2<i32>(ao_px.x, y_m2), 0).r;
-        let ao_m1 = textureLoad(ao_src_tex, vec2<i32>(ao_px.x, y_m1), 0).r;
-        let ao_p1 = textureLoad(ao_src_tex, vec2<i32>(ao_px.x, y_p1), 0).r;
-        let ao_p2 = textureLoad(ao_src_tex, vec2<i32>(ao_px.x, y_p2), 0).r;
 
-        let p2z = u.inv_proj[2].z;
-        let p3z = u.inv_proj[3].z;
-        let p2w = u.inv_proj[2].w;
-        let p3w = u.inv_proj[3].w;
+        let p2z = u.depth_proj.x;
+        let p3z = u.depth_proj.y;
+        let p2w = u.depth_proj.z;
+        let p3w = u.depth_proj.w;
         let z_c = (d_c * p2z + p3z) / max(d_c * p2w + p3w, 1e-6);
         let neg_inv_sigma_log2 = -LOG2_E_SSAO_BLUR / max(base_depth_sigma, 0.025 * abs(z_c));
 
@@ -587,20 +569,21 @@ fn fs_ssao_blur_v(in: FsOut) -> @location(0) vec4<f32> {
     let c_uv = (vec2<f32>(ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
     let z_c = reconstruct_view_z(clamp_px(vec2<i32>(c_uv * u.viewport.xy)), d_c);
     let inv_depth_sigma = 1.0 / max(base_depth_sigma, 0.025 * abs(z_c));
-    var sum_ao = textureLoad(ao_src_tex, ao_px, 0).r;
+    var sum_ao = c_ao;
     var sum_w = 1.0;
-    for (var delta: i32 = -2; delta <= 2; delta = delta + 1) {
-        if delta != 0 {
-            let tap_ao_px = vec2<i32>(ao_px.x, clamp(ao_px.y + delta, 0, max_ao_px.y));
-            let tap_packed = textureLoad(ao_depth_tex, tap_ao_px, 0);
-            let tap_d = unpack_depth(tap_packed);
-            if tap_d < 0.99999 {
-                let tap_uv = (vec2<f32>(tap_ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
-                let tap_z = reconstruct_view_z(clamp_px(vec2<i32>(tap_uv * u.viewport.xy)), tap_d);
-                let w = SPATIAL_1D[abs(delta)] * exp(-abs(tap_z - z_c) * inv_depth_sigma);
-                sum_ao += textureLoad(ao_src_tex, tap_ao_px, 0).r * w;
-                sum_w += w;
-            }
+    let tap_aos = array<f32, 4>(ao_m2, ao_m1, ao_p1, ao_p2);
+    let tap_ys = array<i32, 4>(y_m2, y_m1, y_p1, y_p2);
+    let tap_sp = array<f32, 4>(0.20190, 0.67032, 0.67032, 0.20190);
+    for (var ti: u32 = 0u; ti < 4u; ti = ti + 1u) {
+        let tap_ao_px = vec2<i32>(ao_px.x, tap_ys[ti]);
+        let tap_packed = textureLoad(ao_depth_tex, tap_ao_px, 0);
+        let tap_d = unpack_depth(tap_packed);
+        if tap_d < 0.99999 {
+            let tap_uv = (vec2<f32>(tap_ao_px) + vec2<f32>(0.5)) * inv_ao_dims;
+            let tap_z = reconstruct_view_z(clamp_px(vec2<i32>(tap_uv * u.viewport.xy)), tap_d);
+            let w = tap_sp[ti] * exp(-abs(tap_z - z_c) * inv_depth_sigma);
+            sum_ao += tap_aos[ti] * w;
+            sum_w += w;
         }
     }
     return vec4<f32>(sum_ao / sum_w, 0.0, 0.0, 1.0);
@@ -622,6 +605,12 @@ struct SsaoUniforms {
     ao_dims: vec4<f32>,
     temporal: vec4<f32>,
     prev_depth_proj: vec4<f32>,
+    depth_proj: vec4<f32>,
+    unproj_z: vec4<f32>,
+    unproj_c: vec4<f32>,
+    proj_ao: vec4<f32>,
+    proj_ao_3: vec4<f32>,
+    pyr_info: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: SsaoUniforms;

@@ -243,10 +243,12 @@ const fn mesh_shader_slot(profile: MeshShadingProfile, detail: bool) -> usize {
         MeshShadingProfile::LeanTransmissive => 6,
         MeshShadingProfile::LeanUntextured => 7,
         MeshShadingProfile::Unlit => 8,
+        MeshShadingProfile::MarschnerHair => 9 + (detail as usize),
+        MeshShadingProfile::CorneaEye => 11 + (detail as usize),
     }
 }
 
-const MESH_WBOIT_SHADER_SLOTS: usize = 9;
+const MESH_WBOIT_SHADER_SLOTS: usize = 13;
 const MESH_WBOIT_PIPELINE_SLOTS: usize = MESH_WBOIT_SHADER_SLOTS * 2;
 
 /// Lazy WBOIT MRT pipelines and fullscreen composite state owned by [`crate::Renderer`].
@@ -397,7 +399,10 @@ impl WboitState {
         let detail = key.surface_detail
             && matches!(
                 profile,
-                MeshShadingProfile::FullPhysical | MeshShadingProfile::CoatedSurface
+                MeshShadingProfile::FullPhysical
+                    | MeshShadingProfile::MarschnerHair
+                    | MeshShadingProfile::CorneaEye
+                    | MeshShadingProfile::CoatedSurface
             );
         let p_slot = mesh_shader_slot(profile, detail) * 2 + usize::from(key.double_sided);
         self.mesh_pipelines[p_slot].get_or_init(|| {
@@ -527,7 +532,9 @@ impl WboitState {
                     self.resources.pipeline_layout_for_detail(detail),
                     &coated_buffers,
                 ),
-                MeshShadingProfile::FullPhysical => (
+                MeshShadingProfile::FullPhysical
+                | MeshShadingProfile::MarschnerHair
+                | MeshShadingProfile::CorneaEye => (
                     self.resources.pipeline_layout_for_detail(detail),
                     &full_buffers,
                 ),
@@ -590,6 +597,8 @@ impl WboitState {
     pub(crate) fn compile_every_shader(&self) {
         for profile in [
             MeshShadingProfile::FullPhysical,
+            MeshShadingProfile::MarschnerHair,
+            MeshShadingProfile::CorneaEye,
             MeshShadingProfile::CoatedSurface,
             MeshShadingProfile::LeanTextured,
             MeshShadingProfile::LeanTranslucent,

@@ -159,6 +159,7 @@ struct WarmTracker {
     pending_extra_pipelines: usize,
     multiview_gpu_cull: bool,
     has_planar_reflections: bool,
+    has_area_lights: bool,
 }
 
 impl WarmTracker {
@@ -186,6 +187,7 @@ impl WarmTracker {
             pending_extra_pipelines: 0,
             multiview_gpu_cull: false,
             has_planar_reflections: false,
+            has_area_lights: false,
         }
     }
 
@@ -271,6 +273,9 @@ impl Renderer {
         #[cfg(not(feature = "water"))]
         let has_water_refl = false;
         tracker.has_planar_reflections = has_reflectors || has_water_refl;
+        tracker.has_area_lights = !scene.rect_area_lights().is_empty()
+            || !scene.disc_area_lights().is_empty()
+            || !scene.tube_area_lights().is_empty();
         let mut observed = WarmMaterialFlags::default();
 
         #[cfg(all(feature = "compute", feature = "xr"))]
@@ -1236,6 +1241,10 @@ impl Renderer {
             || material.ao_map.is_some();
         let profile = if is_unlit_material(material) {
             MeshShadingProfile::Unlit
+        } else if material.has_marschner_hair() {
+            MeshShadingProfile::MarschnerHair
+        } else if material.has_eye() {
+            MeshShadingProfile::CorneaEye
         } else if is_lean_standard_material(material) {
             if !any_map && !key.alpha_to_coverage && !material.is_alpha_masked() {
                 MeshShadingProfile::LeanUntextured
@@ -1325,6 +1334,7 @@ impl Renderer {
         mode: MeshColorMode,
         tracker: &mut WarmTracker,
     ) {
+        let mode = mode.with_area_lights(tracker.has_area_lights);
         if self.mesh_shared.has_pipeline_for_mode(key, mode) {
             return;
         }

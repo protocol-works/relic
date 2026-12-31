@@ -133,6 +133,9 @@ impl Renderer {
         if let Some(terrain) = &mut self.terrain {
             terrain.ensure_formats(device, formats);
         }
+        if let Some(deformable) = &mut self.deformable {
+            deformable.ensure_formats(device, formats);
+        }
         #[cfg(feature = "grass-blades")]
         if let Some(grass) = &mut self.grass {
             grass.ensure_formats(device, formats);
@@ -147,6 +150,9 @@ impl Renderer {
         }
         if let Some(restir_di) = &mut self.restir_di {
             restir_di.ensure_formats(device, formats);
+        }
+        if let Some(sdf_shadows) = &mut self.sdf_shadows {
+            sdf_shadows.ensure_formats(device, formats);
         }
         #[cfg(feature = "water")]
         if let Some(caustics) = &mut self.spectral_caustics {
@@ -187,6 +193,7 @@ impl Renderer {
         {
             self.terrain = None;
         }
+        self.deformable = None;
         #[cfg(feature = "grass-blades")]
         {
             self.grass = None;
@@ -204,6 +211,7 @@ impl Renderer {
             self.dynamic_gi = None;
         }
         self.restir_di = None;
+        self.sdf_shadows = None;
         #[cfg(feature = "water")]
         {
             self.spectral_caustics = None;

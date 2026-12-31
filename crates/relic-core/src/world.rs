@@ -32,10 +32,12 @@ use crate::material::{
 };
 use crate::oit::OitMode;
 use crate::origin::WorldOrigin;
+use crate::radiance_cache::{SurfaceCacheConfig, SurfaceProxy};
 use crate::raycast::{Collider, ColliderShape, RayHit, Raycaster};
 use crate::restir_di::RestirDiConfig;
 use crate::scene::stamp::Stamped;
 use crate::scene::{NodeId, SceneGraph, Transform};
+use crate::sdf_volume::GlobalSdfVolume;
 use crate::skin::{
     SkinnedMesh, SkinnedMeshEntry, compute_morph_max_deltas, first_morph_generation,
 };
@@ -55,6 +57,7 @@ pub type Group = NodeId;
 
 mod bounds;
 mod decal;
+mod deformable;
 mod identity;
 mod instanced;
 mod keyed;
@@ -209,10 +212,19 @@ pub struct Scene {
     /// Optional Spatiotemporal Reservoir Resampling Direct Illumination (`RestirDiPass`,
     /// up to 2,048 dynamic lights in `O(1)` per pixel).
     pub restir_di: Option<RestirDiConfig>,
+    /// Optional baked 3D Global Signed Distance Field volume for sphere-traced soft shadows
+    /// (DFSS), Distance Field Ambient Occlusion (DFAO), and real-time SDF iso-slice debugging.
+    pub global_sdf: Option<GlobalSdfVolume>,
+    /// Optional World-Space SDF + multi-bounce Surface Radiance Cache configuration.
+    pub surface_cache: Option<SurfaceCacheConfig>,
+    /// Explicitly registered analytic world-space SDF surface proxies.
+    pub(crate) surface_proxies: Vec<SurfaceProxy>,
     /// Optional real-time spectral dispersion caustics configuration.
     pub caustics: Option<CausticConfig>,
     /// Registered refractive glass spheres, biconvex lenses, prisms, and water caustic emitters.
     pub(crate) caustic_emitters: Vec<CausticEmitter>,
+    /// Optional interactive deformable snow, wet-sand, or soft-mud ground surface field.
+    pub deformable_surface: Option<crate::deformable::DeformableSurfaceField>,
     /// Transparency compositing mode (`Sorted` default or `WeightedBlended` WBOIT).
     pub oit_mode: OitMode,
 }
@@ -300,8 +312,12 @@ impl Scene {
             #[cfg(feature = "virtual-shadows")]
             virtual_shadows: None,
             restir_di: None,
+            global_sdf: None,
+            surface_cache: None,
+            surface_proxies: Vec::new(),
             caustics: None,
             caustic_emitters: Vec::new(),
+            deformable_surface: None,
             oit_mode: OitMode::Sorted,
         }
     }
@@ -352,6 +368,14 @@ impl Scene {
     #[must_use]
     pub fn with_irradiance_volume(mut self, volume: IrradianceVolume) -> Self {
         self.irradiance_volume = Some(volume);
+        self
+    }
+
+    /// Attaches a baked 3D [`GlobalSdfVolume`] for sphere-traced soft directional shadows (DFSS)
+    /// and Distance Field Ambient Occlusion (DFAO).
+    #[must_use]
+    pub fn with_global_sdf(mut self, volume: GlobalSdfVolume) -> Self {
+        self.global_sdf = Some(volume);
         self
     }
 
@@ -767,6 +791,20 @@ impl Scene {
         scale: Option<Vec3>,
     ) -> bool {
         self.graph.set_trs_if_changed(id, position, rotation, scale)
+    }
+
+    /// Updates `id`'s local `(position, rotation)` in one slot lookup, invalidating cached world
+    /// matrices only when at least one component bit differs and preserving cached visibility.
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_pose_if_changed(
+        &mut self,
+        id: NodeId,
+        position: Vec3,
+        rotation: glam::Quat,
+    ) -> bool {
+        self.graph
+            .set_trs_if_changed(id, Some(position), Some(rotation), None)
     }
 
     /// Sets `id`'s local visibility flag (hiding or showing its whole subtree).

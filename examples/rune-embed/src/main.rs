@@ -65,6 +65,7 @@ mod hud;
 mod profiler_hud;
 mod quality;
 mod relic_config;
+mod scene_inspector;
 mod scene_menu;
 mod settings_panel;
 mod snap;
@@ -267,6 +268,7 @@ pub struct AppState {
     inspector_open: bool,
     scene_picker_anim: hud::PanelAnim,
     inspector_anim: hud::PanelAnim,
+    scene_inspector: scene_inspector::SceneInspectorState,
 }
 
 impl Default for AppState {
@@ -307,6 +309,7 @@ impl Default for AppState {
             inspector_open: true,
             scene_picker_anim: hud::PanelAnim::settled(false),
             inspector_anim: hud::PanelAnim::settled(true),
+            scene_inspector: scene_inspector::SceneInspectorState::new(),
         };
         let cam = s.camera(1408.0 / 768.0);
         s.relic.step(0.0, None, s.time);
@@ -484,6 +487,7 @@ impl AppState {
         self.postfx_config = default_postfx_for_scene(scene);
         self.hovered_node = None;
         self.hovered_swatch = None;
+        self.scene_inspector.clear_selection();
         self.gallery.focused = None;
         self.lab.clear_hover();
         self.tier2.clear_hover();
@@ -741,6 +745,7 @@ impl AppState {
         self.scene_picker_anim
             .step(dt, self.panel == HudPanel::Scenes);
         self.inspector_anim.step(dt, self.inspector_open);
+        self.scene_inspector.step(dt);
         let cam = self.camera(self.aspect());
         self.relic.step(dt, self.hovered_node, self.time);
         self.gallery.step(dt, self.hovered_swatch, true, self.time);
@@ -801,6 +806,7 @@ impl AppState {
         self.scene_picker_anim
             .is_animating(self.panel == HudPanel::Scenes)
             || self.inspector_anim.is_animating(self.inspector_open)
+            || self.scene_inspector.is_animating()
     }
 
     fn is_moving(&self) -> bool {
@@ -2471,6 +2477,10 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             true
         }
+        Key::Function(4) => {
+            s.scene_inspector.toggle();
+            true
+        }
         Key::Escape if s.panel != HudPanel::Closed => {
             s.panel = HudPanel::Closed;
             true
@@ -2484,7 +2494,11 @@ pub fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Text(k) if k.eq_ignore_ascii_case("o") => {
-            s.toggle_ssao();
+            if ev.mods.shift {
+                s.scene_inspector.toggle();
+            } else {
+                s.toggle_ssao();
+            }
             true
         }
         Key::Text(k) if k.eq_ignore_ascii_case("t") => {

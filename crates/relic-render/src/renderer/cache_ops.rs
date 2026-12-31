@@ -78,6 +78,9 @@ impl Renderer {
         if let Some(restir_di) = &mut self.restir_di {
             restir_di.clear_frame();
         }
+        if let Some(sdf_shadows) = &mut self.sdf_shadows {
+            sdf_shadows.clear_frame();
+        }
         #[cfg(feature = "water")]
         if let Some(caustics) = &mut self.spectral_caustics {
             caustics.clear_frame();

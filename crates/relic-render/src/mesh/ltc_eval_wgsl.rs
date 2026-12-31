@@ -453,47 +453,49 @@ pub(crate) use ltc_lean_surface_evals_f16_literal;
 macro_rules! ltc_physical_light_dispatch_literal {
     ($rect_fn:literal, $disc_fn:literal, $tube_fn:literal) => {
         concat!(
-            r#"            } else if (kind < 4.5) {
-                let color_int = light.color_intensity;
-                if (color_int.w > 0.0) {
-                    lo += "#,
+            r#"            } else if (has_area_lights) {
+                if (kind < 4.5) {
+                    let color_int = light.color_intensity;
+                    if (color_int.w > 0.0) {
+                        lo += "#,
             $rect_fn,
             r#"(
-                        surf, roughness, cc_rough, sheen_rough,
-                        pos_kind.xyz - in.world_pos,
-                        light.dir_range.xyz,
-                        light.spot_shadow.xyz,
-                        color_int.rgb * color_int.w,
-                    );
-                }
-            } else if (kind < 5.5) {
-                let color_int = light.color_intensity;
-                if (color_int.w > 0.0) {
-                    lo += "#,
+                            surf, roughness, cc_rough, sheen_rough,
+                            pos_kind.xyz - in.world_pos,
+                            light.dir_range.xyz,
+                            light.spot_shadow.xyz,
+                            color_int.rgb * color_int.w,
+                        );
+                    }
+                } else if (kind < 5.5) {
+                    let color_int = light.color_intensity;
+                    if (color_int.w > 0.0) {
+                        lo += "#,
             $disc_fn,
             r#"(
-                        surf, roughness, cc_rough, sheen_rough,
-                        pos_kind.xyz - in.world_pos,
-                        light.dir_range.xyz,
-                        light.spot_shadow.xyz,
-                        light.dir_range.w,
-                        color_int.rgb * color_int.w,
-                    );
-                }
-            } else {
-                let color_int = light.color_intensity;
-                if (color_int.w > 0.0) {
-                    lo += "#,
+                            surf, roughness, cc_rough, sheen_rough,
+                            pos_kind.xyz - in.world_pos,
+                            light.dir_range.xyz,
+                            light.spot_shadow.xyz,
+                            light.dir_range.w,
+                            color_int.rgb * color_int.w,
+                        );
+                    }
+                } else {
+                    let color_int = light.color_intensity;
+                    if (color_int.w > 0.0) {
+                        lo += "#,
             $tube_fn,
             r#"(
-                        surf, roughness, cc_rough, sheen_rough,
-                        pos_kind.xyz - in.world_pos,
-                        light.dir_range.xyz,
-                        light.dir_range.w,
-                        light.spot_shadow.xyz,
-                        light.spot_shadow.w,
-                        color_int.rgb * color_int.w,
-                    );
+                            surf, roughness, cc_rough, sheen_rough,
+                            pos_kind.xyz - in.world_pos,
+                            light.dir_range.xyz,
+                            light.dir_range.w,
+                            light.spot_shadow.xyz,
+                            light.spot_shadow.w,
+                            color_int.rgb * color_int.w,
+                        );
+                    }
                 }
             }
 "#,
@@ -507,50 +509,52 @@ pub(crate) use ltc_physical_light_dispatch_literal;
 macro_rules! ltc_lean_light_dispatch_literal {
     ($rect_fn:literal, $disc_fn:literal, $tube_fn:literal) => {
         concat!(
-            r#"            } else if (kind < 4.5) {
-                let color_int = light.color_intensity;
-                if (color_int.w > 0.0) {
-                    lo += "#,
+            r#"            } else if (has_area_lights) {
+                if (kind < 4.5) {
+                    let color_int = light.color_intensity;
+                    if (color_int.w > 0.0) {
+                        lo += "#,
             $rect_fn,
             r#"(
-                        surf,
-                        roughness,
-                        pos_kind.xyz - in.world_pos,
-                        light.dir_range.xyz,
-                        light.spot_shadow.xyz,
-                        color_int.rgb * color_int.w,
-                    );
-                }
-            } else if (kind < 5.5) {
-                let color_int = light.color_intensity;
-                if (color_int.w > 0.0) {
-                    lo += "#,
+                            surf,
+                            roughness,
+                            pos_kind.xyz - in.world_pos,
+                            light.dir_range.xyz,
+                            light.spot_shadow.xyz,
+                            color_int.rgb * color_int.w,
+                        );
+                    }
+                } else if (kind < 5.5) {
+                    let color_int = light.color_intensity;
+                    if (color_int.w > 0.0) {
+                        lo += "#,
             $disc_fn,
             r#"(
-                        surf,
-                        roughness,
-                        pos_kind.xyz - in.world_pos,
-                        light.dir_range.xyz,
-                        light.spot_shadow.xyz,
-                        light.dir_range.w,
-                        color_int.rgb * color_int.w,
-                    );
-                }
-            } else {
-                let color_int = light.color_intensity;
-                if (color_int.w > 0.0) {
-                    lo += "#,
+                            surf,
+                            roughness,
+                            pos_kind.xyz - in.world_pos,
+                            light.dir_range.xyz,
+                            light.spot_shadow.xyz,
+                            light.dir_range.w,
+                            color_int.rgb * color_int.w,
+                        );
+                    }
+                } else {
+                    let color_int = light.color_intensity;
+                    if (color_int.w > 0.0) {
+                        lo += "#,
             $tube_fn,
             r#"(
-                        surf,
-                        roughness,
-                        pos_kind.xyz - in.world_pos,
-                        light.dir_range.xyz,
-                        light.dir_range.w,
-                        light.spot_shadow.xyz,
-                        light.spot_shadow.w,
-                        color_int.rgb * color_int.w,
-                    );
+                            surf,
+                            roughness,
+                            pos_kind.xyz - in.world_pos,
+                            light.dir_range.xyz,
+                            light.dir_range.w,
+                            light.spot_shadow.xyz,
+                            light.spot_shadow.w,
+                            color_int.rgb * color_int.w,
+                        );
+                    }
                 }
             }
 "#,

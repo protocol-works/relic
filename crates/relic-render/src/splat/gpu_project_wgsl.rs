@@ -1,217 +1,215 @@
-//! WGSL shaders for Hierarchical Transmittance (Hi-T) occlusion culling and 3-pass parallel
-//! stream compaction (`--features compute`).
+//! Pure-compute 8-slice EWA Screen Transmittance (Hi-T) occlusion culling and `u32` index stream
+//! compaction WGSL shaders (`--features compute`).
+//!
+//! Uses `<= 4` storage buffers per stage (`wgpu::Features::empty()`, `downlevel_defaults()`) and
+//! operates exclusively on the 8-byte SLC-resident `footprints` buffer + `512 × 256` fixed-point
+//! `neg_log_T` buffer (`512 KB`) inside a single `ComputePass` with zero render passes.
 
+/// Pure-compute EWA Gaussian transmittance stamping into `hi_t_buf` (`256` fixed-point units/nat).
 pub(super) const HI_T_ACCUM_WGSL: &str = r#"
 struct SliceUniform {
-    slice_index: u32,
-    num_slices: u32,
-    hi_t_w: u32,
-    hi_t_h: u32,
+    // [front_start_pct, front_end_pct, hi_w, hi_h | (downsampled << 16)].
+    params: vec4<u32>,
 };
 
-struct ProjectedSplat {
-    center_depth_lx: vec4<f32>,
-    axes: vec4<f32>,
-    color_ly: vec4<u32>,
-};
-
-const MAX_E2_F32: f32 = 6.4921277;
-const MIN_ALPHA: f32 = 0.00392;
-const INDIRECT_BASE: u32 = 256u;
+const HI_T_STRIDE: u32 = 512u;
+const HI_T_VISIBLE_SLOT: u32 = 131072u;
+const FOOTPRINT_CULLED: u32 = 0xffffffffu;
+const HALF_LOG2E: f32 = 0.72134752;
 
 @group(0) @binding(0) var<uniform> slice_u: SliceUniform;
-@group(0) @binding(1) var<storage, read> block_sums: array<u32>;
-@group(0) @binding(2) var<storage, read> projected: array<ProjectedSplat>;
-
-struct HitVertOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) @interpolate(linear) local: vec2<f32>,
-    @location(1) @interpolate(flat) opacity: f32,
-};
-
-@vertex
-fn vs_hit_accum(
-    @location(0) corner: vec2<f32>,
-    @builtin(instance_index) inst: u32,
-) -> HitVertOut {
-    var out: HitVertOut;
-    out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
-    out.local = vec2<f32>(0.0);
-    out.opacity = 0.0;
-
-    let visible = block_sums[INDIRECT_BASE + 1u];
-    if visible == 0u {
-        return out;
-    }
-    let slice_len = (visible + slice_u.num_slices - 1u) / slice_u.num_slices;
-    if inst >= slice_len {
-        return out;
-    }
-    let front_end = visible - min(visible, slice_u.slice_index * slice_len);
-    let front_start = visible - min(visible, (slice_u.slice_index + 1u) * slice_len);
-    let slot = front_start + inst;
-    if slot >= front_end {
-        return out;
-    }
-
-    let sp = projected[slot];
-    if sp.center_depth_lx.z > 1.0 {
-        return out;
-    }
-    let local_scale = vec2<f32>(sp.center_depth_lx.w, bitcast<f32>(sp.color_ly.z));
-    let c1 = unpack2x16float(sp.color_ly.y);
-
-    out.clip_pos = vec4<f32>(
-        sp.center_depth_lx.xy + corner.x * sp.axes.xy + corner.y * sp.axes.zw,
-        0.5,
-        1.0,
-    );
-    out.local = corner * local_scale;
-    out.opacity = c1.y;
-    return out;
-}
-
-@fragment
-fn fs_hit_accum(in: HitVertOut) -> @location(0) f32 {
-    let e2 = dot(in.local, in.local);
-    if e2 > MAX_E2_F32 {
-        return 0.0;
-    }
-    let alpha = in.opacity * exp2(-e2);
-    if alpha < MIN_ALPHA {
-        return 0.0;
-    }
-    return -log(1.0 - min(alpha, 0.999));
-}
-"#;
-
-/// 2×2 min-reduction pass (`mip L -> mip L+1`).
-pub(super) const HI_T_DOWN2_WGSL: &str = r#"
-@group(0) @binding(0) var src_tex: texture_2d<f32>;
-
-@vertex
-fn vs_down(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
-}
-
-@fragment
-fn fs_down(@builtin(position) pos: vec4<f32>) -> @location(0) f32 {
-    let base = vec2<u32>(pos.xy) * 2u;
-    let a = textureLoad(src_tex, base + vec2<u32>(0u, 0u), 0).r;
-    let b = textureLoad(src_tex, base + vec2<u32>(1u, 0u), 0).r;
-    let c = textureLoad(src_tex, base + vec2<u32>(0u, 1u), 0).r;
-    let d = textureLoad(src_tex, base + vec2<u32>(1u, 1u), 0).r;
-    return min(min(a, b), min(c, d));
-}
-"#;
-
-pub(super) const HI_T_CULL_WGSL: &str = r#"
-struct SliceUniform {
-    slice_index: u32,
-    num_slices: u32,
-    hi_t_w: u32,
-    hi_t_h: u32,
-};
-
-struct ProjectedSplat {
-    center_depth_lx: vec4<f32>,
-    axes: vec4<f32>,
-    color_ly: vec4<u32>,
-};
-
-const INDIRECT_BASE: u32 = 256u;
-// -ln(1/512) = 6.238325: any pixel with neg_log_T >= this has T <= 1/512 (< 0.5 LSB).
-const THRESHOLD: f32 = 6.238325;
-
-@group(0) @binding(0) var<uniform> slice_u: SliceUniform;
-@group(0) @binding(1) var<storage, read> block_sums: array<u32>;
-@group(0) @binding(2) var<storage, read_write> projected: array<ProjectedSplat>;
-@group(0) @binding(3) var hi_t_tex: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> order: array<u32>;
+@group(0) @binding(2) var<storage, read> footprints: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read> flags: array<u32>;
+@group(0) @binding(4) var<storage, read_write> hi_t_buf: array<atomic<u32>>;
 
 @compute @workgroup_size(256)
-fn cull_slice(@builtin(global_invocation_id) id: vec3<u32>) {
-    let visible = block_sums[INDIRECT_BASE + 1u];
+fn accum_slice(@builtin(global_invocation_id) id: vec3<u32>) {
+    let visible = atomicLoad(&hi_t_buf[HI_T_VISIBLE_SLOT]);
     if visible == 0u {
         return;
     }
-    let slice_len = (visible + slice_u.num_slices - 1u) / slice_u.num_slices;
-    let local_idx = id.x;
-    if local_idx >= slice_len {
-        return;
-    }
-    let front_end = visible - min(visible, slice_u.slice_index * slice_len);
-    let front_start = visible - min(visible, (slice_u.slice_index + 1u) * slice_len);
-    let slot = front_start + local_idx;
-    if slot >= front_end {
+    let front_end = visible - (visible * slice_u.params.x) / 100u;
+    let front_start = visible - (visible * slice_u.params.y) / 100u;
+    let slot = front_start + id.x;
+    if slot >= front_end || flags[slot] != 0u {
         return;
     }
 
-    let sp = projected[slot];
-    if sp.center_depth_lx.z > 1.0 {
+    let index = order[slot];
+    let foot = footprints[index];
+    let w0 = foot.x;
+    let w1 = foot.y;
+    if w0 == 0u || w0 == FOOTPRINT_CULLED {
         return;
     }
 
-    let hi_w = f32(slice_u.hi_t_w);
-    let hi_h = f32(slice_u.hi_t_h);
-    let half_hi = vec2<f32>(hi_w * 0.5, hi_h * 0.5);
-    let center_tx = vec2<f32>(
-        (sp.center_depth_lx.x * 0.5 + 0.5) * hi_w,
-        (0.5 - sp.center_depth_lx.y * 0.5) * hi_h,
-    );
-    let major_tx = sp.axes.xy * half_hi;
-    let minor_tx = sp.axes.zw * half_hi;
-    let half_ext = sqrt(major_tx * major_tx + minor_tx * minor_tx) + vec2<f32>(0.5);
-
-    let min_tx = center_tx - half_ext;
-    let max_tx = center_tx + half_ext;
-    if max_tx.x < 0.0 || max_tx.y < 0.0 || min_tx.x >= hi_w || min_tx.y >= hi_h {
-        projected[slot].center_depth_lx.z = 2.0;
+    let opacity = f32((w0 >> 21u) & 1023u) * (1.0 / 1023.0);
+    if opacity < 0.008 {
         return;
     }
 
-    let tx0 = u32(clamp(floor(min_tx.x), 0.0, hi_w - 1.0));
-    let ty0 = u32(clamp(floor(min_tx.y), 0.0, hi_h - 1.0));
-    let tx1 = u32(clamp(floor(max_tx.x), 0.0, hi_w - 1.0));
-    let ty1 = u32(clamp(floor(max_tx.y), 0.0, hi_h - 1.0));
+    let cx = f32(w0 & 2047u) * 0.25;
+    let cy = f32((w0 >> 11u) & 1023u) * 0.25;
+    let ax = f32(w1 & 1023u) * (2.0 / 1023.0) - 1.0;
+    let ay = sqrt(max(1.0 - ax * ax, 0.0));
+    let sig_maj = max(f32((w1 >> 10u) & 2047u) * (1.0 / 32.0), 0.02);
+    let sig_min = max(f32((w1 >> 21u) & 2047u) * (1.0 / 32.0), 0.02);
 
-    // Pick tightest mip (0..=3) where AABB fits in <= 2x2 texels (at most 4 loads).
-    let span = max(tx1 - tx0, ty1 - ty0);
-    var mip = 0u;
-    if span > 1u {
-        mip = min(3u, 32u - countLeadingZeros(span - 1u));
-    }
-    let mx0 = tx0 >> mip;
-    let my0 = ty0 >> mip;
-    let mx1 = tx1 >> mip;
-    let my1 = ty1 >> mip;
-    if (mx1 - mx0) > 3u || (my1 - my0) > 3u {
+    let downsampled = (slice_u.params.w >> 16u) != 0u;
+    let vf = select(0.0, 0.12, downsampled);
+    let sig_maj_f = sqrt(sig_maj * sig_maj + vf);
+    let sig_min_f = sqrt(sig_min * sig_min + vf);
+    let op_hi = opacity * ((sig_maj * sig_min) / (sig_maj_f * sig_min_f));
+    if op_hi < 0.005 {
         return;
     }
 
-    for (var my = my0; my <= my1; my += 1u) {
-        for (var mx = mx0; mx <= mx1; mx += 1u) {
-            if textureLoad(hi_t_tex, vec2<u32>(mx, my), i32(mip)).r < THRESHOLD {
-                return;
+    // Stamp out to 2.5 sigma_f (z2 <= 6.25, >95.6% of 2D Gaussian mass), symmetrically clamped to +-12 cells.
+    let r_maj = 2.5 * sig_maj_f;
+    let r_min = 2.5 * sig_min_f;
+    let hx = min(sqrt((ax * r_maj) * (ax * r_maj) + (ay * r_min) * (ay * r_min)), 12.0);
+    let hy = min(sqrt((ay * r_maj) * (ay * r_maj) + (ax * r_min) * (ax * r_min)), 12.0);
+
+    let hi_w = f32(slice_u.params.z);
+    let hi_h = f32(slice_u.params.w & 0xFFFFu);
+    if cx + hx < 0.0 || cy + hy < 0.0 || cx - hx >= hi_w || cy - hy >= hi_h {
+        return;
+    }
+
+    let tx0 = u32(clamp(floor(cx - hx), 0.0, hi_w - 1.0));
+    let ty0 = u32(clamp(floor(cy - hy), 0.0, hi_h - 1.0));
+    let tx1 = u32(clamp(floor(cx + hx), 0.0, hi_w - 1.0));
+    let ty1 = u32(clamp(floor(cy + hy), 0.0, hi_h - 1.0));
+
+    let inv_sig_maj = 1.0 / sig_maj_f;
+    let inv_sig_min = 1.0 / sig_min_f;
+
+    for (var ty = ty0; ty <= ty1; ty += 1u) {
+        let dy = f32(ty) + 0.5 - cy;
+        let row_base = ty * HI_T_STRIDE;
+        for (var tx = tx0; tx <= tx1; tx += 1u) {
+            let dx = f32(tx) + 0.5 - cx;
+            let u_s = (dx * ax + dy * ay) * inv_sig_maj;
+            let v_s = (-dx * ay + dy * ax) * inv_sig_min;
+            let z2 = u_s * u_s + v_s * v_s;
+            if z2 <= 6.25 {
+                let alpha = min(op_hi * exp2(-HALF_LOG2E * z2), 0.99);
+                if alpha >= 0.004 {
+                    let a2 = alpha * alpha;
+                    let nlt = alpha + 0.5 * a2 + 0.33333334 * a2 * alpha;
+                    let fp = u32(nlt * 256.0);
+                    if fp > 0u {
+                        atomicAdd(&hi_t_buf[row_base + tx], fp);
+                    }
+                }
             }
         }
     }
-    projected[slot].center_depth_lx.z = 2.0;
 }
 "#;
 
-/// Pass 1 of 3-pass parallel stream compaction: count surviving splats per 256-thread workgroup.
-pub(super) const COMPACT_COUNT_WGSL: &str = r#"
-struct ProjectedSplat {
-    center_depth_lx: vec4<f32>,
-    axes: vec4<f32>,
-    color_ly: vec4<u32>,
+/// Exact oriented-ellipse per-cell radiative-transfer Hi-T occlusion test writing `flags[slot] = 1u`.
+pub(super) const HI_T_CULL_WGSL: &str = r#"
+struct SliceUniform {
+    params: vec4<u32>,
 };
 
-const INDIRECT_BASE: u32 = 256u;
+const HI_T_STRIDE: u32 = 512u;
+const HI_T_VISIBLE_SLOT: u32 = 131072u;
+const FOOTPRINT_CULLED: u32 = 0xffffffffu;
 
+@group(0) @binding(0) var<uniform> slice_u: SliceUniform;
+@group(0) @binding(1) var<storage, read> order: array<u32>;
+@group(0) @binding(2) var<storage, read> footprints: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read> hi_t_buf: array<u32>;
+@group(0) @binding(4) var<storage, read_write> flags: array<u32>;
+
+@compute @workgroup_size(256)
+fn cull_slice(@builtin(global_invocation_id) id: vec3<u32>) {
+    let visible = hi_t_buf[HI_T_VISIBLE_SLOT];
+    if visible == 0u {
+        return;
+    }
+    let front_end = visible - (visible * slice_u.params.x) / 100u;
+    let front_start = visible - (visible * slice_u.params.y) / 100u;
+    let slot = front_start + id.x;
+    if slot >= front_end {
+        return;
+    }
+
+    let index = order[slot];
+    let foot = footprints[index];
+    let w0 = foot.x;
+    let w1 = foot.y;
+    if w0 == FOOTPRINT_CULLED {
+        flags[slot] = 1u;
+        return;
+    }
+    if slice_u.params.x == 0u || w0 == 0u {
+        return;
+    }
+
+    let cx = f32(w0 & 2047u) * 0.25;
+    let cy = f32((w0 >> 11u) & 1023u) * 0.25;
+    let opacity = f32((w0 >> 21u) & 1023u) * (1.0 / 1023.0);
+    // Require T_cell * alpha_cell_max <= 1/140 at every cell touched by the visible oriented ellipse.
+    let base_nlt = log(max(opacity * 140.0, 1.15));
+
+    let ax = f32(w1 & 1023u) * (2.0 / 1023.0) - 1.0;
+    let ay = sqrt(max(1.0 - ax * ax, 0.0));
+    let sig_maj = max(f32((w1 >> 10u) & 2047u) * (1.0 / 32.0), 0.02);
+    let sig_min = max(f32((w1 >> 21u) & 2047u) * (1.0 / 32.0), 0.02);
+
+    let r_cull = min(2.35, sqrt(2.0 * max(base_nlt - 0.30, 0.0)));
+    let c_maj = r_cull * sig_maj;
+    let c_min = r_cull * sig_min;
+    let hx = sqrt((ax * c_maj) * (ax * c_maj) + (ay * c_min) * (ay * c_min)) + 0.08;
+    let hy = sqrt((ay * c_maj) * (ay * c_maj) + (ax * c_min) * (ax * c_min)) + 0.08;
+
+    let hi_w = f32(slice_u.params.z);
+    let hi_h = f32(slice_u.params.w & 0xFFFFu);
+    if cx + hx < 0.0 || cy + hy < 0.0 || cx - hx >= hi_w || cy - hy >= hi_h {
+        return;
+    }
+
+    let tx0 = u32(clamp(floor(cx - hx), 0.0, hi_w - 1.0));
+    let ty0 = u32(clamp(floor(cy - hy), 0.0, hi_h - 1.0));
+    let tx1 = u32(clamp(floor(cx + hx), 0.0, hi_w - 1.0));
+    let ty1 = u32(clamp(floor(cy + hy), 0.0, hi_h - 1.0));
+
+    if (tx1 - tx0) > 15u || (ty1 - ty0) > 15u {
+        return;
+    }
+
+    let half_cell = 0.35 * (abs(ax) + abs(ay)) + 0.08;
+    let inv_sig_maj = 1.0 / sig_maj;
+    let inv_sig_min = 1.0 / sig_min;
+
+    for (var ty = ty0; ty <= ty1; ty += 1u) {
+        let dy = f32(ty) + 0.5 - cy;
+        let row_base = ty * HI_T_STRIDE;
+        for (var tx = tx0; tx <= tx1; tx += 1u) {
+            let dx = f32(tx) + 0.5 - cx;
+            let du = max(abs(dx * ax + dy * ay) - half_cell, 0.0) * inv_sig_maj;
+            let dv = max(abs(-dx * ay + dy * ax) - half_cell, 0.0) * inv_sig_min;
+            let req_nlt = base_nlt - 0.5 * (du * du + dv * dv);
+            if req_nlt > 0.30 {
+                let req_fp = u32(req_nlt * 256.0);
+                if hi_t_buf[row_base + tx] < req_fp {
+                    return;
+                }
+            }
+        }
+    }
+    flags[slot] = 1u;
+}
+"#;
+
+/// Pass 1 of 3-pass `u32` stream compaction: count surviving splats per 256-thread workgroup.
+pub(super) const COMPACT_COUNT_WGSL: &str = r#"
 @group(0) @binding(0) var<storage, read> block_sums: array<u32>;
-@group(0) @binding(1) var<storage, read> projected: array<ProjectedSplat>;
+@group(0) @binding(1) var<storage, read> flags: array<u32>;
 @group(0) @binding(2) var<storage, read_write> wg_counts: array<u32>;
 
 var<workgroup> smem: array<u32, 256>;
@@ -222,10 +220,10 @@ fn compact_count(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
 ) {
-    let visible = block_sums[INDIRECT_BASE + 1u];
+    let visible = block_sums[1u];
     let slot = gid.x;
     var alive = 0u;
-    if slot < visible && projected[slot].center_depth_lx.z <= 1.0 {
+    if slot < visible && flags[slot] == 0u {
         alive = 1u;
     }
     smem[lid.x] = alive;
@@ -244,9 +242,6 @@ fn compact_count(
 
 /// Pass 2 of stream compaction: exclusive prefix sum over workgroup counts and indirect args write.
 pub(super) const COMPACT_PREFIX_WGSL: &str = r#"
-const INDIRECT_BASE: u32 = 256u;
-const INDIRECT_COMPACT_BASE: u32 = 260u;
-
 @group(0) @binding(0) var<storage, read_write> block_sums: array<u32>;
 @group(0) @binding(1) var<storage, read_write> wg_counts: array<u32>;
 
@@ -254,51 +249,68 @@ var<workgroup> smem: array<u32, 256>;
 
 @compute @workgroup_size(256)
 fn compact_prefix(@builtin(local_invocation_id) lid: vec3<u32>) {
-    let visible = block_sums[INDIRECT_BASE + 1u];
+    let tid = lid.x;
+    let visible = block_sums[1u];
     let num_wgs = (visible + 255u) / 256u;
     let chunk = (num_wgs + 255u) / 256u;
-    let start = lid.x * chunk;
+    let start = min(tid * chunk, num_wgs);
     let end = min(start + chunk, num_wgs);
 
     var local_sum = 0u;
     for (var i = start; i < end; i += 1u) {
         local_sum += wg_counts[i];
     }
-    smem[lid.x] = local_sum;
+    smem[tid] = local_sum;
     workgroupBarrier();
 
-    var offset = 0u;
-    for (var j = 0u; j < lid.x; j += 1u) {
-        offset += smem[j];
+    var offset = 1u;
+    for (var d = 128u; d > 0u; d >>= 1u) {
+        if tid < d {
+            let ai = offset * (2u * tid + 1u) - 1u;
+            let bi = offset * (2u * tid + 2u) - 1u;
+            smem[bi] += smem[ai];
+        }
+        offset <<= 1u;
+        workgroupBarrier();
     }
+    if tid == 0u {
+        let total = smem[255u];
+        block_sums[4u] = 6u;
+        block_sums[5u] = total;
+        block_sums[6u] = 0u;
+        block_sums[7u] = 0u;
+        smem[255u] = 0u;
+    }
+    workgroupBarrier();
+    for (var d = 1u; d < 256u; d <<= 1u) {
+        offset >>= 1u;
+        if tid < d {
+            let ai = offset * (2u * tid + 1u) - 1u;
+            let bi = offset * (2u * tid + 2u) - 1u;
+            let t = smem[ai];
+            smem[ai] = smem[bi];
+            smem[bi] += t;
+        }
+        workgroupBarrier();
+    }
+
+    var running = smem[tid];
     for (var i = start; i < end; i += 1u) {
         let c = wg_counts[i];
-        wg_counts[i] = offset;
-        offset += c;
-    }
-    if lid.x == 255u {
-        block_sums[INDIRECT_COMPACT_BASE + 0u] = 6u;
-        block_sums[INDIRECT_COMPACT_BASE + 1u] = offset;
-        block_sums[INDIRECT_COMPACT_BASE + 2u] = 0u;
-        block_sums[INDIRECT_COMPACT_BASE + 3u] = 0u;
+        wg_counts[i] = running;
+        running += c;
     }
 }
 "#;
 
-/// Pass 3 of stream compaction: scatter surviving `ProjectedSplat`s in back-to-front order.
+/// Pass 3 of stream compaction: scatter surviving 4-byte `u32` splat indices in back-to-front order.
 pub(super) const COMPACT_SCATTER_WGSL: &str = r#"
-struct ProjectedSplat {
-    center_depth_lx: vec4<f32>,
-    axes: vec4<f32>,
-    color_ly: vec4<u32>,
-};
-
-const INDIRECT_BASE: u32 = 256u;
-
 @group(0) @binding(0) var<storage, read> block_sums: array<u32>;
-@group(0) @binding(1) var<storage, read> projected: array<ProjectedSplat>;
-@group(0) @binding(2) var<storage, read> wg_counts: array<u32>;
-@group(0) @binding(3) var<storage, read_write> compacted: array<ProjectedSplat>;
+@group(0) @binding(1) var<storage, read> order: array<u32>;
+@group(0) @binding(2) var<storage, read> flags: array<u32>;
+@group(0) @binding(3) var<storage, read_write> compacted_order: array<u32>;
+
+@group(1) @binding(0) var<storage, read> wg_counts: array<u32>;
 
 var<workgroup> smem: array<u32, 256>;
 
@@ -308,32 +320,45 @@ fn compact_scatter(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
 ) {
-    let visible = block_sums[INDIRECT_BASE + 1u];
+    let tid = lid.x;
+    let visible = block_sums[1u];
     let slot = gid.x;
     var alive = 0u;
-    var sp: ProjectedSplat;
-    if slot < visible {
-        sp = projected[slot];
-        if sp.center_depth_lx.z <= 1.0 {
-            alive = 1u;
-        }
+    if slot < visible && flags[slot] == 0u {
+        alive = 1u;
     }
-    smem[lid.x] = alive;
+    smem[tid] = alive;
     workgroupBarrier();
 
-    for (var stride = 1u; stride < 256u; stride <<= 1u) {
-        var val = 0u;
-        if lid.x >= stride {
-            val = smem[lid.x - stride];
+    var offset = 1u;
+    for (var d = 128u; d > 0u; d >>= 1u) {
+        if tid < d {
+            let ai = offset * (2u * tid + 1u) - 1u;
+            let bi = offset * (2u * tid + 2u) - 1u;
+            smem[bi] += smem[ai];
         }
-        workgroupBarrier();
-        smem[lid.x] += val;
+        offset <<= 1u;
         workgroupBarrier();
     }
+    if tid == 0u {
+        smem[255u] = 0u;
+    }
+    workgroupBarrier();
+    for (var d = 1u; d < 256u; d <<= 1u) {
+        offset >>= 1u;
+        if tid < d {
+            let ai = offset * (2u * tid + 1u) - 1u;
+            let bi = offset * (2u * tid + 2u) - 1u;
+            let t = smem[ai];
+            smem[ai] = smem[bi];
+            smem[bi] += t;
+        }
+        workgroupBarrier();
+    }
+
     if alive == 1u {
-        let local_off = smem[lid.x] - 1u;
-        let dst = wg_counts[wid.x] + local_off;
-        compacted[dst] = sp;
+        let dst = wg_counts[wid.x] + smem[tid];
+        compacted_order[dst] = order[slot];
     }
 }
 "#;

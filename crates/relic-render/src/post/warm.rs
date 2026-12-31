@@ -22,6 +22,7 @@ use super::outline::OutlineOverlayPipelines;
 use super::outline_mask::OutlineMaskPipeline;
 #[cfg(feature = "compute")]
 use super::radiance_cascades::{RadianceCascadesStage, supports_radiance_cascades_compute};
+use super::sdf_reflections::SdfReflectionsStage;
 use super::shaders::CompositeKey;
 #[cfg(feature = "postfx-extended")]
 use super::shafts::ShaftStage;
@@ -32,6 +33,7 @@ use super::ssao_bent::SsaoBentPipelines;
 #[cfg(feature = "postfx-extended")]
 use super::ssr::SsrStage;
 use super::taa_stage::TaaStage;
+use super::tsr_stage::TsrStage;
 use super::upscale::SpatialUpscaleStage;
 use super::vbgi::VbgiPipelines;
 use super::{
@@ -88,6 +90,11 @@ enum LazyWarmTask {
         multisampled: bool,
         hdr_format: wgpu::TextureFormat,
     },
+    SdfReflections {
+        existing: Option<Box<SdfReflectionsStage>>,
+        multisampled: bool,
+        hdr_format: wgpu::TextureFormat,
+    },
     #[cfg(feature = "postfx-extended")]
     Shafts {
         existing: Option<Box<ShaftStage>>,
@@ -103,6 +110,7 @@ enum LazyWarmTask {
         hdr_format: wgpu::TextureFormat,
     },
     Taa,
+    Tsr,
     SpatialUpscale {
         color_format: wgpu::TextureFormat,
     },
@@ -156,6 +164,7 @@ enum LazyWarmResult {
     RadianceCascades(Box<RadianceCascadesStage>),
     #[cfg(feature = "postfx-extended")]
     Ssr(Box<SsrStage>),
+    SdfReflections(Box<SdfReflectionsStage>),
     #[cfg(feature = "postfx-extended")]
     Shafts(Box<ShaftStage>),
     #[cfg(feature = "compute")]
@@ -163,6 +172,7 @@ enum LazyWarmResult {
     #[cfg(feature = "postfx-extended")]
     Bokeh(Box<BokehStage>),
     Taa(Box<TaaStage>),
+    Tsr(Box<TsrStage>),
     SpatialUpscale(Box<SpatialUpscaleStage>),
     #[cfg(feature = "postfx-extended")]
     Smaa(Box<SmaaStage>),
@@ -242,7 +252,6 @@ struct WarmCompileCx<'a> {
     fxaa_pl: &'a wgpu::PipelineLayout,
     fxaa_shader: &'a wgpu::ShaderModule,
     bloom_bgl: &'a wgpu::BindGroupLayout,
-    #[cfg(feature = "postfx-extended")]
     color_hook: Option<&'a crate::color_hook::ColorHookBinding>,
 }
 
@@ -368,6 +377,16 @@ impl WarmCompileCx<'_> {
                 stage.warm_pipelines(device, multisampled, hdr_format);
                 LazyWarmResult::Ssr(stage)
             }
+            LazyWarmTask::SdfReflections {
+                existing,
+                multisampled,
+                hdr_format,
+            } => {
+                let mut stage = existing
+                    .unwrap_or_else(|| Box::new(SdfReflectionsStage::new(device, self.color_hook)));
+                stage.warm_pipelines(device, multisampled, hdr_format, self.color_hook);
+                LazyWarmResult::SdfReflections(stage)
+            }
             #[cfg(feature = "postfx-extended")]
             LazyWarmTask::Shafts {
                 existing,
@@ -391,6 +410,7 @@ impl WarmCompileCx<'_> {
                 LazyWarmResult::Bokeh(stage)
             }
             LazyWarmTask::Taa => LazyWarmResult::Taa(Box::new(TaaStage::new(device))),
+            LazyWarmTask::Tsr => LazyWarmResult::Tsr(Box::new(TsrStage::new(device))),
             LazyWarmTask::SpatialUpscale { color_format } => {
                 let mut stage = Box::new(SpatialUpscaleStage::new(device));
                 stage.pass.prepare_format(device, color_format);
@@ -539,8 +559,7 @@ impl EffectComposer {
             fxaa_pl: &self.fxaa_pl,
             fxaa_shader: &self.fxaa_shader,
             bloom_bgl: &self.bloom_bgl,
-            #[cfg(feature = "postfx-extended")]
-            color_hook: self.lazy.hook_binding(),
+            color_hook: self.lazy.hook_binding_any(),
         };
 
         let results = if parallel {
@@ -682,10 +701,10 @@ impl EffectComposer {
             PostWarmTask::Core(CoreWarmTask::Vbgi { multisampled })
         });
 
-        // 5. Wide bloom prefilter (used when TAA upscaling skips fine bloom mips).
+        // 5. Wide bloom prefilter (used when TAA or TSR upscaling skips fine bloom mips).
         let need_wide_bloom = cfg.bloom.enabled
             && cfg.bloom.intensity > 0.0
-            && cfg.taa.enabled
+            && cfg.temporal_active()
             && self.bloom_wide_prefilter_pipeline.get().is_none();
         plan.push_if(need_wide_bloom, || {
             PostWarmTask::Core(CoreWarmTask::BloomWidePrefilter {
@@ -771,6 +790,24 @@ impl EffectComposer {
         #[cfg(not(feature = "compute"))]
         let _ = (device, multisampled);
 
+        {
+            let hdr_format = self.hdr_format();
+            let hook = self.lazy.hook_binding_any();
+            let need_sdf = cfg.sdf_reflections.active()
+                && !self
+                    .lazy
+                    .sdf_reflections
+                    .as_ref()
+                    .is_some_and(|s| s.has_pipelines_for(multisampled, hdr_format, hook));
+            plan.push_if(need_sdf, || {
+                PostWarmTask::Lazy(LazyWarmTask::SdfReflections {
+                    existing: self.lazy.sdf_reflections.take(),
+                    multisampled,
+                    hdr_format,
+                })
+            });
+        }
+
         #[cfg(feature = "postfx-extended")]
         {
             let hdr_format = self.hdr_format();
@@ -826,8 +863,12 @@ impl EffectComposer {
             });
         }
 
-        plan.push_if(cfg.taa.enabled && self.lazy.taa.is_none(), || {
-            PostWarmTask::Lazy(LazyWarmTask::Taa)
+        plan.push_if(
+            cfg.taa.enabled && !cfg.tsr.enabled && self.lazy.taa.is_none(),
+            || PostWarmTask::Lazy(LazyWarmTask::Taa),
+        );
+        plan.push_if(cfg.tsr.enabled && self.lazy.tsr.is_none(), || {
+            PostWarmTask::Lazy(LazyWarmTask::Tsr)
         });
         plan.push_if(cfg.upscale.active() && self.lazy.upscale.is_none(), || {
             PostWarmTask::Lazy(LazyWarmTask::SpatialUpscale { color_format })
@@ -953,6 +994,7 @@ impl EffectComposer {
             LazyWarmResult::RadianceCascades(stage) => self.lazy.radiance_cascades = Some(stage),
             #[cfg(feature = "postfx-extended")]
             LazyWarmResult::Ssr(stage) => self.lazy.ssr = Some(stage),
+            LazyWarmResult::SdfReflections(stage) => self.lazy.sdf_reflections = Some(stage),
             #[cfg(feature = "postfx-extended")]
             LazyWarmResult::Shafts(stage) => self.lazy.shafts = Some(stage),
             #[cfg(feature = "compute")]
@@ -960,6 +1002,7 @@ impl EffectComposer {
             #[cfg(feature = "postfx-extended")]
             LazyWarmResult::Bokeh(stage) => self.lazy.bokeh = Some(stage),
             LazyWarmResult::Taa(stage) => self.lazy.taa = Some(stage),
+            LazyWarmResult::Tsr(stage) => self.lazy.tsr = Some(stage),
             LazyWarmResult::SpatialUpscale(stage) => self.lazy.upscale = Some(stage),
             #[cfg(feature = "postfx-extended")]
             LazyWarmResult::Smaa(stage) => self.lazy.smaa = Some(stage),

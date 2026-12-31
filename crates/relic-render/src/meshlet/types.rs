@@ -1,8 +1,10 @@
-//! Compact GPU vertex, cluster descriptor, uniform, and prepared-draw structs for
+//! Compact GPU vertex, cluster descriptor, instance, uniform, and prepared-draw structs for
 //! [`super::MeshletPass`].
 
 use bytemuck::{Pod, Zeroable};
-use relic_core::{MeshletCluster, MeshletVisibilityMode, Vertex};
+use relic_core::{
+    GpuMeshletMaterial, MeshletCluster, MeshletVisDebugMode, MeshletVisibilityMode, Vertex,
+};
 
 use crate::mesh::{F16_MAX, InstanceData, MeshPipelineKey, encode_f16, encode_oct_snorm16};
 
@@ -109,15 +111,36 @@ impl GpuMeshletCluster {
     }
 }
 
+/// Compact `64`-byte (16-byte aligned) per-instance world TRS, linear RGB tint, and
+/// `material_index` stored in GPU storage buffers for visibility-buffer and instanced meshlet
+/// rendering.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub(in crate::meshlet) struct GpuVisInstance {
+    /// `xyz` = world position, `w` = `scale.x`.
+    pub pos_scale_x: [f32; 4],
+    /// `[scale.y, scale.z, max_abs_scale, cone_cull_ok (1.0 or 0.0)]`.
+    pub scale_yz_max: [f32; 4],
+    /// World orientation unit quaternion `[x, y, z, w]`.
+    pub rotation: [f32; 4],
+    /// Linear RGB tint multiplier.
+    pub tint_rgb: [f32; 3],
+    /// Global material index into `vis_materials` (`GpuMeshletMaterial` table).
+    pub material_index: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<GpuVisInstance>() == 64);
+
 /// Per-draw `256`-byte PBR + transform uniform block bound at `@group(2) @binding(0)`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct MeshletDrawUniforms {
     /// Standard 192-byte Relic PBR instance material & TRS block.
     pub instance: InstanceData,
-    /// `[debug_cluster_colors (1.0 or 0.0), 0.0, 0.0, 0.0]`.
+    /// `[debug_mode_code (0..=3), use_material_table (1.0 or 0.0), 0.0, 0.0]`.
     pub debug_flags: [f32; 4],
-    /// Padding to `256` bytes (WebGPU dynamic uniform alignment).
+    /// Padding to `256` bytes (WebGPU dynamic uniform alignment; `pad[0]` carries `mat_meta` in
+    /// visibility-buffer draw entries).
     pub pad: [[f32; 4]; 3],
 }
 
@@ -134,21 +157,39 @@ pub(super) struct MeshletDepthUniforms {
 
 const _: () = assert!(std::mem::size_of::<MeshletDepthUniforms>() == 112);
 
-/// Configuration for [`super::MeshletPass`] rasterization and material shading.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// Configuration for [`super::MeshletPass`] rasterization, tile classification, and debug
+/// visualization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MeshletConfig {
     /// Selects forward meshlet shading (`Forward`, default) or packed `R32Uint` visibility-buffer
-    /// rasterization with analytical-barycentric deferred PBR resolve (`VisibilityBuffer`).
+    /// rasterization with analytical-barycentric deferred PBR shading (`VisibilityBuffer`).
     pub visibility_mode: MeshletVisibilityMode,
+    /// Optional pass-wide debug visualization mode override (`Shaded` defers to per-mesh
+    /// [`relic_core::MeshletMeshEntry::effective_debug_mode`]).
+    pub debug_mode: MeshletVisDebugMode,
+    /// Enables the `16×16` compute tile-classified deferred visibility-buffer shading fast path
+    /// (`--features compute`, default `true`), falling back cleanly to the portable fullscreen
+    /// fragment resolve pass when `false` or on non-compute / `wasm32` devices.
+    pub compute_tile_shading: bool,
+}
+
+impl Default for MeshletConfig {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MeshletConfig {
-    /// Creates a default [`MeshletConfig`] ([`MeshletVisibilityMode::Forward`]).
+    /// Creates a default [`MeshletConfig`] ([`MeshletVisibilityMode::Forward`],
+    /// [`MeshletVisDebugMode::Shaded`], `compute_tile_shading = true`).
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
         Self {
             visibility_mode: MeshletVisibilityMode::Forward,
+            debug_mode: MeshletVisDebugMode::Shaded,
+            compute_tile_shading: true,
         }
     }
 
@@ -157,6 +198,23 @@ impl MeshletConfig {
     #[must_use]
     pub const fn with_visibility_mode(mut self, mode: MeshletVisibilityMode) -> Self {
         self.visibility_mode = mode;
+        self
+    }
+
+    /// Sets the pass-wide visibility-buffer / cluster debug visualization mode.
+    #[inline]
+    #[must_use]
+    pub const fn with_debug_mode(mut self, mode: MeshletVisDebugMode) -> Self {
+        self.debug_mode = mode;
+        self
+    }
+
+    /// Enables or disables the `16×16` compute tile-classified deferred shading fast path (setting
+    /// `false` forces the portable `wgpu::Features::empty()` fullscreen fragment resolve path).
+    #[inline]
+    #[must_use]
+    pub const fn with_compute_tile_shading(mut self, enabled: bool) -> Self {
+        self.compute_tile_shading = enabled;
         self
     }
 }
@@ -185,7 +243,7 @@ pub(super) struct CpuFallbackDrawBuffer {
     pub index_count: u32,
 }
 
-/// Prepared per-frame draw command inside [`super::MeshletPass`].
+/// Prepared per-frame CPU visibility-buffer `(instance, cluster)` pair.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::meshlet) struct PendingCpuVisPair {
     pub dag_id: u64,
@@ -199,11 +257,14 @@ pub(in crate::meshlet) struct PendingCpuVisPair {
 #[derive(Debug, Default)]
 pub(in crate::meshlet) struct VisFrameStaging {
     pub needed_dags: Vec<u64>,
-    pub instances: Vec<[f32; 16]>,
+    pub instances: Vec<GpuVisInstance>,
     pub draws: Vec<MeshletDrawUniforms>,
+    pub materials: Vec<GpuMeshletMaterial>,
     pub cpu_pairs: Vec<PendingCpuVisPair>,
     pub mat_slots: Vec<Option<usize>>,
     pub view_proj: [[f32; 4]; 4],
+    pub debug_mode: MeshletVisDebugMode,
+    pub has_textured_draws: bool,
     pub has_front: bool,
     pub has_back: bool,
     pub use_indirect: bool,

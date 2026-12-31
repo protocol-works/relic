@@ -6,8 +6,8 @@ use std::f32::consts::PI;
 use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
 
 use super::{
-    apply_position_impulse_raw, cached_joint_inv_inertia, integrate_quat_delta, invert_linear3_3a,
-    point_to_point_mass_and_responses, solve_point_to_point_sym3,
+    apply_position_impulse_raw, cached_joint_inv_inertia, integrate_quat_delta,
+    point_to_point_inv_and_responses, solve_point_to_point_sym3,
 };
 use crate::body::{RigidBodyId, normalize_quat_safe};
 use crate::collide::any_perpendicular_unit;
@@ -422,7 +422,7 @@ impl PreparedConeTwist {
         }
         let ra = Vec3A::from(ma.rotation * stored.spec.local_anchor_a);
         let rb = Vec3A::from(mb.rotation * stored.spec.local_anchor_b);
-        let (k3, inv_ia_x_ra, inv_ib_x_rb) = point_to_point_mass_and_responses(
+        let (anchor_inv_mass, inv_ia_x_ra, inv_ib_x_rb) = point_to_point_inv_and_responses(
             inv_ma,
             ma.inv_inertia,
             ra,
@@ -445,7 +445,7 @@ impl PreparedConeTwist {
             inv_mb,
             ra,
             rb,
-            anchor_inv_mass: invert_linear3_3a(k3),
+            anchor_inv_mass,
             inv_ia_x_ra,
             inv_ib_x_rb,
             swing_stop,

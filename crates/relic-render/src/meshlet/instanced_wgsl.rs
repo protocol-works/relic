@@ -1,12 +1,5 @@
 //! WGSL compute culler and vertex-pulling lit/depth shaders for GPU-driven instanced
 //! [`relic_core::MeshletMesh`] batches (`--features compute`).
-//!
-//! Renders thousands of instanced Nanite-lite meshlet-DAG objects in **one single `draw_indirect`
-//! call** (`wgpu::Features::empty()`): `cs_cull_instanced_meshlets` evaluates per-instance
-//! continuous DAG LOD cuts, 6-plane frustum culling, and normal-cone backface culling in parallel,
-//! compacting surviving `(instance_idx, cluster_idx)` pairs into `visible_pairs`, and
-//! `vs_instanced_main` pulls vertices directly from the shared [`super::UploadedMeshletDag`]
-//! buffers.
 
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
@@ -16,29 +9,19 @@ use relic_core::{
 
 use crate::mesh::wgsl::{MESH_COMMON_HEADER_WGSL, mesh_fragment_wgsl, mesh_fragment_wgsl_mode};
 
+use super::types::GpuVisInstance;
+
 /// Maximum vertex count pulled per hardware instance (`MAX_MESHLET_TRIANGLES * 3 = 372`).
 pub(super) const MAX_CLUSTER_DRAW_VERTS: u32 = (MAX_MESHLET_TRIANGLES as u32) * 3;
 
-/// Compact `64`-byte (16-byte aligned) per-instance world TRS and linear RGB tint stored in a
-/// GPU storage buffer for instanced meshlet culling and vertex pulling.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
-pub(super) struct GpuMeshletInstance {
-    /// `xyz` = world position, `w` = `scale.x`.
-    pub pos_scale_x: [f32; 4],
-    /// `[scale.y, scale.z, max_abs_scale, cone_cull_ok (1.0 or 0.0)]`.
-    pub scale_yz_max: [f32; 4],
-    /// World orientation unit quaternion `[x, y, z, w]`.
-    pub rotation: [f32; 4],
-    /// `rgb` = linear RGB tint multiplier, `w` = `1.0`.
-    pub tint_rgb_pad: [f32; 4],
-}
-
-const _: () = assert!(std::mem::size_of::<GpuMeshletInstance>() == 64);
-
-impl GpuMeshletInstance {
-    /// Packs `inst` composed under parent node matrix `parent_world`.
-    pub(super) fn from_instance(parent_world: Mat4, inst: &MeshletInstance) -> Self {
+impl GpuVisInstance {
+    /// Packs `inst` composed under parent node matrix `parent_world` with resolved global
+    /// `material_index`.
+    pub(super) fn from_instance_with_material(
+        parent_world: Mat4,
+        inst: &MeshletInstance,
+        material_index: u32,
+    ) -> Self {
         let world = parent_world * inst.transform.local_matrix();
         let (max_scale, uniform_pos, _) = decompose_world_cull_scale(world);
         let c0 = world.x_axis.truncate();
@@ -63,23 +46,20 @@ impl GpuMeshletInstance {
                 if uniform_pos { 1.0 } else { 0.0 },
             ],
             rotation: rot.to_array(),
-            tint_rgb_pad: [inst.color[0], inst.color[1], inst.color[2], 1.0],
+            tint_rgb: inst.color,
+            material_index,
         }
     }
 }
 
-/// Uniform block (`192` bytes, 16-byte aligned) for `cs_cull_instanced_meshlets`.
+/// Uniform block (`160` bytes, 16-byte aligned) for `cs_cull_instanced_meshlets`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(super) struct InstancedMeshletCullUniforms {
     pub frustum_planes: [[f32; 4]; 6],
-    /// `xyz` = cull camera eye, `w` = `lod_error_threshold_px`.
     pub camera_eye_thresh: [f32; 4],
-    /// `xyz` = cull camera forward, `w` = `proj_scale`.
     pub camera_fwd_proj: [f32; 4],
-    /// `[near, is_ortho (1.0 or 0.0), 0.0, 0.0]`.
     pub lod_params: [f32; 4],
-    /// `[instance_count, cluster_count, pair_capacity, flags (bit0=frustum, bit1=cone)]`.
     pub counts_flags: [u32; 4],
 }
 
@@ -144,7 +124,10 @@ struct GpuMeshletInstance {
     pos_scale_x: vec4<f32>,
     scale_yz_max: vec4<f32>,
     rotation: vec4<f32>,
-    tint_rgb_pad: vec4<f32>,
+    tint_r: f32,
+    tint_g: f32,
+    tint_b: f32,
+    material_index: u32,
 };
 
 struct InstancedMeshletCullUniforms {
@@ -159,9 +142,6 @@ struct InstancedMeshletCullUniforms {
 @group(0) @binding(1) var<storage, read> clusters: array<GpuMeshletCluster>;
 @group(0) @binding(2) var<storage, read> instances: array<GpuMeshletInstance>;
 @group(0) @binding(3) var<storage, read_write> visible_pairs: array<vec2<u32>>;
-// ctrl layout (16 u32 = 64 B):
-//   [0..4]  DrawIndirectArgs { vertex_count=372, instance_count, first_vertex=0, first_instance=0 }
-//   [4..11] MeshletStats { total, drawn_clusters, drawn_tris, frustum, cone, lod, hiz }
 @group(0) @binding(4) var<storage, read_write> ctrl: array<atomic<u32>>;
 
 fn quat_rot(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
@@ -205,7 +185,6 @@ fn cs_cull_instanced_meshlets(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     atomicAdd(&ctrl[4u], 1u);
 
-    // 1. Per-instance monotonic DAG LOD cut.
     let lod_err_local = bitcast<f32>(c.errors_and_indices.x);
     let parent_err_raw = bitcast<f32>(c.errors_and_indices.y);
     let lod_center = transform_point(inst, c.lod_bound.xyz);
@@ -223,7 +202,6 @@ fn cs_cull_instanced_meshlets(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // 2. Per-instance 6-plane frustum culling.
     let world_center = transform_point(inst, c.bound_sphere.xyz);
     let world_radius = c.bound_sphere.w * max_scale;
     if (cu.counts_flags.w & 1u) != 0u {
@@ -236,7 +214,6 @@ fn cs_cull_instanced_meshlets(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // 3. Per-instance normal-cone backface culling (perspective + uniform positive scale).
     if (cu.counts_flags.w & 2u) != 0u && cu.lod_params.y < 0.5 && inst.scale_yz_max.w > 0.5 {
         let cutoff = c.cone_axis_cutoff.w;
         if cutoff < 0.9999 {
@@ -277,13 +254,13 @@ struct GpuInstanceBlock {
 
 struct MeshletDrawUniforms {
     inst: GpuInstanceBlock,
+    // [debug_mode, use_mat_table, mat_count, 0]
     debug_flags: vec4<f32>,
     _pad0: vec4<f32>,
     _pad1: vec4<f32>,
     _pad2: vec4<f32>,
 };
 
-// Exact 24-byte layout matching `GpuMeshletVertex` (6 x 4B scalars avoids vec3 16B stride).
 struct RawMeshletVert {
     px: f32,
     py: f32,
@@ -305,7 +282,19 @@ struct GpuMeshletInstance {
     pos_scale_x: vec4<f32>,
     scale_yz_max: vec4<f32>,
     rotation: vec4<f32>,
-    tint_rgb_pad: vec4<f32>,
+    tint_r: f32,
+    tint_g: f32,
+    tint_b: f32,
+    material_index: u32,
+};
+
+struct GpuMeshletMaterial {
+    albedo_roughness: vec4<f32>,
+    emissive_metallic: vec4<f32>,
+    coat_params: vec2<f32>,
+    material_class: u32,
+    detail_kind: u32,
+    detail_params: vec4<f32>,
 };
 
 @group(2) @binding(0) var<uniform> draw_u: MeshletDrawUniforms;
@@ -314,6 +303,7 @@ struct GpuMeshletInstance {
 @group(2) @binding(3) var<storage, read> clusters: array<GpuMeshletCluster>;
 @group(2) @binding(4) var<storage, read> instances: array<GpuMeshletInstance>;
 @group(2) @binding(5) var<storage, read> visible_pairs: array<vec2<u32>>;
+@group(2) @binding(6) var<storage, read> inst_materials: array<GpuMeshletMaterial>;
 
 fn decode_oct_normal(e: vec2<f32>) -> vec3<f32> {
     var n = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
@@ -323,10 +313,8 @@ fn decode_oct_normal(e: vec2<f32>) -> vec3<f32> {
     return normalize(n);
 }
 
-fn meshlet_debug_rgb(cluster_meta: u32) -> vec3<f32> {
-    let cid = cluster_meta & 0x00ffffffu;
-    let lod = (cluster_meta >> 24u) & 0xffu;
-    var h = cid * 747796405u + 2891336453u + lod * 1013904223u;
+fn meshlet_hash_rgb(seed: u32) -> vec3<f32> {
+    var h = seed * 747796405u + 2891336453u;
     h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
     h = (h >> 22u) ^ h;
     let hue = fract(f32(h & 0xffffu) * (1.0 / 65536.0));
@@ -340,6 +328,22 @@ fn meshlet_debug_rgb(cluster_meta: u32) -> vec3<f32> {
         sat,
     );
     return pow(srgb, vec3<f32>(2.2));
+}
+
+fn meshlet_debug_rgb(cluster_meta: u32) -> vec3<f32> {
+    let cid = cluster_meta & 0x00ffffffu;
+    let lod = (cluster_meta >> 24u) & 0xffu;
+    return meshlet_hash_rgb(cid ^ (lod * 1013904223u));
+}
+
+fn meshlet_class_rgb(cls: u32) -> vec3<f32> {
+    if cls == 1u {
+        return vec3<f32>(0.96, 0.56, 0.06);
+    }
+    if cls == 2u {
+        return vec3<f32>(0.92, 0.09, 0.52);
+    }
+    return vec3<f32>(0.06, 0.34, 0.94);
 }
 
 @vertex
@@ -368,6 +372,7 @@ fn vs_instanced_main(
     let local_normal = decode_oct_normal(unpack2x16snorm(rv.normal_oct));
     let world_normal = normalize(quat_rotate(inst.rotation, local_normal / safe_scale));
     let uv = unpack2x16float(rv.uv_f16);
+    let tint = vec3<f32>(inst.tint_r, inst.tint_g, inst.tint_b);
 
     out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
     out.world_pos = world_pos;
@@ -384,17 +389,40 @@ fn vs_instanced_main(
     out.aniso_film = base.aniso_film;
     out.lightmap_uv = uv * base.lightmap_transform.xy + base.lightmap_transform.zw;
 
-    if draw_u.debug_flags.x > 0.5 {
+    let dbg = u32(draw_u.debug_flags.x + 0.5);
+    let mat_count = max(u32(draw_u.debug_flags.z + 0.5), 1u);
+    let gmat = inst_materials[min(inst.material_index, mat_count - 1u)];
+    if dbg == 1u {
         out.color_metallic = vec4<f32>(meshlet_debug_rgb(rv.cluster_meta), 0.04);
         out.mat_params = vec4<f32>(0.52, 0.22, 1.0, 0.0);
         out.physical_params = vec4<f32>(0.0, 0.08, 0.0, 1.5);
         out.sheen_params = vec4<f32>(0.0, 0.0, 0.0, 0.5);
         out.emissive_fog_shadow_ao.x = 0.0;
+    } else if dbg == 2u {
+        out.color_metallic = vec4<f32>(meshlet_hash_rgb((pair_idx * 128u + v_idx / 3u) * 1664525u), 0.04);
+        out.mat_params = vec4<f32>(0.52, 0.22, 1.0, 0.0);
+        out.physical_params = vec4<f32>(0.0, 0.08, 0.0, 1.5);
+        out.sheen_params = vec4<f32>(0.0, 0.0, 0.0, 0.5);
+        out.emissive_fog_shadow_ao.x = 0.0;
+    } else if dbg == 3u {
+        out.color_metallic = vec4<f32>(meshlet_class_rgb(min(gmat.material_class, 2u)), 0.04);
+        out.mat_params = vec4<f32>(0.52, 0.22, 1.0, 0.0);
+        out.physical_params = vec4<f32>(0.0, 0.08, 0.0, 1.5);
+        out.sheen_params = vec4<f32>(0.0, 0.0, 0.0, 0.5);
+        out.emissive_fog_shadow_ao.x = 0.0;
+    } else if draw_u.debug_flags.y > 0.5 {
+        let em = max(gmat.emissive_metallic.xyz, vec3<f32>(0.0));
+        let max_em = max(em.x, max(em.y, em.z));
+        let base_alb = max(gmat.albedo_roughness.xyz * tint, vec3<f32>(0.0));
+        let eff_alb = select(base_alb, max(base_alb, em / max(max_em, 1e-3)), max_em > 1e-3);
+        let max_alb = max(eff_alb.x, max(eff_alb.y, max(eff_alb.z, 1e-3)));
+        out.color_metallic = vec4<f32>(eff_alb, clamp(gmat.emissive_metallic.w, 0.0, 1.0));
+        out.mat_params = vec4<f32>(clamp(gmat.albedo_roughness.w, 0.04, 1.0), base.material_params.y, 1.0, base.material_params.w);
+        out.physical_params = vec4<f32>(clamp(gmat.coat_params.x, 0.0, 1.0), clamp(gmat.coat_params.y, 0.04, 1.0), 0.0, clamp(gmat.detail_params.w, 1.0, 2.5));
+        out.sheen_params = base.sheen_params;
+        out.emissive_fog_shadow_ao.x = select(0.0, max_em / (max_alb * 1.15), max_em > 1e-3);
     } else {
-        out.color_metallic = vec4<f32>(
-            base.color_metallic.rgb * inst.tint_rgb_pad.rgb,
-            base.color_metallic.a,
-        );
+        out.color_metallic = vec4<f32>(base.color_metallic.rgb * tint, base.color_metallic.a);
         out.mat_params = base.material_params;
         out.physical_params = base.physical_params;
         out.sheen_params = base.sheen_params;
@@ -430,7 +458,10 @@ struct GpuMeshletInstance {
     pos_scale_x: vec4<f32>,
     scale_yz_max: vec4<f32>,
     rotation: vec4<f32>,
-    tint_rgb_pad: vec4<f32>,
+    tint_r: f32,
+    tint_g: f32,
+    tint_b: f32,
+    material_index: u32,
 };
 
 @group(0) @binding(0) var<uniform> du: InstancedDepthUniforms;

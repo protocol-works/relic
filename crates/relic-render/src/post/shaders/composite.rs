@@ -101,7 +101,7 @@ impl CompositeKey {
             || config.light_shafts.active()
             || froxel_active
             || config.bokeh.active()
-            || config.taa.enabled;
+            || config.temporal_active();
         let apply_ao = run_ssao && !hdr_folds_ao;
         let apply_bloom = config.bloom.enabled && config.bloom.intensity > 0.0;
         let write_luma = config.fxaa_active() || config.smaa_active();

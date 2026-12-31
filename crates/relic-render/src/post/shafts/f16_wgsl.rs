@@ -12,7 +12,6 @@ const SHAFT_BLUR_FALLOFF_2: vec2<f16> = vec2<f16>(0.1380692h, 0.1380692h);
 fn blur(center_px: vec2<i32>, axis: vec2<i32>) -> vec4<f32> {
     let c0 = textureLoad(src_tex, center_px, 0);
     let center = c0.a;
-    let inv_tol = 1.0 / (0.08 * center + 0.02);
 
     let t_m1 = textureLoad(src_tex, clamp_half(center_px - axis), 0);
     let t_p1 = textureLoad(src_tex, clamp_half(center_px + axis), 0);
@@ -20,6 +19,16 @@ fn blur(center_px: vec2<i32>, axis: vec2<i32>) -> vec4<f32> {
     let t_p2 = textureLoad(src_tex, clamp_half(center_px + axis * 2), 0);
     let t_m3 = textureLoad(src_tex, clamp_half(center_px - axis * 3), 0);
     let t_p3 = textureLoad(src_tex, clamp_half(center_px + axis * 3), 0);
+
+    let peak = max(
+        max(c0.rgb, max(t_m1.rgb, t_p1.rgb)),
+        max(max(t_m2.rgb, t_p2.rgb), max(t_m3.rgb, t_p3.rgb)),
+    );
+    if max(peak.x, max(peak.y, peak.z)) <= 0.0 {
+        return vec4<f32>(0.0, 0.0, 0.0, center);
+    }
+
+    let inv_tol = 1.0 / (0.08 * center + 0.02);
 
     let dw4 = vec4<f16>(max(
         vec4<f32>(0.0),
@@ -143,12 +152,6 @@ pub(super) const SHAFT_COMPOSITE_F16_WGSL: &str = r#"
 @fragment
 fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(in.position.xy);
-    let depth = load_depth(px);
-    if u.params2.z > 0.5 && depth >= 0.99999 {
-        return vec4<f32>(0.0);
-    }
-    let center = view_distance(depth);
-
     let pos = (vec2<f32>(px) + vec2<f32>(0.5)) * 0.5 - vec2<f32>(0.5);
     let base_f = floor(pos);
     let base = vec2<i32>(base_f);
@@ -159,9 +162,30 @@ fn fs_composite(in: FsOut) -> @location(0) vec4<f32> {
     let s01 = textureLoad(shaft_tex, clamp_half(base + vec2<i32>(0, 1)), 0);
     let s11 = textureLoad(shaft_tex, clamp_half(base + vec2<i32>(1, 1)), 0);
 
+    let peak_rgb = max(max(s00.rgb, s10.rgb), max(s01.rgb, s11.rgb));
+    if max(peak_rgb.x, max(peak_rgb.y, peak_rgb.z)) <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+
     let wx0 = 1.0 - f.x;
     let wy0 = 1.0 - f.y;
     let b = vec4<f32>(wx0 * wy0, f.x * wy0, wx0 * f.y, f.x * f.y);
+    let d_min = min(min(s00.a, s10.a), min(s01.a, s11.a));
+    let d_max = max(max(s00.a, s10.a), max(s01.a, s11.a));
+    if u.params2.z <= 0.5 && (d_max - d_min) <= (0.015 * d_min + 0.004) {
+        let bh = vec4<f16>(b);
+        let fast_rgb = vec3<f16>(s00.rgb) * bh.x
+            + vec3<f16>(s10.rgb) * bh.y
+            + vec3<f16>(s01.rgb) * bh.z
+            + vec3<f16>(s11.rgb) * bh.w;
+        return vec4<f32>(vec3<f32>(max(fast_rgb, vec3<f16>(0.0h))), 0.0);
+    }
+
+    let depth = load_depth(px);
+    if u.params2.z > 0.5 && depth >= 0.99999 {
+        return vec4<f32>(0.0);
+    }
+    let center = view_distance(depth);
     let inv_tol = 1.0 / (0.08 * center + 0.02);
     let dw = max(
         vec4<f32>(0.0),

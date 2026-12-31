@@ -12,10 +12,14 @@ mod audio_pulse;
 mod baked_light;
 mod batching;
 mod bindless_mdi;
+mod biome_scatter;
 mod camera_rigs;
 mod character_lab;
 mod character_rig;
+mod character_shading;
+mod cine_sequencer;
 mod cloud_godrays;
+mod destruction;
 mod dispersion_decals;
 mod dust_motes;
 mod dynamic_bounce;
@@ -29,9 +33,11 @@ mod grass_meadow;
 mod instancing;
 mod light_shafts;
 mod living_water;
+mod lumen_reflections;
 mod meshlet_instanced;
 mod meshlet_lod;
 mod multilayer_pbr;
+mod nanite_visbuf;
 mod navmesh_crowd;
 mod neon_crt;
 mod pbr_papers;
@@ -40,7 +46,9 @@ mod ragdoll_physics;
 mod rain_storm;
 mod reflections;
 mod restir_many_lights;
+mod sdf_shadows;
 mod sky_clouds;
+mod snow_trails;
 mod spatial_audio;
 mod spectral_caustics;
 mod spectral_materials;
@@ -52,6 +60,7 @@ mod surface_detail;
 mod surface_weathering;
 mod terrain_cdlod;
 mod text;
+mod tsr_upscale;
 mod vbgi_atmosphere;
 mod velvet_strand;
 mod vfx_particles;
@@ -74,10 +83,14 @@ pub use audio_pulse::{AudioPulse, SynthPattern};
 pub use baked_light::BakedLight;
 pub use batching::Batching;
 pub use bindless_mdi::{BindlessMdiGallery, GalleryLayout};
+pub use biome_scatter::BiomeScatterVista;
 pub use camera_rigs::{CameraRigs, RigKind};
 pub use character_lab::{CharacterArchetype, CharacterLab};
 pub use character_rig::CharacterRig;
+pub use character_shading::{CharacterIrisPreset, CharacterShading};
+pub use cine_sequencer::{CineSequencerScene, CineViewMode};
 pub use cloud_godrays::CloudGodRaysSanctuary;
+pub use destruction::{DestructionMaterial, VoronoiDestruction};
 pub use dispersion_decals::DispersionDecals;
 pub use dust_motes::DustMotesAtrium;
 pub use dynamic_bounce::DynamicBounce;
@@ -91,9 +104,11 @@ pub use grass_meadow::GrassMeadow;
 pub use instancing::Instancing;
 pub use light_shafts::LightShaftHall;
 pub use living_water::LivingWater;
+pub use lumen_reflections::LumenReflections;
 pub use meshlet_instanced::MeshletInstancedGarden;
 pub use meshlet_lod::MeshletLod;
 pub use multilayer_pbr::MultilayerPbrCourtyard;
+pub use nanite_visbuf::NaniteVisbufCourtyard;
 pub use navmesh_crowd::{CrowdScenario, NavMeshCrowd};
 pub use neon_crt::NeonCrt;
 pub use pbr_papers::PbrPapers;
@@ -102,7 +117,9 @@ pub use ragdoll_physics::{RagdollDemoMode, RagdollPhysics};
 pub use rain_storm::RainStorm;
 pub use reflections::Reflections;
 pub use restir_many_lights::RestirManyLights;
+pub use sdf_shadows::SdfShadowsPavilion;
 pub use sky_clouds::SkyClouds;
+pub use snow_trails::SnowTrailsCourtyard;
 pub use spatial_audio::SpatialAudioGallery;
 pub use spectral_caustics::SpectralCausticsAtelier;
 pub use spectral_materials::SpectralMaterials;
@@ -113,6 +130,7 @@ pub use surface_detail::SurfaceDetail;
 pub use surface_weathering::SurfaceWeatheringShowcase;
 pub use terrain_cdlod::TerrainCdlod;
 pub use text::Typography;
+pub use tsr_upscale::{FeatureTsr, FeatureTsrPreset, TsrUpscaleAtrium};
 pub use vbgi_atmosphere::VbgiAtmosphere;
 pub use velvet_strand::VelvetStrand;
 pub use vfx_particles::VfxParticlesCourtyard;
@@ -359,6 +377,42 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: VirtualTerrain::INFO,
         build: || Box::new(VirtualTerrain::new()),
+    },
+    FeatureEntry {
+        info: CineSequencerScene::INFO,
+        build: || Box::new(CineSequencerScene::new()),
+    },
+    FeatureEntry {
+        info: VoronoiDestruction::INFO,
+        build: || Box::new(VoronoiDestruction::new()),
+    },
+    FeatureEntry {
+        info: TsrUpscaleAtrium::INFO,
+        build: || Box::new(TsrUpscaleAtrium::new()),
+    },
+    FeatureEntry {
+        info: BiomeScatterVista::INFO,
+        build: || Box::new(BiomeScatterVista::new()),
+    },
+    FeatureEntry {
+        info: SnowTrailsCourtyard::INFO,
+        build: || Box::new(SnowTrailsCourtyard::new()),
+    },
+    FeatureEntry {
+        info: SdfShadowsPavilion::INFO,
+        build: || Box::new(SdfShadowsPavilion::new()),
+    },
+    FeatureEntry {
+        info: LumenReflections::INFO,
+        build: || Box::new(LumenReflections::new()),
+    },
+    FeatureEntry {
+        info: NaniteVisbufCourtyard::INFO,
+        build: || Box::new(NaniteVisbufCourtyard::new()),
+    },
+    FeatureEntry {
+        info: CharacterShading::INFO,
+        build: || Box::new(CharacterShading::new()),
     },
 ];
 
@@ -791,6 +845,38 @@ pub struct FeatureSsr {
     pub temporal: bool,
 }
 
+/// Physical thin-lens depth-of-field bokeh settings a feature scene asks its host to apply (see
+/// [`FeatureScene::bokeh`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureBokeh {
+    /// Focus plane distance in world units (meters).
+    pub focus_distance: f32,
+    /// Lens focal length in millimeters.
+    pub focal_length_mm: f32,
+    /// Lens aperture f-number (`f/N`; smaller values blur more).
+    pub aperture_fstop: f32,
+    /// Maximum blur radius as a fraction of viewport height.
+    pub max_blur: f32,
+}
+
+/// World-Space SDF + Surface Radiance Cache specular reflection settings a feature scene asks its
+/// host to apply (see [`FeatureScene::sdf_reflections`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureSdfReflections {
+    /// Whether World-Space SDF reflections are enabled.
+    pub enabled: bool,
+    /// Specular reflection radiance multiplier.
+    pub intensity: f32,
+    /// Maximum world-space sphere-trace distance in metres.
+    pub max_distance: f32,
+    /// Maximum sphere-tracing step budget per ray.
+    pub max_steps: u32,
+    /// Perceptual roughness cutoff (`0.02..=1.0`).
+    pub roughness_cutoff: f32,
+    /// Sky / horizon fallback radiance multiplier on SDF miss.
+    pub sky_fallback: f32,
+}
+
 /// Opt-in screen-space anamorphic lens flare & chromatic ghosts settings a feature scene asks
 /// its host to apply (see [`FeatureScene::lens_flare`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1050,6 +1136,12 @@ pub trait FeatureScene {
         None
     }
 
+    /// Temporal Super-Resolution (`TSR`) preset and `RCAS` sharpness the host should apply right
+    /// now, or `None` to leave TSR disabled.
+    fn tsr(&self) -> Option<FeatureTsr> {
+        None
+    }
+
     /// The tone mapping operator the host should use right now, or `None` for the host's default.
     fn tone_mapping(&self) -> Option<FeatureToneMapping> {
         None
@@ -1079,6 +1171,17 @@ pub trait FeatureScene {
 
     /// Screen-space reflection parameters the host should apply right now, if any.
     fn ssr(&self) -> Option<FeatureSsr> {
+        None
+    }
+
+    /// Physical thin-lens depth-of-field bokeh parameters the host should apply right now, if any.
+    fn bokeh(&self) -> Option<FeatureBokeh> {
+        None
+    }
+
+    /// World-Space SDF + Surface Radiance Cache reflection parameters the host should apply right
+    /// now, if any.
+    fn sdf_reflections(&self) -> Option<FeatureSdfReflections> {
         None
     }
 

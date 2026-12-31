@@ -26,8 +26,10 @@ use crate::light_clusters::{
     light_cluster_uniform_init_wgsl, light_prefix_loop_wgsl_with, wgsl_enable_directives,
 };
 use brdf::{
-    LEAN_BRDF_CORE_F16_WGSL, LEAN_BRDF_CORE_WGSL, LEAN_LIGHT_BODY_F16_WGSL, LEAN_LIGHT_BODY_WGSL,
-    LEAN_PERTURB_NORMAL_WGSL, LEAN_SHARED_LTC_ENV_WGSL, MESH_PLAIN_POINT_BODY_F16_WGSL,
+    LEAN_BRDF_CORE_F16_NO_LTC_WGSL, LEAN_BRDF_CORE_F16_WGSL, LEAN_BRDF_CORE_NO_LTC_WGSL,
+    LEAN_BRDF_CORE_WGSL, LEAN_LIGHT_BODY_CS_WGSL, LEAN_LIGHT_BODY_F16_CS_WGSL,
+    LEAN_LIGHT_BODY_F16_NO_LTC_WGSL, LEAN_LIGHT_BODY_NO_LTC_WGSL, LEAN_PERTURB_NORMAL_WGSL,
+    LEAN_SHARED_ENV_WGSL, LEAN_SHARED_LTC_ENV_WGSL, MESH_PLAIN_POINT_BODY_F16_WGSL,
 };
 
 use super::InstanceData;
@@ -47,6 +49,14 @@ pub(crate) enum MeshShadingProfile {
     /// wetness, stochastic glints, shadow catchers, and optional `@group(2)` surface detail.
     #[default]
     FullPhysical,
+    /// Pipeline-specialized Marschner / Chiang 2016 3-lobe (`R / TT / TRT`) hair fiber shader
+    /// with eumelanin/pheomelanin + dye absorption, cuticle tilt shifts, azimuthal caustics,
+    /// backlit TT forward-scattering, and Zinke dual-scattering energy compensation.
+    MarschnerHair,
+    /// Pipeline-specialized anatomical cornea/iris eye shader with Snell corneal dome refraction,
+    /// recessed iris anterior-chamber parallax, dilated pupil masking, radial iris stroma fibers,
+    /// limbus darkening, key-light concave iris bowl caustics, and wet tear-film meniscus.
+    CorneaEye,
     /// Coated and micro-surface PBR shader supporting clearcoat, wetness, Charlie velvet sheen,
     /// stochastic glints, custom dielectric IOR, and optional `@group(2)` `DetailMap` /
     /// `Parallax` / `hex_tiling`, dropping `transmission_grab`, Beer–Lambert volume absorption,
@@ -392,9 +402,11 @@ const LEAN_DITHER_SHADOW_FADE_WGSL: &str = r#"    let raw_shadow_fade = in.emiss
         if raw_shadow_fade > 0.0 {
             if ign < (1.0 - cov) {
                 discard;
+                return vec4<f32>(0.0);
             }
         } else if ign >= cov {
             discard;
+            return vec4<f32>(0.0);
         }
     }"#;
 
@@ -404,6 +416,7 @@ const LEAN_TEXTURED_SOLID_ALPHA_WGSL: &str =
 const LEAN_TEXTURED_CUTOUT_DISCARD_WGSL: &str = r#"    let alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
     if cutout_discard_test(alpha, in.packed_cutoff, duv1, duv2, u.irr_fog.y) {
         discard;
+        return vec4<f32>(0.0);
     }"#;
 
 const LEAN_TEXTURED_CUTOUT_COVERAGE_WGSL: &str = r#"    let raw_cutout_alpha = clamp(in.mat_params.z * albedo_sample.a, 0.0, 1.0);
@@ -412,6 +425,7 @@ const LEAN_TEXTURED_CUTOUT_COVERAGE_WGSL: &str = r#"    let raw_cutout_alpha = c
     );
     if unpack_alpha_cutoff(in.packed_cutoff).x > 0.0 && alpha <= 0.0 {
         discard;
+        return vec4<f32>(0.0);
     }"#;
 
 const LEAN_CUTOUT_HELPERS_WGSL: &str = r#"
@@ -539,6 +553,12 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         var primary_key_dir = vec3<f32>(-0.3958974, 0.6862222, 0.6334359);
         var primary_key_tint = vec3<f32>(1.0);
         var found_dir = false;
+        let shadow_atlas_dim = max(u.counts.z, 1.0);
+        let shadow_inv_atlas = 1.0 / shadow_atlas_dim;
+        var shadow_cs = vec2<f32>(1.0, 0.0);
+        if receive_shadow {
+            shadow_cs = shadow_ign_cs(in.clip_pos.xy);
+        }
 
 "#;
 
@@ -618,6 +638,12 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         var primary_key_dir = vec3<f32>(-0.3958974, 0.6862222, 0.6334359);
         var primary_key_tint = vec3<f32>(1.0);
         var found_dir = false;
+        let shadow_atlas_dim = max(u.counts.z, 1.0);
+        let shadow_inv_atlas = 1.0 / shadow_atlas_dim;
+        var shadow_cs = vec2<f32>(1.0, 0.0);
+        if receive_shadow {
+            shadow_cs = shadow_ign_cs(in.clip_pos.xy);
+        }
 
 "#;
 
@@ -788,6 +814,12 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         var primary_key_dir = vec3<f16>(-0.3959h, 0.6862h, 0.6334h);
         var primary_key_tint = vec3<f16>(1.0h);
         var found_dir = false;
+        let shadow_atlas_dim = max(u.counts.z, 1.0);
+        let shadow_inv_atlas = 1.0 / shadow_atlas_dim;
+        var shadow_cs = vec2<f32>(1.0, 0.0);
+        if (receive_shadow) {
+            shadow_cs = shadow_ign_cs(in.clip_pos.xy);
+        }
 
 "#;
 
@@ -871,6 +903,12 @@ fn fs_main(in: VertOut, @builtin(front_facing) front_facing: bool) -> @location(
         var primary_key_dir = vec3<f16>(-0.3959h, 0.6862h, 0.6334h);
         var primary_key_tint = vec3<f16>(1.0h);
         var found_dir = false;
+        let shadow_atlas_dim = max(u.counts.z, 1.0);
+        let shadow_inv_atlas = 1.0 / shadow_atlas_dim;
+        var shadow_cs = vec2<f32>(1.0, 0.0);
+        if (receive_shadow) {
+            shadow_cs = shadow_ign_cs(in.clip_pos.xy);
+        }
 
 "#;
 
@@ -927,6 +965,16 @@ pub(crate) fn build_lean_untextured_mesh_wgsl(solid: bool) -> String {
 /// Builds the complete WGSL module for [`MeshShadingProfile::LeanUntextured`] with optional
 /// mixed-precision `enable f16;` BRDF and `subgroupOr` cluster-mask scalarization.
 pub(crate) fn build_lean_untextured_mesh_wgsl_with(solid: bool, caps: MeshShaderCaps) -> String {
+    build_lean_untextured_mesh_wgsl_for(solid, caps, true)
+}
+
+/// [`build_lean_untextured_mesh_wgsl_with`] specialized on whether `area_lights` LTC evaluation is
+/// compiled into the shader.
+pub(crate) fn build_lean_untextured_mesh_wgsl_for(
+    solid: bool,
+    caps: MeshShaderCaps,
+    area_lights: bool,
+) -> String {
     let shadow_fade = if solid {
         LEAN_SOLID_SHADOW_FADE_WGSL
     } else {
@@ -958,25 +1006,44 @@ pub(crate) fn build_lean_untextured_mesh_wgsl_with(solid: bool, caps: MeshShader
     };
     let enables = wgsl_enable_directives(caps);
     let cluster_init = light_cluster_uniform_init_wgsl(caps.subgroups);
-    let (brdf_core, frag_head, light_body, frag_mid, point_body) = if caps.shader_f16 {
-        (
-            LEAN_BRDF_CORE_F16_WGSL,
-            LEAN_UNTEXTURED_FRAGMENT_HEAD_F16_WGSL,
-            LEAN_LIGHT_BODY_F16_WGSL,
-            LEAN_FRAGMENT_MID_F16_WGSL,
-            MESH_PLAIN_POINT_BODY_F16_WGSL,
-        )
+    let shared_env = if area_lights {
+        LEAN_SHARED_LTC_ENV_WGSL
     } else {
-        (
-            LEAN_BRDF_CORE_WGSL,
-            LEAN_UNTEXTURED_FRAGMENT_HEAD_WGSL,
-            LEAN_LIGHT_BODY_WGSL,
-            LEAN_FRAGMENT_MID_WGSL,
-            MESH_PLAIN_POINT_BODY_WGSL,
-        )
+        LEAN_SHARED_ENV_WGSL
     };
+    let (brdf_core, frag_head, light_body, frag_mid, point_body) =
+        match (caps.shader_f16, area_lights) {
+            (true, true) => (
+                LEAN_BRDF_CORE_F16_WGSL,
+                LEAN_UNTEXTURED_FRAGMENT_HEAD_F16_WGSL,
+                LEAN_LIGHT_BODY_F16_CS_WGSL,
+                LEAN_FRAGMENT_MID_F16_WGSL,
+                MESH_PLAIN_POINT_BODY_F16_WGSL,
+            ),
+            (true, false) => (
+                LEAN_BRDF_CORE_F16_NO_LTC_WGSL,
+                LEAN_UNTEXTURED_FRAGMENT_HEAD_F16_WGSL,
+                LEAN_LIGHT_BODY_F16_NO_LTC_WGSL,
+                LEAN_FRAGMENT_MID_F16_WGSL,
+                MESH_PLAIN_POINT_BODY_F16_WGSL,
+            ),
+            (false, true) => (
+                LEAN_BRDF_CORE_WGSL,
+                LEAN_UNTEXTURED_FRAGMENT_HEAD_WGSL,
+                LEAN_LIGHT_BODY_CS_WGSL,
+                LEAN_FRAGMENT_MID_WGSL,
+                MESH_PLAIN_POINT_BODY_WGSL,
+            ),
+            (false, false) => (
+                LEAN_BRDF_CORE_NO_LTC_WGSL,
+                LEAN_UNTEXTURED_FRAGMENT_HEAD_WGSL,
+                LEAN_LIGHT_BODY_NO_LTC_WGSL,
+                LEAN_FRAGMENT_MID_WGSL,
+                MESH_PLAIN_POINT_BODY_WGSL,
+            ),
+        };
     format!(
-        "{enables}{header}\n{helpers}\n{vertex}\n{}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{brdf_core}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{}{}{frag_mid}{}{LEAN_FRAGMENT_TAIL_WGSL}",
+        "{enables}{header}\n{helpers}\n{vertex}\n{}\n{shared_env}\n{brdf_core}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{}{}{frag_mid}{}{LEAN_FRAGMENT_TAIL_WGSL}",
         crate::post::TONEMAP_AGX_WGSL,
         lit_irradiance_volume_wgsl(),
         frag_head
@@ -999,6 +1066,17 @@ pub(crate) fn build_lean_textured_mesh_wgsl_with(
     solid: bool,
     coverage: bool,
     caps: MeshShaderCaps,
+) -> String {
+    build_lean_textured_mesh_wgsl_for(solid, coverage, caps, true)
+}
+
+/// [`build_lean_textured_mesh_wgsl_with`] specialized on whether `area_lights` LTC evaluation is
+/// compiled into the shader.
+pub(crate) fn build_lean_textured_mesh_wgsl_for(
+    solid: bool,
+    coverage: bool,
+    caps: MeshShaderCaps,
+    area_lights: bool,
 ) -> String {
     let (cutout, shadow_fade, helpers) = if solid {
         (
@@ -1050,25 +1128,44 @@ pub(crate) fn build_lean_textured_mesh_wgsl_with(
     };
     let enables = wgsl_enable_directives(caps);
     let cluster_init = light_cluster_uniform_init_wgsl(caps.subgroups);
-    let (brdf_core, frag_head, light_body, frag_mid, point_body) = if caps.shader_f16 {
-        (
-            LEAN_BRDF_CORE_F16_WGSL,
-            LEAN_TEXTURED_FRAGMENT_HEAD_F16_WGSL,
-            LEAN_LIGHT_BODY_F16_WGSL,
-            LEAN_FRAGMENT_MID_F16_WGSL,
-            MESH_PLAIN_POINT_BODY_F16_WGSL,
-        )
+    let shared_env = if area_lights {
+        LEAN_SHARED_LTC_ENV_WGSL
     } else {
-        (
-            LEAN_BRDF_CORE_WGSL,
-            LEAN_TEXTURED_FRAGMENT_HEAD_WGSL,
-            LEAN_LIGHT_BODY_WGSL,
-            LEAN_FRAGMENT_MID_WGSL,
-            MESH_PLAIN_POINT_BODY_WGSL,
-        )
+        LEAN_SHARED_ENV_WGSL
     };
+    let (brdf_core, frag_head, light_body, frag_mid, point_body) =
+        match (caps.shader_f16, area_lights) {
+            (true, true) => (
+                LEAN_BRDF_CORE_F16_WGSL,
+                LEAN_TEXTURED_FRAGMENT_HEAD_F16_WGSL,
+                LEAN_LIGHT_BODY_F16_CS_WGSL,
+                LEAN_FRAGMENT_MID_F16_WGSL,
+                MESH_PLAIN_POINT_BODY_F16_WGSL,
+            ),
+            (true, false) => (
+                LEAN_BRDF_CORE_F16_NO_LTC_WGSL,
+                LEAN_TEXTURED_FRAGMENT_HEAD_F16_WGSL,
+                LEAN_LIGHT_BODY_F16_NO_LTC_WGSL,
+                LEAN_FRAGMENT_MID_F16_WGSL,
+                MESH_PLAIN_POINT_BODY_F16_WGSL,
+            ),
+            (false, true) => (
+                LEAN_BRDF_CORE_WGSL,
+                LEAN_TEXTURED_FRAGMENT_HEAD_WGSL,
+                LEAN_LIGHT_BODY_CS_WGSL,
+                LEAN_FRAGMENT_MID_WGSL,
+                MESH_PLAIN_POINT_BODY_WGSL,
+            ),
+            (false, false) => (
+                LEAN_BRDF_CORE_NO_LTC_WGSL,
+                LEAN_TEXTURED_FRAGMENT_HEAD_WGSL,
+                LEAN_LIGHT_BODY_NO_LTC_WGSL,
+                LEAN_FRAGMENT_MID_WGSL,
+                MESH_PLAIN_POINT_BODY_WGSL,
+            ),
+        };
     format!(
-        "{enables}{header}\n{LEAN_MATERIAL_GROUP_WGSL}\n{LIGHTMAP_WGSL}\n{wind_helpers}\n{vertex}\n{}\n{LEAN_SHARED_LTC_ENV_WGSL}\n{brdf_core}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{helpers}\n{}{}{frag_mid}{}{LEAN_FRAGMENT_TAIL_WGSL}",
+        "{enables}{header}\n{LEAN_MATERIAL_GROUP_WGSL}\n{LIGHTMAP_WGSL}\n{wind_helpers}\n{vertex}\n{}\n{shared_env}\n{brdf_core}\n{LEAN_PERTURB_NORMAL_WGSL}\n{SHADOW_SAMPLING_WGSL}\n{SPOT_GOBO_WGSL}\n{LIGHT_CLUSTER_WGSL}\n{}\n{helpers}\n{}{}{frag_mid}{}{LEAN_FRAGMENT_TAIL_WGSL}",
         crate::post::TONEMAP_AGX_WGSL,
         lit_irradiance_volume_wgsl(),
         frag_head

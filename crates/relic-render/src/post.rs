@@ -67,6 +67,8 @@ mod rain;
 #[cfg(feature = "weather-rain")]
 mod rain_wgsl;
 mod render_pass;
+pub(crate) mod sdf_reflections;
+mod sdf_reflections_wgsl;
 mod sgsr_f16_wgsl;
 pub(crate) mod sgsr_wgsl;
 mod shaders;
@@ -77,6 +79,7 @@ mod shafts_wgsl;
 mod smaa;
 mod ssao;
 mod ssao_bent;
+mod ssao_uniforms;
 mod ssr;
 mod ssr_surface;
 mod ssr_surface_detail_wgsl;
@@ -94,6 +97,10 @@ pub(crate) fn ssr_surface_wgsl_sources() -> Vec<(&'static str, String)> {
         ),
     ]
 }
+#[cfg(test)]
+pub(crate) fn sdf_reflections_wgsl_sources() -> Vec<(&'static str, String)> {
+    sdf_reflections::cross_backend_wgsl_sources()
+}
 mod ssr_wgsl;
 #[cfg(feature = "pbr-sss")]
 mod sss;
@@ -107,6 +114,9 @@ mod taa_velocity;
 mod taa_watch;
 mod taa_wgsl;
 mod taa_wgsl_f16;
+mod tsr;
+mod tsr_stage;
+mod tsr_wgsl;
 mod upscale;
 mod upscale_pass;
 mod vbgi;
@@ -153,6 +163,7 @@ pub(crate) use render_pass::RenderPasses;
 pub use render_pass::{
     RenderPassFrame, RenderPassHook, RenderPassId, RenderPassSetup, RenderPassStage,
 };
+pub use sdf_reflections::{MAX_SDF_REFLECTION_STEPS, SdfReflectionsConfig};
 pub(crate) use shaders::TONEMAP_AGX_WGSL;
 pub use shafts::{
     LightShaftConfig, LightShaftLights, LightShaftSources, MAX_LIGHT_SHAFT_LIGHTS,
@@ -168,6 +179,14 @@ pub use stbn::{STBN_LUT_FORMAT, STBN_LUT_SIZE, stbn_tile_rgba8};
 pub(crate) use taa::is_camera_cut;
 pub use taa::{MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES, TAA_REACTIVE_MASK_FORMAT, TaaConfig};
 pub(crate) use taa_velocity::{TaaPrevInstance, TaaVelocityPipeline};
+pub use tsr::{
+    DEFAULT_TSR_BASE_JITTER_PHASES, DEFAULT_TSR_DISOCCLUSION_BOOST,
+    DEFAULT_TSR_HISTORY_CLAMP_GAMMA, DEFAULT_TSR_SHARPNESS, MAX_TSR_JITTER_PHASES,
+    MIN_TSR_RENDER_SCALE, TsrConfig, TsrPreset,
+};
+pub use tsr_stage::TsrStage;
+#[cfg(test)]
+pub(crate) use tsr_wgsl::tsr_wgsl_sources;
 pub use upscale::{DEFAULT_UPSCALE_SHARPNESS, SpatialUpscalePass, UpscaleConfig, UpscaleFilter};
 pub(crate) use upscale::{sanitize_render_scale, scaled_extent};
 
@@ -398,7 +417,9 @@ impl EffectComposer {
             samples,
             foveated: false,
         };
-        let hdr_target = OffscreenTarget::new(device, width, height, hdr_formats);
+        let output_size = (width.max(1), height.max(1));
+        let (hdr_w, hdr_h) = Self::initial_hdr_size(output_size, &config);
+        let hdr_target = OffscreenTarget::new(device, hdr_w, hdr_h, hdr_formats);
 
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("relic-post-linear-sampler"),
@@ -626,7 +647,7 @@ impl EffectComposer {
             device: device.clone(),
             pipeline_cache: cache.cloned(),
             config,
-            output_size: (hdr_target.width(), hdr_target.height()),
+            output_size,
             render_scale: 1.0,
             hdr_target,
             targets_released: false,
@@ -983,6 +1004,7 @@ impl EffectComposer {
             self.attachments.outline = None;
         }
         self.release_disabled_lazy_stages();
+        self.sync_render_scale_on_config_change();
     }
 
     /// Resizes for an output of `(width, height)` (clamped to `>= 1`) and invalidates cached
@@ -1504,7 +1526,7 @@ mod tests {
 
     #[test]
     fn post_process_gpu_uniform_layouts_are_16_byte_aligned_and_configs_build() {
-        assert_eq!(std::mem::size_of::<SsaoUniforms>(), 336);
+        assert_eq!(std::mem::size_of::<SsaoUniforms>(), 432);
         assert_eq!(std::mem::size_of::<SsaoUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<BloomPassUniforms>(), 32);
         assert_eq!(std::mem::size_of::<BloomPassUniforms>() % 16, 0);

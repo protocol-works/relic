@@ -46,6 +46,8 @@ pub(super) struct LitFrameState {
     pub(super) froxel_lights: FroxelFogLights,
     /// Active projected spotlight gobo texture or multi-gobo atlas for volumetric beams.
     pub(super) gobo_binding: Option<SpotGoboBinding>,
+    /// Whether the prepared frame's active `SceneLighting::lights` contains any LTC area light.
+    pub(super) has_area_lights: bool,
     /// Optional renderer-managed dynamic 1-bounce VPL point lights (`--features dynamic-bounce`).
     #[cfg(feature = "dynamic-bounce")]
     pub(super) dynamic_bounce_lights: Vec<relic_core::PointLight>,
@@ -283,6 +285,7 @@ impl Renderer {
     ) {
         #[cfg(feature = "virtual-shadows")]
         let vsm_primary = self.uses_virtual_shadows_for_primary_sun(scene);
+        let sdf_primary = self.uses_sdf_shadows_for_primary_sun(scene);
         let directionals =
             std::iter::once(&scene.directional_light).chain(scene.extra_directional_lights());
         for (dir_idx, light) in directionals.enumerate() {
@@ -300,8 +303,10 @@ impl Renderer {
                 lighting.lights.push(gpu_light);
                 continue;
             }
-            #[cfg(not(feature = "virtual-shadows"))]
-            let _ = dir_idx;
+            if dir_idx == 0 && sdf_primary {
+                lighting.lights.push(gpu_light);
+                continue;
+            }
             if let Some((center, radius)) = fit
                 && Self::casts(light)
                 && *assignment_count < MAX_SHADOW_MAPS
@@ -827,6 +832,7 @@ impl Renderer {
             &mut lighting.light_gobo_slots,
         );
         self.lit_frame.gobo_binding = gobo.clone();
+        self.lit_frame.has_area_lights = lighting.lights.iter().any(|l| l.pos_kind[3] >= 3.5);
         self.shaft_lights = LightShaftLights::from_lighting(lighting);
         self.lit_frame.froxel_lights = FroxelFogLights::from_lighting(lighting);
         // Offscreen views render at their own resolution, unbiased.

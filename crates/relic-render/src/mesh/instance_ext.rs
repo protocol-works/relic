@@ -392,6 +392,13 @@ impl InstanceData {
         } else {
             instance
         };
+        let instance = if let Some(hair) = m.marschner_hair {
+            instance.with_marschner_hair_oriented(hair, m.anisotropy_rotation)
+        } else if let Some(eye) = m.eye {
+            instance.with_eye(eye)
+        } else {
+            instance
+        };
         let instance = if m.emissive < 0.0 {
             instance.emissive()
         } else {
@@ -586,6 +593,87 @@ impl InstanceData {
             p.tangent_rotation.sin(),
             pack_strand_primary(p.primary_shift, p.primary_gloss, p.primary_strength),
             pack_strand_secondary(p.secondary_shift, p.secondary_gloss),
+        ];
+        self
+    }
+
+    /// Encodes physically-based [`relic_core::MarschnerHairParams`] into the existing 192-byte
+    /// [`InstanceData`] layout at full 32-bit float precision (preserving any UV tangent rotation
+    /// previously configured via [`Self::with_anisotropy`], or defaulting to `+U`).
+    #[inline]
+    #[must_use]
+    pub fn with_marschner_hair(mut self, hair: relic_core::MarschnerHairParams) -> Self {
+        let [dx, dy] = [self.aniso_film[0], self.aniso_film[1]];
+        let len2 = dx * dx + dy * dy;
+        let dir = if len2 > 1e-8 && len2.is_finite() {
+            let inv = len2.sqrt().recip();
+            [dx * inv, dy * inv]
+        } else {
+            [1.0, 0.0]
+        };
+        self = self.with_marschner_hair_oriented(hair, 0.0);
+        self.aniso_film[0] = dir[0];
+        self.aniso_film[1] = dir[1];
+        self
+    }
+
+    /// Encodes [`relic_core::MarschnerHairParams`] with explicit UV fiber tangent `rotation`
+    /// (in radians counter-clockwise from `+U`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_marschner_hair_oriented(
+        mut self,
+        hair: relic_core::MarschnerHairParams,
+        rotation: f32,
+    ) -> Self {
+        let p = hair.clamped();
+        let rot = if rotation.is_finite() { rotation } else { 0.0 };
+        let (sin_r, cos_r) = rot.sin_cos();
+        self.color_metallic[3] = p.melanin;
+        self.physical_params = [
+            p.melanin_redness,
+            p.azimuthal_roughness,
+            p.multi_scatter,
+            p.ior,
+        ];
+        self.sheen_params = [p.dye_color[0], p.dye_color[1], p.dye_color[2], p.roughness];
+        // Store `cuticle_tilt` in `aniso_film[2]` rather than `shadow_flags[3]` because
+        // `Renderer` updates `shadow_flags[3]` per-draw via `set_volume_thickness`.
+        self.aniso_film = [cos_r, sin_r, p.cuticle_tilt, 0.0];
+        self
+    }
+
+    /// Encodes physically-based [`relic_core::EyeParams`] into the existing 192-byte
+    /// [`InstanceData`] layout at full 32-bit float precision (zero extra bytes).
+    #[inline]
+    #[must_use]
+    pub fn with_eye(mut self, eye: relic_core::EyeParams) -> Self {
+        let p = eye.clamped();
+        self.color_metallic = [
+            p.sclera_color[0],
+            p.sclera_color[1],
+            p.sclera_color[2],
+            p.wetness,
+        ];
+        self.physical_params = [
+            p.pupil_radius,
+            p.iris_radius,
+            p.limbus_darkness,
+            p.cornea_ior,
+        ];
+        self.sheen_params = [
+            p.iris_color[0],
+            p.iris_color[1],
+            p.iris_color[2],
+            p.caustic_intensity,
+        ];
+        // Store `iris_depth` in `volume_iridescence[3]` so `set_volume_thickness` on
+        // `shadow_flags[3]` never overwrites it.
+        self.volume_iridescence = [
+            p.iris_outer_color[0],
+            p.iris_outer_color[1],
+            p.iris_outer_color[2],
+            p.iris_depth,
         ];
         self
     }
@@ -848,5 +936,46 @@ mod tests {
             (inst.volume_iridescence[3] - (-2.2)).abs() < 1e-5,
             "sentinel + velvet_fuzz encoded in volume_iridescence[3]"
         );
+    }
+
+    #[test]
+    fn marschner_hair_and_eye_pack_full_precision_fields_within_192_byte_instance() {
+        assert_eq!(std::mem::size_of::<InstanceData>(), 192);
+        let hair = relic_core::MarschnerHairParams::auburn();
+        let hair_mat = StandardMaterial::dielectric_hex(0xffffff, 0.3)
+            .with_anisotropy(1.0, std::f32::consts::FRAC_PI_2)
+            .with_marschner_hair(hair);
+        let hi = InstanceData::for_material(
+            &hair_mat,
+            true,
+            Vec3::ZERO,
+            (Vec3::ONE, Vec3::ONE),
+            Quat::IDENTITY,
+        );
+        assert!((hi.color_metallic[3] - hair.melanin).abs() < 1e-6);
+        assert!((hi.aniso_film[2] - hair.cuticle_tilt).abs() < 1e-6);
+        assert!((hi.physical_params[0] - hair.melanin_redness).abs() < 1e-6);
+        assert!((hi.physical_params[3] - hair.ior).abs() < 1e-6);
+        assert!((hi.sheen_params[3] - hair.roughness).abs() < 1e-6);
+        assert!(hi.aniso_film[0].abs() < 1e-5 && (hi.aniso_film[1] - 1.0).abs() < 1e-5);
+
+        let eye = relic_core::EyeParams::emerald().with_pupil_radius(0.33);
+        let eye_mat = StandardMaterial::default().with_eye(eye);
+        let mut ei = InstanceData::for_material(
+            &eye_mat,
+            true,
+            Vec3::ZERO,
+            (Vec3::ONE, Vec3::ONE),
+            Quat::IDENTITY,
+        );
+        // Simulate Renderer's per-draw `set_volume_thickness` and verify `iris_depth` survives.
+        ei.set_volume_thickness(0.5);
+        assert_eq!(&ei.color_metallic[..3], &eye.sclera_color);
+        assert!((ei.color_metallic[3] - eye.wetness).abs() < 1e-6);
+        assert!((ei.volume_iridescence[3] - eye.iris_depth).abs() < 1e-6);
+        assert!((ei.physical_params[0] - 0.33).abs() < 1e-6);
+        assert!((ei.physical_params[3] - 1.376).abs() < 1e-6);
+        assert_eq!(&ei.sheen_params[..3], &eye.iris_color);
+        assert_eq!(&ei.volume_iridescence[..3], &eye.iris_outer_color);
     }
 }

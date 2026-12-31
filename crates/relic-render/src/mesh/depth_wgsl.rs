@@ -36,6 +36,7 @@ pub(crate) enum OpaqueColorMode {
 pub(crate) struct MeshColorMode {
     pub(crate) opaque: OpaqueColorMode,
     pub(crate) profile: MeshShadingProfile,
+    pub(crate) area_lights: bool,
 }
 
 impl OpaqueColorMode {
@@ -53,11 +54,29 @@ impl MeshColorMode {
     pub(crate) const STANDARD: Self = Self {
         opaque: OpaqueColorMode::Standard,
         profile: MeshShadingProfile::FullPhysical,
+        area_lights: true,
     };
 
     #[inline]
     pub(crate) const fn new(opaque: OpaqueColorMode, profile: MeshShadingProfile) -> Self {
-        Self { opaque, profile }
+        Self {
+            opaque,
+            profile,
+            area_lights: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn with_area_lights(mut self, area_lights: bool) -> Self {
+        self.area_lights = area_lights;
+        self
+    }
+
+    #[cfg(feature = "compute")]
+    #[inline]
+    pub(crate) const fn with_opaque(mut self, opaque: OpaqueColorMode) -> Self {
+        self.opaque = opaque;
+        self
     }
 }
 

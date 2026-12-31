@@ -1,20 +1,47 @@
 //! Early-exit 4-wide SIMD occlusion traversal for [`super::WideTree`].
 
-use glam::{Vec3, Vec4};
+use glam::{Vec3A, Vec4};
 
 use super::{
-    BARY_EPS, DET_EPS, LEAF_BIT, LEAF_FIRST_BITS, LEAF_FIRST_MASK, STACK_CAP, WIDTH, WideTree,
-    cross, dot, simd_madd,
+    BARY_EPS, DET_EPS, INLINE_STACK_CAP, LEAF_BIT, LEAF_FIRST_BITS, LEAF_FIRST_MASK, WIDTH,
+    WideTree, cross, dot, simd_madd,
 };
 use crate::camera::Ray;
 
+#[inline]
 pub(super) fn traverse_occluded<const CULL_BACKFACES: bool>(
     tree: &WideTree,
     ray: &Ray,
-    inv_dir: Vec3,
-    neg_o_inv: Vec3,
+    inv_dir: Vec3A,
+    neg_o_inv: Vec3A,
     max_t: f32,
 ) -> bool {
+    let oct = usize::from(inv_dir.x < 0.0)
+        | (usize::from(inv_dir.y < 0.0) << 1)
+        | (usize::from(inv_dir.z < 0.0) << 2);
+    match oct & 7 {
+        0 => traverse_occluded_oct::<CULL_BACKFACES, 0>(tree, ray, inv_dir, neg_o_inv, max_t),
+        1 => traverse_occluded_oct::<CULL_BACKFACES, 1>(tree, ray, inv_dir, neg_o_inv, max_t),
+        2 => traverse_occluded_oct::<CULL_BACKFACES, 2>(tree, ray, inv_dir, neg_o_inv, max_t),
+        3 => traverse_occluded_oct::<CULL_BACKFACES, 3>(tree, ray, inv_dir, neg_o_inv, max_t),
+        4 => traverse_occluded_oct::<CULL_BACKFACES, 4>(tree, ray, inv_dir, neg_o_inv, max_t),
+        5 => traverse_occluded_oct::<CULL_BACKFACES, 5>(tree, ray, inv_dir, neg_o_inv, max_t),
+        6 => traverse_occluded_oct::<CULL_BACKFACES, 6>(tree, ray, inv_dir, neg_o_inv, max_t),
+        _ => traverse_occluded_oct::<CULL_BACKFACES, 7>(tree, ray, inv_dir, neg_o_inv, max_t),
+    }
+}
+
+fn traverse_occluded_oct<const CULL_BACKFACES: bool, const OCT: usize>(
+    tree: &WideTree,
+    ray: &Ray,
+    inv_dir: Vec3A,
+    neg_o_inv: Vec3A,
+    max_t: f32,
+) -> bool {
+    let sx = OCT & 1;
+    let sy = (OCT >> 1) & 1;
+    let sz = (OCT >> 2) & 1;
+
     let nodes = tree.nodes.as_slice();
     let packets = tree.packets.as_slice();
     let dir = ray.dir;
@@ -40,12 +67,9 @@ pub(super) fn traverse_occluded<const CULL_BACKFACES: bool>(
     let bary_lo = Vec4::splat(-BARY_EPS);
     let bary_hi = Vec4::splat(1.0 + BARY_EPS);
 
-    let sx = usize::from(inv_dir.x < 0.0);
-    let sy = usize::from(inv_dir.y < 0.0);
-    let sz = usize::from(inv_dir.z < 0.0);
-
-    let mut stack = [0_u32; STACK_CAP];
+    let mut stack = [0_u32; INLINE_STACK_CAP];
     let mut sp = 0_usize;
+    let mut overflow: Vec<u32> = Vec::new();
     let mut cur_child = 0_u32;
 
     'traverse: loop {
@@ -66,21 +90,29 @@ pub(super) fn traverse_occluded<const CULL_BACKFACES: bool>(
             let mut mask = hit.bitmask();
 
             if mask == 0 {
-                if sp == 0 {
+                if let Some(top) = overflow.pop() {
+                    cur_child = top;
+                } else if sp > 0 {
+                    sp -= 1;
+                    cur_child = stack[sp];
+                } else {
                     return false;
                 }
-                sp -= 1;
-                cur_child = stack[sp];
                 continue 'traverse;
             }
             let first_lane = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             let next_child = node.child[first_lane];
-            while mask != 0 && sp < stack.len() {
+            while mask != 0 {
                 let lane = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                stack[sp] = node.child[lane];
-                sp += 1;
+                let c = node.child[lane];
+                if sp < INLINE_STACK_CAP {
+                    stack[sp] = c;
+                    sp += 1;
+                } else {
+                    overflow.push(c);
+                }
             }
             cur_child = next_child;
         }
@@ -94,6 +126,15 @@ pub(super) fn traverse_occluded<const CULL_BACKFACES: bool>(
             for packet in leaf_packets {
                 let pvec = cross(dir4, packet.e2);
                 let det = dot(packet.e1, pvec);
+                let det_ok = if CULL_BACKFACES {
+                    let ok = det.cmpgt(det_eps);
+                    if ok.bitmask() == 0 {
+                        continue;
+                    }
+                    ok
+                } else {
+                    det.abs().cmpgt(det_eps)
+                };
                 let tvec = [
                     origin4[0] - packet.a[0],
                     origin4[1] - packet.a[1],
@@ -108,7 +149,7 @@ pub(super) fn traverse_occluded<const CULL_BACKFACES: bool>(
                 };
                 let lo = pos_det * bary_lo;
                 let hi = pos_det * bary_hi;
-                let u_ok = pos_det.cmpgt(det_eps) & u_num.cmpge(lo) & u_num.cmple(hi);
+                let u_ok = det_ok & u_num.cmpge(lo) & u_num.cmple(hi);
                 if u_ok.bitmask() == 0 {
                     continue;
                 }
@@ -134,10 +175,13 @@ pub(super) fn traverse_occluded<const CULL_BACKFACES: bool>(
             }
         }
 
-        if sp == 0 {
+        if let Some(top) = overflow.pop() {
+            cur_child = top;
+        } else if sp > 0 {
+            sp -= 1;
+            cur_child = stack[sp];
+        } else {
             return false;
         }
-        sp -= 1;
-        cur_child = stack[sp];
     }
 }

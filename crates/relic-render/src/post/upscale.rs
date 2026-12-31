@@ -224,17 +224,34 @@ impl EffectComposer {
         self.render_scale
     }
 
+    /// Effective per-axis internal render scale: [`crate::TsrConfig::render_scale`] when Temporal
+    /// Super-Resolution is enabled, [`Self::render_scale`] when TAA or spatial upscaling is
+    /// enabled, and `1.0` otherwise.
+    #[inline]
+    #[must_use]
+    pub fn effective_render_scale(&self) -> f32 {
+        if self.config.tsr.enabled {
+            self.config.tsr.render_scale()
+        } else if self.config.upscales() {
+            self.render_scale
+        } else {
+            1.0
+        }
+    }
+
     /// Sizes the composer for an output of `(width, height)` (clamped to `>= 1`): the HDR scene
-    /// target is the output size, or the output scaled by [`Self::render_scale`] while temporal or
-    /// spatial upscaling is enabled ([`super::PostProcessConfig::upscales`]). Reallocates and
-    /// invalidates cached attachments only when a size changes, and returns `true` if it did.
+    /// target is the output size, or the output scaled by [`Self::effective_render_scale`] while
+    /// TSR, temporal TAA upscaling, or spatial upscaling is enabled
+    /// ([`super::PostProcessConfig::upscales`]). Reallocates and invalidates cached attachments
+    /// only when a size changes, and returns `true` if it did.
     pub fn ensure_output_size(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
         self.targets_released = false;
         let output = (width.max(1), height.max(1));
-        let (w, h) = if self.config.upscales() {
+        let scale = self.effective_render_scale();
+        let (w, h) = if self.config.upscales() && scale < 1.0 {
             (
-                scaled_extent(output.0, self.render_scale),
-                scaled_extent(output.1, self.render_scale),
+                scaled_extent(output.0, scale),
+                scaled_extent(output.1, scale),
             )
         } else {
             output
@@ -264,19 +281,23 @@ impl EffectComposer {
     }
 
     /// Whether TAA upscales this composer's frames: it is enabled with
-    /// [`super::TaaConfig::upscale`] and the scene renders below the output size.
+    /// [`super::TaaConfig::upscale`] (and not superseded by TSR) and the scene renders below the
+    /// output size.
     #[must_use]
     pub fn taa_upscaling(&self) -> bool {
-        self.config.taa.upscales() && self.hdr_size() != self.output_size
+        !self.config.tsr.enabled
+            && self.config.taa.upscales()
+            && self.hdr_size() != self.output_size
     }
 
     /// Whether single-pass spatial upscaling (`SGSR 1` / `Bilinear`) reconstructs
     /// [`Self::output_size`] from a smaller [`Self::hdr_target`] (active when
-    /// [`UpscaleConfig::upscales`] is enabled, TAA temporal upscaling is not already upscaling in
-    /// HDR, and the scene renders below the output size).
+    /// [`UpscaleConfig::upscales`] is enabled, TSR and TAA temporal upscaling are not already
+    /// upscaling in HDR, and the scene renders below the output size).
     #[must_use]
     pub fn spatial_upscaling(&self) -> bool {
-        !self.config.taa.upscales()
+        !self.config.tsr.enabled
+            && !self.config.taa.upscales()
             && self.config.upscale.upscales()
             && self.hdr_size() != self.output_size
     }
@@ -332,10 +353,10 @@ impl EffectComposer {
         (w as f32 * h as f32) / (ow as f32 * oh as f32)
     }
 
-    /// Size of the TAA resolve's output: the output size while TAA upscales, the HDR size
-    /// otherwise.
+    /// Size of the temporal resolve's output: the output size while TSR is active or TAA upscales,
+    /// the HDR size otherwise.
     pub(super) fn taa_output_size(&self) -> (u32, u32) {
-        if self.taa_upscaling() {
+        if self.config.tsr.enabled || self.taa_upscaling() {
             self.output_size
         } else {
             self.hdr_size()

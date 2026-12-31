@@ -18,8 +18,17 @@ use relic_core::{FogVolume, VolumetricFogConfig};
 use super::SubsurfaceConfig;
 use super::{
     BokehConfig, ContactShadowConfig, FroxelFogConfig, LightShaftConfig, PostProcessConfig,
-    RadianceCascadesConfig, SsaoConfig, SsrConfig, TaaConfig,
+    RadianceCascadesConfig, SdfReflectionsConfig, SsaoConfig, SsrConfig, TaaConfig, TsrPreset,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TsrAccumUpstream {
+    enabled: bool,
+    preset: TsrPreset,
+    jitter_phase_count: u32,
+    history_clamp_gamma: f32,
+    disocclusion_boost: f32,
+}
 
 /// The settings of the post stages whose output the resolve accumulates: ambient occlusion,
 /// contact shadows, Radiance Cascades, screen-space reflections, light shafts and depth of field
@@ -33,10 +42,12 @@ pub(super) struct UpstreamConfig {
     subsurface: SubsurfaceConfig,
     radiance_cascades: Option<RadianceCascadesConfig>,
     ssr: SsrConfig,
+    sdf_reflections: SdfReflectionsConfig,
     light_shafts: LightShaftConfig,
     froxel_fog: Option<FroxelFogConfig>,
     bokeh: BokehConfig,
     taa: TaaConfig,
+    tsr: TsrAccumUpstream,
 }
 
 impl UpstreamConfig {
@@ -51,10 +62,12 @@ impl UpstreamConfig {
             outline: _,
             contact_shadows,
             ssr,
+            sdf_reflections,
             light_shafts,
             bokeh,
             smaa: _,
             taa,
+            tsr,
             upscale: _,
             film_grain: _,
             vignette: _,
@@ -77,10 +90,18 @@ impl UpstreamConfig {
             subsurface,
             radiance_cascades,
             ssr,
+            sdf_reflections,
             light_shafts,
             froxel_fog,
             bokeh,
             taa,
+            tsr: TsrAccumUpstream {
+                enabled: tsr.enabled,
+                preset: tsr.preset,
+                jitter_phase_count: tsr.jitter_phase_count,
+                history_clamp_gamma: tsr.history_clamp_gamma,
+                disocclusion_boost: tsr.disocclusion_boost,
+            },
         }
     }
 }
@@ -142,6 +163,9 @@ pub(super) struct SceneWatch {
     #[cfg(feature = "virtual-shadows")]
     virtual_shadows: Option<relic_core::VirtualShadowConfig>,
     restir_di: Option<relic_core::RestirDiConfig>,
+    global_sdf: Option<(u64, relic_core::GlobalSdfConfig)>,
+    surface_cache: Option<relic_core::SurfaceCacheConfig>,
+    surface_proxies: Vec<relic_core::SurfaceProxy>,
     fog: Option<Fog>,
     extra_directional: Vec<DirectionalLight>,
     points: Vec<PointLight>,
@@ -233,6 +257,13 @@ impl SceneWatch {
             changed |= update(&mut self.virtual_shadows, scene.virtual_shadows().copied());
         }
         changed |= update(&mut self.restir_di, scene.restir_di);
+        let global_sdf = scene
+            .global_sdf
+            .as_ref()
+            .map(|v| (v.content_id(), v.config));
+        changed |= update(&mut self.global_sdf, global_sdf);
+        changed |= update(&mut self.surface_cache, scene.surface_cache);
+        changed |= update_list(&mut self.surface_proxies, scene.surface_proxies());
         changed |= update(&mut self.fog, scene.fog);
         changed |= update_list(
             &mut self.extra_directional,

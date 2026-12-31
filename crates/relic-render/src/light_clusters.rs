@@ -33,8 +33,9 @@ pub(crate) use gpu::supports_gpu_light_clusters;
 pub(crate) use wgsl::wgsl_enable_directives_for_target;
 pub(crate) use wgsl::{
     LIGHT_CLUSTER_WGSL, MeshShaderCaps, coated_light_point_tail_loop_wgsl,
-    lean_light_point_tail_loop_wgsl_with, light_cluster_uniform_init_wgsl,
-    light_point_tail_loop_wgsl_with, light_prefix_loop_wgsl_with, wgsl_enable_directives,
+    custom_light_point_tail_loop_wgsl, lean_light_point_tail_loop_wgsl_with,
+    light_cluster_uniform_init_wgsl, light_point_tail_loop_wgsl_with, light_prefix_loop_wgsl_with,
+    wgsl_enable_directives,
 };
 #[cfg(feature = "skinned")]
 pub(crate) use wgsl::{light_point_tail_loop_wgsl, light_prefix_loop_wgsl};

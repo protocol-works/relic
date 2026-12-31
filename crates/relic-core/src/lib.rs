@@ -72,6 +72,7 @@ pub mod color_hook;
 pub mod cull;
 pub mod curve;
 pub mod decal;
+pub mod deformable;
 mod draws_like;
 #[cfg(feature = "dust-motes")]
 pub mod dust_motes;
@@ -83,6 +84,7 @@ pub mod environment;
 pub mod extrude;
 pub mod font;
 pub mod footprint;
+pub mod fracture;
 pub mod geometry;
 pub mod geometry_video;
 pub mod gizmo;
@@ -113,11 +115,15 @@ pub mod origin;
 mod parallel;
 pub mod ply;
 pub mod png;
+pub mod radiance_cache;
 #[cfg(feature = "weather-rain")]
 pub mod rain;
 pub mod raycast;
 pub mod restir_di;
+pub mod scatter;
 pub mod scene;
+pub mod sdf_volume;
+pub mod sequencer;
 pub mod shape;
 pub mod skin;
 pub mod splat;
@@ -177,7 +183,10 @@ pub use bundle::{
     MAX_BUNDLE_NAME_LEN, MeshEncoding, MeshSectionInfo, MeshletSummary, TextureSectionInfo,
     crc32_checksum, fnv1a_64,
 };
-pub use bvh::{Bvh, BvhStats, BvhTraverseStats, raycast_aabb_distance};
+pub use bvh::{
+    Bvh, BvhStats, BvhTraverseStats, closest_point_on_triangle, point_aabb_distance_sq,
+    raycast_aabb_distance,
+};
 pub use camera::{Camera, OrthographicCamera, PerspectiveCamera, Projection, Ray};
 pub use caustics::{
     CAUSTIC_INV_LAMBDA_UM2, CAUSTIC_WAVELENGTH_NM, CausticConfig, CausticEmitter,
@@ -198,6 +207,12 @@ pub use curve::{
 pub use decal::{
     DEFAULT_DECAL_NORMAL_OFFSET, Decal, DecalEntry, DecalGeometry, DecalMode, DecalProjector,
     decal_mesh,
+};
+pub use deformable::{
+    DEFAULT_DEFORMABLE_MESH_SUBDIVISIONS, DEFAULT_DEFORMABLE_RESOLUTION, DeformImprint,
+    DeformableSurfaceConfig, DeformableSurfaceField, DeformableSurfacePreset,
+    MAX_DEFORMABLE_MESH_SUBDIVISIONS, MAX_DEFORMABLE_RESOLUTION, MIN_DEFORMABLE_MESH_SUBDIVISIONS,
+    MIN_DEFORMABLE_RESOLUTION,
 };
 #[cfg(feature = "dust-motes")]
 pub use dust_motes::{
@@ -225,6 +240,10 @@ pub use extrude::{
 };
 pub use font::{Font, FontError, GlyphId, GlyphOutline, GlyphPoint, load_font_from_path};
 pub use footprint::{FootprintLedger, SceneFootprint};
+pub use fracture::{
+    ConvexFace, ConvexPolyhedron, FractureBond, FractureConfig, FracturePattern, FractureShard,
+    VoronoiFracturer,
+};
 pub use geometry::{
     BoxGeometry, CapsuleGeometry, ConeGeometry, CylinderGeometry, Geometry, MeshData,
     PlaneGeometry, SphereGeometry, TorusGeometry, Vertex, box_mesh, capsule_mesh, cone_mesh,
@@ -263,19 +282,20 @@ pub use lod::{Lod, LodEntry, LodLevel, LodSelection, LodThreshold, projected_scr
 pub use material::StrandParams;
 pub use material::{
     AmbientLight, BlendMode, DEFAULT_ALPHA_MIP_SCALE, DETAIL_NEUTRAL, DetailMap, DirectionalLight,
-    Fog, HemisphereLight, LayerBlendMode, MAX_PARALLAX_STEPS, Material, MaterialLayer,
-    MaterialLayerBlend, MeshPhysicalMaterial, PARALLAX_MIN_COS, Parallax, PhysicalMaterial,
-    PointLight, ShaderMaterial, SpotLight, StandardMaterial, SurfaceWeathering,
+    EyeParams, Fog, HemisphereLight, LayerBlendMode, MAX_PARALLAX_STEPS, MarschnerHairParams,
+    Material, MaterialLayer, MaterialLayerBlend, MeshPhysicalMaterial, PARALLAX_MIN_COS, Parallax,
+    PhysicalMaterial, PointLight, ShaderMaterial, SpotLight, StandardMaterial, SurfaceWeathering,
     blend_detail_normal, decode_detail_normal, detail_albedo_factor,
 };
 pub use mesh_opt::{FORSYTH_CACHE_SIZE, compute_acmr, optimize_vertex_cache_indices};
 #[cfg(feature = "meshlets")]
 pub use meshlet::{
-    DEFAULT_LOD_ERROR_THRESHOLD_PX, DagCutResult, MAX_MESHLET_TRIANGLES, MAX_MESHLET_VERTICES,
-    MeshletCluster, MeshletCullParams, MeshletDag, MeshletGroup, MeshletInstance, MeshletMesh,
-    MeshletMeshEntry, MeshletStats, MeshletVisibilityMode, build_meshlet_dag,
-    build_meshlet_dag_indexed, decompose_world_cull_scale, is_cluster_backfacing,
-    projected_sphere_error_px, select_dag_cut,
+    DEFAULT_LOD_ERROR_THRESHOLD_PX, DagCutResult, GpuMeshletMaterial, MAX_MESHLET_TRIANGLES,
+    MAX_MESHLET_VERTICES, MeshletCluster, MeshletCullParams, MeshletDag, MeshletGroup,
+    MeshletInstance, MeshletMaterialClass, MeshletMesh, MeshletMeshEntry, MeshletMicroDetail,
+    MeshletStats, MeshletVisDebugMode, MeshletVisibilityMode, NUM_MESHLET_MATERIAL_CLASSES,
+    build_meshlet_dag, build_meshlet_dag_indexed, decompose_world_cull_scale,
+    is_cluster_backfacing, projected_sphere_error_px, select_dag_cut,
 };
 pub use offscreen::{
     CUBE_CAMERA_FACES, CubeCamera, CubeCameraId, Reflector, ReflectorEntry, RefreshPolicy,
@@ -289,6 +309,11 @@ pub use ply::{
     parse_ply_with_options,
 };
 pub use png::{MAX_PNG_PIXELS, decode_png, encode_png};
+pub use radiance_cache::{
+    DEFAULT_SURFACE_CACHE_DIMS, MAX_SURFACE_CACHE_AXIS, MAX_SURFACE_CACHE_MIPS,
+    MAX_SURFACE_CACHE_PROXIES, MAX_SURFACE_CACHE_VOXELS, MIN_SURFACE_CACHE_AXIS,
+    SurfaceCacheConfig, SurfaceCacheMip, SurfaceCacheVolume, SurfaceProxy, SurfaceProxyShape,
+};
 #[cfg(feature = "weather-rain")]
 pub use rain::RainConfig;
 pub use raycast::{
@@ -301,7 +326,28 @@ pub use restir_di::{
     MAX_RESTIR_SPATIAL_PASSES, MAX_RESTIR_SPATIAL_TAPS, MIN_RESTIR_INITIAL_CANDIDATES,
     MIN_RESTIR_SPATIAL_TAPS, RestirDiConfig,
 };
+#[cfg(feature = "terrain-clipmaps")]
+pub use scatter::HeightFieldSurface;
+pub use scatter::{
+    BiomeLayerKind, BiomeScatterOutput, BiomeScatterer, BiomeSurface,
+    DEFAULT_IMPOSTOR_HANDOFF_DISTANCE, DEFAULT_IMPOSTOR_HYSTERESIS_BAND,
+    DEFAULT_MAX_POISSON_POINTS, DEFAULT_POISSON_ATTEMPTS, ExclusionZone, HeightSampler,
+    InstanceWindSample, LodHandoffSplit, MAX_POISSON_ATTEMPTS, MIN_POISSON_ATTEMPTS, PoissonDisk2D,
+    ScatterInstance, ScatterLayer, ScatterLayerOutput, ScatterRule, ScatterWindField, WindVortex,
+    scatter_fbm_2d,
+};
 pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
+pub use sdf_volume::{
+    DEFAULT_DFAO_STEPS, DEFAULT_GLOBAL_SDF_RESOLUTION, DEFAULT_SDF_TRACE_STEPS, GlobalSdfConfig,
+    GlobalSdfPrimitive, GlobalSdfVolume, MAX_GLOBAL_SDF_RESOLUTION, MAX_SDF_TRACE_STEPS,
+    MIN_GLOBAL_SDF_RESOLUTION, MIN_SDF_TRACE_STEPS, SdfPrimitive, SdfPrimitiveShape,
+    decode_sdf_f16, encode_sdf_f16, extract_scene_sdf_primitives,
+};
+pub use sequencer::{
+    CameraShake, CameraShakeSample, CineEvent, CineKeyframe, CinePlayback, CinePose, CineSequencer,
+    CineShot, CineStepOutput, DEFAULT_CINE_F_STOP, DEFAULT_CINE_FOV_RAD, DEFAULT_SHAKE_DECAY_RATE,
+    DEFAULT_SHAKE_FREQUENCY_HZ, TimeDilationKey, frustum_line_segments,
+};
 pub use shape::{
     DEFAULT_CURVE_SEGMENTS, FillRule, MAX_CURVE_SEGMENTS, Path2D, Shape2D, ShapeGeometry,
     ShapePoints, shape_mesh, triangulate_polygon,

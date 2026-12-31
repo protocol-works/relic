@@ -598,6 +598,7 @@ pub(crate) mod depth_wgsl;
 pub(crate) mod dispersion_wgsl;
 mod draw;
 pub(crate) mod glint_wgsl;
+pub(crate) mod hair_eye_wgsl;
 pub(crate) mod instance_ext;
 pub(crate) mod lean_wgsl;
 pub(crate) mod lighting_ext_wgsl;

@@ -103,9 +103,7 @@ impl InstancedMeshPass {
             // their depth directly in tile SRAM with `OpaqueColorMode::Solid` (`Less`, depth-write
             // on), avoiding an entire second full-screen MSAA depth pre-pass load/store.
             let late_mode = match mode.opaque {
-                OpaqueColorMode::SolidAfterPrepass => {
-                    MeshColorMode::new(OpaqueColorMode::Solid, mode.profile)
-                }
+                OpaqueColorMode::SolidAfterPrepass => mode.with_opaque(OpaqueColorMode::Solid),
                 _ => mode,
             };
             if late_mode != mode {
@@ -209,9 +207,7 @@ impl InstancedMeshPass {
         pass.draw_mesh_indexed_indirect(indirect_args, early_offset);
         if let Some(late_off) = late_offset {
             let late_mode = match mode.opaque {
-                OpaqueColorMode::SolidAfterPrepass => {
-                    MeshColorMode::new(OpaqueColorMode::Solid, mode.profile)
-                }
+                OpaqueColorMode::SolidAfterPrepass => mode.with_opaque(OpaqueColorMode::Solid),
                 _ => mode,
             };
             if late_mode != mode {

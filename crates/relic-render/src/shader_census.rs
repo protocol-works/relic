@@ -160,6 +160,7 @@ fn outdoor_surfaces() {
         }
         #[cfg(feature = "terrain-clipmaps")]
         crate::TerrainPass::with_hook(device, formats, hook);
+        crate::DeformableSurfacePass::with_hook(device, formats, hook);
         #[cfg(feature = "grass-blades")]
         crate::GrassPass::with_hook(device, formats, hook);
         #[cfg(feature = "dust-motes")]
@@ -167,6 +168,7 @@ fn outdoor_surfaces() {
         #[cfg(feature = "dynamic-gi")]
         crate::DynamicGiPass::with_hook(device, formats, hook);
         crate::RestirDiPass::with_hook(device, formats, hook);
+        crate::SdfShadowsPass::with_hook(device, formats, hook);
         #[cfg(feature = "water")]
         crate::SpectralCausticsPass::with_hook(device, formats, hook);
         crate::ImpostorPass::with_hook(device, formats, 4, hook);
@@ -279,6 +281,7 @@ fn screen_space_stages() {
         SsrSurfacePipeline::with_hook(device, hook).compile_every_shader();
         for msaa in [false, true] {
             crate::post::compile_every_occlusion_shader(device, msaa, hook);
+            crate::post::sdf_reflections::compile_every_sdf_reflections_shader(device, msaa, hook);
         }
     });
 }

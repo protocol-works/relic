@@ -313,9 +313,25 @@ impl PhysicsShape {
                 let r = radius.abs();
                 Aabb::from_center_half(position, Vec3::splat(r))
             }
+            _ => self.world_aabb_prenorm(position, normalize_quat_safe(rotation), cached_bvh),
+        }
+    }
+
+    /// Tight world-space [`Aabb`] when `norm_rot` has already been normalized via [`normalize_quat_safe`].
+    #[inline]
+    pub(crate) fn world_aabb_prenorm(
+        &self,
+        position: Vec3,
+        norm_rot: Quat,
+        cached_bvh: Option<&TriMeshBvh>,
+    ) -> Aabb {
+        match self {
+            Self::Sphere { radius } => {
+                let r = radius.abs();
+                Aabb::from_center_half(position, Vec3::splat(r))
+            }
             Self::Box { half_extents } => {
-                let rot = normalize_quat_safe(rotation);
-                let m = Mat3::from_quat(rot);
+                let m = Mat3::from_quat(norm_rot);
                 let he = half_extents.abs();
                 let world_half =
                     m.x_axis.abs() * he.x + m.y_axis.abs() * he.y + m.z_axis.abs() * he.z;
@@ -325,8 +341,7 @@ impl PhysicsShape {
                 radius,
                 half_height,
             } => {
-                let rot = normalize_quat_safe(rotation);
-                let axis = rot * Vec3::Y;
+                let axis = norm_rot * Vec3::Y;
                 let offset = axis * half_height.abs();
                 let p0 = position - offset;
                 let p1 = position + offset;
@@ -337,14 +352,14 @@ impl PhysicsShape {
                 }
             }
             Self::TriMesh { mesh, scale } => {
-                let rot = normalize_quat_safe(rotation);
                 let local = match cached_bvh {
                     Some(bvh) => bvh.root_aabb(),
                     None => mesh.local_aabb(),
                 };
                 match local {
                     Some(local) => {
-                        let world = Mat4::from_scale_rotation_translation(*scale, rot, position);
+                        let world =
+                            Mat4::from_scale_rotation_translation(*scale, norm_rot, position);
                         transform_aabb(local, world)
                     }
                     None => Aabb::from_center_half(position, Vec3::ZERO),
@@ -352,6 +367,24 @@ impl PhysicsShape {
             }
         }
     }
+}
+
+#[inline]
+pub(crate) fn world_inv_inertia_prenorm(norm_rot: Quat, inv_i: Vec3) -> Mat3 {
+    if inv_i.x.to_bits() == inv_i.y.to_bits() && inv_i.y.to_bits() == inv_i.z.to_bits() {
+        return Mat3::from_diagonal(inv_i);
+    }
+    let r = Mat3::from_quat(norm_rot);
+    let (rx, ry, rz) = (r.x_axis, r.y_axis, r.z_axis);
+    let (sx, sy, sz) = (rx * inv_i.x, ry * inv_i.y, rz * inv_i.z);
+    let m01 = sx.x * rx.y + sy.x * ry.y + sz.x * rz.y;
+    let m02 = sx.x * rx.z + sy.x * ry.z + sz.x * rz.z;
+    let m12 = sx.y * rx.z + sy.y * ry.z + sz.y * rz.z;
+    Mat3::from_cols(
+        Vec3::new(sx.x * rx.x + sy.x * ry.x + sz.x * rz.x, m01, m02),
+        Vec3::new(m01, sx.y * rx.y + sy.y * ry.y + sz.y * rz.y, m12),
+        Vec3::new(m02, m12, sx.z * rx.z + sy.z * ry.z + sz.z * rz.z),
+    )
 }
 
 #[inline]
@@ -666,10 +699,7 @@ impl RigidBody {
         if self.body_type != BodyType::Dynamic || self.inv_mass <= 0.0 {
             return Mat3::ZERO;
         }
-        let r = Mat3::from_quat(normalize_quat_safe(self.rotation));
-        let inv_i = self.local_inv_inertia;
-        let scaled = Mat3::from_cols(r.x_axis * inv_i.x, r.y_axis * inv_i.y, r.z_axis * inv_i.z);
-        scaled * r.transpose()
+        world_inv_inertia_prenorm(normalize_quat_safe(self.rotation), self.local_inv_inertia)
     }
 
     #[inline]
@@ -679,6 +709,15 @@ impl RigidBody {
         } else {
             self.world_inv_inertia()
         }
+    }
+
+    /// World-space `3×3` inverse inertia tensor when `self.rotation` has already been normalized.
+    #[inline]
+    pub(crate) fn solver_world_inv_inertia_prenorm(&self) -> Mat3 {
+        if self.sleeping || self.body_type != BodyType::Dynamic || self.inv_mass <= 0.0 {
+            return Mat3::ZERO;
+        }
+        world_inv_inertia_prenorm(self.rotation, self.local_inv_inertia)
     }
 
     /// Wakes a dynamic body from sleep and resets its rest timer.

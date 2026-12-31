@@ -1,59 +1,53 @@
 //! GPU depth sort for [`super::SplatMesh`] (`--features compute`).
 //!
-//! A counting sort over a 16-bit depth key: build a histogram, prefix-sum it into bucket
-//! offsets (in parallel, one invocation per block of 256 buckets), and scatter each splat index
-//! to its slot. The output buffer is the instance buffer
-//! the render pass draws from, so the order never leaves the GPU.
-//!
-//! The key covers only the part of the cloud's depth range the camera can see (between its near
-//! and far planes), and is logarithmic in distance whenever that part lies in front of the
-//! camera, so a stray splat far away or behind the camera does not use up the precision of the
-//! rest. Each bucket then spans the same fraction of its distance: `ln(far / near) / 65536`.
-//!
-//! Splats in the same bucket come out in an arbitrary order, so the result is not reproducible
-//! splat for splat, and overlapping splats closer together than a bucket can blend in the wrong
-//! order. [`super::SplatSortMode::Cpu`] orders by exact depth.
+//! A 2-pass 8-bit workgroup-tiled LSD radix sort over a 16-bit logarithmic depth key:
+//! - Pass 0 fuses exact 2D oriented-ellipse frustum/opacity pre-culling, 8-byte EWA screen
+//!   footprint packing (`footprints[index]`), 16-bit depth key quantization, and a 256-bin
+//!   workgroup-shared histogram (`1 KB` shared memory, zero global atomics).
+//! - Pass 1 builds per-tile high-byte histograms over the compacted survivors and stably scatters
+//!   the back-to-front draw order straight into `order_buf`.
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 use relic_core::Aabb;
 use wgpu::util::DeviceExt;
 
-use super::gpu_project::PROJECTED_STRIDE;
-use super::wgsl::{SPLAT_SCATTER_WGSL, SPLAT_SORT_WGSL};
+use super::gpu_sort_wgsl::{
+    SPLAT_HIST0_WGSL, SPLAT_HIST1_WGSL, SPLAT_SCAN_WGSL, SPLAT_SCATTER0_WGSL, SPLAT_SCATTER1_WGSL,
+};
 use crate::context::{supports_compute, uniform_entry};
 
 const BUCKETS: u32 = 1 << 16;
+const RADIX: u32 = 256;
 const WORKGROUP_SIZE: u32 = 256;
-/// Buckets per prefix-sum block; one workgroup covers all `BUCKETS / BLOCK` blocks.
-const BLOCK: u32 = 256;
-/// Byte offset of the 4-`u32` `DrawIndirectArgs` stored at the tail of `block_sums_buf`.
-pub(super) const INDIRECT_ARGS_OFFSET: u64 = (BUCKETS / BLOCK) as u64 * 4;
+const TILE_SIZE: u32 = 1024;
+const MAX_PACKED_SPLATS: u32 = 1 << 24;
+const SCATTER_WG_BYTES: u32 = 10_240;
+/// Minimum splat count at which EWA screen footprints and compute Hi-T culling engage.
+pub(super) const HI_T_MIN_SPLATS: u32 = 4_096;
+/// Byte offset of the 4-`u32` `DrawIndirectArgs` stored at the head of `block_sums_buf`.
+pub(super) const INDIRECT_ARGS_OFFSET: u64 = 0;
 /// Byte offset of the compacted 4-`u32` `DrawIndirectArgs` populated by Hi-T stream compaction.
-pub(super) const INDIRECT_COMPACT_OFFSET: u64 = INDIRECT_ARGS_OFFSET + 16;
+pub(super) const INDIRECT_COMPACT_OFFSET: u64 = 16;
 
-/// Uniform block for the sort + pre-cull shader (192 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 struct SortUniforms {
-    /// Row 2 of `view * model`.
     depth_row: [f32; 4],
-    /// `x` = nearest distance keyed, `y` = key coordinate of the farthest distance, `z` = keys
-    /// per unit of key coordinate, `w` = 1 when the coordinate is logarithmic.
     range: [f32; 4],
-    /// `x` = data texture width in texels, `y` = splat count, `z` = frustum_cull (0/1), `w` = 0.
     dims: [u32; 4],
-    /// `x` = min_opacity threshold, `yzw` = unused.
     cull_params: [f32; 4],
-    /// Model -> clip matrix (`proj * view_model`).
     clip_from_model: [[f32; 4]; 4],
-    /// Normalized model-space side frustum planes (left, right, bottom, top).
     side_planes: [[f32; 4]; 4],
 }
 
 const _: () = assert!(std::mem::size_of::<SortUniforms>() == 192);
 
 impl SortUniforms {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "SortUniforms packs camera depth row, matrices, planes, bounds, dims, and pre-cull settings"
+    )]
     fn new(
         depth_row: Vec4,
         proj: &Mat4,
@@ -61,10 +55,11 @@ impl SortUniforms {
         side_planes: [Vec4; 4],
         bounds: Aabb,
         dims: [u32; 2],
+        num_tiles: u32,
         frustum_cull: bool,
         min_opacity: f32,
+        emit_footprints: bool,
     ) -> Self {
-        // The eight corners bound every center's distance, so no GPU reduction is needed.
         let (mut near, mut far) = (f32::INFINITY, f32::NEG_INFINITY);
         for corner in 0..8u32 {
             let pick = |bit: u32, lo: f32, hi: f32| if corner >> bit & 1 == 0 { lo } else { hi };
@@ -77,7 +72,6 @@ impl SortUniforms {
             near = near.min(distance);
             far = far.max(distance);
         }
-        // Splats outside the camera's depth range are not drawn, so their order is irrelevant.
         if let Some((visible_near, visible_far)) = visible_distances(proj) {
             near = near.max(visible_near);
             far = far.min(visible_far);
@@ -92,7 +86,6 @@ impl SortUniforms {
             let scale = (BUCKETS - 1) as f32 / span;
             [near, span, scale, f32::from(u8::from(logarithmic))]
         } else {
-            // Nothing to tell apart: every splat gets key 0.
             [0.0; 4]
         };
         let w_shift = if dims[0].is_power_of_two() {
@@ -104,19 +97,19 @@ impl SortUniforms {
             depth_row: depth_row.to_array(),
             range,
             dims: [dims[0], dims[1], u32::from(frustum_cull), w_shift],
-            cull_params: [min_opacity, 0.0, 0.0, 0.0],
+            cull_params: [
+                min_opacity,
+                f32::from_bits(num_tiles),
+                f32::from(u8::from(emit_footprints)),
+                0.0,
+            ],
             clip_from_model: clip_from_model.to_cols_array_2d(),
             side_planes: side_planes.map(|p| p.to_array()),
         }
     }
 }
 
-/// Distances in front of the camera at which `proj` places its near and far planes (clip depth
-/// 0 and 1), or `None` for a matrix without a near plane. The far distance is infinite when the
-/// matrix cannot express it: from a far/near ratio of about 2·10⁷ a perspective matrix rounds
-/// to the one for an infinite far plane.
 fn visible_distances(proj: &Mat4) -> Option<(f32, f32)> {
-    // clip.z = a·z + b and clip.w = c·z + d for a view-space point at depth z.
     let (a, b) = (proj.z_axis.z, proj.w_axis.z);
     let (c, d) = (proj.z_axis.w, proj.w_axis.w);
     let near = b / a;
@@ -129,15 +122,19 @@ fn visible_distances(proj: &Mat4) -> Option<(f32, f32)> {
     near.is_finite().then_some((near, far))
 }
 
-/// Per-mesh buffers and bindings for the sort and fused projection.
+/// Per-mesh buffers and bind groups for the 2-pass 8-bit GPU radix sort.
 #[derive(Debug)]
 pub(super) struct MeshSort {
     uniform_buf: wgpu::Buffer,
-    buckets_buf: wgpu::Buffer,
     block_sums_buf: wgpu::Buffer,
-    projected_buf: wgpu::Buffer,
-    sort_bg: wgpu::BindGroup,
-    scatter_bg: wgpu::BindGroup,
+    footprints_buf: wgpu::Buffer,
+    hist0_bg: wgpu::BindGroup,
+    scan_bg: wgpu::BindGroup,
+    scatter0_bg: wgpu::BindGroup,
+    hist1_bg: wgpu::BindGroup,
+    scatter1_bg: wgpu::BindGroup,
+    num_tiles: u32,
+    emit_footprints: bool,
 }
 
 impl MeshSort {
@@ -147,33 +144,40 @@ impl MeshSort {
         &self.block_sums_buf
     }
 
-    /// Pre-projected `ProjectedSplat` instance buffer (32 bytes/splat).
+    /// 8-byte per-splat EWA screen footprint buffer (`vec2<u32>`).
     #[inline]
-    pub(super) fn projected_buffer(&self) -> &wgpu::Buffer {
-        &self.projected_buf
+    pub(super) fn footprints_buffer(&self) -> &wgpu::Buffer {
+        &self.footprints_buf
     }
 }
 
-/// The five compute pipelines, shared by every mesh.
+/// Shared compute pipelines for the 2-pass 8-bit workgroup-tiled radix sort.
 #[derive(Debug)]
 pub(super) struct SortPipelines {
-    sort_layout: wgpu::BindGroupLayout,
-    scatter_layout: wgpu::BindGroupLayout,
-    count_keys: wgpu::ComputePipeline,
+    hist0_bgl: wgpu::BindGroupLayout,
+    scan_bgl: wgpu::BindGroupLayout,
+    scatter0_bgl: wgpu::BindGroupLayout,
+    hist1_bgl: wgpu::BindGroupLayout,
+    scatter1_bgl: wgpu::BindGroupLayout,
+    hist0: wgpu::ComputePipeline,
     scan_blocks: wgpu::ComputePipeline,
     scan_block_sums: wgpu::ComputePipeline,
     add_block_offsets: wgpu::ComputePipeline,
-    scatter: wgpu::ComputePipeline,
+    scatter0: wgpu::ComputePipeline,
+    hist1: wgpu::ComputePipeline,
+    scatter1: wgpu::ComputePipeline,
     max_splats: u32,
 }
 
 impl SortPipelines {
-    /// Compiles the sort, or returns `None` when the device cannot run it.
+    /// Compiles the sort pipelines, or returns `None` when the device cannot run them.
     pub(super) fn new(device: &wgpu::Device) -> Option<Self> {
         let limits = device.limits();
         if !supports_compute(device)
             || limits.max_compute_workgroup_size_x < WORKGROUP_SIZE
             || limits.max_compute_invocations_per_workgroup < WORKGROUP_SIZE
+            || limits.max_compute_workgroup_storage_size < SCATTER_WG_BYTES
+            || limits.max_storage_buffers_per_shader_stage < 3
         {
             return None;
         }
@@ -188,7 +192,7 @@ impl SortPipelines {
             count: None,
         };
         let tex_entry = wgpu::BindGroupLayoutEntry {
-            binding: 1,
+            binding: 2,
             visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Uint,
@@ -197,83 +201,140 @@ impl SortPipelines {
             },
             count: None,
         };
-        let sort_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-splat-sort-bgl"),
+
+        let hist0_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-splat-hist0-bgl"),
             entries: &[
                 uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                uniform_entry(1, wgpu::ShaderStages::COMPUTE),
                 tex_entry,
-                storage(2, false),
                 storage(3, false),
                 storage(4, false),
+                storage(5, false),
             ],
         });
-        let scatter_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-splat-scatter-bgl"),
+        let scan_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-splat-scan-bgl"),
             entries: &[
                 uniform_entry(0, wgpu::ShaderStages::COMPUTE),
-                tex_entry,
+                storage(1, false),
+                storage(2, false),
+            ],
+        });
+        let scatter0_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-splat-scatter0-bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                storage(1, true),
                 storage(2, true),
                 storage(3, false),
-                storage(4, false),
-                uniform_entry(5, wgpu::ShaderStages::COMPUTE),
-                storage(6, false),
             ],
         });
-        let sort_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-splat-sort-pl"),
-            bind_group_layouts: &[Some(&sort_layout)],
-            immediate_size: 0,
+        let hist1_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-splat-hist1-bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                storage(1, true),
+                storage(2, true),
+                storage(3, false),
+            ],
         });
-        let scatter_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("relic-splat-scatter-pl"),
-            bind_group_layouts: &[Some(&scatter_layout)],
-            immediate_size: 0,
+        let scatter1_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("relic-splat-scatter1-bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                storage(1, true),
+                storage(2, true),
+                storage(3, false),
+            ],
         });
-        let sort_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-splat-sort-shader"),
-            source: wgpu::ShaderSource::Wgsl(SPLAT_SORT_WGSL.into()),
-        });
-        let scatter_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("relic-splat-scatter-shader"),
-            source: wgpu::ShaderSource::Wgsl(SPLAT_SCATTER_WGSL.into()),
-        });
-        let sort_pipe = |entry_point| {
+
+        let compile = |label: &str, bgl: &wgpu::BindGroupLayout, wgsl: &str, entry: &str| {
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(bgl)],
+                immediate_size: 0,
+            });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("relic-splat-sort"),
-                layout: Some(&sort_pl),
-                module: &sort_module,
-                entry_point: Some(entry_point),
+                label: Some(label),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: None,
             })
         };
-        let scatter = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("relic-splat-scatter"),
-            layout: Some(&scatter_pl),
-            module: &scatter_module,
-            entry_point: Some("scatter"),
-            compilation_options: Default::default(),
-            cache: None,
+
+        let scan_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("relic-splat-scan-pl"),
+            bind_group_layouts: &[Some(&scan_bgl)],
+            immediate_size: 0,
         });
+        let scan_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relic-splat-scan-shader"),
+            source: wgpu::ShaderSource::Wgsl(SPLAT_SCAN_WGSL.into()),
+        });
+        let make_scan = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("relic-splat-scan"),
+                layout: Some(&scan_pl),
+                module: &scan_module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+
         let max_by_dispatch = limits
             .max_compute_workgroups_per_dimension
-            .saturating_mul(WORKGROUP_SIZE);
-        let max_by_binding = (limits.max_storage_buffer_binding_size / PROJECTED_STRIDE)
-            .min(u64::from(u32::MAX)) as u32;
+            .saturating_mul(TILE_SIZE);
+        let max_by_binding =
+            (limits.max_storage_buffer_binding_size / 8).min(u64::from(u32::MAX)) as u32;
+        let max_by_hist = ((limits.max_storage_buffer_binding_size / 4).saturating_sub(4)
+            / u64::from(RADIX))
+        .saturating_mul(u64::from(TILE_SIZE))
+        .min(u64::from(u32::MAX)) as u32;
+
         Some(Self {
-            count_keys: sort_pipe("count_keys"),
-            scan_blocks: sort_pipe("scan_blocks"),
-            scan_block_sums: sort_pipe("scan_block_sums"),
-            add_block_offsets: sort_pipe("add_block_offsets"),
-            scatter,
-            sort_layout,
-            scatter_layout,
-            max_splats: max_by_dispatch.min(max_by_binding),
+            hist0: compile(
+                "relic-splat-hist0",
+                &hist0_bgl,
+                SPLAT_HIST0_WGSL,
+                "cull_key_hist0",
+            ),
+            scan_blocks: make_scan("scan_blocks"),
+            scan_block_sums: make_scan("scan_block_sums"),
+            add_block_offsets: make_scan("add_block_offsets"),
+            scatter0: compile(
+                "relic-splat-scatter0",
+                &scatter0_bgl,
+                SPLAT_SCATTER0_WGSL,
+                "scatter0",
+            ),
+            hist1: compile("relic-splat-hist1", &hist1_bgl, SPLAT_HIST1_WGSL, "hist1"),
+            scatter1: compile(
+                "relic-splat-scatter1",
+                &scatter1_bgl,
+                SPLAT_SCATTER1_WGSL,
+                "scatter1",
+            ),
+            hist0_bgl,
+            scan_bgl,
+            scatter0_bgl,
+            hist1_bgl,
+            scatter1_bgl,
+            max_splats: max_by_dispatch
+                .min(max_by_binding)
+                .min(max_by_hist)
+                .min(MAX_PACKED_SPLATS),
         })
     }
 
-    /// Allocates the sort's buffers for a mesh of `count` splats whose order lives in
-    /// `order_buf`, or returns `None` when the mesh is empty or too large to dispatch.
+    /// Allocates GPU sort buffers for a mesh of `count` splats.
     pub(super) fn attach(
         &self,
         device: &wgpu::Device,
@@ -281,49 +342,60 @@ impl SortPipelines {
         data_view: &wgpu::TextureView,
         order_buf: &wgpu::Buffer,
         count: u32,
+        enable_hi_t: bool,
     ) -> Option<MeshSort> {
         if count == 0 || count > self.max_splats {
             return None;
         }
+        let emit_footprints = enable_hi_t && count >= HI_T_MIN_SPLATS;
+        let num_tiles = count.div_ceil(TILE_SIZE).max(1);
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-splat-sort-uniforms"),
             contents: bytemuck::bytes_of(&SortUniforms::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let keys_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("relic-splat-sort-keys"),
+        let keys_a_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-splat-sort-keys-a"),
             size: u64::from(count) * 4,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let buckets_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("relic-splat-sort-buckets"),
-            size: u64::from(BUCKETS) * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        let intermediate_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-splat-sort-intermediate"),
+            size: u64::from(count) * 4,
+            usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let mut block_sums_init = vec![0u32; (BUCKETS / BLOCK) as usize + 8];
-        let base = (BUCKETS / BLOCK) as usize;
-        block_sums_init[base] = 6;
-        block_sums_init[base + 1] = count;
-        block_sums_init[base + 4] = 6;
-        block_sums_init[base + 5] = count;
+        let tile_hists_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-splat-sort-tile-hists"),
+            size: (u64::from(RADIX) * u64::from(num_tiles) + 4) * 4,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let foot_count = if emit_footprints { count } else { 1 };
+        let footprints_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-splat-footprints"),
+            size: u64::from(foot_count) * 8,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let mut block_sums_init = vec![0u32; num_tiles as usize + 8];
+        block_sums_init[0] = 6;
+        block_sums_init[1] = count;
+        block_sums_init[4] = 6;
+        block_sums_init[5] = count;
         let block_sums_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("relic-splat-sort-block-sums"),
             contents: bytemuck::cast_slice(&block_sums_init),
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
         });
-        let projected_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("relic-splat-projected"),
-            size: u64::from(count) * PROJECTED_STRIDE,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
-            mapped_at_creation: false,
-        });
-        let sort_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("relic-splat-sort-bg"),
-            layout: &self.sort_layout,
+
+        let hist0_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-splat-hist0-bg"),
+            layout: &self.hist0_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -331,25 +403,47 @@ impl SortPipelines {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(data_view),
+                    resource: splat_uniform_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: keys_buf.as_entire_binding(),
+                    resource: wgpu::BindingResource::TextureView(data_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: buckets_buf.as_entire_binding(),
+                    resource: keys_a_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
+                    resource: tile_hists_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: footprints_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let scan_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-splat-scan-bg"),
+            layout: &self.scan_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: tile_hists_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
                     resource: block_sums_buf.as_entire_binding(),
                 },
             ],
         });
-        let scatter_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("relic-splat-scatter-bg"),
-            layout: &self.scatter_layout,
+        let scatter0_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-splat-scatter0-bg"),
+            layout: &self.scatter0_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -357,43 +451,78 @@ impl SortPipelines {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(data_view),
+                    resource: keys_a_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: keys_buf.as_entire_binding(),
+                    resource: tile_hists_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: buckets_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: order_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: splat_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: projected_buf.as_entire_binding(),
+                    resource: intermediate_buf.as_entire_binding(),
                 },
             ],
         });
+        let hist1_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-splat-hist1-bg"),
+            layout: &self.hist1_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: intermediate_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: block_sums_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: tile_hists_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let scatter1_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("relic-splat-scatter1-bg"),
+            layout: &self.scatter1_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: intermediate_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: tile_hists_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: order_buf.as_entire_binding(),
+                },
+            ],
+        });
+
         Some(MeshSort {
             uniform_buf,
-            buckets_buf,
             block_sums_buf,
-            projected_buf,
-            sort_bg,
-            scatter_bg,
+            footprints_buf,
+            hist0_bg,
+            scan_bg,
+            scatter0_bg,
+            hist1_bg,
+            scatter1_bg,
+            num_tiles,
+            emit_footprints,
         })
     }
 
-    /// Records a pre-culled sort of `mesh` along `depth_row` into `encoder`, keyed over the depth
-    /// range `proj` shows, and populates both the indirect draw arguments and pre-projected
-    /// instance buffer for surviving splats.
+    /// Encodes the 2-pass 8-bit workgroup-tiled GPU radix sort inside a single `ComputePass`.
     #[expect(
         clippy::too_many_arguments,
         reason = "GPU sort dispatch receives command/queue handles, matrices, planes, bounds, dims, and pre-cull config"
@@ -419,28 +548,55 @@ impl SortPipelines {
             side_planes,
             bounds,
             dims,
+            mesh.num_tiles,
             frustum_cull,
             min_opacity,
+            mesh.emit_footprints,
         );
         queue.write_buffer(&mesh.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-        encoder.clear_buffer(&mesh.buckets_buf, 0, None);
 
-        let groups = dims[1].div_ceil(WORKGROUP_SIZE);
-        let bucket_blocks = BUCKETS / BLOCK;
-        for (pipeline, bg, groups) in [
-            (&self.count_keys, &mesh.sort_bg, groups),
-            (&self.scan_blocks, &mesh.sort_bg, bucket_blocks),
-            (&self.scan_block_sums, &mesh.sort_bg, 1),
-            (&self.add_block_offsets, &mesh.sort_bg, bucket_blocks),
-            (&self.scatter, &mesh.scatter_bg, groups),
-        ] {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("relic-splat-sort"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, bg, &[]);
-            pass.dispatch_workgroups(groups, 1, 1);
-        }
+        let num_tiles = mesh.num_tiles;
+        let scan_groups = (RADIX * num_tiles).div_ceil(WORKGROUP_SIZE);
+
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("relic-splat-radix-sort"),
+            timestamp_writes: None,
+        });
+
+        pass.set_pipeline(&self.hist0);
+        pass.set_bind_group(0, &mesh.hist0_bg, &[]);
+        pass.dispatch_workgroups(num_tiles, 1, 1);
+
+        pass.set_pipeline(&self.scan_blocks);
+        pass.set_bind_group(0, &mesh.scan_bg, &[]);
+        pass.dispatch_workgroups(scan_groups, 1, 1);
+
+        pass.set_pipeline(&self.scan_block_sums);
+        pass.dispatch_workgroups(1, 1, 1);
+
+        pass.set_pipeline(&self.add_block_offsets);
+        pass.dispatch_workgroups(scan_groups, 1, 1);
+
+        pass.set_pipeline(&self.scatter0);
+        pass.set_bind_group(0, &mesh.scatter0_bg, &[]);
+        pass.dispatch_workgroups(num_tiles, 1, 1);
+
+        pass.set_pipeline(&self.hist1);
+        pass.set_bind_group(0, &mesh.hist1_bg, &[]);
+        pass.dispatch_workgroups(num_tiles, 1, 1);
+
+        pass.set_pipeline(&self.scan_blocks);
+        pass.set_bind_group(0, &mesh.scan_bg, &[]);
+        pass.dispatch_workgroups(scan_groups, 1, 1);
+
+        pass.set_pipeline(&self.scan_block_sums);
+        pass.dispatch_workgroups(1, 1, 1);
+
+        pass.set_pipeline(&self.add_block_offsets);
+        pass.dispatch_workgroups(scan_groups, 1, 1);
+
+        pass.set_pipeline(&self.scatter1);
+        pass.set_bind_group(0, &mesh.scatter1_bg, &[]);
+        pass.dispatch_workgroups(num_tiles, 1, 1);
     }
 }

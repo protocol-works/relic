@@ -207,6 +207,7 @@ impl Renderer {
         #[cfg(feature = "volumetric-fog")]
         self.feed_volumetric_fog(composer, scene);
         self.feed_occlusion_ibl(composer, scene);
+        composer.sync_sdf_reflections_from_scene(device, queue, scene, resolved_origin.0);
         self.encode_taa_velocity(composer, device, queue, encoder, scene, &jittered);
         if composer.prepare_taa_reactive_mask(device) {
             let hdr_msaa = composer.hdr_target().formats().samples > 1;

@@ -12,6 +12,7 @@
 mod cluster;
 mod cut;
 mod dag;
+mod material;
 mod scene;
 mod simplify;
 
@@ -26,6 +27,10 @@ pub use cut::{
 };
 pub(crate) use dag::next_meshlet_dag_id;
 pub use dag::{build_meshlet_dag, build_meshlet_dag_indexed};
+pub use material::{
+    GpuMeshletMaterial, MeshletMaterialClass, MeshletMicroDetail, MeshletVisDebugMode,
+    NUM_MESHLET_MATERIAL_CLASSES,
+};
 pub use scene::{MeshletInstance, MeshletMesh, MeshletMeshEntry, MeshletVisibilityMode};
 
 /// Maximum number of unique vertices stored in a single [`MeshletCluster`].
@@ -225,10 +230,18 @@ pub struct MeshletStats {
     pub culled_lod: u32,
     /// Active-cut clusters rejected by GPU `Hi-Z` depth-pyramid occlusion culling.
     pub culled_hiz: u32,
+    /// Number of `16×16` screen tiles containing at least one visible meshlet pixel.
+    pub classified_tiles: u32,
+    /// Number of `16×16` empty sky/background screen tiles skipped by the visibility-buffer tile
+    /// classifier.
+    pub skipped_empty_tiles: u32,
+    /// Total `(tile_xy, material_class)` workgroups dispatched across active deferred material
+    /// classes.
+    pub material_tile_dispatches: u32,
 }
 
 impl MeshletStats {
-    /// Adds `rhs` cluster and triangle counts into `self`.
+    /// Adds `rhs` cluster, triangle, and tile-classification counts into `self`.
     #[inline]
     pub fn accumulate(&mut self, rhs: Self) {
         self.total_clusters = self.total_clusters.saturating_add(rhs.total_clusters);
@@ -238,6 +251,13 @@ impl MeshletStats {
         self.culled_cone = self.culled_cone.saturating_add(rhs.culled_cone);
         self.culled_lod = self.culled_lod.saturating_add(rhs.culled_lod);
         self.culled_hiz = self.culled_hiz.saturating_add(rhs.culled_hiz);
+        self.classified_tiles = self.classified_tiles.saturating_add(rhs.classified_tiles);
+        self.skipped_empty_tiles = self
+            .skipped_empty_tiles
+            .saturating_add(rhs.skipped_empty_tiles);
+        self.material_tile_dispatches = self
+            .material_tile_dispatches
+            .saturating_add(rhs.material_tile_dispatches);
     }
 }
 

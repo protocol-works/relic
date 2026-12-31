@@ -1,7 +1,10 @@
 //! Per-scene post-processing presets and the CLI switches for the opt-in effects.
 
 use relic::prelude::*;
-use relic_example_scenes::{AntiAliasing, DEFAULT_TIER2_EXPOSURE, LightShafts, SceneKind};
+use relic_example_scenes::{
+    AntiAliasing, DEFAULT_TIER2_EXPOSURE, FeatureSdfReflections, FeatureSsr, FeatureTsr,
+    FeatureTsrPreset, LightShafts, SceneKind,
+};
 
 use super::DemoWorld;
 
@@ -145,16 +148,71 @@ pub(crate) fn with_anti_aliasing(
     }
 }
 
+pub(crate) fn with_tsr(config: PostProcessConfig, tsr: Option<FeatureTsr>) -> PostProcessConfig {
+    let Some(tsr) = tsr else {
+        return config;
+    };
+    let preset = match tsr.preset {
+        FeatureTsrPreset::Native => TsrPreset::Native,
+        FeatureTsrPreset::Quality => TsrPreset::Quality,
+        FeatureTsrPreset::Balanced => TsrPreset::Balanced,
+        FeatureTsrPreset::Performance => TsrPreset::Performance,
+    };
+    config.with_tsr(TsrConfig::from_preset(preset).with_sharpness(tsr.sharpness))
+}
+
+/// `config` with the screen-space reflections a feature scene asks for.
+fn with_feature_ssr(config: PostProcessConfig, ssr: Option<FeatureSsr>) -> PostProcessConfig {
+    let Some(ssr) = ssr else {
+        return config;
+    };
+    if config.ssr.enabled {
+        return config;
+    }
+    config.with_ssr(
+        SsrConfig::new()
+            .with_enabled(ssr.intensity > 0.0)
+            .with_intensity(ssr.intensity)
+            .with_max_distance(ssr.max_distance)
+            .with_max_roughness(ssr.max_roughness)
+            .with_temporal(ssr.temporal),
+    )
+}
+
+/// `config` with the World-Space SDF reflections a feature scene asks for.
+fn with_feature_sdf_reflections(
+    config: PostProcessConfig,
+    sdf: Option<FeatureSdfReflections>,
+) -> PostProcessConfig {
+    let Some(sdf) = sdf else {
+        return config;
+    };
+    config.with_sdf_reflections(
+        SdfReflectionsConfig::new()
+            .with_enabled(sdf.enabled && sdf.intensity > 0.0)
+            .with_intensity(sdf.intensity)
+            .with_max_distance(sdf.max_distance)
+            .with_max_steps(sdf.max_steps)
+            .with_roughness_cutoff(sdf.roughness_cutoff)
+            .with_sky_fallback(sdf.sky_fallback),
+    )
+}
+
 impl DemoWorld {
     /// `config` with the effects the active scene itself asks for.
     pub(crate) fn scene_postfx(&self, config: PostProcessConfig) -> PostProcessConfig {
         match self.scene {
             SceneKind::Feature(id) => {
                 let scene = self.features.get(id);
-                with_anti_aliasing(
-                    with_light_shafts(config, scene.light_shafts()),
-                    scene.anti_aliasing(),
-                )
+                let config = with_tsr(
+                    with_anti_aliasing(
+                        with_light_shafts(config, scene.light_shafts()),
+                        scene.anti_aliasing(),
+                    ),
+                    scene.tsr(),
+                );
+                let config = with_feature_ssr(config, scene.ssr());
+                with_feature_sdf_reflections(config, scene.sdf_reflections())
             }
             _ => config,
         }

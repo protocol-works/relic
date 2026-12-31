@@ -661,11 +661,12 @@ fn settings_button(s: &AppState) -> El {
         .child(keycap_pill(",", active))
 }
 
-/// Everything between the top bar and the dock of a wide window: the perf overlay and the
-/// scene's card (or the render settings overlay in its place) down the right edge.
+/// Everything between the top bar and the dock of a wide window: the optional left-hand Scene
+/// Outliner drawer, and the perf overlay + scene card (or render settings overlay) down the right.
 ///
-/// Every branch sets `.min_h(0.0)` so tall right-hand cards never push the bottom dock off-screen.
+/// Every branch sets `.min_h(0.0)` so tall side cards never push the bottom dock off-screen.
 fn wide_middle(s: &AppState) -> El {
+    let left_drawer = scene_inspector::maybe_build_wide_drawer(s);
     if s.panel == HudPanel::Settings {
         let settings = settings_panel::build_settings_card(s, HudLayout::Wide);
         let mut right = row().h_full().min_h(0.0).gap(8.0);
@@ -673,12 +674,19 @@ fn wide_middle(s: &AppState) -> El {
             right = right.child(col().child(profiler_hud::build_perf_overlay_card(s, false)));
         }
         right = right.child(settings);
-        return row()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .py(8.0)
-            .child(el().grow(1.0))
+        let mut mid = row().w_full().grow(1.0).min_h(0.0).py(8.0);
+        if let Some(drawer) = left_drawer {
+            mid = mid.child(
+                col()
+                    .key("wide-left-drawer")
+                    .h_full()
+                    .min_h(0.0)
+                    .center_y()
+                    .child(drawer),
+            );
+        }
+        return mid
+            .child(el().key("wide-middle-spacer").grow(1.0))
             .child(right);
     }
     let card = if s.inspector_anim.is_visible(s.inspector_open) {
@@ -699,37 +707,72 @@ fn wide_middle(s: &AppState) -> El {
     } else {
         None
     };
-    match (s.show_perf_overlay, card) {
-        (false, None) => el().w_full().grow(1.0).min_h(0.0),
-        (false, Some(card)) => row()
+    match (left_drawer, s.show_perf_overlay, card) {
+        (None, false, None) => el().w_full().grow(1.0).min_h(0.0),
+        (Some(drawer), false, None) => row()
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .py(8.0)
             .center_y()
-            .child(el().grow(1.0))
-            .child(card),
-        (true, None) => row()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .py(8.0)
-            .child(el().grow(1.0))
-            .child(col().child(profiler_hud::build_perf_overlay_card(s, false))),
-        (true, Some(card)) => row()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .py(8.0)
-            .child(el().grow(1.0))
             .child(
+                col()
+                    .key("wide-left-drawer")
+                    .max_h_full()
+                    .min_h(0.0)
+                    .child(drawer),
+            )
+            .child(el().key("wide-middle-spacer").grow(1.0)),
+        (left, false, Some(card)) => {
+            let mut r = row().w_full().grow(1.0).min_h(0.0).py(8.0).center_y();
+            if let Some(drawer) = left {
+                r = r.child(
+                    col()
+                        .key("wide-left-drawer")
+                        .max_h_full()
+                        .min_h(0.0)
+                        .child(drawer),
+                );
+            }
+            r.child(el().key("wide-middle-spacer").grow(1.0))
+                .child(card)
+        }
+        (left, true, None) => {
+            let mut r = row().w_full().grow(1.0).min_h(0.0).py(8.0);
+            if let Some(drawer) = left {
+                r = r.child(
+                    col()
+                        .key("wide-left-drawer")
+                        .h_full()
+                        .min_h(0.0)
+                        .center_y()
+                        .child(drawer),
+                );
+            }
+            r.child(el().key("wide-middle-spacer").grow(1.0))
+                .child(col().child(profiler_hud::build_perf_overlay_card(s, false)))
+        }
+        (left, true, Some(card)) => {
+            let mut r = row().w_full().grow(1.0).min_h(0.0).py(8.0);
+            if let Some(drawer) = left {
+                r = r.child(
+                    col()
+                        .key("wide-left-drawer")
+                        .h_full()
+                        .min_h(0.0)
+                        .center_y()
+                        .child(drawer),
+                );
+            }
+            r.child(el().key("wide-middle-spacer").grow(1.0)).child(
                 col()
                     .h_full()
                     .min_h(0.0)
                     .gap(6.0)
                     .child(profiler_hud::build_perf_overlay_card(s, true))
                     .child(col().grow(1.0).min_h(0.0).center_y().child(card)),
-            ),
+            )
+        }
     }
 }
 
@@ -741,7 +784,8 @@ fn wide_hud(s: &AppState, insets: [f32; 4]) -> El {
         .gap(6.0)
         .center_y()
         .child(el().grow(1.0))
-        .child(occlude_3d(status_pill(s, layout)));
+        .child(occlude_3d(status_pill(s, layout)))
+        .child(occlude_3d(scene_inspector::build_outliner_pill(s)));
     if s.scene != SceneKind::Sculpture {
         right_bar = right_bar.child(occlude_3d(inspector_button(s)));
     }
@@ -799,9 +843,14 @@ fn compact_hud(s: &AppState, insets: [f32; 4]) -> El {
         HudPanel::Scenes => Some(scene_menu::build_scene_menu(s, layout)),
         HudPanel::Settings => Some(settings_panel::build_settings_card(s, layout)),
         HudPanel::Controls => card,
-        HudPanel::Closed => s
-            .show_perf_overlay
-            .then(|| profiler_hud::build_perf_overlay_card(s, false)),
+        HudPanel::Closed => {
+            if s.scene_inspector.is_visible() {
+                Some(scene_inspector::build_scene_inspector_drawer(s, layout))
+            } else {
+                s.show_perf_overlay
+                    .then(|| profiler_hud::build_perf_overlay_card(s, false))
+            }
+        }
     };
 
     let mut chips = row().w_full().gap(6.0).child(occlude_3d(panel_chip(

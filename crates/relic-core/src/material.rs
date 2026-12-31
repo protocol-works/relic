@@ -12,6 +12,7 @@ use crate::color::{hex_rgb, srgb_to_linear};
 use crate::origin::WorldOrigin;
 use crate::texture::TextureId;
 
+mod hair_eye;
 mod layer;
 mod physical_ext;
 #[cfg(feature = "pbr-strand")]
@@ -20,6 +21,7 @@ mod surface_detail;
 mod thin_ext;
 mod weathering;
 
+pub use hair_eye::{EyeParams, MarschnerHairParams};
 pub use layer::{LayerBlendMode, MaterialLayer, MaterialLayerBlend};
 #[cfg(feature = "pbr-strand")]
 pub use strand::StrandParams;
@@ -171,6 +173,12 @@ pub struct StandardMaterial {
     /// microfiber velvet parameters (default `None`; see [`Self::with_strand`]).
     #[cfg(feature = "pbr-strand")]
     pub strand: Option<StrandParams>,
+    /// Optional physically-based Marschner / Chiang 2016 dual-specular (`R / TT / TRT`) hair
+    /// shading parameters (default `None`; see [`Self::with_marschner_hair`]).
+    pub marschner_hair: Option<MarschnerHairParams>,
+    /// Optional physically-based Snell-refracted cornea, dilated pupil, radial iris stroma,
+    /// caustic bowl, and wet sclera eye shading parameters (default `None`; see [`Self::with_eye`]).
+    pub eye: Option<EyeParams>,
 }
 
 /// Alias for [`StandardMaterial`].
@@ -250,6 +258,8 @@ impl StandardMaterial {
             dispersion: 0.0,
             #[cfg(feature = "pbr-strand")]
             strand: None,
+            marschner_hair: None,
+            eye: None,
         }
     }
 

@@ -5,13 +5,12 @@
 use glam::{Mat3, Vec2};
 use glam::{Mat3A, Quat, Vec3, Vec3A, Vec4};
 
-#[cfg(test)]
-use super::point_to_point_mass_matrix;
 use super::{
     DistanceJoint, HingeJoint, PreparedConeTwist, StoredJoint, Symmetric2Inv,
-    effective_inv_mass_along, hinge_twist_angle, invert_linear3_3a,
-    point_to_point_mass_and_responses,
+    effective_inv_mass_along, hinge_twist_inside_window, point_to_point_inv_and_responses,
 };
+#[cfg(test)]
+use super::{hinge_twist_angle, point_to_point_mass_matrix};
 #[cfg(test)]
 use crate::body::RigidBody;
 use crate::collide::any_perpendicular_unit;
@@ -295,7 +294,7 @@ struct PreparedHinge {
     /// Lever arms for the 3-DOF anchor lock.
     ra: Vec3A,
     rb: Vec3A,
-    /// Pre-inverted 3x3 anchor effective mass matrix.
+    /// Pre-inverted symmetric 3×3 anchor effective mass matrix.
     anchor_inv_mass: Mat3A,
     /// Pre-multiplied `I_a⁻¹ [r_a]×` and `I_b⁻¹ [r_b]×` angular responses for the 3-DOF anchor lock.
     inv_ia_x_ra: Mat3A,
@@ -311,6 +310,7 @@ impl PreparedHinge {
     fn from_response(
         spec: &HingeJoint,
         refs: [Vec3; 3],
+        limit_tan_window: Option<(f32, f32)>,
         response: PairResponse,
         rot_a: Quat,
         rot_b: Quat,
@@ -328,8 +328,11 @@ impl PreparedHinge {
         let twist = (k_ax > 1e-12)
             .then(|| {
                 let stop = spec.limits.and_then(|(lo, hi)| {
-                    let [a1, a2, b1] = refs;
-                    let angle = hinge_twist_angle(rot_a, rot_b, a1, a2, b1);
+                    let Err(angle) =
+                        hinge_twist_inside_window(rot_a, rot_b, refs, limit_tan_window)
+                    else {
+                        return None;
+                    };
                     let bias = |err: f32| if h > 1e-8 { (err / h) * 0.2 } else { 0.0 };
                     if angle <= lo {
                         let bias = bias((angle - lo).min(0.0));
@@ -366,7 +369,7 @@ impl PreparedHinge {
         let j1 = t1 * across_mass.m11 + t2 * across_mass.m12;
         let j2 = t1 * across_mass.m12 + t2 * across_mass.m22;
 
-        let (k3, inv_ia_x_ra, inv_ib_x_rb) = point_to_point_mass_and_responses(
+        let (anchor_inv_mass, inv_ia_x_ra, inv_ib_x_rb) = point_to_point_inv_and_responses(
             response.inv_ma,
             response.inv_ia,
             response.ra,
@@ -385,7 +388,7 @@ impl PreparedHinge {
                 ib_t2,
                 ra: response.ra,
                 rb: response.rb,
-                anchor_inv_mass: invert_linear3_3a(k3),
+                anchor_inv_mass,
                 inv_ia_x_ra,
                 inv_ib_x_rb,
                 inv_ma: response.inv_ma,
@@ -398,7 +401,7 @@ impl PreparedHinge {
 
     #[inline]
     fn solve(&self, v: &mut PairVelocity, twists: &mut [PreparedTwist]) {
-        // 1. 2-DOF angular axis lock perpendicular to the hinge axis (2 dots + 4 FMAs, zero Mat3).
+        // 1. 2-DOF angular axis lock perpendicular to the hinge axis (2 dots + 4 NEON FMAs).
         let w_rel = v.ang_b - v.ang_a;
         let l1 = -w_rel.dot(self.j1);
         let l2 = -w_rel.dot(self.j2);
@@ -434,23 +437,46 @@ struct PreparedHingeEntry {
     joint: PreparedHinge,
 }
 
+#[cfg(test)]
 const KIND_MASK: u32 = 0b11 << 30;
+#[cfg(test)]
 const KIND_DISTANCE: u32 = 0 << 30;
+#[cfg(test)]
 const KIND_HINGE: u32 = 1 << 30;
+#[cfg(test)]
 const KIND_CONE_TWIST: u32 = 2 << 30;
 
-/// Prepared velocity joints split by kind so compact distance joints do not pay hinge padding,
-/// while `order` preserves exact creation-order PGS sweeps.
+#[derive(Clone, Copy, Debug)]
+enum VelJointRun {
+    Distances(u32, u32),
+    Hinges(u32, u32),
+    ConeTwists(u32, u32),
+}
+
+/// Prepared velocity joints split by kind and stored contiguously in topological wave order so
+/// PGS velocity iterations stream linearly across coalesced runs without strided cache misses or
+/// per-joint tag branches.
 #[derive(Default)]
 pub(crate) struct PreparedJoints {
     distances: Vec<PreparedDistanceEntry>,
     hinges: Vec<PreparedHingeEntry>,
     cone_twists: Vec<PreparedConeTwist>,
     twists: Vec<PreparedTwist>,
+    runs: Vec<VelJointRun>,
+    #[cfg(test)]
     order: Vec<u32>,
+    #[cfg(test)]
     order_waves: Vec<u32>,
+    #[cfg(test)]
     order_scratch: Vec<u32>,
+    #[cfg(test)]
     wave_counts: Vec<u32>,
+    #[cfg(test)]
+    distances_scratch: Vec<PreparedDistanceEntry>,
+    #[cfg(test)]
+    hinges_scratch: Vec<PreparedHingeEntry>,
+    #[cfg(test)]
+    cone_twists_scratch: Vec<PreparedConeTwist>,
 }
 
 impl PreparedJoints {
@@ -460,20 +486,46 @@ impl PreparedJoints {
         self.hinges.clear();
         self.cone_twists.clear();
         self.twists.clear();
-        self.order.clear();
-        self.order_waves.clear();
+        self.runs.clear();
+        #[cfg(test)]
+        {
+            self.order.clear();
+            self.order_waves.clear();
+        }
     }
 
-    /// Prepares `joint` from precomputed [`SolverMass`] entries and appends it with its
-    /// dependency-preserving topological `wave`.
     #[inline]
-    pub(crate) fn push_from_mass(
+    fn push_distance_run(&mut self, idx: u32) {
+        match self.runs.last_mut() {
+            Some(VelJointRun::Distances(_, end)) if *end == idx => *end = idx + 1,
+            _ => self.runs.push(VelJointRun::Distances(idx, idx + 1)),
+        }
+    }
+
+    #[inline]
+    fn push_hinge_run(&mut self, idx: u32) {
+        match self.runs.last_mut() {
+            Some(VelJointRun::Hinges(_, end)) if *end == idx => *end = idx + 1,
+            _ => self.runs.push(VelJointRun::Hinges(idx, idx + 1)),
+        }
+    }
+
+    #[inline]
+    fn push_cone_twist_run(&mut self, idx: u32) {
+        match self.runs.last_mut() {
+            Some(VelJointRun::ConeTwists(_, end)) if *end == idx => *end = idx + 1,
+            _ => self.runs.push(VelJointRun::ConeTwists(idx, idx + 1)),
+        }
+    }
+
+    /// Prepares `joint` from precomputed [`SolverMass`] entries in pre-sorted topological wave order.
+    #[inline]
+    pub(crate) fn push_ordered(
         &mut self,
         joint: &StoredJoint,
         ma: &SolverMass,
         mb: &SolverMass,
         h: f32,
-        wave: u32,
     ) {
         let (a, b) = joint.bodies();
         let slot_a = a.index();
@@ -497,8 +549,7 @@ impl PreparedJoints {
                         slot_b: slot_b as u32,
                         joint: prepared,
                     });
-                    self.order.push(idx | KIND_DISTANCE);
-                    self.order_waves.push(wave);
+                    self.push_distance_run(idx);
                 }
             }
             StoredJoint::Hinge {
@@ -506,6 +557,7 @@ impl PreparedJoints {
                 ref_perp_a1,
                 ref_perp_a2,
                 ref_perp_b1,
+                limit_tan_window,
             } => {
                 let Some(response) =
                     PairResponse::from_mass_only(ma, mb, spec.local_anchor_a, spec.local_anchor_b)
@@ -513,9 +565,15 @@ impl PreparedJoints {
                     return;
                 };
                 let refs = [*ref_perp_a1, *ref_perp_a2, *ref_perp_b1];
-                if let Some((mut prepared, twist)) =
-                    PreparedHinge::from_response(spec, refs, response, ma.rotation, mb.rotation, h)
-                {
+                if let Some((mut prepared, twist)) = PreparedHinge::from_response(
+                    spec,
+                    refs,
+                    *limit_tan_window,
+                    response,
+                    ma.rotation,
+                    mb.rotation,
+                    h,
+                ) {
                     if let Some(tw) = twist {
                         prepared.twist_idx = self.twists.len() as u32;
                         self.twists.push(tw);
@@ -526,8 +584,7 @@ impl PreparedJoints {
                         slot_b: slot_b as u32,
                         joint: prepared,
                     });
-                    self.order.push(idx | KIND_HINGE);
-                    self.order_waves.push(wave);
+                    self.push_hinge_run(idx);
                 }
             }
             StoredJoint::ConeTwist(stored) => {
@@ -536,16 +593,40 @@ impl PreparedJoints {
                 {
                     let idx = self.cone_twists.len() as u32;
                     self.cone_twists.push(prepared);
-                    self.order.push(idx | KIND_CONE_TWIST);
-                    self.order_waves.push(wave);
+                    self.push_cone_twist_run(idx);
                 }
             }
         }
     }
 
-    /// Stable counting-sorts `self.order` by topological wave so independent joints execute
-    /// back-to-back without read-after-write stalls while preserving exact creation order on
-    /// every shared dynamic body.
+    #[cfg(test)]
+    pub(crate) fn push_from_mass(
+        &mut self,
+        joint: &StoredJoint,
+        ma: &SolverMass,
+        mb: &SolverMass,
+        h: f32,
+        wave: u32,
+    ) {
+        let prev_d = self.distances.len();
+        let prev_h = self.hinges.len();
+        let prev_c = self.cone_twists.len();
+        self.push_ordered(joint, ma, mb, h);
+        if self.distances.len() > prev_d {
+            self.order.push((prev_d as u32) | KIND_DISTANCE);
+            self.order_waves.push(wave);
+        } else if self.hinges.len() > prev_h {
+            self.order.push((prev_h as u32) | KIND_HINGE);
+            self.order_waves.push(wave);
+        } else if self.cone_twists.len() > prev_c {
+            self.order.push((prev_c as u32) | KIND_CONE_TWIST);
+            self.order_waves.push(wave);
+        }
+    }
+
+    /// Stable counting-sorts prepared joints by topological wave and compacts `distances` and
+    /// `hinges` into contiguous wave order (test helper verifying parity with pre-sorted push).
+    #[cfg(test)]
     pub(crate) fn finalize_waves(&mut self, max_wave: u32) {
         let n = self.order.len();
         if n <= 1 || max_wave == 0 {
@@ -570,15 +651,45 @@ impl PreparedJoints {
             *pos += 1;
         }
         std::mem::swap(&mut self.order, &mut self.order_scratch);
+
+        self.distances_scratch.clear();
+        self.distances_scratch.reserve(self.distances.len());
+        self.hinges_scratch.clear();
+        self.hinges_scratch.reserve(self.hinges.len());
+        self.cone_twists_scratch.clear();
+        self.cone_twists_scratch.reserve(self.cone_twists.len());
+        self.runs.clear();
+        for idx in 0..self.order.len() {
+            let tag = self.order[idx];
+            let kind = tag & KIND_MASK;
+            let payload_idx = (tag & !KIND_MASK) as usize;
+            if kind == KIND_HINGE {
+                let new_idx = self.hinges_scratch.len() as u32;
+                self.hinges_scratch.push(self.hinges[payload_idx]);
+                self.push_hinge_run(new_idx);
+            } else if kind == KIND_CONE_TWIST {
+                let new_idx = self.cone_twists_scratch.len() as u32;
+                self.cone_twists_scratch.push(self.cone_twists[payload_idx]);
+                self.push_cone_twist_run(new_idx);
+            } else {
+                let new_idx = self.distances_scratch.len() as u32;
+                self.distances_scratch.push(self.distances[payload_idx]);
+                self.push_distance_run(new_idx);
+            }
+        }
+        std::mem::swap(&mut self.distances, &mut self.distances_scratch);
+        std::mem::swap(&mut self.hinges, &mut self.hinges_scratch);
+        std::mem::swap(&mut self.cone_twists, &mut self.cone_twists_scratch);
     }
 
-    /// Runs one velocity iteration across all prepared joints in creation order.
+    /// Runs one velocity iteration across all prepared joints in contiguous wave runs.
     pub(crate) fn solve_all(&mut self, vel_bodies: &mut [SolverVel]) {
-        if self.order.is_empty() || vel_bodies.is_empty() {
+        let len = vel_bodies.len();
+        if self.runs.is_empty() || len == 0 {
             return;
         }
-        let vel_mask = if vel_bodies.len().is_power_of_two() {
-            vel_bodies.len() - 1
+        let vel_mask = if len.is_power_of_two() {
+            len - 1
         } else {
             usize::MAX
         };
@@ -586,63 +697,77 @@ impl PreparedJoints {
         let hinges = self.hinges.as_slice();
         let cone_twists = self.cone_twists.as_mut_slice();
         let twists = self.twists.as_mut_slice();
-        for &tag in &self.order {
-            let kind = tag & KIND_MASK;
-            let payload_idx = (tag & !KIND_MASK) as usize;
-            if kind == KIND_HINGE {
-                let entry = &hinges[payload_idx];
-                let ia = (entry.slot_a as usize) & vel_mask;
-                let ib = (entry.slot_b as usize) & vel_mask;
-                let mut v = PairVelocity {
-                    lin_a: Vec3A::from_vec4(vel_bodies[ia].lin_vel),
-                    ang_a: Vec3A::from_vec4(vel_bodies[ia].ang_vel),
-                    lin_b: Vec3A::from_vec4(vel_bodies[ib].lin_vel),
-                    ang_b: Vec3A::from_vec4(vel_bodies[ib].ang_vel),
-                };
-                entry.joint.solve(&mut v, twists);
-                if entry.joint.inv_ma > 0.0 {
-                    vel_bodies[ia].lin_vel = Vec4::from((v.lin_a, 0.0));
-                    vel_bodies[ia].ang_vel = Vec4::from((v.ang_a, 0.0));
+        for &run in &self.runs {
+            match run {
+                VelJointRun::Hinges(start, end) => {
+                    for entry in &hinges[start as usize..end as usize] {
+                        let ia = (entry.slot_a as usize) & vel_mask;
+                        let ib = (entry.slot_b as usize) & vel_mask;
+                        if vel_mask == usize::MAX && (ia >= len || ib >= len) {
+                            continue;
+                        }
+                        let mut v = PairVelocity {
+                            lin_a: Vec3A::from_vec4(vel_bodies[ia].lin_vel),
+                            ang_a: Vec3A::from_vec4(vel_bodies[ia].ang_vel),
+                            lin_b: Vec3A::from_vec4(vel_bodies[ib].lin_vel),
+                            ang_b: Vec3A::from_vec4(vel_bodies[ib].ang_vel),
+                        };
+                        entry.joint.solve(&mut v, twists);
+                        if entry.joint.inv_ma > 0.0 {
+                            vel_bodies[ia].lin_vel = Vec4::from((v.lin_a, 0.0));
+                            vel_bodies[ia].ang_vel = Vec4::from((v.ang_a, 0.0));
+                        }
+                        if entry.joint.inv_mb > 0.0 {
+                            vel_bodies[ib].lin_vel = Vec4::from((v.lin_b, 0.0));
+                            vel_bodies[ib].ang_vel = Vec4::from((v.ang_b, 0.0));
+                        }
+                    }
                 }
-                if entry.joint.inv_mb > 0.0 {
-                    vel_bodies[ib].lin_vel = Vec4::from((v.lin_b, 0.0));
-                    vel_bodies[ib].ang_vel = Vec4::from((v.ang_b, 0.0));
+                VelJointRun::ConeTwists(start, end) => {
+                    for entry in &mut cone_twists[start as usize..end as usize] {
+                        let ia = (entry.slot_a as usize) & vel_mask;
+                        let ib = (entry.slot_b as usize) & vel_mask;
+                        if vel_mask == usize::MAX && (ia >= len || ib >= len) {
+                            continue;
+                        }
+                        let mut lin_a = Vec3A::from_vec4(vel_bodies[ia].lin_vel);
+                        let mut ang_a = Vec3A::from_vec4(vel_bodies[ia].ang_vel);
+                        let mut lin_b = Vec3A::from_vec4(vel_bodies[ib].lin_vel);
+                        let mut ang_b = Vec3A::from_vec4(vel_bodies[ib].ang_vel);
+                        entry.solve(&mut lin_a, &mut ang_a, &mut lin_b, &mut ang_b);
+                        if entry.inv_ma > 0.0 {
+                            vel_bodies[ia].lin_vel = Vec4::from((lin_a, 0.0));
+                            vel_bodies[ia].ang_vel = Vec4::from((ang_a, 0.0));
+                        }
+                        if entry.inv_mb > 0.0 {
+                            vel_bodies[ib].lin_vel = Vec4::from((lin_b, 0.0));
+                            vel_bodies[ib].ang_vel = Vec4::from((ang_b, 0.0));
+                        }
+                    }
                 }
-            } else if kind == KIND_CONE_TWIST {
-                let entry = &mut cone_twists[payload_idx];
-                let ia = (entry.slot_a as usize) & vel_mask;
-                let ib = (entry.slot_b as usize) & vel_mask;
-                let mut lin_a = Vec3A::from_vec4(vel_bodies[ia].lin_vel);
-                let mut ang_a = Vec3A::from_vec4(vel_bodies[ia].ang_vel);
-                let mut lin_b = Vec3A::from_vec4(vel_bodies[ib].lin_vel);
-                let mut ang_b = Vec3A::from_vec4(vel_bodies[ib].ang_vel);
-                entry.solve(&mut lin_a, &mut ang_a, &mut lin_b, &mut ang_b);
-                if entry.inv_ma > 0.0 {
-                    vel_bodies[ia].lin_vel = Vec4::from((lin_a, 0.0));
-                    vel_bodies[ia].ang_vel = Vec4::from((ang_a, 0.0));
-                }
-                if entry.inv_mb > 0.0 {
-                    vel_bodies[ib].lin_vel = Vec4::from((lin_b, 0.0));
-                    vel_bodies[ib].ang_vel = Vec4::from((ang_b, 0.0));
-                }
-            } else {
-                let entry = &mut distances[payload_idx];
-                let ia = (entry.slot_a as usize) & vel_mask;
-                let ib = (entry.slot_b as usize) & vel_mask;
-                let mut v = PairVelocity {
-                    lin_a: Vec3A::from_vec4(vel_bodies[ia].lin_vel),
-                    ang_a: Vec3A::from_vec4(vel_bodies[ia].ang_vel),
-                    lin_b: Vec3A::from_vec4(vel_bodies[ib].lin_vel),
-                    ang_b: Vec3A::from_vec4(vel_bodies[ib].ang_vel),
-                };
-                entry.joint.solve(&mut v);
-                if entry.joint.inv_ma > 0.0 {
-                    vel_bodies[ia].lin_vel = Vec4::from((v.lin_a, 0.0));
-                    vel_bodies[ia].ang_vel = Vec4::from((v.ang_a, 0.0));
-                }
-                if entry.joint.inv_mb > 0.0 {
-                    vel_bodies[ib].lin_vel = Vec4::from((v.lin_b, 0.0));
-                    vel_bodies[ib].ang_vel = Vec4::from((v.ang_b, 0.0));
+                VelJointRun::Distances(start, end) => {
+                    for entry in &mut distances[start as usize..end as usize] {
+                        let ia = (entry.slot_a as usize) & vel_mask;
+                        let ib = (entry.slot_b as usize) & vel_mask;
+                        if vel_mask == usize::MAX && (ia >= len || ib >= len) {
+                            continue;
+                        }
+                        let mut v = PairVelocity {
+                            lin_a: Vec3A::from_vec4(vel_bodies[ia].lin_vel),
+                            ang_a: Vec3A::from_vec4(vel_bodies[ia].ang_vel),
+                            lin_b: Vec3A::from_vec4(vel_bodies[ib].lin_vel),
+                            ang_b: Vec3A::from_vec4(vel_bodies[ib].ang_vel),
+                        };
+                        entry.joint.solve(&mut v);
+                        if entry.joint.inv_ma > 0.0 {
+                            vel_bodies[ia].lin_vel = Vec4::from((v.lin_a, 0.0));
+                            vel_bodies[ia].ang_vel = Vec4::from((v.ang_a, 0.0));
+                        }
+                        if entry.joint.inv_mb > 0.0 {
+                            vel_bodies[ib].lin_vel = Vec4::from((v.lin_b, 0.0));
+                            vel_bodies[ib].ang_vel = Vec4::from((v.ang_b, 0.0));
+                        }
+                    }
                 }
             }
         }
@@ -691,12 +816,14 @@ impl PreparedJoint {
                 ref_perp_a1,
                 ref_perp_a2,
                 ref_perp_b1,
+                limit_tan_window,
             } => {
                 let response = PairResponse::new(ba, bb, spec.local_anchor_a, spec.local_anchor_b)?;
                 let refs = [*ref_perp_a1, *ref_perp_a2, *ref_perp_b1];
                 let (mut hinge, twist) = PreparedHinge::from_response(
                     spec,
                     refs,
+                    *limit_tan_window,
                     response,
                     ba.rotation,
                     bb.rotation,

@@ -1,7 +1,11 @@
 //! What [`PhysicsWorld::step`] does when nothing in the world can move, and how poses reach a
 //! [`Scene`].
 
-use glam::{Quat, Vec3};
+use std::sync::atomic::Ordering;
+
+use glam::Quat;
+#[cfg(test)]
+use glam::Vec3;
 use relic_core::Scene;
 
 use super::PhysicsWorld;
@@ -12,6 +16,7 @@ fn quat_bits(q: Quat) -> [u32; 4] {
     q.to_array().map(f32::to_bits)
 }
 
+#[cfg(test)]
 #[inline]
 fn vec3_bits(v: Vec3) -> [u32; 3] {
     v.to_array().map(f32::to_bits)
@@ -42,6 +47,7 @@ impl PhysicsWorld {
         self.scratch.pair_spans.clear();
         self.scratch.contact_pairs.clear();
         let mut settled = true;
+        let mut changed_any = false;
         for (i, entry) in self.slots.iter_mut().enumerate() {
             let Some(slot) = &mut entry.slot else {
                 continue;
@@ -61,10 +67,14 @@ impl PhysicsWorld {
                     break;
                 }
                 slot.body.rotation = normalized;
+                changed_any = true;
             }
             settled &= normal;
             // Bounds of a body that was edited in its sleep, for the queries that follow.
             slot.world_aabb();
+        }
+        if changed_any {
+            *self.scratch.sync_clean.get_mut() = false;
         }
         settled
     }
@@ -73,29 +83,45 @@ impl PhysicsWorld {
     /// [`crate::RigidBody`] whose [`crate::RigidBody::scene_node`] is `Some(node_id)`.
     ///
     /// Nodes that already hold their body's exact pose are left untouched, so bodies at rest do
-    /// not invalidate the scene's cached world matrices.
+    /// not invalidate the scene's cached world matrices or visibility.
     pub fn sync_to_scene(&self, scene: &mut Scene) {
-        for body in self
-            .slots
-            .iter()
-            .filter_map(|entry| entry.slot.as_ref().map(|slot| &slot.body))
-        {
-            let Some(node_id) = body.scene_node else {
-                continue;
-            };
-            let Some(current) = scene.graph().node(node_id).map(|node| &node.transform) else {
-                continue;
-            };
-            if vec3_bits(current.position) == vec3_bits(body.position)
-                && quat_bits(current.rotation) == quat_bits(body.rotation)
+        let scene_id = scene.id();
+        let cur_stamp = scene.graph().placement_stamp();
+        let can_fast_sync = self.scratch.sync_clean.load(Ordering::Relaxed)
+            && self.scratch.synced_scene_id.load(Ordering::Relaxed) == scene_id
+            && self.scratch.synced_placement_stamp.load(Ordering::Relaxed) == cur_stamp;
+
+        if can_fast_sync {
+            if self.scratch.sync_consumed.load(Ordering::Relaxed) {
+                return;
+            }
+            for &slot_idx in &self.scratch.step_synced_slots {
+                if let Some(entry) = self.slots.get(slot_idx as usize)
+                    && let Some(slot) = &entry.slot
+                    && let Some(node_id) = slot.body.scene_node
+                {
+                    scene.set_pose_if_changed(node_id, slot.body.position, slot.body.rotation);
+                }
+            }
+        } else {
+            for body in self
+                .slots
+                .iter()
+                .filter_map(|entry| entry.slot.as_ref().map(|slot| &slot.body))
             {
-                continue;
+                if let Some(node_id) = body.scene_node {
+                    scene.set_pose_if_changed(node_id, body.position, body.rotation);
+                }
             }
-            if let Some(transform) = scene.transform_mut(node_id) {
-                transform.position = body.position;
-                transform.rotation = body.rotation;
-            }
+            self.scratch.sync_clean.store(true, Ordering::Relaxed);
+            self.scratch
+                .synced_scene_id
+                .store(scene_id, Ordering::Relaxed);
         }
+        self.scratch.sync_consumed.store(true, Ordering::Relaxed);
+        self.scratch
+            .synced_placement_stamp
+            .store(scene.graph().placement_stamp(), Ordering::Relaxed);
     }
 }
 
