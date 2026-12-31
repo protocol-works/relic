@@ -348,14 +348,7 @@ impl AudioWorld {
     /// (using [`Scene::pick_within`] backed by Relic's TLAS & SAH [`relic_core::Bvh`]) and
     /// smoothly damps per-source occlusion gain and low-pass cutoff over `dt` seconds.
     pub fn update_occlusion_from_scene(&mut self, scene: &Scene, dt: f32) {
-        let safe_dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
-        let alpha = if self.occlusion_smoothing_tau <= 1e-6 {
-            1.0
-        } else if safe_dt <= 0.0 {
-            0.0
-        } else {
-            (1.0 - (-safe_dt / self.occlusion_smoothing_tau).exp()).clamp(0.0, 1.0)
-        };
+        let alpha = self.occlusion_alpha(dt);
 
         let listener_pos = self.listener.position;
         let listener_ignore = self.listener.ignore_node;
@@ -377,11 +370,46 @@ impl AudioWorld {
                 )
             };
 
-            let target = (raw_occ * sensitivity).clamp(0.0, 1.0);
-            slot.dsp.target_occlusion = target;
-            slot.dsp.last_occluder_point = first_hit;
-            slot.dsp.smoothed_occlusion += alpha * (target - slot.dsp.smoothed_occlusion);
-            slot.dsp.smoothed_occlusion = slot.dsp.smoothed_occlusion.clamp(0.0, 1.0);
+            apply_occlusion(slot, raw_occ, first_hit, alpha);
+        }
+    }
+
+    /// Occlusion (`0.0` in the clear, `1.0` behind several walls) between `listener` and `source`
+    /// in `scene`: what [`Self::update_occlusion_from_scene`] traces for a source without an
+    /// [`AudioSource::ignore_node`].
+    ///
+    /// For a world that is mixed on the audio thread while its scene stays on another: trace there
+    /// and hand the result to [`Self::set_source_occlusion`].
+    #[must_use]
+    pub fn trace_occlusion(scene: &Scene, listener: Vec3, source: Vec3) -> f32 {
+        trace_acoustic_occlusion(scene, listener, source, None, None).0
+    }
+
+    /// Moves the occlusion of `id` towards `occlusion` (`0.0..=1.0`, scaled by the source's
+    /// sensitivity) over `dt` seconds, with the smoothing of
+    /// [`Self::update_occlusion_from_scene`], for occlusion found outside this world.
+    ///
+    /// Returns `false` when `id` is unknown or `occlusion` is not finite. Never allocates.
+    pub fn set_source_occlusion(&mut self, id: AudioSourceId, occlusion: f32, dt: f32) -> bool {
+        let alpha = self.occlusion_alpha(dt);
+        let Some(slot) = self.sources.get_mut(id.index()) else {
+            return false;
+        };
+        if !slot.occupied || slot.generation != id.generation || !occlusion.is_finite() {
+            return false;
+        }
+        apply_occlusion(slot, occlusion, None, alpha);
+        true
+    }
+
+    /// Share of the way to its target that occlusion moves in `dt` seconds.
+    fn occlusion_alpha(&self, dt: f32) -> f32 {
+        if self.occlusion_smoothing_tau <= 1e-6 {
+            1.0
+        } else if dt.is_finite() && dt > 0.0 {
+            (1.0 - (-dt / self.occlusion_smoothing_tau).exp()).clamp(0.0, 1.0)
+        } else {
+            0.0
         }
     }
 
@@ -577,6 +605,17 @@ impl AudioWorld {
             reverb_wet: reverb_params.wet_level,
         };
     }
+}
+
+/// Moves the smoothed occlusion of `slot` by `alpha` towards `raw` scaled by its sensitivity.
+fn apply_occlusion(slot: &mut SourceEntry, raw: f32, hit: Option<Vec3>, alpha: f32) {
+    let sensitivity = slot.source.occlusion_sensitivity.clamp(0.0, 1.0);
+    let target = (raw * sensitivity).clamp(0.0, 1.0);
+    let dsp = &mut slot.dsp;
+    dsp.target_occlusion = target;
+    dsp.last_occluder_point = hit;
+    dsp.smoothed_occlusion += alpha * (target - dsp.smoothed_occlusion);
+    dsp.smoothed_occlusion = dsp.smoothed_occlusion.clamp(0.0, 1.0);
 }
 
 /// Casts up to [`MAX_OCCLUSION_HOPS`] segments from `listener_pos` to `source_pos` via
