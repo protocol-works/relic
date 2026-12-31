@@ -12,6 +12,7 @@ mod audio_pulse;
 mod baked_light;
 mod batching;
 mod bindless_mdi;
+mod biome_scatter;
 mod camera_rigs;
 mod character_lab;
 mod character_rig;
@@ -74,6 +75,7 @@ pub use audio_pulse::{AudioPulse, SynthPattern};
 pub use baked_light::BakedLight;
 pub use batching::Batching;
 pub use bindless_mdi::{BindlessMdiGallery, GalleryLayout};
+pub use biome_scatter::BiomeScatterVista;
 pub use camera_rigs::{CameraRigs, RigKind};
 pub use character_lab::{CharacterArchetype, CharacterLab};
 pub use character_rig::CharacterRig;
@@ -359,6 +361,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: TsrUpscaleAtrium::INFO,
         build: || Box::new(TsrUpscaleAtrium::new()),
+    },
+    FeatureEntry {
+        info: BiomeScatterVista::INFO,
+        build: || Box::new(BiomeScatterVista::new()),
     },
 ];
 

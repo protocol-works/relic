@@ -118,6 +118,7 @@ pub mod png;
 pub mod rain;
 pub mod raycast;
 pub mod restir_di;
+pub mod scatter;
 pub mod scene;
 pub mod sequencer;
 pub mod shape;
@@ -305,6 +306,16 @@ pub use restir_di::{
     DEFAULT_RESTIR_TEMPORAL_M_CAP, MAX_RESTIR_DI_LIGHTS, MAX_RESTIR_INITIAL_CANDIDATES,
     MAX_RESTIR_SPATIAL_PASSES, MAX_RESTIR_SPATIAL_TAPS, MIN_RESTIR_INITIAL_CANDIDATES,
     MIN_RESTIR_SPATIAL_TAPS, RestirDiConfig,
+};
+#[cfg(feature = "terrain-clipmaps")]
+pub use scatter::HeightFieldSurface;
+pub use scatter::{
+    BiomeLayerKind, BiomeScatterOutput, BiomeScatterer, BiomeSurface,
+    DEFAULT_IMPOSTOR_HANDOFF_DISTANCE, DEFAULT_IMPOSTOR_HYSTERESIS_BAND,
+    DEFAULT_MAX_POISSON_POINTS, DEFAULT_POISSON_ATTEMPTS, ExclusionZone, HeightSampler,
+    InstanceWindSample, LodHandoffSplit, MAX_POISSON_ATTEMPTS, MIN_POISSON_ATTEMPTS, PoissonDisk2D,
+    ScatterInstance, ScatterLayer, ScatterLayerOutput, ScatterRule, ScatterWindField, WindVortex,
+    scatter_fbm_2d,
 };
 pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
 pub use sequencer::{
