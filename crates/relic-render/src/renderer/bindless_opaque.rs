@@ -43,9 +43,9 @@ struct EligibleBindlessDraw {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct CachedTexSlot {
-    slot: u32,
-    last_used: u64,
+pub(super) struct CachedTexSlot {
+    pub(super) slot: u32,
+    pub(super) last_used: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -64,11 +64,11 @@ struct CollapsedCandidate {
 }
 
 #[derive(Debug)]
-struct BindlessOpaqueGpu {
-    table: BindlessTextureTable,
-    batch: BindlessDrawBatch,
-    pass: BindlessMeshPass,
-    lit_pipelines: Option<BindlessLitPipelines>,
+pub(super) struct BindlessOpaqueGpu {
+    pub(super) table: BindlessTextureTable,
+    pub(super) batch: BindlessDrawBatch,
+    pub(super) pass: BindlessMeshPass,
+    pub(super) lit_pipelines: Option<BindlessLitPipelines>,
     uploaded_instances: Vec<BindlessDrawInstance>,
     uploaded_indirect: Vec<wgpu::DrawIndexedIndirectArgs>,
     uploaded_geo_rev: u64,
@@ -77,17 +77,20 @@ struct BindlessOpaqueGpu {
 #[derive(Debug, Default)]
 pub(super) struct BindlessOpaqueState {
     enabled: bool,
-    gpu: Option<BindlessOpaqueGpu>,
-    tex_slots: FastHashMap<u64, CachedTexSlot>,
-    slot_keys: Vec<Option<u64>>,
+    pub(super) gpu: Option<BindlessOpaqueGpu>,
+    pub(super) tex_slots: FastHashMap<u64, CachedTexSlot>,
+    pub(super) slot_keys: Vec<Option<u64>>,
     mesh_ids: FastHashMap<GeoKey, CachedMeshSlice>,
     atlas_needs_compaction: bool,
     candidates: Vec<CollapsedCandidate>,
-    active_this_view: bool,
-    active_double_sided: bool,
-    collapsed_draws: u32,
-    collapsed_triangles: u64,
-    written_bytes: u64,
+    pub(super) gpu_driven: super::bindless_gpu_cull::BindlessGpuDrivenState,
+    extra_gpu_instances: Vec<BindlessDrawInstance>,
+    extra_gpu_bounds: Vec<crate::bindless::GpuCullBounds>,
+    pub(super) active_this_view: bool,
+    pub(super) active_double_sided: bool,
+    pub(super) collapsed_draws: u32,
+    pub(super) collapsed_triangles: u64,
+    pub(super) written_bytes: u64,
 }
 
 impl BindlessOpaqueState {
@@ -133,12 +136,19 @@ impl BindlessOpaqueState {
     }
 
     pub(super) fn reset_frame(&mut self) {
+        self.gpu_driven.begin_view();
+        self.reset_collapsed_view();
+    }
+
+    fn reset_collapsed_view(&mut self) {
         self.active_this_view = false;
         self.active_double_sided = false;
         self.collapsed_draws = 0;
         self.collapsed_triangles = 0;
         self.written_bytes = 0;
         self.candidates.clear();
+        self.extra_gpu_instances.clear();
+        self.extra_gpu_bounds.clear();
         if let Some(gpu) = &mut self.gpu {
             gpu.pass.clear_active_draws();
         }
@@ -165,6 +175,7 @@ impl BindlessOpaqueState {
         batches: &BatchArena,
         textures: &TextureCache,
     ) {
+        self.gpu_driven.evict_stale(frame, 0);
         let Some(gpu) = &mut self.gpu else {
             return;
         };
@@ -192,11 +203,12 @@ impl BindlessOpaqueState {
             gpu.batch.clear_meshes();
             gpu.uploaded_geo_rev = 0;
             self.mesh_ids.clear();
+            self.gpu_driven.clear_atlas_caches();
             self.atlas_needs_compaction = false;
         }
     }
 
-    fn ensure_gpu(
+    pub(super) fn ensure_gpu(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -210,6 +222,7 @@ impl BindlessOpaqueState {
             self.slot_keys.resize(table.capacity() as usize, None);
             self.tex_slots.clear();
             self.mesh_ids.clear();
+            self.gpu_driven.clear_atlas_caches();
             self.atlas_needs_compaction = false;
             self.gpu = Some(BindlessOpaqueGpu {
                 table,
@@ -224,7 +237,7 @@ impl BindlessOpaqueState {
         self.gpu.as_mut()
     }
 
-    fn alloc_or_update_texture_slot(
+    pub(super) fn alloc_or_update_texture_slot(
         table: &mut BindlessTextureTable,
         tex_slots: &mut FastHashMap<u64, CachedTexSlot>,
         slot_keys: &mut [Option<u64>],
@@ -333,6 +346,8 @@ impl Renderer {
         device: &wgpu::Device,
         uploader: &mut crate::upload::BufferUploader<'_>,
         scene: &Scene,
+        camera: &relic_core::Camera,
+        has_encoder: bool,
         formats: TargetFormats,
         depth_prepass: bool,
         in_offscreen_or_stereo: bool,
@@ -345,12 +360,12 @@ impl Renderer {
         offscreen: &super::offscreen::OffscreenViews,
         resources: &SharedMeshResources,
     ) {
-        bindless.reset_frame();
-        if !bindless.enabled()
-            || in_offscreen_or_stereo
-            || solid_opaque_count == 0
-            || !supports_bindless_textures(device)
-        {
+        bindless.reset_collapsed_view();
+        if !bindless.enabled() || in_offscreen_or_stereo || !supports_bindless_textures(device) {
+            return;
+        }
+        let has_retained_gpu_parts = bindless.gpu_driven.has_active_parts();
+        if solid_opaque_count == 0 && !has_retained_gpu_parts {
             return;
         }
 
@@ -404,9 +419,24 @@ impl Renderer {
             }
         }
         let Some(first_sampler_cfg) = first_sampler else {
+            if has_retained_gpu_parts {
+                bindless.finish_gpu_driven_prepare(
+                    device,
+                    uploader,
+                    camera,
+                    formats,
+                    depth_prepass,
+                    has_encoder,
+                    &[],
+                    &[],
+                    0,
+                    0,
+                    resources,
+                );
+            }
             return;
         };
-        let target_double_sided = !any_single_sided && any_double_sided;
+        let target_double_sided = !has_retained_gpu_parts && !any_single_sided && any_double_sided;
 
         let queue = uploader.queue();
         if bindless.ensure_gpu(device, queue, formats).is_none() {
@@ -436,6 +466,9 @@ impl Renderer {
             mesh_ids,
             atlas_needs_compaction,
             candidates,
+            gpu_driven,
+            extra_gpu_instances,
+            extra_gpu_bounds,
             active_this_view,
             active_double_sided,
             collapsed_draws,
@@ -447,10 +480,11 @@ impl Renderer {
             return;
         };
 
-        if *atlas_needs_compaction {
+        if *atlas_needs_compaction && !gpu_driven.has_active_parts() {
             gpu.batch.clear_meshes();
             gpu.uploaded_geo_rev = 0;
             mesh_ids.clear();
+            gpu_driven.clear_atlas_caches();
             *atlas_needs_compaction = false;
         }
 
@@ -547,6 +581,91 @@ impl Renderer {
         }
 
         if candidates.is_empty() {
+            if gpu_driven.has_active_parts() {
+                bindless.finish_gpu_driven_prepare(
+                    device,
+                    uploader,
+                    camera,
+                    formats,
+                    depth_prepass,
+                    has_encoder,
+                    &[],
+                    &[],
+                    0,
+                    0,
+                    resources,
+                );
+            }
+            return;
+        }
+
+        if gpu_driven.has_active_parts() {
+            extra_gpu_instances.clear();
+            extra_gpu_bounds.clear();
+            extra_gpu_instances.reserve(total_instances);
+            extra_gpu_bounds.reserve(total_instances);
+            let extra_draws = *collapsed_draws;
+            let extra_tris = *collapsed_triangles;
+
+            for cand in candidates.iter() {
+                let draw = &opaque_draws[cand.draw_index as usize];
+                let Some(batch) = batches.get_id(draw.batch_id) else {
+                    continue;
+                };
+                let bevel = if batch.bevel { scene_box_bevel } else { 0.0 };
+                let local_aabb = batch.mesh.local_aabb().unwrap_or_else(|| {
+                    relic_core::Aabb::new(glam::Vec3::splat(-0.5), glam::Vec3::splat(0.5))
+                });
+                let end = (draw.range.end as usize).min(batch.instances.len());
+                let start = (draw.range.start as usize).min(end);
+                for inst in &batch.instances[start..end] {
+                    let local_idx = extra_gpu_instances.len() as u32;
+                    let b_inst = BindlessDrawInstance::from_pbr_instance(
+                        inst,
+                        cand.texture_slot,
+                        cand.emissive_uses_albedo,
+                        bevel,
+                    );
+                    let m = glam::Mat4::from_cols_array_2d(&[
+                        b_inst.model_col0,
+                        b_inst.model_col1,
+                        b_inst.model_col2,
+                        b_inst.model_col3,
+                    ]);
+                    let w_aabb = draw
+                        .world_aabb
+                        .filter(|_| end - start == 1)
+                        .unwrap_or_else(|| relic_core::transform_aabb(local_aabb, m));
+                    let skip_frustum = draw.world_aabb.is_none();
+                    extra_gpu_instances.push(b_inst);
+                    extra_gpu_bounds.push(
+                        crate::bindless::GpuCullBounds::single_lod(
+                            w_aabb,
+                            cand.mesh_id,
+                            cand.texture_slot,
+                            local_idx,
+                        )
+                        .with_frustum_culled(!skip_frustum),
+                    );
+                }
+            }
+            let extra_i = std::mem::take(extra_gpu_instances);
+            let extra_b = std::mem::take(extra_gpu_bounds);
+            bindless.finish_gpu_driven_prepare(
+                device,
+                uploader,
+                camera,
+                formats,
+                depth_prepass,
+                has_encoder,
+                &extra_i,
+                &extra_b,
+                extra_draws,
+                extra_tris,
+                resources,
+            );
+            bindless.extra_gpu_instances = extra_i;
+            bindless.extra_gpu_bounds = extra_b;
             return;
         }
 

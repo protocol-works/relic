@@ -859,7 +859,7 @@ impl Renderer {
     /// Whether at least one `OpaqueTbdrTier::Solid` draw is queued for the prepared view (`O(1)`).
     #[inline]
     pub(super) const fn has_solid_opaque_draws(&self) -> bool {
-        self.solid_opaque_count > 0
+        self.solid_opaque_count > 0 || self.bindless_opaque.is_active_this_view()
     }
 
     /// Contiguous slice of purely solid (`discard`-free, non-`alpha_to_coverage`) opaque draws.

@@ -1416,6 +1416,9 @@ impl Renderer {
 
 mod atmosphere;
 mod batch_arena;
+mod bindless_gpu_cull;
+#[cfg(feature = "compute")]
+mod bindless_gpu_cull_encode;
 mod bindless_opaque;
 mod bundles;
 mod cache_ops;

@@ -7,10 +7,10 @@ use std::sync::OnceLock;
 
 use relic_example_scenes::{
     AntiAliasing, ControlInput, ControlKind, Detail, FeatureBokeh, FeatureCinematic, FeatureDeck,
-    FeatureDynamicBounce, FeatureFroxelFog, FeatureId, FeatureLensFlare, FeatureRain, FeatureScene,
-    FeatureSdfReflections, FeatureSsao, FeatureSsr, FeatureStereoMode, FeatureSubsurface,
-    FeatureToneMapping, FeatureTsr, FeatureTsrPreset, FeatureVbgi, Gesture, HostSetup, LightShafts,
-    SceneKind,
+    FeatureDynamicBounce, FeatureFroxelFog, FeatureGpuDrivenBindless, FeatureId, FeatureLensFlare,
+    FeatureRain, FeatureScene, FeatureSdfReflections, FeatureSsao, FeatureSsr, FeatureStereoMode,
+    FeatureSubsurface, FeatureToneMapping, FeatureTsr, FeatureTsrPreset, FeatureVbgi, Gesture,
+    HostSetup, LightShafts, SceneKind,
 };
 use relic_rune::prelude::*;
 
@@ -512,6 +512,14 @@ impl AppState {
         }
     }
 
+    /// Unified GPU-driven bindless Hi-Z + frustum + LOD config requested by the active feature scene.
+    pub(crate) fn scene_gpu_driven_bindless(&self) -> Option<FeatureGpuDrivenBindless> {
+        match self.scene {
+            SceneKind::Feature(id) => self.features.get(id).gpu_driven_bindless(),
+            _ => None,
+        }
+    }
+
     /// The active camera: the feature scene's own if it has one, else the orbit camera, pulled
     /// back in a tall window so the scene still fits its width.
     pub(crate) fn camera(&self, aspect: f32) -> Camera {
@@ -757,6 +765,31 @@ impl FeatureDynamicBounceHost {
         }
         self.solver.set_config(cfg);
         let _ = renderer.step_dynamic_bounce(&mut self.solver, active_scene, dt);
+    }
+}
+
+/// Applies the active feature scene's [`FeatureGpuDrivenBindless`] request onto `renderer` (or
+/// restores defaults when viewing any other scene).
+pub(crate) fn sync_gpu_driven_bindless(state: &AppState, renderer: &mut Renderer) {
+    match state.scene_gpu_driven_bindless() {
+        Some(req) => {
+            renderer.set_gpu_driven_bindless_config(
+                GpuDrivenBindlessConfig::new()
+                    .with_frustum_cull(req.frustum_cull)
+                    .with_hiz_occlusion(req.hiz_occlusion)
+                    .with_lod_distances(req.lod_distances)
+                    .with_freeze_cull_camera(req.freeze_cull_camera),
+            );
+            renderer.set_bindless_frozen_cull_camera(req.frozen_camera);
+        }
+        None => {
+            if renderer.gpu_driven_bindless_config() != GpuDrivenBindlessConfig::default() {
+                renderer.set_gpu_driven_bindless_config(GpuDrivenBindlessConfig::default());
+            }
+            if renderer.bindless_frozen_cull_camera().is_some() {
+                renderer.set_bindless_frozen_cull_camera(None);
+            }
+        }
     }
 }
 
