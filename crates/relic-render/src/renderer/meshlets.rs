@@ -59,10 +59,10 @@ impl Renderer {
     }
 
     /// Returns whether the active adapter supports the packed `R32Uint` visibility-buffer
-    /// deferred PBR resolve path (`max_storage_buffers_per_shader_stage >= 5`).
+    /// deferred PBR resolve path (`max_storage_buffers_per_shader_stage >= 6`).
     #[inline]
     pub fn supports_meshlet_visibility_buffer(&self) -> bool {
-        self.device.limits().max_storage_buffers_per_shader_stage >= 5
+        self.device.limits().max_storage_buffers_per_shader_stage >= 6
     }
 
     /// Returns the renderer's active default [`relic_core::MeshletVisibilityMode`].
@@ -72,6 +72,76 @@ impl Renderer {
             relic_core::MeshletVisibilityMode::Forward,
             MeshletPass::visibility_mode,
         )
+    }
+
+    /// Sets the pass-wide [`relic_core::MeshletVisDebugMode`] override on the internal
+    /// [`MeshletPass`].
+    pub fn set_meshlet_debug_mode(&mut self, mode: relic_core::MeshletVisDebugMode) {
+        self.meshlet_pass
+            .get_or_insert_with(|| {
+                MeshletPass::with_shared_resources(
+                    &self.device,
+                    self.formats,
+                    Arc::clone(self.mesh_shared.resources()),
+                )
+            })
+            .set_debug_mode(mode);
+    }
+
+    /// Returns the active pass-wide [`relic_core::MeshletVisDebugMode`].
+    #[inline]
+    pub fn meshlet_debug_mode(&self) -> relic_core::MeshletVisDebugMode {
+        self.meshlet_pass.as_ref().map_or(
+            relic_core::MeshletVisDebugMode::Shaded,
+            MeshletPass::debug_mode,
+        )
+    }
+
+    /// Enables or disables the `16×16` compute tile-classified deferred visibility-buffer shading
+    /// fast path (`--features compute`, default `true`; `false` forces the portable fullscreen
+    /// fragment resolve path).
+    pub fn set_meshlet_compute_tile_shading(&mut self, enabled: bool) {
+        let pass = self.meshlet_pass.get_or_insert_with(|| {
+            MeshletPass::with_shared_resources(
+                &self.device,
+                self.formats,
+                Arc::clone(self.mesh_shared.resources()),
+            )
+        });
+        let cfg = pass.config().with_compute_tile_shading(enabled);
+        pass.set_config(cfg);
+    }
+
+    /// Returns whether `16×16` compute tile-classified deferred visibility-buffer shading is
+    /// enabled in [`MeshletConfig`].
+    #[inline]
+    pub fn meshlet_compute_tile_shading(&self) -> bool {
+        self.meshlet_pass
+            .as_ref()
+            .is_none_or(|p| p.config().compute_tile_shading)
+    }
+
+    /// Returns whether the `16×16` visibility-buffer tile classifier uses `subgroupOr`
+    /// (`wgpu::Features::SUBGROUP`).
+    #[inline]
+    pub fn uses_subgroup_visbuf_tile_classifier(&self) -> bool {
+        self.meshlet_pass
+            .as_ref()
+            .is_some_and(MeshletPass::uses_subgroup_tile_classifier)
+    }
+
+    /// Registers a pass-level [`relic_core::GpuMeshletMaterial`] palette indexed by
+    /// [`relic_core::MeshletInstance::material_index`].
+    pub fn set_meshlet_materials(&mut self, materials: &[relic_core::GpuMeshletMaterial]) {
+        self.meshlet_pass
+            .get_or_insert_with(|| {
+                MeshletPass::with_shared_resources(
+                    &self.device,
+                    self.formats,
+                    Arc::clone(self.mesh_shared.resources()),
+                )
+            })
+            .set_materials(materials);
     }
 
     /// Reads back exact [`MeshletStats`] (`total_clusters`, `drawn_clusters`, `drawn_triangles`,
@@ -169,7 +239,9 @@ impl Renderer {
                 caster_bounds.add_aabb(wb);
             }
 
-            let tex = if in_camera && !entry.debug_cluster_colors {
+            let tex = if in_camera
+                && entry.effective_debug_mode() == relic_core::MeshletVisDebugMode::Shaded
+            {
                 let resolved =
                     self.resolve_material_textures(device, queue, scene, &entry.material, frame);
                 if self.textures.streaming().enabled
@@ -261,6 +333,9 @@ impl Renderer {
                     in_camera: c.in_camera,
                     lod_error_threshold_px: e.lod_error_threshold_px,
                     debug_cluster_colors: e.debug_cluster_colors,
+                    debug_mode: e.effective_debug_mode(),
+                    material_index: e.material_index,
+                    materials: &e.materials,
                     cull_camera: e.cull_camera,
                     receive_shadow: e.receive_shadow,
                     cast_shadow: e.cast_shadow,

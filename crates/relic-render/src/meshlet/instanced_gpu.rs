@@ -6,19 +6,17 @@ use std::sync::OnceLock;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
-use relic_core::{Camera, MeshletInstance, MeshletStats};
+use relic_core::{Camera, GpuMeshletMaterial, MeshletInstance, MeshletStats};
 
 use crate::context::{COVERAGE_BLEND, DEPTH_FORMAT, TargetFormats, color_target, supports_compute};
 use crate::mesh::{GpuBlendMode, MeshPipelineKey, SharedMeshResources};
 
 use super::instanced_wgsl::{
-    GpuMeshletInstance, INSTANCED_MESHLET_CULL_WGSL, INSTANCED_MESHLET_DEPTH_WGSL,
-    InstancedMeshletCullUniforms, MAX_CLUSTER_DRAW_VERTS, build_instanced_cull_uniforms,
-    build_instanced_meshlet_lit_wgsl,
+    INSTANCED_MESHLET_CULL_WGSL, INSTANCED_MESHLET_DEPTH_WGSL, InstancedMeshletCullUniforms,
+    MAX_CLUSTER_DRAW_VERTS, build_instanced_cull_uniforms, build_instanced_meshlet_lit_wgsl,
 };
-use super::types::{MeshletDrawUniforms, UploadedMeshletDag};
+use super::types::{GpuVisInstance, MeshletDrawUniforms, UploadedMeshletDag};
 
-/// Byte size of `ctrl_buf` (`16 × u32 = 64` bytes: `DrawIndirectArgs` + 7 `MeshletStats` words).
 const INSTANCED_CTRL_BYTES: u64 = 64;
 const INSTANCED_STATS_OFFSET: u64 = 16;
 const NUM_PIPELINE_KEYS: usize = 24;
@@ -57,6 +55,13 @@ fn storage_rw_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindG
     }
 }
 
+fn bg_buf(binding: u32, buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry {
+        binding,
+        resource: buf.as_entire_binding(),
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct GpuInstancedMeshletSlot {
     pub dag_id: u64,
@@ -79,7 +84,7 @@ pub(super) struct GpuInstancedMeshletSlot {
     pub mat_tex_slot: Option<usize>,
     pub cull_uniforms: InstancedMeshletCullUniforms,
     pub depth_uniforms: InstancedDepthUniforms,
-    pub packed_instances: Vec<GpuMeshletInstance>,
+    pub packed_instances: Vec<GpuVisInstance>,
     pub lit_bg: Option<wgpu::BindGroup>,
     pub depth_bg: Option<wgpu::BindGroup>,
 }
@@ -138,7 +143,7 @@ impl GpuInstancedMeshletSlot {
     fn alloc_instance_buf(device: &wgpu::Device, cap: u32) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-meshlet-instanced-transforms"),
-            size: u64::from(cap) * (std::mem::size_of::<GpuMeshletInstance>() as u64),
+            size: u64::from(cap) * (std::mem::size_of::<GpuVisInstance>() as u64),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
@@ -184,19 +189,21 @@ pub(super) struct GpuInstancedMeshletCuller {
     depth_shader: OnceLock<wgpu::ShaderModule>,
     lit_pipelines: Box<[OnceLock<wgpu::RenderPipeline>]>,
     prepass_pipelines: [OnceLock<wgpu::RenderPipeline>; 2],
+    materials_buf: wgpu::Buffer,
+    materials_cap: u32,
     pub slots: Vec<GpuInstancedMeshletSlot>,
     pub active_slot_count: usize,
 }
 
 impl GpuInstancedMeshletCuller {
-    /// Returns `Some` when the device supports compute shaders and >= 5 vertex storage buffers.
+    /// Returns `Some` when the device supports compute shaders and >= 6 vertex storage buffers.
     pub(super) fn try_new(
         device: &wgpu::Device,
         formats: TargetFormats,
         shared: &SharedMeshResources,
     ) -> Option<Self> {
         let limits = device.limits();
-        if !supports_compute(device) || limits.max_storage_buffers_per_shader_stage < 5 {
+        if !supports_compute(device) || limits.max_storage_buffers_per_shader_stage < 6 {
             return None;
         }
         rune_wgsl_gpu::install();
@@ -263,6 +270,7 @@ impl GpuInstancedMeshletCuller {
                 storage_ro_entry(3, wgpu::ShaderStages::VERTEX),
                 storage_ro_entry(4, wgpu::ShaderStages::VERTEX),
                 storage_ro_entry(5, wgpu::ShaderStages::VERTEX),
+                storage_ro_entry(6, wgpu::ShaderStages::VERTEX),
             ],
         });
         let depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -306,6 +314,14 @@ impl GpuInstancedMeshletCuller {
         let mut lit_pipelines = Vec::with_capacity(NUM_PIPELINE_KEYS * 2);
         lit_pipelines.resize_with(NUM_PIPELINE_KEYS * 2, OnceLock::new);
 
+        let materials_cap = 32_u32;
+        let materials_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("relic-meshlet-inst-materials"),
+            size: u64::from(materials_cap) * (std::mem::size_of::<GpuMeshletMaterial>() as u64),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Some(Self {
             formats,
             cull_bgl,
@@ -318,6 +334,8 @@ impl GpuInstancedMeshletCuller {
             depth_shader: OnceLock::new(),
             lit_pipelines: lit_pipelines.into_boxed_slice(),
             prepass_pipelines: std::array::from_fn(|_| OnceLock::new()),
+            materials_buf,
+            materials_cap,
             slots: Vec::new(),
             active_slot_count: 0,
         })
@@ -339,10 +357,38 @@ impl GpuInstancedMeshletCuller {
         self.active_slot_count = 0;
     }
 
+    pub(super) fn upload_materials(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        materials: &[GpuMeshletMaterial],
+    ) {
+        let needed = (materials.len() as u32).max(1);
+        if needed > self.materials_cap {
+            self.materials_cap = needed.next_power_of_two().max(32);
+            self.materials_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("relic-meshlet-inst-materials"),
+                size: u64::from(self.materials_cap)
+                    * (std::mem::size_of::<GpuMeshletMaterial>() as u64),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            for s in &mut self.slots {
+                s.lit_bg = None;
+            }
+        }
+        if materials.is_empty() {
+            let fallback = [GpuMeshletMaterial::default()];
+            queue.write_buffer(&self.materials_buf, 0, bytemuck::cast_slice(&fallback));
+        } else {
+            queue.write_buffer(&self.materials_buf, 0, bytemuck::cast_slice(materials));
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         clippy::fn_params_excessive_bools,
-        reason = "prepares GPU-driven instanced meshlet slot with transforms, uniforms, and cull flags"
+        reason = "prepares GPU-driven instanced meshlet slot with transforms, per-instance material indices, uniforms, and cull flags"
     )]
     pub(super) fn prepare_slot(
         &mut self,
@@ -353,6 +399,7 @@ impl GpuInstancedMeshletCuller {
         cluster_count: u32,
         parent_world: Mat4,
         instances: &[MeshletInstance],
+        resolve_mat_idx: impl Fn(u32) -> u32,
         camera: &Camera,
         cull_camera: &Camera,
         viewport_height: f32,
@@ -391,11 +438,13 @@ impl GpuInstancedMeshletCuller {
         slot.use_visbuf = use_visbuf;
         slot.mat_tex_slot = mat_tex_slot;
         slot.packed_instances.clear();
-        slot.packed_instances.extend(
-            instances
-                .iter()
-                .map(|i| GpuMeshletInstance::from_instance(parent_world, i)),
-        );
+        slot.packed_instances.extend(instances.iter().map(|i| {
+            GpuVisInstance::from_instance_with_material(
+                parent_world,
+                i,
+                resolve_mat_idx(i.material_index),
+            )
+        }));
         if !slot.packed_instances.is_empty() {
             queue.write_buffer(
                 &slot.instance_buf,
@@ -422,24 +471,8 @@ impl GpuInstancedMeshletCuller {
             0,
             bytemuck::bytes_of(&slot.depth_uniforms),
         );
-        let init_ctrl: [u32; 16] = [
-            MAX_CLUSTER_DRAW_VERTS,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ];
+        let mut init_ctrl = [0_u32; 16];
+        init_ctrl[0] = MAX_CLUSTER_DRAW_VERTS;
         queue.write_buffer(&slot.ctrl_buf, 0, bytemuck::cast_slice(&init_ctrl));
     }
 
@@ -470,26 +503,11 @@ impl GpuInstancedMeshletCuller {
                 label: Some("relic-meshlet-inst-cull-bg"),
                 layout: &self.cull_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: slot.cull_u_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: cluster_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: slot.instance_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: slot.visible_pairs_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: slot.ctrl_buf.as_entire_binding(),
-                    },
+                    bg_buf(0, &slot.cull_u_buf),
+                    bg_buf(1, cluster_buf),
+                    bg_buf(2, &slot.instance_buf),
+                    bg_buf(3, &slot.visible_pairs_buf),
+                    bg_buf(4, &slot.ctrl_buf),
                 ],
             });
             {
@@ -501,7 +519,6 @@ impl GpuInstancedMeshletCuller {
                 cp.set_bind_group(0, &cull_bg, &[]);
                 cp.dispatch_workgroups(total_pairs.div_ceil(64), 1, 1);
             }
-            // Refresh draw bind groups referencing current DAG + slot buffers.
             slot.lit_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-meshlet-inst-lit-bg"),
                 layout: &self.lit_bgl,
@@ -516,56 +533,24 @@ impl GpuInstancedMeshletCuller {
                             ),
                         }),
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: dag.vertex_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: dag_index_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: cluster_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: slot.instance_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: slot.visible_pairs_buf.as_entire_binding(),
-                    },
+                    bg_buf(1, &dag.vertex_buf),
+                    bg_buf(2, dag_index_buf),
+                    bg_buf(3, cluster_buf),
+                    bg_buf(4, &slot.instance_buf),
+                    bg_buf(5, &slot.visible_pairs_buf),
+                    bg_buf(6, &self.materials_buf),
                 ],
             }));
             slot.depth_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("relic-meshlet-inst-depth-bg"),
                 layout: &self.depth_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: slot.depth_u_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: dag.vertex_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: dag_index_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: cluster_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: slot.instance_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: slot.visible_pairs_buf.as_entire_binding(),
-                    },
+                    bg_buf(0, &slot.depth_u_buf),
+                    bg_buf(1, &dag.vertex_buf),
+                    bg_buf(2, dag_index_buf),
+                    bg_buf(3, cluster_buf),
+                    bg_buf(4, &slot.instance_buf),
+                    bg_buf(5, &slot.visible_pairs_buf),
                 ],
             }));
         }
@@ -592,13 +577,8 @@ impl GpuInstancedMeshletCuller {
                 )
             });
             let blend = match key.blend {
-                GpuBlendMode::Opaque => {
-                    if coverage {
-                        Some(COVERAGE_BLEND)
-                    } else {
-                        None
-                    }
-                }
+                GpuBlendMode::Opaque if coverage => Some(COVERAGE_BLEND),
+                GpuBlendMode::Opaque => None,
                 GpuBlendMode::Alpha => Some(wgpu::BlendState::ALPHA_BLENDING),
                 GpuBlendMode::Additive => Some(wgpu::BlendState {
                     color: wgpu::BlendComponent {
@@ -608,11 +588,6 @@ impl GpuInstancedMeshletCuller {
                     },
                     alpha: wgpu::BlendComponent::OVER,
                 }),
-            };
-            let cull_mode = if key.double_sided {
-                None
-            } else {
-                Some(wgpu::Face::Back)
             };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("relic-meshlet-inst-lit-pipe"),
@@ -631,7 +606,7 @@ impl GpuInstancedMeshletCuller {
                 }),
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode,
+                    cull_mode: (!key.double_sided).then_some(wgpu::Face::Back),
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -676,11 +651,7 @@ impl GpuInstancedMeshletCuller {
                 fragment: None,
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: if double_sided {
-                        None
-                    } else {
-                        Some(wgpu::Face::Back)
-                    },
+                    cull_mode: (!double_sided).then_some(wgpu::Face::Back),
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -758,7 +729,7 @@ impl GpuInstancedMeshletCuller {
             return Ok(MeshletStats::default());
         }
         let n = self.active_slot_count;
-        let stride = 32_u64; // 7 u32s padded to 32 B
+        let stride = 32_u64;
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("relic-meshlet-inst-stats-readback"),
             size: (n as u64) * stride,
@@ -785,19 +756,13 @@ impl GpuInstancedMeshletCuller {
         });
         device
             .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|_| {
-                crate::RenderError::Readback("meshlet instanced stats poll failed".into())
-            })?;
+            .map_err(|_| crate::RenderError::Readback("meshlet instanced poll failed".into()))?;
         rx.recv()
-            .map_err(|_| {
-                crate::RenderError::Readback("meshlet instanced stats channel closed".into())
-            })?
-            .map_err(|_| {
-                crate::RenderError::Readback("meshlet instanced stats map failed".into())
-            })?;
-        let data = slice.get_mapped_range().map_err(|_| {
-            crate::RenderError::Readback("meshlet instanced stats view failed".into())
-        })?;
+            .map_err(|_| crate::RenderError::Readback("meshlet instanced recv failed".into()))?
+            .map_err(|_| crate::RenderError::Readback("meshlet instanced map failed".into()))?;
+        let data = slice
+            .get_mapped_range()
+            .map_err(|_| crate::RenderError::Readback("meshlet instanced view failed".into()))?;
         let mut total = MeshletStats::default();
         for i in 0..n {
             let off = i * (stride as usize);
@@ -810,6 +775,7 @@ impl GpuInstancedMeshletCuller {
                 culled_cone: w[4],
                 culled_lod: w[5],
                 culled_hiz: w[6],
+                ..MeshletStats::default()
             });
         }
         drop(data);

@@ -11,7 +11,7 @@ use crate::material::StandardMaterial;
 use crate::raycast::Aabb;
 use crate::scene::{NodeId, Transform};
 
-use super::{DEFAULT_LOD_ERROR_THRESHOLD_PX, MeshletDag};
+use super::{DEFAULT_LOD_ERROR_THRESHOLD_PX, GpuMeshletMaterial, MeshletDag, MeshletVisDebugMode};
 
 /// Rasterization and material-shading pipeline for [`MeshletMesh`] geometry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -27,13 +27,17 @@ pub enum MeshletVisibilityMode {
     VisibilityBuffer,
 }
 
-/// One per-instance transform and linear RGB tint inside an instanced [`MeshletMesh`].
+/// One per-instance transform, linear RGB tint, and material-table index inside an instanced
+/// [`MeshletMesh`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshletInstance {
     /// Instance transform relative to the parent [`MeshletMesh`]'s scene-graph node.
     pub transform: Transform,
-    /// Linear RGB tint multiplied against the owning [`MeshletMesh`]'s material albedo.
+    /// Linear RGB tint multiplied against the resolved material albedo.
     pub color: [f32; 3],
+    /// Material slot index into the [`MeshletMesh::materials`] or `MeshletPass`
+    /// [`GpuMeshletMaterial`] table (`0` by default).
+    pub material_index: u32,
 }
 
 impl Default for MeshletInstance {
@@ -44,13 +48,14 @@ impl Default for MeshletInstance {
 }
 
 impl MeshletInstance {
-    /// Creates an untinted [`MeshletInstance`] at `transform`.
+    /// Creates an untinted [`MeshletInstance`] at `transform` with `material_index = 0`.
     #[inline]
     #[must_use]
     pub const fn new(transform: Transform) -> Self {
         Self {
             transform,
             color: [1.0, 1.0, 1.0],
+            material_index: 0,
         }
     }
 
@@ -116,6 +121,15 @@ impl MeshletInstance {
         self.color = srgb_to_linear(hex_rgb(hex));
         self
     }
+
+    /// Sets the material index into the [`MeshletMesh::materials`] or `MeshletPass`
+    /// [`GpuMeshletMaterial`] table.
+    #[inline]
+    #[must_use]
+    pub const fn with_material_index(mut self, material_index: u32) -> Self {
+        self.material_index = material_index;
+        self
+    }
 }
 
 /// High-poly virtualized mesh rendered via continuous [`MeshletDag`] LOD and per-cluster frustum,
@@ -153,6 +167,14 @@ pub struct MeshletMesh {
     pub frustum_culled: bool,
     /// Rasterization & material-shading path ([`MeshletVisibilityMode::Forward`] by default).
     pub visibility_mode: MeshletVisibilityMode,
+    /// Optional explicit index into `MeshletPass`'s global [`GpuMeshletMaterial`] table for
+    /// single-instance draws.
+    pub material_index: Option<u32>,
+    /// Optional local [`GpuMeshletMaterial`] palette indexed by [`MeshletInstance::material_index`].
+    pub materials: Vec<GpuMeshletMaterial>,
+    /// Visibility-buffer & cluster debug visualization mode ([`MeshletVisDebugMode::Shaded`] by
+    /// default).
+    pub debug_mode: MeshletVisDebugMode,
 }
 
 impl MeshletMesh {
@@ -173,6 +195,9 @@ impl MeshletMesh {
             receive_shadow: true,
             frustum_culled: true,
             visibility_mode: MeshletVisibilityMode::Forward,
+            material_index: None,
+            materials: Vec::new(),
+            debug_mode: MeshletVisDebugMode::Shaded,
         }
     }
 
@@ -313,6 +338,35 @@ impl MeshletMesh {
         self.visibility_mode = mode;
         self
     }
+
+    /// Sets an explicit material index into `MeshletPass`'s [`GpuMeshletMaterial`] table.
+    #[must_use]
+    pub const fn with_material_index(mut self, material_index: u32) -> Self {
+        self.material_index = Some(material_index);
+        self
+    }
+
+    /// Attaches a multi-material [`GpuMeshletMaterial`] palette indexed by
+    /// [`MeshletInstance::material_index`].
+    #[must_use]
+    pub fn with_materials(mut self, materials: impl Into<Vec<GpuMeshletMaterial>>) -> Self {
+        self.materials = materials.into();
+        self
+    }
+
+    /// Appends one [`GpuMeshletMaterial`] to this meshlet batch's material palette.
+    #[must_use]
+    pub fn push_material(mut self, material: GpuMeshletMaterial) -> Self {
+        self.materials.push(material);
+        self
+    }
+
+    /// Sets the visibility-buffer & cluster debug visualization mode.
+    #[must_use]
+    pub const fn with_debug_mode(mut self, mode: MeshletVisDebugMode) -> Self {
+        self.debug_mode = mode;
+        self
+    }
 }
 
 /// Stored [`MeshletMesh`] attachment for a node in [`crate::Scene`].
@@ -342,9 +396,28 @@ pub struct MeshletMeshEntry {
     pub frustum_culled: bool,
     /// Rasterization & material-shading path (`Forward` or `VisibilityBuffer`).
     pub visibility_mode: MeshletVisibilityMode,
+    /// Optional explicit material index into `MeshletPass`'s [`GpuMeshletMaterial`] table.
+    pub material_index: Option<u32>,
+    /// Optional multi-material [`GpuMeshletMaterial`] palette indexed by
+    /// [`MeshletInstance::material_index`].
+    pub materials: Vec<GpuMeshletMaterial>,
+    /// Visibility-buffer & cluster debug visualization mode.
+    pub debug_mode: MeshletVisDebugMode,
 }
 
 impl MeshletMeshEntry {
+    /// Effective [`MeshletVisDebugMode`], honoring legacy [`Self::debug_cluster_colors`] when
+    /// [`Self::debug_mode`] is [`MeshletVisDebugMode::Shaded`].
+    #[inline]
+    pub const fn effective_debug_mode(&self) -> MeshletVisDebugMode {
+        if !matches!(self.debug_mode, MeshletVisDebugMode::Shaded) {
+            self.debug_mode
+        } else if self.debug_cluster_colors {
+            MeshletVisDebugMode::Clusters
+        } else {
+            MeshletVisDebugMode::Shaded
+        }
+    }
     /// Effective double-sided flag (`self.double_sided || self.material.double_sided`).
     #[inline]
     pub fn is_double_sided(&self) -> bool {

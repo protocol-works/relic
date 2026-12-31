@@ -25,6 +25,7 @@ struct GpuInstanceBlock {
 
 struct MeshletDrawUniforms {
     inst: GpuInstanceBlock,
+    // [debug_mode (0..=3), use_mat_table, mat_class, 0]
     debug_flags: vec4<f32>,
     _pad0: vec4<f32>,
     _pad1: vec4<f32>,
@@ -48,10 +49,8 @@ fn decode_oct_normal(e: vec2<f32>) -> vec3<f32> {
     return normalize(n);
 }
 
-fn meshlet_debug_rgb(cluster_meta: u32) -> vec3<f32> {
-    let cid = cluster_meta & 0x00ffffffu;
-    let lod = (cluster_meta >> 24u) & 0xffu;
-    var h = cid * 747796405u + 2891336453u + lod * 1013904223u;
+fn meshlet_hash_rgb(seed: u32) -> vec3<f32> {
+    var h = seed * 747796405u + 2891336453u;
     h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
     h = (h >> 22u) ^ h;
     let hue = fract(f32(h & 0xffffu) * (1.0 / 65536.0));
@@ -67,8 +66,24 @@ fn meshlet_debug_rgb(cluster_meta: u32) -> vec3<f32> {
     return pow(srgb, vec3<f32>(2.2));
 }
 
+fn meshlet_debug_rgb(cluster_meta: u32) -> vec3<f32> {
+    let cid = cluster_meta & 0x00ffffffu;
+    let lod = (cluster_meta >> 24u) & 0xffu;
+    return meshlet_hash_rgb(cid ^ (lod * 1013904223u));
+}
+
+fn meshlet_class_rgb(cls: u32) -> vec3<f32> {
+    if cls == 1u {
+        return vec3<f32>(0.96, 0.56, 0.06);
+    }
+    if cls == 2u {
+        return vec3<f32>(0.92, 0.09, 0.52);
+    }
+    return vec3<f32>(0.06, 0.34, 0.94);
+}
+
 @vertex
-fn vs_main(v: MeshletVertIn) -> VertOut {
+fn vs_main(v: MeshletVertIn, @builtin(vertex_index) v_idx: u32) -> VertOut {
     let inst = draw_u.inst;
     let scaled = v.pos * inst.scale_fog.xyz;
     let world_pos = inst.pos_emissive.xyz + quat_rotate(inst.rotation, scaled);
@@ -92,8 +107,22 @@ fn vs_main(v: MeshletVertIn) -> VertOut {
     out.aniso_film = inst.aniso_film;
     out.lightmap_uv = v.uv * inst.lightmap_transform.xy + inst.lightmap_transform.zw;
 
-    if draw_u.debug_flags.x > 0.5 {
+    let dbg = u32(draw_u.debug_flags.x + 0.5);
+    if dbg == 1u {
         out.color_metallic = vec4<f32>(meshlet_debug_rgb(v.cluster_meta), 0.04);
+        out.mat_params = vec4<f32>(0.52, 0.22, 1.0, 0.0);
+        out.physical_params = vec4<f32>(0.0, 0.08, 0.0, 1.5);
+        out.sheen_params = vec4<f32>(0.0, 0.0, 0.0, 0.5);
+        out.emissive_fog_shadow_ao.x = 0.0;
+    } else if dbg == 2u {
+        out.color_metallic = vec4<f32>(meshlet_hash_rgb((v_idx / 3u) ^ (v.cluster_meta * 2654435761u)), 0.04);
+        out.mat_params = vec4<f32>(0.52, 0.22, 1.0, 0.0);
+        out.physical_params = vec4<f32>(0.0, 0.08, 0.0, 1.5);
+        out.sheen_params = vec4<f32>(0.0, 0.0, 0.0, 0.5);
+        out.emissive_fog_shadow_ao.x = 0.0;
+    } else if dbg == 3u {
+        let cls = u32(draw_u.debug_flags.z + 0.5);
+        out.color_metallic = vec4<f32>(meshlet_class_rgb(cls), 0.04);
         out.mat_params = vec4<f32>(0.52, 0.22, 1.0, 0.0);
         out.physical_params = vec4<f32>(0.0, 0.08, 0.0, 1.5);
         out.sheen_params = vec4<f32>(0.0, 0.0, 0.0, 0.5);

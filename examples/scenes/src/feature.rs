@@ -35,6 +35,7 @@ mod lumen_reflections;
 mod meshlet_instanced;
 mod meshlet_lod;
 mod multilayer_pbr;
+mod nanite_visbuf;
 mod navmesh_crowd;
 mod neon_crt;
 mod pbr_papers;
@@ -101,6 +102,7 @@ pub use lumen_reflections::LumenReflections;
 pub use meshlet_instanced::MeshletInstancedGarden;
 pub use meshlet_lod::MeshletLod;
 pub use multilayer_pbr::MultilayerPbrCourtyard;
+pub use nanite_visbuf::NaniteVisbufCourtyard;
 pub use navmesh_crowd::{CrowdScenario, NavMeshCrowd};
 pub use neon_crt::NeonCrt;
 pub use pbr_papers::PbrPapers;
@@ -383,6 +385,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: LumenReflections::INFO,
         build: || Box::new(LumenReflections::new()),
+    },
+    FeatureEntry {
+        info: NaniteVisbufCourtyard::INFO,
+        build: || Box::new(NaniteVisbufCourtyard::new()),
     },
 ];
 

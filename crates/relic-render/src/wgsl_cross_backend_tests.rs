@@ -310,6 +310,11 @@ fn subgroup_clustered_pbr_shaders_compile_to_msl_and_spv() {
             true, false, f16_sg,
         ),
     );
+
+    #[cfg(all(feature = "meshlets", feature = "compute"))]
+    for (label, src) in crate::meshlet::cross_backend_subgroup_wgsl_sources() {
+        check_subgroup_wgsl_msl_and_spv(label, &src);
+    }
 }
 
 #[test]
