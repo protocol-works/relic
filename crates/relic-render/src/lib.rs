@@ -95,6 +95,8 @@ pub mod reflector;
 pub mod renderer;
 pub mod restir_di;
 pub mod ribbon;
+pub mod sdf_shadows;
+pub mod sdf_shadows_wgsl;
 #[cfg(test)]
 mod shader_census;
 mod shader_module;
@@ -254,22 +256,25 @@ pub use relic_core::{
 pub use relic_core::{
     CAUSTIC_INV_LAMBDA_UM2, CAUSTIC_WAVELENGTH_NM, CausticConfig, CausticEmitter,
     CausticEmitterShape, DEFAULT_CAUSTIC_MAP_RESOLUTION, DEFAULT_CAUSTIC_PHOTON_GRID,
-    DEFAULT_DEFORMABLE_MESH_SUBDIVISIONS, DEFAULT_DEFORMABLE_RESOLUTION,
-    DEFAULT_IMPOSTOR_GRID_SIZE, DEFAULT_IMPOSTOR_TILE_SIZE, DEFAULT_STREAMING_EVICT_AFTER_FRAMES,
+    DEFAULT_DEFORMABLE_MESH_SUBDIVISIONS, DEFAULT_DEFORMABLE_RESOLUTION, DEFAULT_DFAO_STEPS,
+    DEFAULT_GLOBAL_SDF_RESOLUTION, DEFAULT_IMPOSTOR_GRID_SIZE, DEFAULT_IMPOSTOR_TILE_SIZE,
+    DEFAULT_SDF_TRACE_STEPS, DEFAULT_STREAMING_EVICT_AFTER_FRAMES,
     DEFAULT_STREAMING_MIN_RESIDENT_DIM, DEFAULT_STREAMING_UPLOAD_BUDGET_BYTES,
     DEFAULT_STREAMING_VRAM_BUDGET_BYTES, DeformImprint, DeformableSurfaceConfig,
-    DeformableSurfaceField, DeformableSurfacePreset, FlipbookAtlas, ImpostorAtlas,
-    ImpostorBakeConfig, ImpostorBakePart, ImpostorInstance, MAX_CAUSTIC_EMITTERS,
-    MAX_CAUSTIC_MAP_RESOLUTION, MAX_CAUSTIC_PHOTON_GRID, MAX_DEFORMABLE_MESH_SUBDIVISIONS,
-    MAX_DEFORMABLE_RESOLUTION, MAX_IMPOSTOR_GRID_SIZE, MAX_IMPOSTOR_TILE_SIZE, MAX_VFX_CURVE_KEYS,
+    DeformableSurfaceField, DeformableSurfacePreset, FlipbookAtlas, GlobalSdfConfig,
+    GlobalSdfPrimitive, GlobalSdfVolume, ImpostorAtlas, ImpostorBakeConfig, ImpostorBakePart,
+    ImpostorInstance, MAX_CAUSTIC_EMITTERS, MAX_CAUSTIC_MAP_RESOLUTION, MAX_CAUSTIC_PHOTON_GRID,
+    MAX_DEFORMABLE_MESH_SUBDIVISIONS, MAX_DEFORMABLE_RESOLUTION, MAX_GLOBAL_SDF_RESOLUTION,
+    MAX_IMPOSTOR_GRID_SIZE, MAX_IMPOSTOR_TILE_SIZE, MAX_SDF_TRACE_STEPS, MAX_VFX_CURVE_KEYS,
     MAX_VFX_PARTICLES, MIN_CAUSTIC_MAP_RESOLUTION, MIN_CAUSTIC_PHOTON_GRID,
-    MIN_DEFORMABLE_MESH_SUBDIVISIONS, MIN_DEFORMABLE_RESOLUTION, MIN_IMPOSTOR_GRID_SIZE,
-    MIN_IMPOSTOR_TILE_SIZE, OctahedralBlend, OctahedralImpostor, OctahedralImpostorEntry,
-    OctahedralMode, OitMode, TextureStreamingConfig, TextureStreamingStats, VfxAlignment,
-    VfxBlendMode, VfxColorCurve, VfxConfig, VfxEmitter, VfxEmitterEntry, VfxParticle, VfxSizeCurve,
-    WorldOrigin, cauchy_ior_rgb, desired_mip_level, hemi_oct_decode, hemi_oct_encode,
-    impostor_cell_basis, oct_decode, oct_encode, projected_aabb_instance_footprint_px,
-    projected_texture_footprint_px,
+    MIN_DEFORMABLE_MESH_SUBDIVISIONS, MIN_DEFORMABLE_RESOLUTION, MIN_GLOBAL_SDF_RESOLUTION,
+    MIN_IMPOSTOR_GRID_SIZE, MIN_IMPOSTOR_TILE_SIZE, MIN_SDF_TRACE_STEPS, OctahedralBlend,
+    OctahedralImpostor, OctahedralImpostorEntry, OctahedralMode, OitMode, SdfPrimitiveShape,
+    TextureStreamingConfig, TextureStreamingStats, VfxAlignment, VfxBlendMode, VfxColorCurve,
+    VfxConfig, VfxEmitter, VfxEmitterEntry, VfxParticle, VfxSizeCurve, WorldOrigin, cauchy_ior_rgb,
+    decode_sdf_f16, desired_mip_level, encode_sdf_f16, extract_scene_sdf_primitives,
+    hemi_oct_decode, hemi_oct_encode, impostor_cell_basis, oct_decode, oct_encode,
+    projected_aabb_instance_footprint_px, projected_texture_footprint_px,
 };
 #[cfg(feature = "dust-motes")]
 pub use relic_core::{
@@ -326,6 +331,10 @@ pub use restir_di::{
 #[cfg(feature = "compute")]
 pub use restir_di::{RestirGbufferPipelines, supports_restir_di_compute};
 pub use ribbon::{RibbonPass, RibbonVertex, push_polyline_ribbon, push_ribbon};
+pub use sdf_shadows::{
+    GLOBAL_SDF_VOLUME_FORMAT, SdfShadowsPass, SdfShadowsStats, SdfShadowsUniforms,
+};
+pub use sdf_shadows_wgsl::build_sdf_shadows_wgsl;
 pub use shader_pass::{
     RelicModel, RelicScene, SHADER_PRELUDE_WGSL, SHADER_PROBE_LIGHT_WGSL, ShaderDrawCall,
     ShaderPass,

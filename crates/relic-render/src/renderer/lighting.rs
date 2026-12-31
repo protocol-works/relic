@@ -283,6 +283,7 @@ impl Renderer {
     ) {
         #[cfg(feature = "virtual-shadows")]
         let vsm_primary = self.uses_virtual_shadows_for_primary_sun(scene);
+        let sdf_primary = self.uses_sdf_shadows_for_primary_sun(scene);
         let directionals =
             std::iter::once(&scene.directional_light).chain(scene.extra_directional_lights());
         for (dir_idx, light) in directionals.enumerate() {
@@ -300,8 +301,10 @@ impl Renderer {
                 lighting.lights.push(gpu_light);
                 continue;
             }
-            #[cfg(not(feature = "virtual-shadows"))]
-            let _ = dir_idx;
+            if dir_idx == 0 && sdf_primary {
+                lighting.lights.push(gpu_light);
+                continue;
+            }
             if let Some((center, radius)) = fit
                 && Self::casts(light)
                 && *assignment_count < MAX_SHADOW_MAPS

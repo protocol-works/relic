@@ -157,6 +157,9 @@ impl<'a> FootprintLedger<'a> {
         if let Some(volume) = &scene.irradiance_volume {
             sum.probes += volume.heap_bytes();
         }
+        if let Some(sdf) = &scene.global_sdf {
+            sum.probes += sdf.heap_bytes();
+        }
         for texture in scene.textures() {
             sum.textures += self.texture(texture);
         }

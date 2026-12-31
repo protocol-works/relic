@@ -36,6 +36,7 @@ use crate::raycast::{Collider, ColliderShape, RayHit, Raycaster};
 use crate::restir_di::RestirDiConfig;
 use crate::scene::stamp::Stamped;
 use crate::scene::{NodeId, SceneGraph, Transform};
+use crate::sdf_volume::GlobalSdfVolume;
 use crate::skin::{
     SkinnedMesh, SkinnedMeshEntry, compute_morph_max_deltas, first_morph_generation,
 };
@@ -210,6 +211,9 @@ pub struct Scene {
     /// Optional Spatiotemporal Reservoir Resampling Direct Illumination (`RestirDiPass`,
     /// up to 2,048 dynamic lights in `O(1)` per pixel).
     pub restir_di: Option<RestirDiConfig>,
+    /// Optional baked 3D Global Signed Distance Field volume for sphere-traced soft shadows
+    /// (DFSS), Distance Field Ambient Occlusion (DFAO), and real-time SDF iso-slice debugging.
+    pub global_sdf: Option<GlobalSdfVolume>,
     /// Optional real-time spectral dispersion caustics configuration.
     pub caustics: Option<CausticConfig>,
     /// Registered refractive glass spheres, biconvex lenses, prisms, and water caustic emitters.
@@ -303,6 +307,7 @@ impl Scene {
             #[cfg(feature = "virtual-shadows")]
             virtual_shadows: None,
             restir_di: None,
+            global_sdf: None,
             caustics: None,
             caustic_emitters: Vec::new(),
             deformable_surface: None,
@@ -356,6 +361,14 @@ impl Scene {
     #[must_use]
     pub fn with_irradiance_volume(mut self, volume: IrradianceVolume) -> Self {
         self.irradiance_volume = Some(volume);
+        self
+    }
+
+    /// Attaches a baked 3D [`GlobalSdfVolume`] for sphere-traced soft directional shadows (DFSS)
+    /// and Distance Field Ambient Occlusion (DFAO).
+    #[must_use]
+    pub fn with_global_sdf(mut self, volume: GlobalSdfVolume) -> Self {
+        self.global_sdf = Some(volume);
         self
     }
 

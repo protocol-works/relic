@@ -121,6 +121,7 @@ pub mod raycast;
 pub mod restir_di;
 pub mod scatter;
 pub mod scene;
+pub mod sdf_volume;
 pub mod sequencer;
 pub mod shape;
 pub mod skin;
@@ -180,7 +181,10 @@ pub use bundle::{
     MAX_BUNDLE_NAME_LEN, MeshEncoding, MeshSectionInfo, MeshletSummary, TextureSectionInfo,
     crc32_checksum, fnv1a_64,
 };
-pub use bvh::{Bvh, BvhStats, BvhTraverseStats, raycast_aabb_distance};
+pub use bvh::{
+    Bvh, BvhStats, BvhTraverseStats, closest_point_on_triangle, point_aabb_distance_sq,
+    raycast_aabb_distance,
+};
 pub use camera::{Camera, OrthographicCamera, PerspectiveCamera, Projection, Ray};
 pub use caustics::{
     CAUSTIC_INV_LAMBDA_UM2, CAUSTIC_WAVELENGTH_NM, CausticConfig, CausticEmitter,
@@ -325,6 +329,12 @@ pub use scatter::{
     scatter_fbm_2d,
 };
 pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
+pub use sdf_volume::{
+    DEFAULT_DFAO_STEPS, DEFAULT_GLOBAL_SDF_RESOLUTION, DEFAULT_SDF_TRACE_STEPS, GlobalSdfConfig,
+    GlobalSdfPrimitive, GlobalSdfVolume, MAX_GLOBAL_SDF_RESOLUTION, MAX_SDF_TRACE_STEPS,
+    MIN_GLOBAL_SDF_RESOLUTION, MIN_SDF_TRACE_STEPS, SdfPrimitive, SdfPrimitiveShape,
+    decode_sdf_f16, encode_sdf_f16, extract_scene_sdf_primitives,
+};
 pub use sequencer::{
     CameraShake, CameraShakeSample, CineEvent, CineKeyframe, CinePlayback, CinePose, CineSequencer,
     CineShot, CineStepOutput, DEFAULT_CINE_F_STOP, DEFAULT_CINE_FOV_RAD, DEFAULT_SHAKE_DECAY_RATE,

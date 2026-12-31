@@ -42,6 +42,7 @@ mod ragdoll_physics;
 mod rain_storm;
 mod reflections;
 mod restir_many_lights;
+mod sdf_shadows;
 mod sky_clouds;
 mod snow_trails;
 mod spatial_audio;
@@ -106,6 +107,7 @@ pub use ragdoll_physics::{RagdollDemoMode, RagdollPhysics};
 pub use rain_storm::RainStorm;
 pub use reflections::Reflections;
 pub use restir_many_lights::RestirManyLights;
+pub use sdf_shadows::SdfShadowsPavilion;
 pub use sky_clouds::SkyClouds;
 pub use snow_trails::SnowTrailsCourtyard;
 pub use spatial_audio::SpatialAudioGallery;
@@ -371,6 +373,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: SnowTrailsCourtyard::INFO,
         build: || Box::new(SnowTrailsCourtyard::new()),
+    },
+    FeatureEntry {
+        info: SdfShadowsPavilion::INFO,
+        build: || Box::new(SdfShadowsPavilion::new()),
     },
 ];
 

@@ -53,10 +53,11 @@ pub use feature::{
     FineDetail, FroxelFogHall, GalleryLayout, GaussianSplats, Gesture, GltfRoundTrip, GrassMeadow,
     HostSetup, LightShaftHall, LightShafts, LivingWater, MeshletLod, MultilayerPbrCourtyard,
     NavMeshCrowd, NeonCrt, PbrPapers, Primitives, ProceduralGeometry, RagdollDemoMode,
-    RagdollPhysics, RainStorm, Readout, RigKind, SkyClouds, SnowTrailsCourtyard,
-    SpatialAudioGallery, SplatLayer, StereoXr, SubsurfaceSss, SurfaceDetail, SynthPattern,
-    TerrainCdlod, TsrUpscaleAtrium, Typography, VbgiAtmosphere, VfxParticlesCourtyard,
-    VirtualShadowColonnade, VoronoiDestruction, WetReflections, find_system_font,
+    RagdollPhysics, RainStorm, Readout, RigKind, SdfShadowsPavilion, SkyClouds,
+    SnowTrailsCourtyard, SpatialAudioGallery, SplatLayer, StereoXr, SubsurfaceSss, SurfaceDetail,
+    SynthPattern, TerrainCdlod, TsrUpscaleAtrium, Typography, VbgiAtmosphere,
+    VfxParticlesCourtyard, VirtualShadowColonnade, VoronoiDestruction, WetReflections,
+    find_system_font,
 };
 pub use materials::{
     ALBEDO_TINTS, MATERIALS_BG_HEX, MaterialSwatch, MaterialsStudio, PbrParam, SwatchSpec,
