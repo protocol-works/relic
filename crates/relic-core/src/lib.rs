@@ -124,6 +124,7 @@ pub mod scatter;
 pub mod scene;
 pub mod sdf_volume;
 pub mod sequencer;
+pub mod shallow_water;
 pub mod shape;
 pub mod skin;
 pub mod splat;
@@ -347,6 +348,12 @@ pub use sequencer::{
     CameraShake, CameraShakeSample, CineEvent, CineKeyframe, CinePlayback, CinePose, CineSequencer,
     CineShot, CineStepOutput, DEFAULT_CINE_F_STOP, DEFAULT_CINE_FOV_RAD, DEFAULT_SHAKE_DECAY_RATE,
     DEFAULT_SHAKE_FREQUENCY_HZ, TimeDilationKey, frustum_line_segments,
+};
+pub use shallow_water::{
+    DEFAULT_SHALLOW_WATER_DAMPING, DEFAULT_SHALLOW_WATER_FOAM_DECAY, DEFAULT_SHALLOW_WATER_GRID,
+    DEFAULT_SHALLOW_WATER_MAX_AMPLITUDE, DEFAULT_SHALLOW_WATER_REST_EPSILON,
+    DEFAULT_SHALLOW_WATER_WAVE_SPEED, DEFAULT_SHALLOW_WATER_WORLD_SIZE, MAX_SHALLOW_WATER_GRID,
+    MIN_SHALLOW_WATER_GRID, ShallowWaterBoundary, ShallowWaterConfig, ShallowWaterField,
 };
 pub use shape::{
     DEFAULT_CURVE_SEGMENTS, FillRule, MAX_CURVE_SEGMENTS, Path2D, Shape2D, ShapeGeometry,

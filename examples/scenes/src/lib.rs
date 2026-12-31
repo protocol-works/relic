@@ -59,7 +59,8 @@ pub use feature::{
     SdfShadowsPavilion, SkyClouds, SnowTrailsCourtyard, SpatialAudioGallery, SplatLayer, StereoXr,
     SubsurfaceSss, SurfaceDetail, SynthPattern, TerrainCdlod, TsrUpscaleAtrium, Typography,
     VbgiAtmosphere, VfxParticlesCourtyard, VirtualShadowColonnade, VirtualTerrain,
-    VoronoiDestruction, WetReflections, WorldPartitionShowcase, find_system_font,
+    VoronoiDestruction, WaterBuoyancyHarbor, WetReflections, WorldPartitionShowcase,
+    find_system_font,
 };
 pub use materials::{
     ALBEDO_TINTS, MATERIALS_BG_HEX, MaterialSwatch, MaterialsStudio, PbrParam, SwatchSpec,

@@ -480,6 +480,13 @@ pub mod prelude {
     };
     #[cfg(feature = "water-ripples")]
     pub use relic_core::{DEFAULT_RIPPLE_DAMPING, WaterRippleImpulse};
+    pub use relic_core::{
+        DEFAULT_SHALLOW_WATER_DAMPING, DEFAULT_SHALLOW_WATER_FOAM_DECAY,
+        DEFAULT_SHALLOW_WATER_GRID, DEFAULT_SHALLOW_WATER_MAX_AMPLITUDE,
+        DEFAULT_SHALLOW_WATER_REST_EPSILON, DEFAULT_SHALLOW_WATER_WAVE_SPEED,
+        DEFAULT_SHALLOW_WATER_WORLD_SIZE, MAX_SHALLOW_WATER_GRID, MIN_SHALLOW_WATER_GRID,
+        ShallowWaterBoundary, ShallowWaterConfig, ShallowWaterField,
+    };
     #[cfg(feature = "ktx2")]
     pub use relic_image::decode_ktx2;
     #[cfg(feature = "webp")]
@@ -490,22 +497,25 @@ pub mod prelude {
     };
     #[cfg(feature = "physics")]
     pub use relic_physics::{
-        ArcballControls, ArcballDrag, BodyType, CachedTriangle, CharacterController,
-        CharacterControllerConfig, CharacterMoveInput, CharacterMoveResult, ColliderMaterial,
-        ConeTwistJoint, ContactManifold, ContactPoint, ContactRefresh, CrowdAgent,
-        CrowdAgentConfig, CrowdAgentId, CrowdAgentState, CrowdObstacleSegment, CrowdSimulator,
-        DEFAULT_FATTEN_MARGIN, DestructibleBody, DestructibleConfig, DestructibleState,
+        ArcballControls, ArcballDrag, BodyType, BuoyancyConfig, BuoyancyPontoon, BuoyancyStepStats,
+        BuoyantBody, CachedTriangle, CharacterController, CharacterControllerConfig,
+        CharacterMoveInput, CharacterMoveResult, ColliderMaterial, ConeTwistJoint, ContactManifold,
+        ContactPoint, ContactRefresh, CrowdAgent, CrowdAgentConfig, CrowdAgentId, CrowdAgentState,
+        CrowdObstacleSegment, CrowdSimulator, DEFAULT_BUOYANCY_ANGULAR_DRAG,
+        DEFAULT_BUOYANCY_FLOW_DRAG, DEFAULT_BUOYANCY_LINEAR_DRAG, DEFAULT_FATTEN_MARGIN,
+        DEFAULT_FLUID_DENSITY, DestructibleBody, DestructibleConfig, DestructibleState,
         DistanceJoint, DynamicAabbTree, DynamicBvh, DynamicBvhProxyId, DynamicBvhUpdate,
         FlyControls, FlyInput, FootGroundOutput, FootGroundSample, FootGroundSolver,
         HUMANOID_STANDING_PELVIS_HEIGHT, HingeJoint, HumanoidRagdollBone, ImpactOutcome, JointId,
         KinematicCharacterController, MAX_MANIFOLD_POINTS, MapControls, MapDrag, NavMesh,
         NavMeshBuilder, NavMeshConfig, NavNearestPoint, NavPath, NavPoly, NavPolyId, NavRayHit,
         NavWaypointKind, OffMeshLink, OffMeshLinkId, POSITION_BETA, POSITION_SLOP, PhysicsRayHit,
-        PhysicsShape, PhysicsWorld, PointerButton, PointerEvent, Ragdoll, RagdollBone,
-        RagdollBuilder, RagdollJointLimit, RagdollMode, RigidBody, RigidBodyId, ShardState,
-        SpringCamera, SpringValue, SpringVec3, SweepHit, TriBvhNode, TriMeshBvh,
-        WheelSuspensionSample, arcball_point, closest_point_on_triangle,
-        closest_points_segment_segment, collide_bodies, collide_shapes,
+        PhysicsShape, PhysicsWorld, PointerButton, PointerEvent, PontoonProfile, Ragdoll,
+        RagdollBone, RagdollBuilder, RagdollJointLimit, RagdollMode, RigidBody, RigidBodyId,
+        SEAWATER_FLUID_DENSITY, ShardState, SpringCamera, SpringValue, SpringVec3, SweepHit,
+        TriBvhNode, TriMeshBvh, WheelSuspensionSample, apply_buoyancy_step,
+        apply_buoyancy_step_with_config, arcball_point, closest_point_on_triangle,
+        closest_points_segment_segment, collide_bodies, collide_shapes, evaluate_body_submergence,
     };
     #[cfg(feature = "weather-rain")]
     pub use relic_render::RainConfig;
@@ -861,6 +871,26 @@ mod physics_prelude_tests {
             body.shard_state(0),
             Some(ShardState::Attached { .. } | ShardState::Detached { .. })
         ));
+    }
+
+    #[test]
+    fn prelude_reexports_wave41a_shallow_water_and_buoyancy_types() {
+        let mut water = ShallowWaterField::new(
+            ShallowWaterConfig::new()
+                .with_grid(DEFAULT_SHALLOW_WATER_GRID, DEFAULT_SHALLOW_WATER_GRID)
+                .with_boundary(ShallowWaterBoundary::Reflective),
+        );
+        water.add_impulse(0.0, 0.0, 0.8, 0.25);
+        assert!(!water.is_at_rest());
+
+        let mut world = PhysicsWorld::new();
+        let shape = PhysicsShape::box_shape(Vec3::splat(0.35));
+        let crate_id = world.add_body(RigidBody::dynamic_with_density(shape.clone(), 500.0));
+        let bodies = [BuoyantBody::from_shape(crate_id, &shape)
+            .with_config(BuoyancyConfig::new().with_fluid_density(DEFAULT_FLUID_DENSITY))];
+        let stats: BuoyancyStepStats =
+            apply_buoyancy_step(&mut world, &mut water, &bodies, 1.0 / 60.0);
+        assert_eq!(stats.floating_body_count, 1);
     }
 }
 
