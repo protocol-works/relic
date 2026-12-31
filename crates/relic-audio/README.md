@@ -17,7 +17,8 @@ Deterministic, GPU-, UI-, and OS-free 3D spatial audio engine for
 - **BVH-raycasted acoustic occlusion:** `AudioWorld::update_occlusion_from_scene` traces rays from
   the listener to active emitters through `Scene::pick_within` (backed by Relic's SAH `Bvh`),
   smoothly damping per-source occlusion gain and a cascaded 2-pole low-pass cutoff without zipper
-  noise.
+  noise. A world mixed on the audio thread, away from its scene, takes the same from
+  `AudioWorld::trace_occlusion` and `AudioWorld::set_source_occlusion`.
 - **Acoustic reverb zones (`ReverbZone`, `ReverbShape`, `ReverbPreset`):** `Aabb` and `Sphere`
   spatial reverb volumes (`Room`, `Hall`, `Cathedral`, `Tunnel`) driving a pre-allocated
   8-comb / 4-allpass Moorer/Schroeder stereo feedback reverb with smooth wet/dry crossfading.
