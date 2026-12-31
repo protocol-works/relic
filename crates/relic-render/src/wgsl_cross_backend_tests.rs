@@ -350,6 +350,11 @@ fn ibl_skybox_and_auxiliary_shaders_compile_to_msl_spv_and_hlsl() {
     for (label, src) in crate::impostor::cross_backend_wgsl_sources() {
         check_wgsl_all_backends(label, &src);
     }
+
+    #[cfg(feature = "terrain-clipmaps")]
+    for (label, src) in crate::terrain::cross_backend_wgsl_sources() {
+        check_wgsl_all_backends(label, src);
+    }
 }
 
 #[cfg(feature = "meshlets")]
@@ -393,6 +398,9 @@ fn vfx_shaders_compile_to_msl_spv_and_hlsl() {
 
 #[test]
 fn bindless_mesh_shaders_compile_to_msl_spv_and_hlsl() {
+    for (label, src) in crate::bindless::cross_backend_gpu_cull_wgsl_sources() {
+        check_wgsl_all_backends(label, src);
+    }
     for (label, src) in crate::bindless::cross_backend_wgsl_sources() {
         check_wgsl_all_backends(label, &src);
         if label == "bindless/depth_prepass" {

@@ -225,6 +225,7 @@ impl Renderer {
             );
         }
 
+        let has_encoder = encoder.is_some();
         let mut uploader =
             crate::upload::BufferUploader::new(&mut self.staging_belt, encoder, queue);
         self.offscreen.water.upload(
@@ -269,6 +270,8 @@ impl Renderer {
             device,
             &mut uploader,
             scene,
+            camera,
+            has_encoder,
             formats,
             self.depth_prepass,
             in_offscreen_or_stereo,

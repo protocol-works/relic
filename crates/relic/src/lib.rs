@@ -370,14 +370,18 @@ pub mod prelude {
         BundleReader, BundleScene, BundleSceneInstance, BundleWriter, Bvh, BvhHelper, BvhStats,
         BvhTraverseStats, CAUSTIC_INV_LAMBDA_UM2, CAUSTIC_WAVELENGTH_NM, Camera, CameraView,
         CapsuleGeometry, CatmullRomCurve, CatmullRomCurve2, CatmullRomCurve3, CatmullRomKind,
-        CausticConfig, CausticEmitter, CausticEmitterShape, ClipId, Collider, ColliderShape,
-        ColorHookValues, CompressedFamily, CompressedFormat, CompressedTexture, ConeGeometry,
-        CookedBvh, CookedBvhNode, CubeCamera, CubeCameraId, CubicBezierCurve, CubicBezierCurve2,
+        CausticConfig, CausticEmitter, CausticEmitterShape, CellAssetRef, CellCoord, CellState,
+        CellStepBudget, CellTransition, ClipId, Collider, ColliderShape, ColorHookValues,
+        CompressedFamily, CompressedFormat, CompressedTexture, ConeGeometry, CookedBvh,
+        CookedBvhNode, CubeCamera, CubeCameraId, CubicBezierCurve, CubicBezierCurve2,
         CubicBezierCurve3, CubicKeyframes, CubicMorphValues, Curve, Curve2, Curve3, CurveFrames,
         CurvePath, CurvePath2, CurvePath3, CurvePoint, Cx3d, CylinderGeometry,
-        DEFAULT_ALPHA_MIP_SCALE, DEFAULT_ARC_DIVISIONS, DEFAULT_CAUSTIC_MAP_RESOLUTION,
-        DEFAULT_CAUSTIC_PHOTON_GRID, DEFAULT_CREASE_ANGLE, DEFAULT_CURVE_SEGMENTS,
-        DEFAULT_DECAL_NORMAL_OFFSET, DEFAULT_IMPOSTOR_GRID_SIZE, DEFAULT_IMPOSTOR_TILE_SIZE,
+        DEFAULT_ALPHA_MIP_SCALE, DEFAULT_ARC_DIVISIONS, DEFAULT_CAMERA_CONE_BIAS,
+        DEFAULT_CAUSTIC_MAP_RESOLUTION, DEFAULT_CAUSTIC_PHOTON_GRID, DEFAULT_CREASE_ANGLE,
+        DEFAULT_CURVE_SEGMENTS, DEFAULT_DECAL_NORMAL_OFFSET, DEFAULT_IMPOSTOR_GRID_SIZE,
+        DEFAULT_IMPOSTOR_TILE_SIZE, DEFAULT_MAX_LOADS_PER_STEP, DEFAULT_MAX_UNLOADS_PER_STEP,
+        DEFAULT_PARTITION_CELL_SIZE, DEFAULT_PARTITION_HLOD_DISTANCE,
+        DEFAULT_PARTITION_LOAD_RADIUS, DEFAULT_PARTITION_UNLOAD_RADIUS,
         DEFAULT_STREAMING_EVICT_AFTER_FRAMES, DEFAULT_STREAMING_MIN_RESIDENT_DIM,
         DEFAULT_STREAMING_UPLOAD_BUDGET_BYTES, DEFAULT_STREAMING_VRAM_BUDGET_BYTES,
         DEFAULT_TEXT_CURVE_SEGMENTS, DEFAULT_XR_FAR, DEFAULT_XR_IPD_METERS, DEFAULT_XR_NEAR, Decal,
@@ -403,29 +407,30 @@ pub mod prelude {
         MAX_CURVE_SEGMENTS, MAX_IMPOSTOR_GRID_SIZE, MAX_IMPOSTOR_TILE_SIZE,
         MAX_IRRADIANCE_ATLAS_EXTENT, MAX_SKIN_JOINTS, MAX_SUBMESH_VERTICES, MAX_VFX_CURVE_KEYS,
         MAX_VFX_PARTICLES, MIN_CAUSTIC_MAP_RESOLUTION, MIN_CAUSTIC_PHOTON_GRID,
-        MIN_IMPOSTOR_GRID_SIZE, MIN_IMPOSTOR_TILE_SIZE, Material, MaterialLayer,
-        MaterialLayerBlend, Mesh, MeshData, MeshEncoding, MeshEntry, MeshPhysicalMaterial,
-        MeshSectionInfo, MeshletSummary, MorphTarget, NodeId, NodeMut, ObjAsset, ObjObject,
-        ObjSubmesh, OctahedralBlend, OctahedralImpostor, OctahedralImpostorEntry, OctahedralMode,
-        OitMode, OrbitSpec, OrthographicCamera, Parallax, Path2D, PerspectiveCamera,
-        PhysicalMaterial, PlaneGeometry, PlyAsset, PlyError, PlyFormat, PlyHeader, PlyLoadOptions,
-        PointLight, PointerOutcome, Points, PointsEntry, PointsMaterial, Projection,
-        QuadraticBezierCurve, QuadraticBezierCurve2, QuadraticBezierCurve3, Ray, RayHit, Raycaster,
-        RectAreaLight, Reflector, ReflectorEntry, RefreshPolicy, RenderTarget, RenderTargetId,
-        RestirDiConfig, RibbonCurve, Scene, SceneGraph, SceneHost, SceneNode, SdfAtlasConfig,
-        SdfFontAtlas, SdfGlyph, SdfTextGeometry, ShaderMaterial, ShadowMaterial, Shape2D,
-        ShapeGeometry, ShapePoints, Skeleton, SkeletonHelper, SkinnedMesh, SkinnedMeshEntry,
-        SphereGeometry, SplatDepthSorter, SplatTransparencyMode, SpotLight, Sprite, SpriteEntry,
-        StandardMaterial, SurfaceWeathering, SweepOptions, TextAlign, TextGeometry, TextGlyph,
-        TextLayout, TextMesh, TextOptions, Texture2D, TextureFilter, TextureId, TextureSectionInfo,
-        TextureStreamingConfig, TextureStreamingStats, TextureWrap, TorusGeometry, TrackTarget,
-        TrackValues, Transform, TransformControls, TriangleHit, TubeAreaLight, TubeGeometry,
-        TubeOptions, UnwrapOptions, VatMesh, VatMeshEntry, VatSource, Vertex, VfxAlignment,
-        VfxBlendMode, VfxColorCurve, VfxConfig, VfxEmitter, VfxEmitterEntry, VfxParticle,
-        VfxSizeCurve, Water, WaterCourse, WaterEntry, WaterSection, WaterSurface, WaveLayer,
-        WorldOrigin, XrButtons, XrControllerState, XrEye, XrFov, XrHand, XrPose, XrStereoViews,
-        XrView, bake_irradiance_volume, bake_lightmaps, bake_scene_lightmaps,
-        bounding_sphere_of_aabb, box_mesh, capsule_mesh, cauchy_ior_rgb, cone_mesh, crc32_checksum,
+        MIN_IMPOSTOR_GRID_SIZE, MIN_IMPOSTOR_TILE_SIZE, MIN_PARTITION_CELL_SIZE, Material,
+        MaterialLayer, MaterialLayerBlend, Mesh, MeshData, MeshEncoding, MeshEntry,
+        MeshPhysicalMaterial, MeshSectionInfo, MeshletSummary, MorphTarget, NodeId, NodeMut,
+        ObjAsset, ObjObject, ObjSubmesh, OctahedralBlend, OctahedralImpostor,
+        OctahedralImpostorEntry, OctahedralMode, OitMode, OrbitSpec, OrthographicCamera, Parallax,
+        Path2D, PerspectiveCamera, PhysicalMaterial, PlaneGeometry, PlyAsset, PlyError, PlyFormat,
+        PlyHeader, PlyLoadOptions, PointLight, PointerOutcome, Points, PointsEntry, PointsMaterial,
+        Projection, QuadraticBezierCurve, QuadraticBezierCurve2, QuadraticBezierCurve3, Ray,
+        RayHit, Raycaster, RectAreaLight, Reflector, ReflectorEntry, RefreshPolicy, RegisteredCell,
+        RenderTarget, RenderTargetId, RestirDiConfig, RibbonCurve, Scene, SceneGraph, SceneHost,
+        SceneNode, SdfAtlasConfig, SdfFontAtlas, SdfGlyph, SdfTextGeometry, ShaderMaterial,
+        ShadowMaterial, Shape2D, ShapeGeometry, ShapePoints, Skeleton, SkeletonHelper, SkinnedMesh,
+        SkinnedMeshEntry, SphereGeometry, SplatDepthSorter, SplatTransparencyMode, SpotLight,
+        Sprite, SpriteEntry, StandardMaterial, SurfaceWeathering, SweepOptions, TextAlign,
+        TextGeometry, TextGlyph, TextLayout, TextMesh, TextOptions, Texture2D, TextureFilter,
+        TextureId, TextureSectionInfo, TextureStreamingConfig, TextureStreamingStats, TextureWrap,
+        TorusGeometry, TrackTarget, TrackValues, Transform, TransformControls, TriangleHit,
+        TubeAreaLight, TubeGeometry, TubeOptions, UnwrapOptions, VatMesh, VatMeshEntry, VatSource,
+        Vertex, VfxAlignment, VfxBlendMode, VfxColorCurve, VfxConfig, VfxEmitter, VfxEmitterEntry,
+        VfxParticle, VfxSizeCurve, Water, WaterCourse, WaterEntry, WaterSection, WaterSurface,
+        WaveLayer, WorldOrigin, WorldPartition, WorldPartitionConfig, WorldPartitionStats,
+        XrButtons, XrControllerState, XrEye, XrFov, XrHand, XrPose, XrStereoViews, XrView,
+        bake_irradiance_volume, bake_lightmaps, bake_scene_lightmaps, bounding_sphere_of_aabb,
+        box_mesh, capsule_mesh, cauchy_ior_rgb, compute_cell_priority, cone_mesh, crc32_checksum,
         cubemap_face_direction, cylinder_mesh, dct2_orthonormal, decal_mesh, decode_png,
         desired_mip_level, encode_png, evaluate_morph_vertices, extrude_along_mesh, extrude_mesh,
         fnv1a_64, full_mip_level_count, generate_lightmap_uvs, hemi_oct_decode, hemi_oct_encode,
@@ -439,9 +444,9 @@ pub mod prelude {
         parse_ply_splats, parse_ply_with_options, parse_splat, plane_mesh,
         projected_aabb_instance_footprint_px, projected_texture_footprint_px, raycast_aabb,
         raycast_aabb_distance, raycast_sphere, raycast_triangle, sdf_text_mesh, shape_mesh,
-        sphere_mesh, text_mesh, torus_mesh, transform_aabb, triangulate_polygon, tube_mesh,
-        unpack_vat_position_texture, unwrap_lightmap_uvs, vat_carrier_mesh, write_glb, write_hdr,
-        write_obj,
+        spawn_bundle_entry_anchored, sphere_mesh, step_cell_state, text_mesh, torus_mesh,
+        transform_aabb, triangulate_polygon, tube_mesh, unpack_vat_position_texture,
+        unwrap_lightmap_uvs, vat_carrier_mesh, write_glb, write_hdr, write_obj,
     };
     #[cfg(feature = "dynamic-bounce")]
     pub use relic_core::{
@@ -492,31 +497,32 @@ pub mod prelude {
         BindlessDrawBatch, BindlessDrawInstance, BindlessLighting, BindlessMeshId,
         BindlessMeshPass, BindlessTextureTable, BlitPass, BlitSource, BloomConfig, BokehConfig,
         CLOUD_SHADOW_MAP_FORMAT, CLOUD_SHADOW_MAP_SIZE, CameraBinding, ColorHook, ColorHookBinding,
-        ColorHookError, ContactShadowConfig, CpuFrameTimings, DEFAULT_COLOR_FORMAT,
-        DEFAULT_RESTIR_INITIAL_CANDIDATES, DEFAULT_RESTIR_SPATIAL_PASSES,
+        ColorHookError, ContactShadowConfig, CpuFrameTimings, DEFAULT_BINDLESS_LOD_DISTANCES,
+        DEFAULT_COLOR_FORMAT, DEFAULT_RESTIR_INITIAL_CANDIDATES, DEFAULT_RESTIR_SPATIAL_PASSES,
         DEFAULT_RESTIR_SPATIAL_TAPS, DEFAULT_RESTIR_TEMPORAL_M_CAP, DEFAULT_SAMPLES,
         DEFAULT_SHADOW_BIAS, DEFAULT_UPSCALE_SHARPNESS, DEPTH_FORMAT, DefaultTextures, DummyIbl,
         EffectComposer, EmbeddedViewport, FROXEL_GRID_X, FROXEL_GRID_Y, FROXEL_GRID_Z,
         FilmGrainConfig, FroxelFogConfig, FroxelFogLights, FroxelFogSources, GPU_TIMING_FEATURES,
-        GpuBlendMode, GpuContext, GpuContextOptions, GpuFilterMode, GpuImpostorAtlas,
+        GpuBlendMode, GpuContext, GpuContextOptions, GpuCullBounds, GpuDrivenBindlessConfig,
+        GpuDrivenBindlessCuller, GpuDrivenBindlessStats, GpuFilterMode, GpuImpostorAtlas,
         GpuImpostorInstance, GpuLight, GpuOcclusionConfig, GpuOcclusionStats, GpuRestirBvhNode,
         GpuRestirLight, GpuShadowSlot, GpuSpotGobo, GpuTexture2D, GpuTextureDesc, GpuTimingDetail,
         GpuTimings, GpuWrapMode, IBL_BRDF_LUT_SIZE, IBL_IRRADIANCE_SIZE, IBL_SPECULAR_MIPS,
         IBL_SPECULAR_SIZE, IblCache, IblEnvironment, ImpostorDrawParams, ImpostorPass,
         ImpostorUniforms, InstanceData, InstancedMeshPass, LightShaftConfig, LightShaftLights,
         LightShaftSources, Lighting, LineBlend, LinePass, LineUniforms, LineVertex,
-        MAX_BINDLESS_TEXTURE_SLOTS, MAX_BLOOM_MIPS, MAX_CONTACT_SHADOW_STEPS, MAX_FROXEL_LIGHTS,
-        MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS, MAX_LIGHTS, MAX_RADIANCE_CASCADES,
-        MAX_RESTIR_BVH_LEAVES, MAX_RESTIR_BVH_NODES, MAX_RESTIR_DI_LIGHTS,
-        MAX_RESTIR_INITIAL_CANDIDATES, MAX_RESTIR_SPATIAL_PASSES, MAX_RESTIR_SPATIAL_TAPS,
-        MAX_SHADOW_MAPS, MAX_SMAA_SEARCH_STEPS, MAX_SPOT_GOBOS, MAX_SSR_STEPS, MAX_TAA_SAMPLES,
-        MAX_TAA_SETTLE_FRAMES, MIN_RADIANCE_CASCADES, MIN_RESTIR_INITIAL_CANDIDATES,
-        MIN_RESTIR_SPATIAL_TAPS, MULTI_DRAW_INDIRECT_COUNT_FEATURES, MULTISAMPLE_ARRAY_FEATURES,
-        MULTIVIEW_FEATURES, MaterialBindGroup, MeshPipelineKey, MipGenerator, OUTLINE_MASK_FORMAT,
-        OcclusionIblSources, OffscreenTarget, OutlineConfig, OutlineMaskPipeline,
-        PIPELINE_CACHE_FEATURES, PointInstance, PointsPass, PointsUniforms, PostProcessConfig,
-        PrimBlendMode, RadianceCascadesConfig, RelicModel, RelicPipelineCache, RelicScene,
-        RenderError, RenderPassFrame, RenderPassHook, RenderPassId, RenderPassSetup,
+        MAX_BINDLESS_LOD_LEVELS, MAX_BINDLESS_TEXTURE_SLOTS, MAX_BLOOM_MIPS,
+        MAX_CONTACT_SHADOW_STEPS, MAX_FROXEL_LIGHTS, MAX_LIGHT_SHAFT_LIGHTS, MAX_LIGHT_SHAFT_STEPS,
+        MAX_LIGHTS, MAX_RADIANCE_CASCADES, MAX_RESTIR_BVH_LEAVES, MAX_RESTIR_BVH_NODES,
+        MAX_RESTIR_DI_LIGHTS, MAX_RESTIR_INITIAL_CANDIDATES, MAX_RESTIR_SPATIAL_PASSES,
+        MAX_RESTIR_SPATIAL_TAPS, MAX_SHADOW_MAPS, MAX_SMAA_SEARCH_STEPS, MAX_SPOT_GOBOS,
+        MAX_SSR_STEPS, MAX_TAA_SAMPLES, MAX_TAA_SETTLE_FRAMES, MIN_RADIANCE_CASCADES,
+        MIN_RESTIR_INITIAL_CANDIDATES, MIN_RESTIR_SPATIAL_TAPS, MULTI_DRAW_INDIRECT_COUNT_FEATURES,
+        MULTISAMPLE_ARRAY_FEATURES, MULTIVIEW_FEATURES, MaterialBindGroup, MeshPipelineKey,
+        MipGenerator, OUTLINE_MASK_FORMAT, OcclusionIblSources, OffscreenTarget, OutlineConfig,
+        OutlineMaskPipeline, PIPELINE_CACHE_FEATURES, PointInstance, PointsPass, PointsUniforms,
+        PostProcessConfig, PrimBlendMode, RadianceCascadesConfig, RelicModel, RelicPipelineCache,
+        RelicScene, RenderError, RenderPassFrame, RenderPassHook, RenderPassId, RenderPassSetup,
         RenderPassStage, RenderStats, Renderer, Reservoir, RestirDiPass, RestirDiStats,
         RestirUniforms, RibbonPass, RibbonVertex, SHADER_PRELUDE_WGSL, SHADER_PROBE_LIGHT_WGSL,
         SHADOW_ATLAS_SIZE, STBN_LUT_FORMAT, STBN_LUT_SIZE, SceneLighting, SceneRenderer,
@@ -577,6 +583,18 @@ pub mod prelude {
     pub use relic_render::{
         DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig,
     };
+    #[cfg(feature = "terrain-clipmaps")]
+    pub use relic_render::{
+        DEFAULT_TERRAIN_VT_CLIPMAP_LEVELS, DEFAULT_TERRAIN_VT_FINEST_TEXEL_M,
+        DEFAULT_TERRAIN_VT_TILE_RESOLUTION, DEFAULT_TRIPLANAR_SLOPE_END,
+        DEFAULT_TRIPLANAR_SLOPE_START, HeightField, MAX_HEIGHTFIELD_SIZE,
+        MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT, MAX_TERRAIN_VT_CLIPMAP_LEVELS,
+        MAX_TERRAIN_VT_TILE_RESOLUTION, MIN_HEIGHTFIELD_SIZE, MIN_TERRAIN_GRID_RESOLUTION,
+        MIN_TERRAIN_RING_COUNT, MIN_TERRAIN_VT_CLIPMAP_LEVELS, MIN_TERRAIN_VT_TILE_RESOLUTION,
+        TerrainConfig, TerrainDecal, TerrainDecalShape, TerrainPalette, TerrainPass,
+        TerrainUniforms, TerrainVtClipmap, TerrainVtDebugMode, TerrainVtStats, TerrainVtUniforms,
+        VirtualTerrainConfig, hash_terrain_decals, toroidal_delta_texels,
+    };
     #[cfg(feature = "virtual-shadows")]
     pub use relic_render::{
         DEFAULT_VSM_BIAS, DEFAULT_VSM_CLIPMAP_LEVELS, DEFAULT_VSM_FIRST_EXTENT,
@@ -615,12 +633,6 @@ pub mod prelude {
     pub use relic_render::{
         GrassFieldConfig, GrassInteractor, GrassPass, GrassUniforms, MAX_GRASS_AREA_SIZE,
         MAX_GRASS_BLADES, MAX_GRASS_INTERACTORS, MIN_GRASS_AREA_SIZE,
-    };
-    #[cfg(feature = "terrain-clipmaps")]
-    pub use relic_render::{
-        HeightField, MAX_HEIGHTFIELD_SIZE, MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT,
-        MIN_HEIGHTFIELD_SIZE, MIN_TERRAIN_GRID_RESOLUTION, MIN_TERRAIN_RING_COUNT, TerrainConfig,
-        TerrainPalette, TerrainPass, TerrainUniforms,
     };
     #[cfg(feature = "lens-flare")]
     pub use relic_render::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
@@ -787,5 +799,58 @@ mod physics_prelude_tests {
         crowd.set_agent_path(id, path);
         crowd.step(1.0 / 60.0);
         assert_eq!(crowd.agent_count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod world_partition_prelude_tests {
+    use crate::prelude::*;
+
+    #[test]
+    fn prelude_reexports_wave40b_world_partition_types() {
+        let cfg = WorldPartitionConfig::new()
+            .with_cell_size(DEFAULT_PARTITION_CELL_SIZE)
+            .with_hlod_distance(DEFAULT_PARTITION_HLOD_DISTANCE)
+            .with_load_radius(DEFAULT_PARTITION_LOAD_RADIUS)
+            .with_unload_radius(DEFAULT_PARTITION_UNLOAD_RADIUS)
+            .with_max_loads_per_step(DEFAULT_MAX_LOADS_PER_STEP)
+            .with_max_unloads_per_step(DEFAULT_MAX_UNLOADS_PER_STEP)
+            .with_camera_cone_bias(DEFAULT_CAMERA_CONE_BIAS);
+        let mut partition = WorldPartition::new(cfg);
+        let coord = CellCoord::new(0, 0);
+        partition.register_cell(coord, CellAssetRef::procedural_for_coord(coord, 1));
+        let transitions = partition.step(DVec3::new(50.0, 0.0, 50.0), Vec3::NEG_Z);
+        assert_eq!(transitions, vec![CellTransition::LoadDetail(coord)]);
+        let stats: WorldPartitionStats = partition.stats();
+        assert_eq!(stats.loaded_detail, 1);
+        assert!(
+            partition
+                .cell_state(coord)
+                .is_some_and(CellState::is_loaded_detail)
+        );
+    }
+}
+
+#[cfg(all(test, feature = "terrain-clipmaps"))]
+mod terrain_vt_prelude_tests {
+    use std::sync::Arc;
+
+    use crate::prelude::*;
+
+    #[test]
+    fn prelude_reexports_virtual_terrain_clipmaps_and_decals() {
+        let vt = VirtualTerrainConfig::default()
+            .with_clipmap_levels(DEFAULT_TERRAIN_VT_CLIPMAP_LEVELS)
+            .with_tile_resolution(DEFAULT_TERRAIN_VT_TILE_RESOLUTION)
+            .with_triplanar_cliffs(true)
+            .with_debug_mode(TerrainVtDebugMode::Shaded);
+        let road = TerrainDecal::road_ribbon([[0.0, 0.0], [50.0, -50.0]], 5.0);
+        let cfg = TerrainConfig::new(Arc::new(HeightField::procedural(32, 7)))
+            .with_virtual_terrain(vt)
+            .with_decal(road);
+        assert_eq!(cfg.decals.len(), 1);
+        assert_eq!(toroidal_delta_texels([0, 0], [0, 0], 512), 0);
+        let _stats = TerrainVtStats::default();
+        let _u = TerrainVtUniforms::default();
     }
 }

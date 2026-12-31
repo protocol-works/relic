@@ -336,13 +336,14 @@ impl BindlessMeshPass {
                 .saturating_add(i_bytes.len() as u64);
             self.uploaded_geometry_revision = batch.geometry_revision;
         }
+        let storage_flag = Self::storage_usage_flag(device);
         if batch.instances.len() > self.instance_cap {
             self.instance_cap = next_capacity(self.instance_cap, batch.instances.len());
             self.instance_buf = alloc_buffer::<BindlessDrawInstance>(
                 device,
                 "relic-bindless-instances",
                 self.instance_cap,
-                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | storage_flag,
             );
         }
         if batch.indirect_args.len() > self.indirect_cap {
@@ -351,7 +352,7 @@ impl BindlessMeshPass {
                 device,
                 "relic-bindless-indirect-args",
                 self.indirect_cap,
-                wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST | storage_flag,
             );
         }
         let inst_bytes: &[u8] = bytemuck::cast_slice(&batch.instances);
@@ -382,6 +383,79 @@ impl BindlessMeshPass {
         self.ensure_and_write_batch(device, batch, |buf, bytes| {
             uploader.write_buffer(buf, 0, bytes);
         })
+    }
+
+    /// Ensures the packed vertex/index atlas in `batch` is uploaded and `instance_buf` /
+    /// `indirect_buf` have capacity for `instance_capacity` GPU-compacted instances and
+    /// `max_draws` indirect sub-draws, returning any newly uploaded geometry bytes.
+    #[cfg(feature = "compute")]
+    pub(crate) fn ensure_gpu_driven_targets(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: &BindlessDrawBatch,
+        instance_capacity: usize,
+        max_draws: u32,
+    ) -> u64 {
+        if batch.vertices.is_empty()
+            || batch.indices.is_empty()
+            || instance_capacity == 0
+            || max_draws == 0
+        {
+            self.active_draw_count = 0;
+            return 0;
+        }
+        let mut bytes_written = 0_u64;
+        if self.uploaded_geometry_revision != batch.geometry_revision {
+            if batch.vertices.len() > self.vertex_cap {
+                self.vertex_cap = next_capacity(self.vertex_cap, batch.vertices.len());
+                self.vertex_buf = alloc_buffer::<GpuVertex>(
+                    device,
+                    "relic-bindless-vertices",
+                    self.vertex_cap,
+                    wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                );
+            }
+            if batch.indices.len() > self.index_cap {
+                self.index_cap = next_capacity(self.index_cap, batch.indices.len());
+                self.index_buf = alloc_buffer::<u16>(
+                    device,
+                    "relic-bindless-indices",
+                    self.index_cap,
+                    wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                );
+            }
+            let v_bytes: &[u8] = bytemuck::cast_slice(&batch.vertices);
+            let i_bytes: &[u8] = bytemuck::cast_slice(&batch.indices);
+            queue.write_buffer(&self.vertex_buf, 0, v_bytes);
+            queue.write_buffer(&self.index_buf, 0, i_bytes);
+            bytes_written = bytes_written
+                .saturating_add(v_bytes.len() as u64)
+                .saturating_add(i_bytes.len() as u64);
+            self.uploaded_geometry_revision = batch.geometry_revision;
+        }
+        let storage_flag = Self::storage_usage_flag(device);
+        if instance_capacity > self.instance_cap {
+            self.instance_cap = next_capacity(self.instance_cap, instance_capacity);
+            self.instance_buf = alloc_buffer::<BindlessDrawInstance>(
+                device,
+                "relic-bindless-instances",
+                self.instance_cap,
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | storage_flag,
+            );
+        }
+        let req_draws = max_draws as usize;
+        if req_draws > self.indirect_cap {
+            self.indirect_cap = next_capacity(self.indirect_cap, req_draws);
+            self.indirect_buf = alloc_buffer::<wgpu::DrawIndexedIndirectArgs>(
+                device,
+                "relic-bindless-indirect-args",
+                self.indirect_cap,
+                wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST | storage_flag,
+            );
+        }
+        self.active_draw_count = max_draws;
+        bytes_written
     }
 
     #[inline]

@@ -138,6 +138,7 @@ pub mod water;
 #[cfg(feature = "foliage-wind")]
 pub mod wind;
 pub mod world;
+pub mod world_partition;
 pub mod xr;
 
 pub use animation::{
@@ -318,9 +319,13 @@ pub use subsurface::{DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, 
 pub use sweep::{LatheGeometry, LatheOptions, TubeGeometry, TubeOptions, lathe_mesh, tube_mesh};
 #[cfg(feature = "terrain-clipmaps")]
 pub use terrain::{
+    DEFAULT_TERRAIN_VT_CLIPMAP_LEVELS, DEFAULT_TERRAIN_VT_FINEST_TEXEL_M,
+    DEFAULT_TERRAIN_VT_TILE_RESOLUTION, DEFAULT_TRIPLANAR_SLOPE_END, DEFAULT_TRIPLANAR_SLOPE_START,
     HeightField, MAX_HEIGHTFIELD_SIZE, MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT,
-    MIN_HEIGHTFIELD_SIZE, MIN_TERRAIN_GRID_RESOLUTION, MIN_TERRAIN_RING_COUNT, TerrainConfig,
-    TerrainPalette,
+    MAX_TERRAIN_VT_CLIPMAP_LEVELS, MAX_TERRAIN_VT_TILE_RESOLUTION, MIN_HEIGHTFIELD_SIZE,
+    MIN_TERRAIN_GRID_RESOLUTION, MIN_TERRAIN_RING_COUNT, MIN_TERRAIN_VT_CLIPMAP_LEVELS,
+    MIN_TERRAIN_VT_TILE_RESOLUTION, TerrainConfig, TerrainDecal, TerrainDecalShape, TerrainPalette,
+    TerrainVtDebugMode, VirtualTerrainConfig, hash_terrain_decals, toroidal_delta_texels,
 };
 pub use text::{
     DEFAULT_TEXT_CURVE_SEGMENTS, LayoutGlyph, SdfAtlasConfig, SdfFontAtlas, SdfGlyph,
@@ -368,6 +373,14 @@ pub use world::{
     AnchorProjection, BatchedMeshEntry, Group, InstancedMeshEntry, LineEntry, LineSegments,
     LineVertexData, Mesh, MeshEntry, NodeMut, Points, PointsEntry, PointsMaterial, RibbonCurve,
     Scene, Sprite, SpriteEntry, VatMesh, VatMeshEntry, VatSource,
+};
+pub use world_partition::{
+    CellAssetRef, CellCoord, CellState, CellStepBudget, CellTransition, DEFAULT_CAMERA_CONE_BIAS,
+    DEFAULT_MAX_LOADS_PER_STEP, DEFAULT_MAX_UNLOADS_PER_STEP, DEFAULT_PARTITION_CELL_SIZE,
+    DEFAULT_PARTITION_HLOD_DISTANCE, DEFAULT_PARTITION_LOAD_RADIUS,
+    DEFAULT_PARTITION_UNLOAD_RADIUS, MIN_PARTITION_CELL_SIZE, RegisteredCell, WorldPartition,
+    WorldPartitionConfig, WorldPartitionStats, compute_cell_priority, spawn_bundle_entry_anchored,
+    step_cell_state,
 };
 pub use xr::{
     DEFAULT_XR_FAR, DEFAULT_XR_IPD_METERS, DEFAULT_XR_NEAR, XrButtons, XrControllerState, XrEye,
