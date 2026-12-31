@@ -108,7 +108,7 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
             | "stereo-xr" | "character-rig" | "character-lab" | "navmesh-crowd"
             | "ragdoll-physics" | "spatial-audio" | "bindless-mdi" | "cine-sequencer"
-            | "destruction" | "water-buoyancy" => {
+            | "destruction" | "water-buoyancy" | "prefab-editor" => {
                 SceneCategory::Systems
             }
             _ => SceneCategory::Systems,
@@ -190,6 +190,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "cine-sequencer" => "3-shot spline camera rail, slow-mo & shake",
             "destruction" => "3D Voronoi fracturing & bond destruction",
             "water-buoyancy" => "2D shallow-water wakes & Archimedes buoyancy",
+            "prefab-editor" => ".relicscene prefabs, 3D gizmo & undo/redo",
             _ => id.info().summary,
         },
     }
@@ -273,6 +274,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "cine-sequencer",
             "destruction",
             "water-buoyancy",
+            "prefab-editor",
         ],
     };
     let mut out = Vec::with_capacity(ordered_ids.len());
@@ -756,7 +758,7 @@ mod tests {
         assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 19);
         assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 17);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 13);
-        assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 15);
+        assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 16);
     }
 
     #[test]

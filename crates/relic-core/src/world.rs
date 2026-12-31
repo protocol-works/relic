@@ -762,6 +762,14 @@ impl Scene {
         })
     }
 
+    /// Immutable access to the [`MeshEntry`] attached to `id` in `O(1)`.
+    pub fn mesh(&self, id: NodeId) -> Option<&MeshEntry> {
+        match self.node_attachment(id) {
+            Some(NodeAttachment::Mesh(i)) => self.meshes.get(i),
+            _ => None,
+        }
+    }
+
     /// Mutable access to the [`MeshEntry`] attached to `id` in `O(1)`.
     pub fn mesh_mut(&mut self, id: NodeId) -> Option<&mut MeshEntry> {
         self.invalidate_transmissive_materials();
@@ -770,6 +778,11 @@ impl Scene {
             Some(NodeAttachment::Mesh(i)) => self.meshes.get_mut(i),
             _ => None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_pure_group(&self, id: NodeId) -> bool {
+        self.graph.is_live(id) && self.node_attachment(id).is_none()
     }
 
     /// Registered ribbons.
@@ -810,6 +823,22 @@ impl Scene {
     /// Sets `id`'s local visibility flag (hiding or showing its whole subtree).
     pub fn set_visible(&mut self, id: NodeId, visible: bool) -> bool {
         self.graph.set_visible(id, visible)
+    }
+
+    /// Immutable access to the [`StandardMaterial`] of the surface attached to `id` in `O(1)`.
+    pub fn material(&self, id: NodeId) -> Option<&StandardMaterial> {
+        match self.node_attachment(id)? {
+            NodeAttachment::Mesh(i) => self.meshes.get(i).map(|m| &m.material),
+            NodeAttachment::SkinnedMesh(i) => self.skinned_meshes.get(i).map(|s| &s.material),
+            NodeAttachment::VatMesh(i) => self.vat_meshes.get(i).map(|v| &v.material),
+            #[cfg(feature = "meshlets")]
+            NodeAttachment::MeshletMesh(i) => self.meshlet_meshes.get(i).map(|m| &m.material),
+            NodeAttachment::Lod(i) => self.lods.get(i).map(|l| &l.material),
+            NodeAttachment::InstancedMesh(i) => {
+                self.instanced_meshes.get(i).map(|e| &e.mesh.material)
+            }
+            _ => None,
+        }
     }
 
     /// Mutates the [`StandardMaterial`] of the surface attached to `id` in `O(1)`.
