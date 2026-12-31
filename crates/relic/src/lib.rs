@@ -583,6 +583,18 @@ pub mod prelude {
     pub use relic_render::{
         DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, SubsurfaceConfig,
     };
+    #[cfg(feature = "terrain-clipmaps")]
+    pub use relic_render::{
+        DEFAULT_TERRAIN_VT_CLIPMAP_LEVELS, DEFAULT_TERRAIN_VT_FINEST_TEXEL_M,
+        DEFAULT_TERRAIN_VT_TILE_RESOLUTION, DEFAULT_TRIPLANAR_SLOPE_END,
+        DEFAULT_TRIPLANAR_SLOPE_START, HeightField, MAX_HEIGHTFIELD_SIZE,
+        MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT, MAX_TERRAIN_VT_CLIPMAP_LEVELS,
+        MAX_TERRAIN_VT_TILE_RESOLUTION, MIN_HEIGHTFIELD_SIZE, MIN_TERRAIN_GRID_RESOLUTION,
+        MIN_TERRAIN_RING_COUNT, MIN_TERRAIN_VT_CLIPMAP_LEVELS, MIN_TERRAIN_VT_TILE_RESOLUTION,
+        TerrainConfig, TerrainDecal, TerrainDecalShape, TerrainPalette, TerrainPass,
+        TerrainUniforms, TerrainVtClipmap, TerrainVtDebugMode, TerrainVtStats, TerrainVtUniforms,
+        VirtualTerrainConfig, hash_terrain_decals, toroidal_delta_texels,
+    };
     #[cfg(feature = "virtual-shadows")]
     pub use relic_render::{
         DEFAULT_VSM_BIAS, DEFAULT_VSM_CLIPMAP_LEVELS, DEFAULT_VSM_FIRST_EXTENT,
@@ -621,12 +633,6 @@ pub mod prelude {
     pub use relic_render::{
         GrassFieldConfig, GrassInteractor, GrassPass, GrassUniforms, MAX_GRASS_AREA_SIZE,
         MAX_GRASS_BLADES, MAX_GRASS_INTERACTORS, MIN_GRASS_AREA_SIZE,
-    };
-    #[cfg(feature = "terrain-clipmaps")]
-    pub use relic_render::{
-        HeightField, MAX_HEIGHTFIELD_SIZE, MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT,
-        MIN_HEIGHTFIELD_SIZE, MIN_TERRAIN_GRID_RESOLUTION, MIN_TERRAIN_RING_COUNT, TerrainConfig,
-        TerrainPalette, TerrainPass, TerrainUniforms,
     };
     #[cfg(feature = "lens-flare")]
     pub use relic_render::{LensFlareConfig, MAX_LENS_FLARE_GHOSTS};
@@ -822,5 +828,29 @@ mod world_partition_prelude_tests {
                 .cell_state(coord)
                 .is_some_and(CellState::is_loaded_detail)
         );
+    }
+}
+
+#[cfg(all(test, feature = "terrain-clipmaps"))]
+mod terrain_vt_prelude_tests {
+    use std::sync::Arc;
+
+    use crate::prelude::*;
+
+    #[test]
+    fn prelude_reexports_virtual_terrain_clipmaps_and_decals() {
+        let vt = VirtualTerrainConfig::default()
+            .with_clipmap_levels(DEFAULT_TERRAIN_VT_CLIPMAP_LEVELS)
+            .with_tile_resolution(DEFAULT_TERRAIN_VT_TILE_RESOLUTION)
+            .with_triplanar_cliffs(true)
+            .with_debug_mode(TerrainVtDebugMode::Shaded);
+        let road = TerrainDecal::road_ribbon([[0.0, 0.0], [50.0, -50.0]], 5.0);
+        let cfg = TerrainConfig::new(Arc::new(HeightField::procedural(32, 7)))
+            .with_virtual_terrain(vt)
+            .with_decal(road);
+        assert_eq!(cfg.decals.len(), 1);
+        assert_eq!(toroidal_delta_texels([0, 0], [0, 0], 512), 0);
+        let _stats = TerrainVtStats::default();
+        let _u = TerrainVtUniforms::default();
     }
 }

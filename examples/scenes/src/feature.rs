@@ -56,6 +56,7 @@ mod vbgi_atmosphere;
 mod velvet_strand;
 mod vfx_particles;
 mod virtual_shadows;
+mod virtual_terrain;
 mod wboit_impostors;
 mod wet_reflections;
 mod world_partition;
@@ -116,6 +117,7 @@ pub use vbgi_atmosphere::VbgiAtmosphere;
 pub use velvet_strand::VelvetStrand;
 pub use vfx_particles::VfxParticlesCourtyard;
 pub use virtual_shadows::VirtualShadowColonnade;
+pub use virtual_terrain::VirtualTerrain;
 pub use wboit_impostors::WboitImpostorPavilion;
 pub use wet_reflections::WetReflections;
 pub use world_partition::{PartitionCameraView, WorldPartitionShowcase};
@@ -353,6 +355,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: WorldPartitionShowcase::INFO,
         build: || Box::new(WorldPartitionShowcase::new()),
+    },
+    FeatureEntry {
+        info: VirtualTerrain::INFO,
+        build: || Box::new(VirtualTerrain::new()),
     },
 ];
 

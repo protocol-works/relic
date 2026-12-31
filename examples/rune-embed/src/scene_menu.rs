@@ -97,9 +97,8 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
             | "surface-weathering" | "spectral-materials" | "spectral-caustics"
             | "multilayer-pbr" | "vfx-particles" | "wboit-impostors" => SceneCategory::Materials,
             "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod"
-            | "meshlet-lod" | "meshlet-instanced" | "gpu-driven-world" | "world-partition" => {
-                SceneCategory::Geometry
-            }
+            | "virtual-terrain" | "meshlet-lod" | "meshlet-instanced" | "gpu-driven-world"
+            | "world-partition" => SceneCategory::Geometry,
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
             | "stereo-xr" | "character-rig" | "character-lab" | "navmesh-crowd"
             | "ragdoll-physics" | "spatial-audio" | "bindless-mdi" => SceneCategory::Systems,
@@ -154,6 +153,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "instancing" => "50K+ GPU-instanced columns & culling",
             "batching" => "Multi-mesh draw-call batching",
             "terrain-cdlod" => "GPU CDLOD clipmap heightfield terrain",
+            "virtual-terrain" => "Toroidal clipmap VT, roads & triplanar cliffs",
             "meshlet-lod" => "Nanite-lite meshlet DAG LOD & GPU Hi-Z culling",
             "meshlet-instanced" => "128 instanced meshlets in 1 GPU indirect draw",
             "gpu-driven-world" => "25K+ props: GPU Hi-Z culling & 1 bindless MDI",
@@ -223,6 +223,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "instancing",
             "batching",
             "terrain-cdlod",
+            "virtual-terrain",
             "meshlet-lod",
             "meshlet-instanced",
             "gpu-driven-world",
@@ -723,7 +724,7 @@ mod tests {
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 15);
         assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 15);
-        assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 10);
+        assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 11);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 12);
     }
 

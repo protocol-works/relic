@@ -319,9 +319,13 @@ pub use subsurface::{DEFAULT_SSS_FALLOFF, JADE_SSS_FALLOFF, MARBLE_SSS_FALLOFF, 
 pub use sweep::{LatheGeometry, LatheOptions, TubeGeometry, TubeOptions, lathe_mesh, tube_mesh};
 #[cfg(feature = "terrain-clipmaps")]
 pub use terrain::{
+    DEFAULT_TERRAIN_VT_CLIPMAP_LEVELS, DEFAULT_TERRAIN_VT_FINEST_TEXEL_M,
+    DEFAULT_TERRAIN_VT_TILE_RESOLUTION, DEFAULT_TRIPLANAR_SLOPE_END, DEFAULT_TRIPLANAR_SLOPE_START,
     HeightField, MAX_HEIGHTFIELD_SIZE, MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT,
-    MIN_HEIGHTFIELD_SIZE, MIN_TERRAIN_GRID_RESOLUTION, MIN_TERRAIN_RING_COUNT, TerrainConfig,
-    TerrainPalette,
+    MAX_TERRAIN_VT_CLIPMAP_LEVELS, MAX_TERRAIN_VT_TILE_RESOLUTION, MIN_HEIGHTFIELD_SIZE,
+    MIN_TERRAIN_GRID_RESOLUTION, MIN_TERRAIN_RING_COUNT, MIN_TERRAIN_VT_CLIPMAP_LEVELS,
+    MIN_TERRAIN_VT_TILE_RESOLUTION, TerrainConfig, TerrainDecal, TerrainDecalShape, TerrainPalette,
+    TerrainVtDebugMode, VirtualTerrainConfig, hash_terrain_decals, toroidal_delta_texels,
 };
 pub use text::{
     DEFAULT_TEXT_CURVE_SEGMENTS, LayoutGlyph, SdfAtlasConfig, SdfFontAtlas, SdfGlyph,

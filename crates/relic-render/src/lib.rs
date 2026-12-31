@@ -280,6 +280,16 @@ pub use relic_core::{
     MeshletMeshEntry, MeshletStats, MeshletVisibilityMode, build_meshlet_dag,
     build_meshlet_dag_indexed, is_cluster_backfacing, projected_sphere_error_px, select_dag_cut,
 };
+#[cfg(feature = "terrain-clipmaps")]
+pub use relic_core::{
+    DEFAULT_TERRAIN_VT_CLIPMAP_LEVELS, DEFAULT_TERRAIN_VT_FINEST_TEXEL_M,
+    DEFAULT_TERRAIN_VT_TILE_RESOLUTION, DEFAULT_TRIPLANAR_SLOPE_END, DEFAULT_TRIPLANAR_SLOPE_START,
+    HeightField, MAX_HEIGHTFIELD_SIZE, MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT,
+    MAX_TERRAIN_VT_CLIPMAP_LEVELS, MAX_TERRAIN_VT_TILE_RESOLUTION, MIN_HEIGHTFIELD_SIZE,
+    MIN_TERRAIN_GRID_RESOLUTION, MIN_TERRAIN_RING_COUNT, MIN_TERRAIN_VT_CLIPMAP_LEVELS,
+    MIN_TERRAIN_VT_TILE_RESOLUTION, TerrainConfig, TerrainDecal, TerrainDecalShape, TerrainPalette,
+    TerrainVtDebugMode, VirtualTerrainConfig, hash_terrain_decals, toroidal_delta_texels,
+};
 #[cfg(feature = "virtual-shadows")]
 pub use relic_core::{
     DEFAULT_VSM_BIAS, DEFAULT_VSM_CLIPMAP_LEVELS, DEFAULT_VSM_FIRST_EXTENT,
@@ -295,12 +305,6 @@ pub use relic_core::{DualQuat, SkinningMode};
 pub use relic_core::{
     GrassFieldConfig, GrassInteractor, MAX_GRASS_AREA_SIZE, MAX_GRASS_BLADES,
     MAX_GRASS_INTERACTORS, MIN_GRASS_AREA_SIZE,
-};
-#[cfg(feature = "terrain-clipmaps")]
-pub use relic_core::{
-    HeightField, MAX_HEIGHTFIELD_SIZE, MAX_TERRAIN_GRID_RESOLUTION, MAX_TERRAIN_RING_COUNT,
-    MIN_HEIGHTFIELD_SIZE, MIN_TERRAIN_GRID_RESOLUTION, MIN_TERRAIN_RING_COUNT, TerrainConfig,
-    TerrainPalette,
 };
 pub use renderer::{
     CpuFrameTimings, EmbeddedViewport, GpuOcclusionConfig, GpuOcclusionStats, KeptTextures,
@@ -339,7 +343,9 @@ pub use splat::{
 pub use sprite::{SpriteInstance, SpritePass, SpriteUniforms};
 pub use target::OffscreenTarget;
 #[cfg(feature = "terrain-clipmaps")]
-pub use terrain::{TerrainPass, TerrainUniforms};
+pub use terrain::{
+    TerrainPass, TerrainUniforms, TerrainVtClipmap, TerrainVtStats, TerrainVtUniforms,
+};
 pub use texture::{
     DefaultTextures, GpuFilterMode, GpuTexture2D, GpuTextureDesc, GpuWrapMode, LightmapBinding,
     LightmapParams, MaterialBindGroup, MipGenerator, TEXTURE_COMPRESSION_FEATURES,

@@ -146,6 +146,15 @@ impl Renderer {
         self.terrain.is_some()
     }
 
+    /// Live toroidal Clipmap Virtual Texture diagnostics from [`crate::TerrainPass`], when active.
+    #[cfg(feature = "terrain-clipmaps")]
+    #[inline]
+    pub fn terrain_vt_stats(&self) -> Option<crate::terrain::TerrainVtStats> {
+        self.terrain
+            .as_ref()
+            .and_then(crate::terrain::TerrainPass::vt_stats)
+    }
+
     /// Whether an analytical Cubic-Bezier [`crate::GrassPass`] has been lazily allocated on this
     /// renderer (remains `false` with zero VRAM / zero pipelines while no grass field is active).
     #[cfg(feature = "grass-blades")]
