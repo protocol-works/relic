@@ -53,6 +53,7 @@ impl Renderer {
     /// search, and [`crate::ShadowQuality::Low`] uses a single hardware bilinear comparison tap.
     pub fn set_shadow_quality(&mut self, quality: crate::ShadowQuality) {
         self.shadow_quality = quality;
+        self.single_tap_shadows = matches!(quality, crate::ShadowQuality::Low);
     }
 
     /// Active shadow-map receiver filtering tier (see [`Self::set_shadow_quality`]).
@@ -589,8 +590,9 @@ impl Renderer {
         mode: OpaqueColorMode,
         state: &mut ActiveMeshDrawState,
     ) {
-        let color_mode =
-            MeshColorMode::new(mode, draw.profile).with_area_lights(self.lit_frame.has_area_lights);
+        let color_mode = MeshColorMode::new(mode, draw.profile)
+            .with_area_lights(self.lit_frame.has_area_lights)
+            .with_single_tap_shadows(self.single_tap_shadows);
         #[cfg(feature = "compute")]
         if draw.is_gpu_indirect() {
             self.draw_gpu_indirect_mesh_with_state(pass, draw, color_mode, state);

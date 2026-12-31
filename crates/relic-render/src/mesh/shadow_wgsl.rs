@@ -594,3 +594,31 @@ pub(crate) const SHADOW_SAMPLING_WGSL: &str = concat!(
     "    if slot_idx == 16u {\n        return sample_vsm_shadow_pcf(world_pos, geom_n, light_dir, frag_xy);\n    }\n",
     shadow_sampling_tail_wgsl!(),
 );
+
+/// What [`SHADOW_SAMPLING_WGSL`] reads the filter tier of a slot with, and what it turns the taps by.
+const SLOT_RADIUS: &str = "return u.shadow_pcss_radii[(clamped >> 2u)][(clamped & 3u)];";
+const TAP_ROTATION: &str = "return vec2<f32>(cos(angle), sin(angle));";
+
+/// `src`, which includes [`SHADOW_SAMPLING_WGSL`], with the filter of [`crate::ShadowQuality::Low`]
+/// alone: the tier is a constant, so that a driver drops the other filters, the blocker search and
+/// the per-pixel sine and cosine. A branch at run time does not do that on a tiled mobile GPU, which
+/// pays for the registers of the longest path.
+pub(crate) fn with_single_tap_shadows(src: &str) -> String {
+    src.replace(SLOT_RADIUS, "return -2.0;")
+        .replace(TAP_ROTATION, "return vec2<f32>(1.0, 0.0);")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_tap_shadows_leave_no_tier_to_read_and_nothing_to_turn() {
+        for part in [SLOT_RADIUS, TAP_ROTATION] {
+            assert_eq!(SHADOW_SAMPLING_WGSL.matches(part).count(), 1, "{part}");
+        }
+        let single = with_single_tap_shadows(SHADOW_SAMPLING_WGSL);
+        assert!(!single.contains(SLOT_RADIUS) && !single.contains(TAP_ROTATION));
+        assert_eq!(crate::ShadowQuality::Low.encode_pcss_radius(0.02), -2.0);
+    }
+}

@@ -1334,7 +1334,9 @@ impl Renderer {
         mode: MeshColorMode,
         tracker: &mut WarmTracker,
     ) {
-        let mode = mode.with_area_lights(tracker.has_area_lights);
+        let mode = mode
+            .with_area_lights(tracker.has_area_lights)
+            .with_single_tap_shadows(self.single_tap_shadows);
         if self.mesh_shared.has_pipeline_for_mode(key, mode) {
             return;
         }

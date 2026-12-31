@@ -250,6 +250,7 @@ impl Renderer {
         h.mix_u64(self.formats_generation);
         h.write_bool(prepass_ran);
         h.write_bool(self.lit_frame.has_area_lights);
+        h.write_bool(self.single_tap_shadows);
         h.mix_u64(self.shared_lit_scene.bg_generation());
         h.mix_u64(self.material_bg_generation);
         h.mix_u64(self.surface_details.generation());
