@@ -1,6 +1,10 @@
 //! Shared WGSL collider structs and `TriMesh` BVH / rigid-body primitive collision routines for
 //! [`super::super::GpuParticleSystem`] and [`super::super::GpuSpringCloth`].
 
+#[macro_use]
+#[path = "colliders_bvh_wgsl.rs"]
+mod colliders_bvh_wgsl;
+
 pub(in crate::compute) const COLLIDER_COMMON_STRUCTS_WGSL: &str = r#"
 struct BvhNode {
     min_v: vec3<f32>,
@@ -40,7 +44,8 @@ struct CollideState {
 };
 "#;
 
-pub(in crate::compute) const COLLIDER_COMMON_FUNCS_WGSL: &str = r#"
+pub(in crate::compute) const COLLIDER_COMMON_FUNCS_WGSL: &str = concat!(
+    r#"
 fn quat_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
     let t = 2.0 * cross(q.xyz, v);
     return v + q.w * t + cross(q.xyz, t);
@@ -543,7 +548,8 @@ fn resolve_collider_primitives_swept_masked(
 
     let t_back_0 = (1.0 - alpha_0) * frame_dt;
     let t_back_1 = (1.0 - alpha_1) * frame_dt;
-    if state.has_support == 0u {
+    let multi_prim = ((mask.x & (mask.x - 1u)) != 0u) || (mask.y != 0u);
+    if state.has_support == 0u && multi_prim {
         let probe_skin = skin * 1.35;
         var sup_n = vec3<f32>(0.0);
         var m0 = mask.x;
@@ -686,183 +692,6 @@ fn resolve_collider_primitives(in_state: CollideState, skin: f32, is_cloth: bool
     }
     return resolve_collider_primitives_swept(in_state.pos, in_state, skin, true, 1.0, 1.0, 0.0, 0.0);
 }
-
-fn bvh_any_leaf_overlaps(q_min: vec3<f32>, q_max: vec3<f32>) -> bool {
-    let node_count = colliders.counts_pad.y;
-    let total_tris = colliders.counts_pad.z;
-    if node_count == 0u || total_tris == 0u {
-        return false;
-    }
-    let root = bvh_nodes[0u];
-    if !aabb_overlap(root.min_v, root.max_v, q_min, q_max) {
-        return false;
-    }
-    var stack: array<u32, 24>;
-    stack[0] = 0u;
-    var sp: u32 = 1u;
-    var iter: u32 = 0u;
-    while sp > 0u && iter < 256u {
-        iter = iter + 1u;
-        sp = sp - 1u;
-        let node_idx = stack[sp];
-        if node_idx >= node_count {
-            continue;
-        }
-        let node = bvh_nodes[node_idx];
-        if node.tri_count > 0u {
-            let first = node.right_or_first;
-            let end = min(first + node.tri_count, total_tris);
-            for (var ti: u32 = first; ti < end; ti = ti + 1u) {
-                let tri = bvh_tris[ti];
-                let a = tri.a_friction.xyz;
-                let b = tri.b_restitution.xyz;
-                let c = tri.c_pad.xyz;
-                if aabb_overlap(min(a, min(b, c)), max(a, max(b, c)), q_min, q_max) {
-                    return true;
-                }
-            }
-        } else {
-            let left_idx = node_idx + 1u;
-            let right_idx = node.right_or_first;
-            if right_idx < node_count && sp < 24u {
-                let rn = bvh_nodes[right_idx];
-                if aabb_overlap(rn.min_v, rn.max_v, q_min, q_max) {
-                    stack[sp] = right_idx;
-                    sp = sp + 1u;
-                }
-            }
-            if left_idx < node_count && sp < 24u {
-                let ln = bvh_nodes[left_idx];
-                if aabb_overlap(ln.min_v, ln.max_v, q_min, q_max) {
-                    stack[sp] = left_idx;
-                    sp = sp + 1u;
-                }
-            }
-        }
-    }
-    return false;
-}
-
-fn resolve_trimesh_bvh(
-    prev_pos: vec3<f32>,
-    in_state: CollideState,
-    skin: f32,
-    is_cloth: bool,
-) -> CollideState {
-    var next_pos = in_state.pos;
-    var vel = in_state.vel;
-    var support_n = in_state.support_n;
-    var has_support = in_state.has_support;
-    var hit_f = in_state.hit_friction;
-    let node_count = colliders.counts_pad.y;
-    let total_tris = colliders.counts_pad.z;
-    if node_count == 0u || total_tris == 0u {
-        return CollideState(next_pos, vel, support_n, has_support, hit_f);
-    }
-
-    let pad = vec3<f32>(skin + select(0.06, 0.25, is_cloth));
-    let q_min = min(prev_pos, next_pos) - pad;
-    let q_max = max(prev_pos, next_pos) + pad;
-
-    let root = bvh_nodes[0u];
-    if !aabb_overlap(root.min_v, root.max_v, q_min, q_max) {
-        return CollideState(next_pos, vel, support_n, has_support, hit_f);
-    }
-
-    var stack: array<u32, 24>;
-    stack[0] = 0u;
-    var sp: u32 = 1u;
-    var iter: u32 = 0u;
-
-    while sp > 0u && iter < 256u {
-        iter = iter + 1u;
-        sp = sp - 1u;
-        let node_idx = stack[sp];
-        if node_idx >= node_count {
-            continue;
-        }
-        let node = bvh_nodes[node_idx];
-        if node.tri_count > 0u {
-            let first = node.right_or_first;
-            let end = min(first + node.tri_count, total_tris);
-            for (var ti: u32 = first; ti < end; ti = ti + 1u) {
-                let tri = bvh_tris[ti];
-                let a = tri.a_friction.xyz;
-                let b = tri.b_restitution.xyz;
-                let c = tri.c_pad.xyz;
-                let tri_n = tri.normal_pad.xyz;
-
-                let t_min = min(a, min(b, c));
-                let t_max = max(a, max(b, c));
-                if !aabb_overlap(t_min, t_max, q_min, q_max) {
-                    continue;
-                }
-
-                let cp = closest_point_on_triangle(next_pos, a, b, c);
-                let rel = next_pos - cp;
-                let sh = dot(rel, tri_n);
-
-                var hit = false;
-                var push_n = tri_n;
-                var push_dist = 0.0;
-
-                if sh >= 0.0 {
-                    let d2 = dot(rel, rel);
-                    if d2 < skin * skin {
-                        let d = sqrt(d2);
-                        push_n = select(tri_n, rel / max(d, 1e-5), d > 1e-5);
-                        push_dist = skin - d;
-                        hit = true;
-                    } else if is_cloth && d2 < (skin * 1.35) * (skin * 1.35) {
-                        let inv_d = inverseSqrt(max(d2, 1e-10));
-                        support_n = select(tri_n, rel * inv_d, d2 > 1e-10);
-                        has_support = 1u;
-                    }
-                } else if sh > -0.25 && dot(prev_pos - cp, tri_n) >= -0.15 {
-                    let lat = rel - tri_n * sh;
-                    let max_lat = skin + 0.03 + abs(sh) * 0.5;
-                    if dot(lat, lat) <= max_lat * max_lat {
-                        push_n = tri_n;
-                        push_dist = skin - sh;
-                        hit = true;
-                    }
-                }
-
-                if hit {
-                    next_pos = next_pos + push_n * push_dist;
-                    vel = apply_contact_velocity(
-                        vel,
-                        push_n,
-                        vec3<f32>(0.0),
-                        tri.a_friction.w,
-                        tri.b_restitution.w,
-                        is_cloth,
-                    );
-                    support_n = push_n;
-                    has_support = 1u;
-                    hit_f = max(hit_f, tri.a_friction.w);
-                }
-            }
-        } else {
-            let left_idx = node_idx + 1u;
-            let right_idx = node.right_or_first;
-            if right_idx < node_count && sp < 24u {
-                let rn = bvh_nodes[right_idx];
-                if aabb_overlap(rn.min_v, rn.max_v, q_min, q_max) {
-                    stack[sp] = right_idx;
-                    sp = sp + 1u;
-                }
-            }
-            if left_idx < node_count && sp < 24u {
-                let ln = bvh_nodes[left_idx];
-                if aabb_overlap(ln.min_v, ln.max_v, q_min, q_max) {
-                    stack[sp] = left_idx;
-                    sp = sp + 1u;
-                }
-            }
-        }
-    }
-
-    return CollideState(next_pos, vel, support_n, has_support, hit_f);
-}
-"#;
+"#,
+    collider_bvh_funcs_wgsl!(),
+);

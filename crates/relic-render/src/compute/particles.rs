@@ -336,6 +336,7 @@ pub struct GpuParticleSystem {
     depth_1x_bgl: wgpu::BindGroupLayout,
     depth_msaa_bgl: wgpu::BindGroupLayout,
     dummy_depth_1x_bg: wgpu::BindGroup,
+    cached_depth_bg: Option<(wgpu::TextureView, u32, wgpu::BindGroup)>,
     compute_pipeline_1x: wgpu::ComputePipeline,
     compute_pipeline_msaa: wgpu::ComputePipeline,
     draw_uniform_buf: wgpu::Buffer,
@@ -570,6 +571,7 @@ impl GpuParticleSystem {
             depth_1x_bgl,
             depth_msaa_bgl,
             dummy_depth_1x_bg,
+            cached_depth_bg: None,
             compute_pipeline_1x,
             compute_pipeline_msaa,
             draw_uniform_buf,
@@ -822,22 +824,31 @@ impl GpuParticleSystem {
             bytemuck::bytes_of(&uniforms),
         );
 
-        let custom_depth_bg = match camera {
+        let use_custom_depth = match camera {
             Some((_, depth_view, samples)) if self.params.depth_collision => {
-                let layout = if samples > 1 {
-                    &self.depth_msaa_bgl
-                } else {
-                    &self.depth_1x_bgl
+                let needs_rebuild = match &self.cached_depth_bg {
+                    Some((cached_view, cached_samples, _)) => {
+                        cached_view != depth_view || *cached_samples != samples
+                    }
+                    None => true,
                 };
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("relic-compute-particle-scene-depth-bg"),
-                    layout,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(depth_view),
-                    }],
-                });
-                Some((bg, samples > 1))
+                if needs_rebuild {
+                    let layout = if samples > 1 {
+                        &self.depth_msaa_bgl
+                    } else {
+                        &self.depth_1x_bgl
+                    };
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("relic-compute-particle-scene-depth-bg"),
+                        layout,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(depth_view),
+                        }],
+                    });
+                    self.cached_depth_bg = Some((depth_view.clone(), samples, bg));
+                }
+                Some(samples > 1)
             }
             _ => None,
         };
@@ -847,18 +858,18 @@ impl GpuParticleSystem {
             label: Some("relic-compute-particle-step"),
             timestamp_writes: None,
         });
-        match &custom_depth_bg {
-            Some((bg, true)) => {
+        match (use_custom_depth, &self.cached_depth_bg) {
+            (Some(true), Some((_, _, bg))) => {
                 cpass.set_pipeline(&self.compute_pipeline_msaa);
                 cpass.set_bind_group(0, &self.sim_bg, &[dyn_offset]);
                 cpass.set_bind_group(1, bg, &[]);
             }
-            Some((bg, false)) => {
+            (Some(false), Some((_, _, bg))) => {
                 cpass.set_pipeline(&self.compute_pipeline_1x);
                 cpass.set_bind_group(0, &self.sim_bg, &[dyn_offset]);
                 cpass.set_bind_group(1, bg, &[]);
             }
-            None => {
+            _ => {
                 cpass.set_pipeline(&self.compute_pipeline_1x);
                 cpass.set_bind_group(0, &self.sim_bg, &[dyn_offset]);
                 cpass.set_bind_group(1, &self.dummy_depth_1x_bg, &[]);

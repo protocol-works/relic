@@ -67,7 +67,8 @@ fn rand01(state: ptr<function, u32>) -> f32 {
 }
 
 fn lattice_potential_hash(hx: u32) -> vec3<f32> {
-    let h = pcg_hash(hx);
+    let x = (hx ^ (hx >> 16u)) * 2246822519u;
+    let h = x ^ (x >> 15u);
     let q = vec3<u32>(h & 1023u, (h >> 10u) & 1023u, (h >> 20u) & 1023u);
     return vec3<f32>(q) * (2.0 / 1023.0) - vec3<f32>(1.0);
 }
@@ -366,14 +367,11 @@ fn vs_main(v: VertIn) -> VertOut {
         return out;
     }
 
-    var extent = 0.973;
+    var extent = 0.967;
     if base_a < 0.85 {
         let r2_max = min(0.947, 0.23809524 * log(max(base_a * 483.33334, 1.0)));
         extent = sqrt(max(r2_max, 0.01));
     }
-    // Tight equilateral triangle circumscribing the unit disc (`dot(p, p) <= 1.0`):
-    // 1 triangle (3 VS invocations) instead of a 2-triangle quad (4 VS invocations),
-    // halving TBDR primitive count and eliminating shared-diagonal 2x2 helper-pixel waste.
     let tri = select(
         select(vec2<f32>(1.7320508, -1.0), vec2<f32>(-1.7320508, -1.0), v.vid == 1u),
         vec2<f32>(0.0, 2.0),
@@ -398,14 +396,15 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     if r2 >= 0.947 {
         discard;
     }
-    let rg = unpack2x16float(in.packed_color.x);
     let ba = unpack2x16float(in.packed_color.y);
-    let falloff = exp2(r2 * -4.32808512) * (1.0 - r2);
-    let core = exp2(r2 * -13.70560289) * 0.45;
+    let e1 = exp2(r2 * -4.32808512);
+    let falloff = e1 * (1.0 - r2);
+    let core = (e1 * e1 * e1) * (0.45 - r2 * (0.225 - 0.05625 * r2));
     let alpha = min(ba.y * (falloff + core), 1.0);
     if alpha < 0.003 {
         discard;
     }
+    let rg = unpack2x16float(in.packed_color.x);
     let rgb = vec3<f32>(rg, ba.x)/*PROBE_SURFACE*/ * (1.0 + core);
     //@hook:    return vec4<f32>(_relic_hook(rgb, in.center), alpha);
     return vec4<f32>(rgb, alpha); //@nohook
@@ -473,7 +472,7 @@ fn vs_main(v: VertIn) -> VertOut {
         return out;
     }
 
-    var extent = 0.973;
+    var extent = 0.967;
     if base_a < 0.85 {
         let r2_max = min(0.947, 0.23809524 * log(max(base_a * 483.33334, 1.0)));
         extent = sqrt(max(r2_max, 0.01));
@@ -499,8 +498,9 @@ fn fs_main(in: VertOut) -> @location(0) vec4<f32> {
     if r2 >= 0.947h {
         discard;
     }
-    let falloff = exp2(r2 * -4.328085h) * (1.0h - r2);
-    let core = exp2(r2 * -13.705603h) * 0.45h;
+    let e1 = exp2(r2 * -4.328085h);
+    let falloff = e1 * (1.0h - r2);
+    let core = (e1 * e1 * e1) * (0.45h - r2 * (0.225h - 0.05625h * r2));
     let alpha = min(in.color.a * (falloff + core), 1.0h);
     if alpha < 0.003h {
         discard;
