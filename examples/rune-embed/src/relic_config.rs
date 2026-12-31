@@ -8,7 +8,7 @@ use relic_example_scenes::SceneKind;
 use relic_rune::prelude::*;
 
 use super::compute_gpu::Tier4ComputeGpu;
-use super::feature_host::{FeatureDynamicBounceHost, FeatureSplats};
+use super::feature_host::{FeatureDynamicBounceHost, FeatureSplats, sync_gpu_driven_bindless};
 use super::profiler_hud::snapshot_from_gpu_stats;
 use super::quality::{self, DeviceProfile};
 use super::{AppState, RELIC_SLOT};
@@ -133,6 +133,7 @@ pub(crate) fn build_relic_config() -> RelicConfig<AppState> {
             bounce_host
                 .borrow_mut()
                 .sync(state, slot.renderer_mut(), dt);
+            sync_gpu_driven_bindless(state, slot.renderer_mut());
 
             // In a single-frame headless `--ui-snap --perf` capture, pump two warmup encodes on
             // the query ring (`Record -> Resolve+Map`) and poll before the final encode collects

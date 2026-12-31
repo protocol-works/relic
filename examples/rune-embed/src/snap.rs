@@ -7,7 +7,7 @@ use relic_example_scenes::SceneKind;
 use relic_rune::prelude::*;
 
 use super::compute_gpu::Tier4ComputeGpu;
-use super::feature_host::{FeatureDynamicBounceHost, FeatureSplats};
+use super::feature_host::{FeatureDynamicBounceHost, FeatureSplats, sync_gpu_driven_bindless};
 use super::{AppState, StartupConfig};
 
 /// Renders the 3D viewport of `cfg` headlessly (no window) and writes it to `out` as PNG.
@@ -95,6 +95,7 @@ pub(crate) fn run_headless_snap(
         state.tier3.sync_overlays(&camera);
     }
     bounce_host.sync(&state, &mut renderer, 0.0);
+    sync_gpu_driven_bindless(&state, &mut renderer);
     if let Some((stereo_views, display_mode)) = state.stereo_view(target.aspect())
         && matches!(
             display_mode,

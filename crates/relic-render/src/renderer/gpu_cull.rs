@@ -444,7 +444,9 @@ impl Renderer {
         target: &OffscreenTarget,
     ) -> bool {
         #[cfg(feature = "compute")]
-        if self.offscreen.pass.is_none() && self.gpu_cull.is_enabled() {
+        if self.offscreen.pass.is_none()
+            && (self.gpu_cull.is_enabled() || self.bindless_opaque.needs_gpu_cull_encode())
+        {
             return self
                 .encode_gpu_cull_and_depth_prepass_compute(device, queue, encoder, camera, target);
         }
@@ -474,13 +476,36 @@ impl Renderer {
             .as_ref()
             .is_some_and(GpuInstanceCuller::has_camera_drawn_batches);
 
-        // No GPU-culled batches/draws in view: run standard depth prepass without allocating
-        // or dispatching a full-screen Hi-Z pyramid.
+        // No GPU-culled batches/draws in view: run GPU-driven bindless culler if queued, or
+        // standard depth prepass without allocating or dispatching a full-screen Hi-Z pyramid.
         if !has_gpu_batches {
             if let Some(culler) = self.gpu_cull.culler.as_mut() {
                 culler.reset_history();
             }
+            if self.bindless_opaque.needs_gpu_cull_encode() {
+                return self.encode_bindless_only_cull_and_depth_prepass(
+                    device, queue, encoder, camera, target,
+                );
+            }
             return self.encode_depth_prepass(encoder, target);
+        }
+
+        if self.bindless_opaque.needs_gpu_cull_encode() {
+            let b_cfg = self.bindless_opaque.gpu_driven.config();
+            let b_cam = self
+                .bindless_opaque
+                .gpu_driven
+                .culler
+                .as_mut()
+                .map_or(*camera, |c| c.resolve_cull_camera(camera));
+            if b_cfg.freeze_cull_camera
+                && b_cfg.hiz_occlusion
+                && has_depth
+                && self.depth_prepass
+                && self.bindless_opaque.gpu_driven.frozen_hiz_key != Some((b_cam, w, h))
+            {
+                self.capture_frozen_occluder_hiz(device, queue, encoder, &b_cam, target);
+            }
         }
 
         let cameras = CullCameras::monocular(camera);
@@ -502,17 +527,22 @@ impl Renderer {
                 );
                 culler.commit_frame_static_state(false);
             }
+            if self.bindless_opaque.needs_gpu_cull_encode() {
+                self.bindless_opaque
+                    .dispatch_cull_compute(device, queue, encoder, camera, None);
+            }
             return false;
         }
 
         // Static converged frame: camera, viewport, regular solid occluders, and GPU-culled
         // batches/draws are all unchanged after a 2-phase settle frame, so `early_instance_buf`
         // and `indirect_args_buf` already hold the exact Hi-Z-culled survivors (0 compute passes!).
-        if self
-            .gpu_cull
-            .culler
-            .as_ref()
-            .is_some_and(|c| c.can_reuse_static(cameras, (w, h)))
+        if !self.bindless_opaque.needs_gpu_cull_encode()
+            && self
+                .gpu_cull
+                .culler
+                .as_ref()
+                .is_some_and(|c| c.can_reuse_static(cameras, (w, h)))
         {
             return self.encode_depth_prepass_phase(encoder, target);
         }
@@ -567,6 +597,14 @@ impl Renderer {
                     device, queue, encoder, depth_view, w, h, samples, camera, ts,
                 );
             }
+            if self.bindless_opaque.needs_gpu_cull_encode() {
+                let ext_hiz = self.gpu_cull.culler.as_ref().map(|c| &c.hiz);
+                self.bindless_opaque
+                    .dispatch_cull_compute(device, queue, encoder, camera, ext_hiz);
+                if let Some(mut pass) = target.begin_depth_prepass_load(encoder) {
+                    self.draw_bindless_depth_prepass(&mut pass);
+                }
+            }
             // 4. Phase 2 tests Phase-1-occluded candidates against `cur_hiz` for immediate
             //    disocclusion (drawn with `OpaqueColorMode::Solid` depth-write directly in the
             //    main color pass), and culls any non-solid batches/draws against `cur_hiz`.
@@ -612,7 +650,7 @@ impl Renderer {
         let has_regular_solid = self
             .solid_opaque_draws()
             .iter()
-            .any(|d| !d.is_gpu_indirect());
+            .any(|d| !d.is_gpu_indirect() && !d.bindless_collapsed);
         if has_regular_solid {
             // 1. Rasterize direct solid meshes (foreground walls, terrain, buildings) into depth first.
             let prepass_ran = self.encode_regular_solid_depth_prepass(encoder, target);
@@ -654,7 +692,13 @@ impl Renderer {
             }
             // 4. Stamp surviving solid indirect draws into depth (`LoadOp::Load`) and refresh
             //    `cur_hiz` so Frame 1 also self-occludes among indirect props.
-            if has_solid_gpu {
+            let has_bindless_gpu = self.bindless_opaque.needs_gpu_cull_encode();
+            if has_bindless_gpu {
+                let ext_hiz = self.gpu_cull.culler.as_ref().map(|c| &c.hiz);
+                self.bindless_opaque
+                    .dispatch_cull_compute(device, queue, encoder, camera, ext_hiz);
+            }
+            if has_solid_gpu || has_bindless_gpu {
                 self.encode_indirect_only_depth_prepass_load(encoder, target);
                 if let (Some(depth_view), Some(culler)) =
                     (target.depth_view(), self.gpu_cull.culler.as_mut())
@@ -708,6 +752,14 @@ impl Renderer {
             }
             if let Some(culler) = self.gpu_cull.culler.as_mut() {
                 culler.commit_frame_static_state(false);
+            }
+            if self.bindless_opaque.needs_gpu_cull_encode() {
+                let ext_hiz = self.gpu_cull.culler.as_ref().map(|c| &c.hiz);
+                self.bindless_opaque
+                    .dispatch_cull_compute(device, queue, encoder, camera, ext_hiz);
+                if let Some(mut pass) = target.begin_depth_prepass_load(encoder) {
+                    self.draw_bindless_depth_prepass(&mut pass);
+                }
             }
             prepass_ran
         }
@@ -787,7 +839,9 @@ impl Renderer {
                 }
             }
         }
-        self.draw_bindless_depth_prepass(&mut pass);
+        if !self.bindless_opaque.needs_gpu_cull_encode() {
+            self.draw_bindless_depth_prepass(&mut pass);
+        }
         true
     }
 
@@ -822,7 +876,9 @@ impl Renderer {
                 &mut active_batch_ptr,
             );
         }
-        self.draw_bindless_depth_prepass(&mut pass);
+        if !self.bindless_opaque.needs_gpu_cull_encode() {
+            self.draw_bindless_depth_prepass(&mut pass);
+        }
         true
     }
 
@@ -892,6 +948,9 @@ impl Renderer {
                     }
                 }
             }
+        }
+        if self.bindless_opaque.is_gpu_driven_this_view() {
+            self.draw_bindless_depth_prepass(&mut pass);
         }
     }
 

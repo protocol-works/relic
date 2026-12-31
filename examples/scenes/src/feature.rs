@@ -24,6 +24,7 @@ mod fine_detail;
 mod froxel_fog;
 mod geometry;
 mod gltf_export;
+mod gpu_driven_world;
 mod grass_meadow;
 mod instancing;
 mod light_shafts;
@@ -83,6 +84,7 @@ pub use fine_detail::FineDetail;
 pub use froxel_fog::FroxelFogHall;
 pub use geometry::ProceduralGeometry;
 pub use gltf_export::GltfRoundTrip;
+pub use gpu_driven_world::{GpuDrivenWorld, PropDensity};
 pub use grass_meadow::GrassMeadow;
 pub use instancing::Instancing;
 pub use light_shafts::LightShaftHall;
@@ -341,6 +343,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: BindlessMdiGallery::INFO,
         build: || Box::new(BindlessMdiGallery::new()),
+    },
+    FeatureEntry {
+        info: GpuDrivenWorld::INFO,
+        build: || Box::new(GpuDrivenWorld::new()),
     },
 ];
 
@@ -849,6 +855,22 @@ pub struct FeatureDynamicBounce {
     pub temporal_damping: f32,
 }
 
+/// Unified GPU-driven frustum + Hi-Z occlusion + LOD culling settings a feature scene asks its
+/// host renderer's `bindless_opaque` pass to apply (see [`FeatureScene::gpu_driven_bindless`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FeatureGpuDrivenBindless {
+    /// Whether 6-plane camera frustum culling is active.
+    pub frustum_cull: bool,
+    /// Whether conservative `HiZPyramid` max-depth occlusion culling is active.
+    pub hiz_occlusion: bool,
+    /// Distance thresholds `[d1, d2, d3]` separating `LOD 0..=3`.
+    pub lod_distances: [f32; 3],
+    /// Whether the cull camera and `HiZPyramid` depth snapshot are frozen.
+    pub freeze_cull_camera: bool,
+    /// Optional explicit frozen cull camera pose.
+    pub frozen_camera: Option<Camera>,
+}
+
 /// Desktop / single-viewport display layout for a stereoscopic feature scene
 /// (see [`FeatureScene::stereo`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1068,6 +1090,12 @@ pub trait FeatureScene {
     /// Real-time 1-bounce flashlight & spotlight GI parameters the host should evaluate right
     /// now, if any.
     fn dynamic_bounce(&self) -> Option<FeatureDynamicBounce> {
+        None
+    }
+
+    /// Unified GPU-driven frustum + Hi-Z occlusion + LOD culling parameters the host should
+    /// apply to its `bindless_opaque` multi-draw indirect pass right now, if any.
+    fn gpu_driven_bindless(&self) -> Option<FeatureGpuDrivenBindless> {
         None
     }
 

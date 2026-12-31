@@ -183,7 +183,7 @@ pub(super) struct Part<'a> {
     pub(super) key: GeoKey,
     pub(super) node: NodeId,
     pub(super) instances: Instances<'a>,
-    instanced_lod: Option<&'a InstancedMesh>,
+    pub(super) instanced_lod: Option<&'a InstancedMesh>,
     pub(super) material: &'a StandardMaterial,
     pub(super) cast_shadow: bool,
     pub(super) receive_shadow: bool,
@@ -576,6 +576,19 @@ impl Renderer {
                 .get(part.node.index())
                 .copied()
                 .unwrap_or(Mat4::IDENTITY);
+            if main_view
+                && self.try_collect_bindless_instanced_part(
+                    (device, queue),
+                    scene,
+                    &part,
+                    world,
+                    has_outlines,
+                    &mut casters,
+                    (caster_bounds, plane_bounds),
+                )
+            {
+                continue;
+            }
             if let Some(lod_mesh) = part.instanced_lod {
                 self.collect_instanced_lod(
                     (device, queue),
