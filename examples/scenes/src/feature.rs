@@ -55,6 +55,7 @@ mod vbgi_atmosphere;
 mod velvet_strand;
 mod vfx_particles;
 mod virtual_shadows;
+mod virtual_terrain;
 mod wboit_impostors;
 mod wet_reflections;
 
@@ -113,6 +114,7 @@ pub use vbgi_atmosphere::VbgiAtmosphere;
 pub use velvet_strand::VelvetStrand;
 pub use vfx_particles::VfxParticlesCourtyard;
 pub use virtual_shadows::VirtualShadowColonnade;
+pub use virtual_terrain::VirtualTerrain;
 pub use wboit_impostors::WboitImpostorPavilion;
 pub use wet_reflections::WetReflections;
 
@@ -341,6 +343,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: BindlessMdiGallery::INFO,
         build: || Box::new(BindlessMdiGallery::new()),
+    },
+    FeatureEntry {
+        info: VirtualTerrain::INFO,
+        build: || Box::new(VirtualTerrain::new()),
     },
 ];
 

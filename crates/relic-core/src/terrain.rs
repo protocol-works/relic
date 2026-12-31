@@ -13,6 +13,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use glam::Vec3;
 
+pub mod decal;
+pub mod virtual_terrain;
+
+pub use virtual_terrain::{
+    DEFAULT_TERRAIN_VT_CLIPMAP_LEVELS, DEFAULT_TERRAIN_VT_FINEST_TEXEL_M,
+    DEFAULT_TERRAIN_VT_TILE_RESOLUTION, DEFAULT_TRIPLANAR_SLOPE_END, DEFAULT_TRIPLANAR_SLOPE_START,
+    MAX_TERRAIN_VT_CLIPMAP_LEVELS, MAX_TERRAIN_VT_TILE_RESOLUTION, MIN_TERRAIN_VT_CLIPMAP_LEVELS,
+    MIN_TERRAIN_VT_TILE_RESOLUTION, TerrainDecal, TerrainDecalShape, TerrainVtDebugMode,
+    VirtualTerrainConfig, hash_terrain_decals, toroidal_delta_texels,
+};
+
 use crate::color::{Rgb, hex_rgb, srgb_to_linear};
 use crate::parallel::{available_threads, parallel_map_on};
 use crate::world::Scene;
@@ -471,6 +482,12 @@ pub struct TerrainConfig {
     pub heightmap: Arc<HeightField>,
     /// Slope/altitude PBR splat palette.
     pub palette: TerrainPalette,
+    /// Optional camera-centered toroidal clipmap virtual texture stack & slope-adaptive triplanar
+    /// cliff projection (`None` by default so basic heightmap terrain allocates zero VT textures).
+    pub virtual_terrain: Option<VirtualTerrainConfig>,
+    /// World-space road ribbons, volcanic craters, and stone plazas baked directly into the
+    /// clipmap virtual texture rings with zero extra per-pixel draw calls.
+    pub decals: Vec<TerrainDecal>,
 }
 
 impl Default for TerrainConfig {
@@ -493,6 +510,8 @@ impl TerrainConfig {
             origin: [0.0, 0.0],
             heightmap,
             palette: TerrainPalette::default(),
+            virtual_terrain: None,
+            decals: Vec::new(),
         }
     }
 
@@ -570,6 +589,37 @@ impl TerrainConfig {
     pub const fn with_snowline(mut self, snowline: f32) -> Self {
         self.palette.snowline = snowline;
         self
+    }
+
+    /// Attaches a toroidal Clipmap Virtual Terrain & Slope-Adaptive Triplanar Cliff configuration.
+    #[must_use]
+    pub const fn with_virtual_terrain(mut self, virtual_terrain: VirtualTerrainConfig) -> Self {
+        self.virtual_terrain = Some(virtual_terrain);
+        self
+    }
+
+    /// Sets or clears (`None`) the Clipmap Virtual Terrain configuration.
+    pub fn set_virtual_terrain(&mut self, virtual_terrain: Option<VirtualTerrainConfig>) {
+        self.virtual_terrain = virtual_terrain;
+    }
+
+    /// Appends a world-space [`TerrainDecal`] baked into the clipmap virtual texture rings.
+    #[must_use]
+    pub fn with_decal(mut self, decal: TerrainDecal) -> Self {
+        self.decals.push(decal);
+        self
+    }
+
+    /// Replaces the world-space [`TerrainDecal`] list baked into the clipmap virtual texture rings.
+    #[must_use]
+    pub fn with_decals(mut self, decals: impl Into<Vec<TerrainDecal>>) -> Self {
+        self.decals = decals.into();
+        self
+    }
+
+    /// Replaces the world-space [`TerrainDecal`] list in place.
+    pub fn set_decals(&mut self, decals: Vec<TerrainDecal>) {
+        self.decals = decals;
     }
 
     /// Whether this configuration will draw anything on the GPU.
@@ -664,6 +714,8 @@ impl TerrainConfig {
             ],
             heightmap: Arc::clone(&self.heightmap),
             palette: self.palette.sanitized(),
+            virtual_terrain: self.virtual_terrain.map(VirtualTerrainConfig::sanitized),
+            decals: self.decals.iter().map(TerrainDecal::sanitized).collect(),
         }
     }
 }

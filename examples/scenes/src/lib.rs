@@ -54,7 +54,7 @@ pub use feature::{
     Primitives, ProceduralGeometry, RagdollDemoMode, RagdollPhysics, RainStorm, Readout, RigKind,
     SkyClouds, SpatialAudioGallery, SplatLayer, StereoXr, SubsurfaceSss, SurfaceDetail,
     SynthPattern, TerrainCdlod, Typography, VbgiAtmosphere, VfxParticlesCourtyard,
-    VirtualShadowColonnade, WetReflections, find_system_font,
+    VirtualShadowColonnade, VirtualTerrain, WetReflections, find_system_font,
 };
 pub use materials::{
     ALBEDO_TINTS, MATERIALS_BG_HEX, MaterialSwatch, MaterialsStudio, PbrParam, SwatchSpec,
