@@ -118,6 +118,7 @@ pub mod rain;
 pub mod raycast;
 pub mod restir_di;
 pub mod scene;
+pub mod shallow_water;
 pub mod shape;
 pub mod skin;
 pub mod splat;
@@ -302,6 +303,12 @@ pub use restir_di::{
     MIN_RESTIR_SPATIAL_TAPS, RestirDiConfig,
 };
 pub use scene::{NodeId, SceneGraph, SceneNode, Transform};
+pub use shallow_water::{
+    DEFAULT_SHALLOW_WATER_DAMPING, DEFAULT_SHALLOW_WATER_FOAM_DECAY, DEFAULT_SHALLOW_WATER_GRID,
+    DEFAULT_SHALLOW_WATER_MAX_AMPLITUDE, DEFAULT_SHALLOW_WATER_REST_EPSILON,
+    DEFAULT_SHALLOW_WATER_WAVE_SPEED, DEFAULT_SHALLOW_WATER_WORLD_SIZE, MAX_SHALLOW_WATER_GRID,
+    MIN_SHALLOW_WATER_GRID, ShallowWaterBoundary, ShallowWaterConfig, ShallowWaterField,
+};
 pub use shape::{
     DEFAULT_CURVE_SEGMENTS, FillRule, MAX_CURVE_SEGMENTS, Path2D, Shape2D, ShapeGeometry,
     ShapePoints, shape_mesh, triangulate_polygon,

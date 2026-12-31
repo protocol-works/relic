@@ -58,6 +58,7 @@
 
 pub mod body;
 mod broadphase;
+pub mod buoyancy;
 pub mod bvh;
 mod ccd;
 pub mod character;
@@ -75,6 +76,12 @@ pub mod spring;
 pub mod world;
 
 pub use body::{BodyType, ColliderMaterial, PhysicsShape, RigidBody, RigidBodyId};
+pub use buoyancy::{
+    BuoyancyConfig, BuoyancyPontoon, BuoyancyStepStats, BuoyantBody, DEFAULT_BUOYANCY_ANGULAR_DRAG,
+    DEFAULT_BUOYANCY_FLOW_DRAG, DEFAULT_BUOYANCY_LINEAR_DRAG, DEFAULT_FLUID_DENSITY,
+    PontoonProfile, SEAWATER_FLUID_DENSITY, apply_buoyancy_step, apply_buoyancy_step_with_config,
+    evaluate_body_submergence,
+};
 pub use bvh::{CachedTriangle, TriBvhNode, TriMeshBvh};
 pub use character::{CharacterController, CharacterControllerConfig, CharacterMoveInput};
 pub use collide::{

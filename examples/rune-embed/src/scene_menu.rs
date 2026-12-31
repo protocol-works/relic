@@ -101,7 +101,9 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
             | "world-partition" => SceneCategory::Geometry,
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
             | "stereo-xr" | "character-rig" | "character-lab" | "navmesh-crowd"
-            | "ragdoll-physics" | "spatial-audio" | "bindless-mdi" => SceneCategory::Systems,
+            | "ragdoll-physics" | "spatial-audio" | "bindless-mdi" | "water-buoyancy" => {
+                SceneCategory::Systems
+            }
             _ => SceneCategory::Systems,
         },
     }
@@ -170,6 +172,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "ragdoll-physics" => "Active PD ragdoll, hit reactions & Foot-IK",
             "spatial-audio" => "Binaural ITD/ILD, BVH occlusion & reverb",
             "bindless-mdi" => "72 unique textures in 1 bindless MDI draw",
+            "water-buoyancy" => "2D shallow-water wakes & Archimedes buoyancy",
             _ => id.info().summary,
         },
     }
@@ -242,6 +245,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "ragdoll-physics",
             "spatial-audio",
             "bindless-mdi",
+            "water-buoyancy",
         ],
     };
     let mut out = Vec::with_capacity(ordered_ids.len());
@@ -725,7 +729,7 @@ mod tests {
         assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 15);
         assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 15);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 11);
-        assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 12);
+        assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 13);
     }
 
     #[test]
