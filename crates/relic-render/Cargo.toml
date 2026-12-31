@@ -140,9 +140,9 @@ glam.workspace = true
 pollster.workspace = true
 relic-core.workspace = true
 relic-physics = { workspace = true, optional = true }
-rune-wgsl = { git = "https://github.com/anomalyco/rune", rev = "7bc69618bff491f039cac3c5cf192943996d7526", default-features = false }
-rune-wgsl-gpu = { git = "https://github.com/anomalyco/rune", rev = "7bc69618bff491f039cac3c5cf192943996d7526" }
-wgpu = { package = "rune-gpu", git = "https://github.com/anomalyco/rune", rev = "7bc69618bff491f039cac3c5cf192943996d7526", default-features = false, features = ["dx12-backend", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler"] }
+rune-wgsl = { git = "https://github.com/anomalyco/rune", rev = "a8adf10fc24ec0cec4586598bafffa6cbf0d5dd6", default-features = false }
+rune-wgsl-gpu = { git = "https://github.com/anomalyco/rune", rev = "a8adf10fc24ec0cec4586598bafffa6cbf0d5dd6" }
+wgpu = { package = "rune-gpu", git = "https://github.com/anomalyco/rune", rev = "a8adf10fc24ec0cec4586598bafffa6cbf0d5dd6", default-features = false, features = ["dx12-backend", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler"] }
 
 [dev-dependencies]
 png.workspace = true
@@ -150,7 +150,7 @@ relic-anim.workspace = true
 relic-character.workspace = true
 relic-image = { workspace = true, features = ["ktx2"] }
 relic-physics.workspace = true
-rune-wgsl = { git = "https://github.com/anomalyco/rune", rev = "7bc69618bff491f039cac3c5cf192943996d7526", default-features = false, features = ["hlsl", "msl", "spv"] }
+rune-wgsl = { git = "https://github.com/anomalyco/rune", rev = "a8adf10fc24ec0cec4586598bafffa6cbf0d5dd6", default-features = false, features = ["hlsl", "msl", "spv"] }
 
 [lints]
 workspace = true

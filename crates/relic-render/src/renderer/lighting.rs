@@ -686,9 +686,9 @@ impl Renderer {
         if count > 0 {
             let mut uploader =
                 crate::upload::BufferUploader::new(&mut self.staging_belt, encoder, queue);
-            let shadow_pass = self
-                .shadow_pass
-                .get_or_insert_with(|| ShadowPass::new(device));
+            let shadow_pass = self.shadow_pass.get_or_insert_with(|| {
+                ShadowPass::with_cache(device, self.pipeline_cache.as_wgpu())
+            });
             for (slot, a) in assignments.iter().enumerate() {
                 lighting.shadow_light_radii[slot] =
                     self.shadow_quality.encode_pcss_radius(a.pcss_uv_radius);

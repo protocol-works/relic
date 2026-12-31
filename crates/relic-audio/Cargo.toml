@@ -1,0 +1,20 @@
+[package]
+name = "relic-audio"
+description = "Relic audio: deterministic, GPU- and OS-free 3D spatial audio engine — binaural ITD/ILD panning, Doppler, BVH raycast occlusion, acoustic reverb zones, and zero-allocation stereo mixing."
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+glam.workspace = true
+relic-core.workspace = true
+
+[lints]
+workspace = true

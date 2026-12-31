@@ -561,6 +561,9 @@ pub struct OctahedralImpostor {
     pub receive_shadow: bool,
     /// Whether off-camera instances are sphere-culled against the camera frustum (default `true`).
     pub frustum_culled: bool,
+    /// Whether adjacent octahedral views are smoothly 3-cell barycentric interpolated (`true`,
+    /// default) rather than snapped to the single nearest view cell (`false`).
+    pub blend_views: bool,
 }
 
 impl OctahedralImpostor {
@@ -579,6 +582,7 @@ impl OctahedralImpostor {
             translucency: 0.28,
             receive_shadow: true,
             frustum_culled: true,
+            blend_views: true,
         }
     }
 
@@ -658,6 +662,15 @@ impl OctahedralImpostor {
         self.frustum_culled = frustum_culled;
         self
     }
+
+    /// Enables 3-cell simplex barycentric view interpolation (`true`, default) or snaps to the
+    /// single nearest octahedral view tile (`false`).
+    #[inline]
+    #[must_use]
+    pub const fn with_blend_views(mut self, blend_views: bool) -> Self {
+        self.blend_views = blend_views;
+        self
+    }
 }
 
 /// Stored [`OctahedralImpostor`] attachment on a [`Scene`] node.
@@ -683,6 +696,9 @@ pub struct OctahedralImpostorEntry {
     pub receive_shadow: bool,
     /// Whether off-camera instances are sphere-culled against the camera frustum.
     pub frustum_culled: bool,
+    /// Whether adjacent octahedral views are 3-cell barycentric interpolated (`true`) or snapped
+    /// to the nearest cell (`false`).
+    pub blend_views: bool,
 }
 
 impl Scene {
@@ -712,6 +728,7 @@ impl Scene {
             translucency: clamp_finite(imp.translucency, 0.0, 1.0, 0.28),
             receive_shadow: imp.receive_shadow,
             frustum_culled: imp.frustum_culled,
+            blend_views: imp.blend_views,
         });
         node
     }

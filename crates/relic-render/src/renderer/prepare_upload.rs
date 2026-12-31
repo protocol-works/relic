@@ -262,6 +262,42 @@ impl Renderer {
         #[cfg(not(feature = "virtual-shadows"))]
         let shadow_view = self.shadow_atlas.view_for_count(self.shadow_count);
         let shadow_sampler = self.shadow_atlas.sampler();
+        let in_offscreen_or_stereo =
+            !main_view || right_camera.is_some() || self.multiview_mask.is_some();
+        Self::prepare_and_upload_bindless_opaque(
+            &mut self.bindless_opaque,
+            device,
+            &mut uploader,
+            scene,
+            formats,
+            self.depth_prepass,
+            in_offscreen_or_stereo,
+            frame,
+            self.solid_opaque_count,
+            &mut self.opaque_draws,
+            &self.batches,
+            &self.material_bgs,
+            &self.textures,
+            &self.offscreen,
+            self.mesh_shared.resources(),
+        );
+        #[cfg(feature = "virtual-shadows")]
+        let vsm_active = self
+            .virtual_shadows
+            .as_ref()
+            .is_some_and(crate::VirtualShadowPass::is_active);
+        #[cfg(not(feature = "virtual-shadows"))]
+        let vsm_active = false;
+        let skip_unretained_batches = self.bindless_opaque.is_active_this_view()
+            && !self.opaque_draws.is_empty()
+            && self.opaque_draws.iter().all(|d| d.bindless_collapsed)
+            && self.transmissive_draws.is_empty()
+            && self.sorted_draws.is_empty()
+            && (self.shadow_count == 0 || self.shadow_cache.dirty_count() == 0)
+            && !vsm_active
+            && !self.motion.is_enabled()
+            && self.outline_mesh_draws.is_empty()
+            && self.restir_di.is_none();
         Self::upload_mesh_batches(
             device,
             &mut uploader,
@@ -274,6 +310,8 @@ impl Renderer {
             shadow_sampler,
             ibl_env,
             grab_view,
+            self.bindless_opaque.is_active_this_view(),
+            skip_unretained_batches,
             &self.batch_order,
             &mut self.batches,
             &self.offscreen,
@@ -361,6 +399,8 @@ impl Renderer {
         shadow_sampler: &wgpu::Sampler,
         ibl_env: Option<&IblEnvironment>,
         grab_view: Option<&wgpu::TextureView>,
+        force_shared_scene: bool,
+        skip_unretained_batches: bool,
         batch_order: &[super::BatchId],
         batches: &mut super::BatchArena,
         offscreen: &super::offscreen::OffscreenViews,
@@ -368,11 +408,30 @@ impl Renderer {
         shared_lit_scene: &mut crate::mesh::SharedLitScene,
     ) {
         let mut shared_scene_prepared = false;
+        if force_shared_scene {
+            shared_lit_scene.prepare_with_right(
+                device,
+                uploader,
+                mesh_shared.resources(),
+                camera,
+                right_camera,
+                lighting,
+                shadow_view,
+                shadow_sampler,
+                ibl_env,
+                grab_view,
+                lit,
+            );
+            shared_scene_prepared = true;
+        }
         for &batch_id in batch_order {
             let Some(batch) = batches.get_id_mut(batch_id) else {
                 continue;
             };
             if batch.instances.is_empty() && !batch.pass.is_retained() {
+                continue;
+            }
+            if skip_unretained_batches && !batch.pass.is_retained() {
                 continue;
             }
             let probe_env = offscreen.probe_env(&batch.key);
@@ -568,8 +627,10 @@ impl Renderer {
             crate::upload::BufferUploader::new(&mut self.staging_belt, encoder, queue);
         let formats = self.formats;
         let multiview_mask = self.multiview_mask;
+        let cache = self.pipeline_cache.as_wgpu();
         let shader_pass = self.shader_pass.get_or_insert_with(|| {
             ShaderPass::with_hook(device, formats, multiview_mask, self.color_hook.as_ref())
+                .with_pipeline_cache(cache)
         });
         shader_pass.ensure_formats_with_multiview(formats, multiview_mask);
         #[cfg(feature = "audio-reactive")]

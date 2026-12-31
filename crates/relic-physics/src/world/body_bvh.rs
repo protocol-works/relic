@@ -548,12 +548,15 @@ fn partition_median_fallback(items: &mut [BuildItem], bounds_extent: Vec3) -> us
 }
 
 impl PhysicsWorld {
-    pub(super) fn raycast_bvh(
+    pub(super) fn raycast_bvh_filter<F>(
         &self,
         unit_ray: &Ray,
         max_distance: f32,
-        exclude: Option<RigidBodyId>,
-    ) -> Option<PhysicsRayHit> {
+        mut accept: F,
+    ) -> Option<PhysicsRayHit>
+    where
+        F: FnMut(RigidBodyId) -> bool,
+    {
         let mut best_limit = max_distance;
         let mut best: Option<PhysicsRayHit> = None;
         let bvh = self.query_bvh.get_or_build(&self.slots);
@@ -563,7 +566,7 @@ impl PhysicsWorld {
             max_distance + 1e-4,
             |bvh_entry, cur_best| {
                 let id = RigidBodyId::from_parts(bvh_entry.slot_index, bvh_entry.generation);
-                if exclude == Some(id) {
+                if !accept(id) {
                     return cur_best;
                 }
                 let Some(slot) = self
@@ -604,14 +607,17 @@ impl PhysicsWorld {
         best
     }
 
-    pub(super) fn sweep_sphere_bvh(
+    pub(super) fn sweep_sphere_bvh_filter<F>(
         &self,
         origin: Vec3,
         r: f32,
         unit_dir: Vec3,
         max_distance: f32,
-        exclude: Option<RigidBodyId>,
-    ) -> Option<SweepHit> {
+        mut accept: F,
+    ) -> Option<SweepHit>
+    where
+        F: FnMut(RigidBodyId) -> bool,
+    {
         let mut best_limit = max_distance;
         let mut best: Option<SweepHit> = None;
         let bvh = self.query_bvh.get_or_build(&self.slots);
@@ -625,7 +631,7 @@ impl PhysicsWorld {
             max_distance + 1e-4,
             |bvh_entry, cur_best| {
                 let id = RigidBodyId::from_parts(bvh_entry.slot_index, bvh_entry.generation);
-                if exclude == Some(id) {
+                if !accept(id) {
                     return cur_best;
                 }
                 let Some(slot) = self

@@ -56,7 +56,7 @@ fn point_attenuation_inv(dist2: f32, inv_dist: f32, cutoff_range: f32) -> f32 {
     ltc_common_wgsl_literal!(),
 );
 
-pub(super) const LEAN_BRDF_CORE_WGSL: &str = concat!(
+pub(crate) const LEAN_BRDF_CORE_WGSL: &str = concat!(
     r#"
 fn d_ggx_a2(ndoth: f32, a2: f32) -> f32 {
     let denom = ndoth * ndoth * (a2 - 1.0) + 1.0;

@@ -529,6 +529,8 @@ impl SlotPerfSnapshot {
                 vertex_buffer_switches: 0,
                 reused_instances: 0,
                 bytes_uploaded: 0,
+                bindless_mdi_calls: 0,
+                bindless_collapsed_draws: 0,
                 cpu: empty_cpu,
             },
             cpu: empty_cpu,

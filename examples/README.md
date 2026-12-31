@@ -42,6 +42,7 @@ order: `7`–`9`, then `⌘A`, `⌘B`, … (`Ctrl` off macOS).
 | `area-lights` | Rectangular area lights over brushed metal, thin-film iridescence and absorbing glass | Softbox width, intensity, floor roughness, anisotropy, brush angle, film thickness, tint distance, helpers, sway |
 | `instancing` | An island of up to 100k columns in one `InstancedMesh` node; hover lifts the column under the pointer, click paints it | Instance count, ripple, culling, clear paint |
 | `batching` | Up to 60k props of five shapes in one `BatchedMesh` node; hover marks the prop under the pointer, click turns it into the next shape | Instance count, arrangement, culling, reset shapes |
+| `bindless-mdi` | 72 procedural mosaic, marble, ceramic and bronze textures across 136 plinths, medallions and artifacts drawn in one bindless `multi_draw_indexed_indirect` batch | Layout, texture variety, rotate, speed, reset |
 | `light-shafts` | Low sun and stained-glass cathedral rose projectors through a colonnade, with optional room-bounds AABB clipping | Shafts on / off, stained-glass gobo, room bounds clip, haze, sun height, sun shadow, sun sweep |
 | `baked-light` | One room under its runtime lights, or lit only by a lightmap and irradiance volume baked from them on demand | Runtime or baked lighting, baked bounces, fog and dust, probe-lit haze, moving sphere |
 | `reflections` | A mirror pool, a monitor showing a second camera through a render target, a chrome ball lit by a cube-camera probe, and a shadow catcher | Mirror roughness and reflectivity, shadow opacity, probe refresh, orbit |
@@ -52,6 +53,7 @@ order: `7`–`9`, then `⌘A`, `⌘B`, … (`Ctrl` off macOS).
 | `character-rig` | A cloaked wayfarer walks a courtyard loop, climbs stairs, idles and runs, with feet planted on the ground | Motion, dual-quaternion or linear skinning, foot IK, motion matching, speed, wind |
 | `character-lab` | A procedural person or creature, rebuilt live from its parameters, walks over a rolling courtyard | Archetype, build, height, femininity, age, hair, outfit, speed, skinning |
 | `navmesh-crowd` | Fifty-six opposing agents navigate a pillared courtyard and doorway bottlenecks on a baked `NavMesh` with A* + funnel paths and RVO2 / ORCA avoidance | Scenario, NavMesh wireframe, target paths, crowd speed, pause, reset |
+| `spatial-audio` | Four orbiting harmonic emitters in an architectural gallery with binaural ITD/ILD panning, live BVH occlusion rays against a movable baffle wall, and `Cathedral` / `Tunnel` reverb volumes | Move wall, orbit emitters, occlusion raycasts, reverb preset |
 
 Lettering needs a TrueType font and the repository ships none: pass `--font FONT.ttf`, or the first
 common system font found is used.
@@ -75,6 +77,7 @@ Headless tools in [`crates/relic-render/examples`](../crates/relic-render/exampl
 | Example | Shows |
 | --- | --- |
 | [`bench_engine`](../crates/relic-render/examples/bench_engine/main.rs) | The benchmark suite: median and p90 `ms/frame`, `us/step` and `ns/ray` across the renderer, physics, raycasts and splats. Takes no `--out`; add `--features compute`. `-- --cpu-only`, `-- --skinned-vat-only` and `-- --upscale-only` run a subset; `-- --gpu-timings` adds each pass's median GPU time under the temporal upscaling rows |
+| [`bench_bindless_mdi`](../crates/relic-render/examples/bench_bindless_mdi.rs) | Paired benchmark comparing the portable per-material draw loop (`Features::empty()`) against `Renderer::with_bindless_opaque(true)` across 256×32 and 512×64 multi-texture opaque scenes (takes no `--out`) |
 | [`camera_rigs`](../crates/relic-render/examples/camera_rigs.rs) | One town through `MapControls`, `ArcballControls` and `FlyControls` after a scripted input sequence (`--at SECONDS`) |
 | [`character_sheet`](../crates/relic-render/examples/character_sheet.rs) | The procedural humanoid in contact sheets: `--sheet body`, `anatomy`, `face`, `features`, `detail`, `poses`, `people` (`--seed N`), `walk`, `run`, `jump` or `sit` |
 | [`glb_round_trip`](../crates/relic-render/examples/glb_round_trip.rs) | A textured, skinned, animated scene exported with `GltfExporter`, re-imported, and rendered beside the original |

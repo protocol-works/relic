@@ -1,10 +1,11 @@
 //! Shared GPU context, target formats, camera uniforms, and errors.
 
+mod camera;
+
 use std::fmt;
 
-use bytemuck::{Pod, Zeroable};
-use relic_core::Camera;
-use wgpu::util::DeviceExt;
+pub use camera::{CameraBinding, SceneUniforms};
+pub(crate) use camera::{color_target, uniform_entry};
 
 /// Default offscreen color format (sRGB-encoded storage, linear blending).
 pub const DEFAULT_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -65,15 +66,12 @@ pub(crate) fn supports_shader_f16_varyings(device: &wgpu::Device) -> bool {
 /// (`subgroupOr`) to scalarize Relic's clustered forward light loops across active lanes.
 pub const SUBGROUP_FEATURES: wgpu::Features = wgpu::Features::SUBGROUP;
 
-/// Returns [`SUBGROUP_FEATURES`] if `adapter` and the active WGSL compiler support subgroup
-/// collective operations, or [`wgpu::Features::empty()`] otherwise.
-///
-/// Note: `rune-wgsl` does not yet implement `enable subgroups;` / `subgroupOr`, so this returns
-/// [`wgpu::Features::empty()`] to route clustered forward passes through Relic's portable scalar
-/// path on all backends.
+/// Returns [`SUBGROUP_FEATURES`] if `adapter` supports WGSL `enable subgroups;` collective
+/// operations (Apple Metal SIMDgroups, Vulkan 1.1+ subgroup arithmetic, and WebGPU `"subgroups"`),
+/// or [`wgpu::Features::empty()`] otherwise.
 #[inline]
-pub fn supported_subgroup_features(_adapter: &wgpu::Adapter) -> wgpu::Features {
-    wgpu::Features::empty()
+pub fn supported_subgroup_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & SUBGROUP_FEATURES
 }
 
 /// Returns `true` when `device` was created with [`SUBGROUP_FEATURES`] enabled, allowing
@@ -184,6 +182,68 @@ pub fn supports_multiview_samples(device: &wgpu::Device, samples: u32) -> bool {
         }
 }
 
+/// Optional [`wgpu::Features`] flag enabling safe driver-managed pipeline caches
+/// ([`wgpu::Features::PIPELINE_CACHE`] / [`wgpu::Device::create_empty_pipeline_cache`]).
+pub const PIPELINE_CACHE_FEATURES: wgpu::Features = wgpu::Features::PIPELINE_CACHE;
+
+/// Returns [`PIPELINE_CACHE_FEATURES`] if `adapter` supports driver pipeline caching, or
+/// [`wgpu::Features::empty()`] otherwise.
+#[inline]
+pub fn supported_pipeline_cache_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & PIPELINE_CACHE_FEATURES
+}
+
+/// Returns `true` when `device` was created with [`PIPELINE_CACHE_FEATURES`] enabled, allowing
+/// [`crate::RelicPipelineCache`] to create a safe driver pipeline cache via
+/// [`wgpu::Device::create_empty_pipeline_cache`].
+#[inline]
+pub fn supports_pipeline_cache(device: &wgpu::Device) -> bool {
+    device.features().contains(PIPELINE_CACHE_FEATURES)
+}
+
+/// Optional [`wgpu::Features`] flags enabling fixed-size WGSL
+/// `binding_array<texture_2d<f32>, N>` bindless texture tables with dynamic / non-uniform
+/// per-draw and per-fragment indexing (`NonUniformResourceIndex` on DX12,
+/// `SPV_EXT_descriptor_indexing` on Vulkan, Tier 2 argument buffers on Metal 3).
+pub const BINDLESS_TEXTURE_FEATURES: wgpu::Features = wgpu::Features::TEXTURE_BINDING_ARRAY
+    .union(wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
+
+/// Returns the subset of [`BINDLESS_TEXTURE_FEATURES`] supported by `adapter` (always masked by
+/// `adapter.features()`).
+#[inline]
+pub fn supported_bindless_texture_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & BINDLESS_TEXTURE_FEATURES
+}
+
+/// Returns `true` when `device` was created with [`BINDLESS_TEXTURE_FEATURES`] enabled, allowing
+/// [`crate::BindlessTextureTable`] and [`crate::BindlessMeshPass`].
+#[inline]
+pub fn supports_bindless_textures(device: &wgpu::Device) -> bool {
+    device.features().contains(BINDLESS_TEXTURE_FEATURES)
+}
+
+/// Optional [`wgpu::Features`] flag enabling GPU-driven draw counts via
+/// `RenderPass::multi_draw_indirect_count` and `RenderPass::multi_draw_indexed_indirect_count`
+/// (`VK_KHR_draw_indirect_count` / D3D12 `ExecuteIndirect` with count buffer).
+pub const MULTI_DRAW_INDIRECT_COUNT_FEATURES: wgpu::Features =
+    wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
+
+/// Returns [`MULTI_DRAW_INDIRECT_COUNT_FEATURES`] if `adapter` supports GPU-driven indirect draw
+/// counts, or [`wgpu::Features::empty()`] otherwise.
+#[inline]
+pub fn supported_multi_draw_indirect_count_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & MULTI_DRAW_INDIRECT_COUNT_FEATURES
+}
+
+/// Returns `true` when `device` was created with [`MULTI_DRAW_INDIRECT_COUNT_FEATURES`] enabled,
+/// allowing `RenderPass::multi_draw_indexed_indirect_count`.
+#[inline]
+pub fn supports_multi_draw_indirect_count(device: &wgpu::Device) -> bool {
+    device
+        .features()
+        .contains(MULTI_DRAW_INDIRECT_COUNT_FEATURES)
+}
+
 /// Errors raised by `relic-render`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderError {
@@ -245,6 +305,9 @@ pub struct GpuContextOptions {
     shader_f16: bool,
     subgroups: bool,
     multiview: bool,
+    pipeline_cache: bool,
+    bindless_textures: bool,
+    multi_draw_indirect_count: bool,
 }
 
 impl GpuContextOptions {
@@ -377,6 +440,66 @@ impl GpuContextOptions {
         self.multiview
     }
 
+    /// Enables safe driver pipeline caching ([`PIPELINE_CACHE_FEATURES`]) when the adapter offers
+    /// it, allowing [`crate::RelicPipelineCache`] and [`crate::Renderer`] to accelerate pipeline
+    /// creation via [`wgpu::Device::create_empty_pipeline_cache`] with zero `unsafe`.
+    ///
+    /// Nothing is required of the adapter: one without `PIPELINE_CACHE` yields a device without
+    /// the feature and [`crate::RelicPipelineCache`] falls back cleanly to `None`.
+    #[inline]
+    #[must_use]
+    pub fn with_pipeline_cache(mut self, pipeline_cache: bool) -> Self {
+        self.pipeline_cache = pipeline_cache;
+        self
+    }
+
+    /// Whether safe driver pipeline caching is requested ([`Self::with_pipeline_cache`]).
+    #[inline]
+    pub fn pipeline_cache(&self) -> bool {
+        self.pipeline_cache
+    }
+
+    /// Enables fixed-size `binding_array<texture_2d<f32>, N>` bindless texture tables and
+    /// non-uniform sampled-texture array indexing ([`BINDLESS_TEXTURE_FEATURES`]) when the adapter
+    /// offers them, allowing [`crate::BindlessTextureTable`] and [`crate::BindlessMeshPass`].
+    ///
+    /// Nothing is required of the adapter: one without descriptor indexing or Tier 2 argument
+    /// buffers yields a device without the features and [`supports_bindless_textures`] reports
+    /// `false`.
+    #[inline]
+    #[must_use]
+    pub fn with_bindless_textures(mut self, bindless_textures: bool) -> Self {
+        self.bindless_textures = bindless_textures;
+        self
+    }
+
+    /// Whether bindless texture arrays are requested ([`Self::with_bindless_textures`]).
+    #[inline]
+    pub fn bindless_textures(&self) -> bool {
+        self.bindless_textures
+    }
+
+    /// Enables GPU-driven multi-draw indirect count ([`MULTI_DRAW_INDIRECT_COUNT_FEATURES`]) when
+    /// the adapter offers it, allowing [`crate::BindlessMeshPass`] to issue
+    /// `RenderPass::multi_draw_indexed_indirect_count`.
+    ///
+    /// Nothing is required of the adapter: one without draw-indirect-count (such as Metal) yields
+    /// a device without the feature and falls back cleanly to
+    /// `RenderPass::multi_draw_indexed_indirect`.
+    #[inline]
+    #[must_use]
+    pub fn with_multi_draw_indirect_count(mut self, multi_draw_indirect_count: bool) -> Self {
+        self.multi_draw_indirect_count = multi_draw_indirect_count;
+        self
+    }
+
+    /// Whether GPU-driven multi-draw indirect count is requested
+    /// ([`Self::with_multi_draw_indirect_count`]).
+    #[inline]
+    pub fn multi_draw_indirect_count(&self) -> bool {
+        self.multi_draw_indirect_count
+    }
+
     /// The optional features these options ask of `adapter`, masked to what it offers.
     fn features(&self, adapter: &wgpu::Adapter) -> wgpu::Features {
         let mut features = wgpu::Features::empty();
@@ -397,6 +520,15 @@ impl GpuContextOptions {
         }
         if self.multiview {
             features |= supported_multiview_features(adapter);
+        }
+        if self.pipeline_cache {
+            features |= supported_pipeline_cache_features(adapter);
+        }
+        if self.bindless_textures {
+            features |= supported_bindless_texture_features(adapter);
+        }
+        if self.multi_draw_indirect_count {
+            features |= supported_multi_draw_indirect_count_features(adapter);
         }
         features
     }
@@ -482,6 +614,13 @@ impl GpuContext {
         let mut required_limits = base_limits.using_resolution(adapter.limits());
         if required_features.contains(wgpu::Features::MULTIVIEW) {
             required_limits.max_multiview_view_count = adapter.limits().max_multiview_view_count;
+        }
+        if required_features.contains(BINDLESS_TEXTURE_FEATURES) {
+            let adapter_limits = adapter.limits();
+            required_limits.max_sampled_textures_per_shader_stage =
+                adapter_limits.max_sampled_textures_per_shader_stage;
+            required_limits.max_samplers_per_shader_stage =
+                adapter_limits.max_samplers_per_shader_stage;
         }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -673,112 +812,6 @@ pub(crate) const COVERAGE_BLEND: wgpu::BlendState = wgpu::BlendState {
     alpha: wgpu::BlendComponent::OVER,
 };
 
-/// Shared camera/scene uniform block bound at group 0, binding 0 (WGSL `Camera`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub struct SceneUniforms {
-    /// World → clip.
-    pub view_proj: [[f32; 4]; 4],
-    /// Eye position (`w = 1`).
-    pub camera_pos: [f32; 4],
-    /// Linear background / fog color (`w = 1`).
-    pub fog_color: [f32; 4],
-    /// `x`: time in seconds; `yzw`: reserved.
-    pub params: [f32; 4],
-}
-
-impl SceneUniforms {
-    /// Builds the block from a camera, a **linear** fog color, and a time in seconds.
-    pub fn new(camera: &Camera, fog_linear: [f32; 3], time: f32) -> Self {
-        Self {
-            view_proj: camera.view_proj().to_cols_array_2d(),
-            camera_pos: [camera.eye.x, camera.eye.y, camera.eye.z, 1.0],
-            fog_color: [fog_linear[0], fog_linear[1], fog_linear[2], 1.0],
-            params: [time, 0.0, 0.0, 0.0],
-        }
-    }
-}
-
-/// A uniform buffer holding [`SceneUniforms`] plus its bind group (group 0, binding 0).
-#[derive(Debug)]
-pub struct CameraBinding {
-    /// The uniform buffer.
-    pub buffer: wgpu::Buffer,
-    /// Layout: one uniform buffer visible to vertex and fragment stages.
-    pub layout: wgpu::BindGroupLayout,
-    /// Bind group over [`Self::buffer`].
-    pub bind_group: wgpu::BindGroup,
-}
-
-impl CameraBinding {
-    /// Allocates the buffer and bind group.
-    pub fn new(device: &wgpu::Device) -> Self {
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("relic-camera-uniforms"),
-            contents: bytemuck::bytes_of(&SceneUniforms::zeroed()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("relic-camera-bgl"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("relic-camera-bg"),
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
-        });
-        Self {
-            buffer,
-            layout,
-            bind_group,
-        }
-    }
-
-    /// Uploads new camera uniforms.
-    pub fn write(&self, queue: &wgpu::Queue, uniforms: &SceneUniforms) {
-        queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(uniforms));
-    }
-
-    /// Uploads new camera uniforms via `uploader` (batched staging belt or direct queue).
-    pub(crate) fn write_with(
-        &self,
-        uploader: &mut crate::upload::BufferUploader<'_>,
-        uniforms: &SceneUniforms,
-    ) {
-        uploader.write_buffer(&self.buffer, 0, bytemuck::bytes_of(uniforms));
-    }
-}
-
-pub(crate) fn uniform_entry(
-    binding: u32,
-    visibility: wgpu::ShaderStages,
-) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
-    }
-}
-
-pub(crate) fn color_target(
-    format: wgpu::TextureFormat,
-    blend: Option<wgpu::BlendState>,
-) -> [Option<wgpu::ColorTargetState>; 1] {
-    [Some(wgpu::ColorTargetState {
-        format,
-        blend,
-        write_mask: wgpu::ColorWrites::ALL,
-    })]
-}
-
 #[cfg(test)]
 mod tests {
     use super::{DEFAULT_COLOR_FORMAT, DEPTH_FORMAT, GpuContextOptions, TargetFormats};
@@ -815,6 +848,7 @@ mod tests {
                 && !none.hdr_compact()
                 && !none.shader_f16()
                 && !none.subgroups()
+                && !none.pipeline_cache()
         );
         let timed = none.with_gpu_timings(true);
         assert!(timed.gpu_timings() && !timed.compute() && !timed.texture_compression());
@@ -832,6 +866,10 @@ mod tests {
         assert!(sg_opt.subgroups() && !sg_opt.shader_f16() && !sg_opt.compute());
         assert_eq!(sg_opt.with_subgroups(false), none);
 
+        let pc_opt = none.with_pipeline_cache(true);
+        assert!(pc_opt.pipeline_cache() && !pc_opt.subgroups() && !pc_opt.compute());
+        assert_eq!(pc_opt.with_pipeline_cache(false), none);
+
         let compute = none.with_compute(true);
         assert!(compute.compute() && !compute.texture_compression());
         let compressed = none.with_texture_compression(true);
@@ -841,5 +879,13 @@ mod tests {
         let both = compute.with_texture_compression(true);
         assert_eq!(both.with_compute(false), compressed);
         assert_eq!(both.with_texture_compression(false), compute);
+
+        let bindless = none.with_bindless_textures(true);
+        assert!(bindless.bindless_textures() && !bindless.multi_draw_indirect_count());
+        assert_eq!(bindless.with_bindless_textures(false), none);
+
+        let mdi_count = none.with_multi_draw_indirect_count(true);
+        assert!(mdi_count.multi_draw_indirect_count() && !mdi_count.bindless_textures());
+        assert_eq!(mdi_count.with_multi_draw_indirect_count(false), none);
     }
 }

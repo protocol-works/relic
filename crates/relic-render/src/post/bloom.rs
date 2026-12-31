@@ -11,7 +11,7 @@
 use bytemuck::{Pod, Zeroable};
 
 use super::shaders::{BLOOM_F16_WGSL, BLOOM_WGSL, BLOOM_WIDE_PREFILTER_F16_WGSL};
-use super::{EffectComposer, MAX_BLOOM_MIPS, create_fullscreen_pipeline};
+use super::{EffectComposer, MAX_BLOOM_MIPS, create_fullscreen_pipeline_cached};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -166,6 +166,7 @@ pub(super) fn wide_prefilter_pipeline(
     device: &wgpu::Device,
     bgl: &wgpu::BindGroupLayout,
     hdr_format: wgpu::TextureFormat,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     let wgsl = if crate::context::supports_shader_f16(device) {
         format!("{BLOOM_F16_WGSL}\n{BLOOM_WIDE_PREFILTER_F16_WGSL}")
@@ -181,7 +182,7 @@ pub(super) fn wide_prefilter_pipeline(
         bind_group_layouts: &[Some(bgl)],
         immediate_size: 0,
     });
-    create_fullscreen_pipeline(
+    create_fullscreen_pipeline_cached(
         device,
         "relic-bloom-wide-prefilter-pipeline",
         &layout,
@@ -189,6 +190,7 @@ pub(super) fn wide_prefilter_pipeline(
         "fs_bloom_prefilter_wide",
         hdr_format,
         None,
+        cache,
     )
 }
 
@@ -233,8 +235,14 @@ impl EffectComposer {
         let (levels, skipped) = bloom_levels(self.scene_color_size(), scene);
         let hdr_format = self.hdr_format();
         if skipped > 0 {
-            self.bloom_wide_prefilter_pipeline
-                .get_or_init(|| wide_prefilter_pipeline(device, &self.bloom_bgl, hdr_format));
+            self.bloom_wide_prefilter_pipeline.get_or_init(|| {
+                wide_prefilter_pipeline(
+                    device,
+                    &self.bloom_bgl,
+                    hdr_format,
+                    self.pipeline_cache.as_ref(),
+                )
+            });
         }
         let (base_w, base_h) = levels.first().copied().unwrap_or((1, 1));
         let pyramid_tex = device.create_texture(&wgpu::TextureDescriptor {

@@ -1,0 +1,6 @@
+## Wave 34C — Safe Driver Pipeline Cache (`Device::create_empty_pipeline_cache`)
+
+- **`relic-render` & `relic` (`GpuContextOptions`, `PIPELINE_CACHE_FEATURES`):** added opt-in adapter-masked `PIPELINE_CACHE_FEATURES` (`wgpu::Features::PIPELINE_CACHE`), `supported_pipeline_cache_features(adapter)`, `supports_pipeline_cache(device)`, and `GpuContextOptions::with_pipeline_cache(bool)` while keeping `GpuContext::headless()` and `GpuContextOptions::default()` strictly at `wgpu::Features::empty()`, re-exported from `relic_render` and `relic::prelude`.
+- **`relic-render` (`RelicPipelineCache`, `Renderer`, `InstancedMeshPass`, `ShadowPass`, `ShaderPass`, `EffectComposer`):**
+  - Added `RelicPipelineCache` wrapping `wgpu::Device::create_empty_pipeline_cache` with zero `unsafe` (`#forbid(unsafe_code)` preserved), exposing `new`, `disabled`, `is_active`, `as_wgpu`, and `get_data` and falling back cleanly to `None` when `PIPELINE_CACHE` is not enabled.
+  - Threaded `RelicPipelineCache` into `Renderer` (`pipeline_cache`, `has_pipeline_cache`, `pipeline_cache_data`) and `EmbeddedViewport`, and added backwards-compatible cache constructors/builders on `InstancedMeshPass::with_cache`, `ShadowPass::with_cache`, `ShaderPass::with_pipeline_cache`, `OutlineMaskPipeline::with_cache`, and `EffectComposer::with_config_and_cache` / `with_pipeline_cache`.

@@ -31,7 +31,7 @@ compute = ["relic-render/compute"]
 relic-core = { path = "../relic-core", version = "0.1.0-dev", features = ["xr"] }
 relic-render = { path = "../relic-render", version = "0.1.0-dev", features = ["xr"] }
 # The same revision as `relic-render` (see `scripts/check-rune-pins.sh`).
-wgpu = { package = "rune-gpu", git = "https://github.com/anomalyco/rune", rev = "7bc69618bff491f039cac3c5cf192943996d7526", default-features = false, features = ["dx12-backend", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler"] }
+wgpu = { package = "rune-gpu", git = "https://github.com/anomalyco/rune", rev = "a8adf10fc24ec0cec4586598bafffa6cbf0d5dd6", default-features = false, features = ["dx12-backend", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 openxr = { version = "0.19", default-features = false, features = ["loaded"], optional = true }
