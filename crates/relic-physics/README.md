@@ -22,5 +22,8 @@ argument. Depends on `glam` and `relic-core`, with `#![forbid(unsafe_code)]`.
 - **Navigation and crowd AI (`nav`):** `NavMeshBuilder` / `NavMesh` walkable slope extraction with
   BVH `nearest_point` and `raycast_navmesh`, A* + funnel string-pulling (`NavPath`) with
   `OffMeshLink` hops, and `CrowdSimulator` RVO2 / ORCA multi-agent local avoidance.
+- **Structural destruction (`destructible`):** `DestructibleBody` (`Intact`, `PartiallyFractured`,
+  `Shattered`) with anchored bottom-face support shards, `FractureBond` stress thresholds, and BFS
+  connectivity checks that detach unsupported islands into dynamic `RigidBody` shards.
 
 See [ARCHITECTURE.md](../../ARCHITECTURE.md#physics-and-compute). Licensed under MIT OR Apache-2.0.

@@ -83,6 +83,7 @@ pub mod environment;
 pub mod extrude;
 pub mod font;
 pub mod footprint;
+pub mod fracture;
 pub mod geometry;
 pub mod geometry_video;
 pub mod gizmo;
@@ -225,6 +226,10 @@ pub use extrude::{
 };
 pub use font::{Font, FontError, GlyphId, GlyphOutline, GlyphPoint, load_font_from_path};
 pub use footprint::{FootprintLedger, SceneFootprint};
+pub use fracture::{
+    ConvexFace, ConvexPolyhedron, FractureBond, FractureConfig, FracturePattern, FractureShard,
+    VoronoiFracturer,
+};
 pub use geometry::{
     BoxGeometry, CapsuleGeometry, ConeGeometry, CylinderGeometry, Geometry, MeshData,
     PlaneGeometry, SphereGeometry, TorusGeometry, Vertex, box_mesh, capsule_mesh, cone_mesh,

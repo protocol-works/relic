@@ -17,6 +17,7 @@ mod character_lab;
 mod character_rig;
 mod cine_sequencer;
 mod cloud_godrays;
+mod destruction;
 mod dispersion_decals;
 mod dust_motes;
 mod dynamic_bounce;
@@ -77,6 +78,7 @@ pub use character_lab::{CharacterArchetype, CharacterLab};
 pub use character_rig::CharacterRig;
 pub use cine_sequencer::{CineSequencerScene, CineViewMode};
 pub use cloud_godrays::CloudGodRaysSanctuary;
+pub use destruction::{DestructionMaterial, VoronoiDestruction};
 pub use dispersion_decals::DispersionDecals;
 pub use dust_motes::DustMotesAtrium;
 pub use dynamic_bounce::DynamicBounce;
@@ -347,6 +349,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: CineSequencerScene::INFO,
         build: || Box::new(CineSequencerScene::new()),
+    },
+    FeatureEntry {
+        info: VoronoiDestruction::INFO,
+        build: || Box::new(VoronoiDestruction::new()),
     },
 ];
 

@@ -100,7 +100,8 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
             | "meshlet-lod" | "meshlet-instanced" => SceneCategory::Geometry,
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
             | "stereo-xr" | "character-rig" | "character-lab" | "navmesh-crowd"
-            | "ragdoll-physics" | "spatial-audio" | "bindless-mdi" | "cine-sequencer" => {
+            | "ragdoll-physics" | "spatial-audio" | "bindless-mdi" | "cine-sequencer"
+            | "destruction" => {
                 SceneCategory::Systems
             }
             _ => SceneCategory::Systems,
@@ -169,6 +170,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "spatial-audio" => "Binaural ITD/ILD, BVH occlusion & reverb",
             "bindless-mdi" => "72 unique textures in 1 bindless MDI draw",
             "cine-sequencer" => "3-shot spline camera rail, slow-mo & shake",
+            "destruction" => "3D Voronoi fracturing & bond destruction",
             _ => id.info().summary,
         },
     }
@@ -239,6 +241,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "spatial-audio",
             "bindless-mdi",
             "cine-sequencer",
+            "destruction",
         ],
     };
     let mut out = Vec::with_capacity(ordered_ids.len());
@@ -722,7 +725,7 @@ mod tests {
         assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 15);
         assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 15);
         assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 8);
-        assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 13);
+        assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 14);
     }
 
     #[test]

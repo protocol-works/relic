@@ -54,6 +54,7 @@ order: `7`–`9`, then `⌘A`, `⌘B`, … (`Ctrl` off macOS).
 | `character-lab` | A procedural person or creature, rebuilt live from its parameters, walks over a rolling courtyard | Archetype, build, height, femininity, age, hair, outfit, speed, skinning |
 | `navmesh-crowd` | Fifty-six opposing agents navigate a pillared courtyard and doorway bottlenecks on a baked `NavMesh` with A* + funnel paths and RVO2 / ORCA avoidance | Scenario, NavMesh wireframe, target paths, crowd speed, pause, reset |
 | `spatial-audio` | Four orbiting harmonic emitters in an architectural gallery with binaural ITD/ILD panning, live BVH occlusion rays against a movable baffle wall, and `Cathedral` / `Tunnel` reverb volumes | Move wall, orbit emitters, occlusion raycasts, reverb preset |
+| `destruction` | Travertine columns, a veined marble obelisk and a ruby-glass monolith fracture into watertight 3D Voronoi shards with BFS support-island collapse | Material, shard count, blast force, fire cannon, rebuild |
 
 Lettering needs a TrueType font and the repository ships none: pass `--font FONT.ttf`, or the first
 common system font found is used.
