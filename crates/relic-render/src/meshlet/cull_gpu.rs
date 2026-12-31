@@ -682,6 +682,7 @@ impl GpuMeshletCuller {
                 culled_cone: chunk[4],
                 culled_lod: chunk[5],
                 culled_hiz: chunk[6],
+                ..MeshletStats::default()
             });
         }
         drop(mapped);

@@ -97,7 +97,7 @@ pub(crate) fn scene_category(scene: SceneKind) -> SceneCategory {
             | "surface-weathering" | "spectral-materials" | "spectral-caustics"
             | "multilayer-pbr" | "vfx-particles" | "wboit-impostors" => SceneCategory::Materials,
             "primitives" | "geometry" | "text" | "instancing" | "batching" | "terrain-cdlod"
-            | "meshlet-lod" | "meshlet-instanced" => SceneCategory::Geometry,
+            | "meshlet-lod" | "meshlet-instanced" | "nanite-visbuf" => SceneCategory::Geometry,
             "camera-rigs" | "reflections" | "splats" | "gltf-export" | "audio-pulse"
             | "stereo-xr" | "character-rig" | "character-lab" | "navmesh-crowd"
             | "ragdoll-physics" | "spatial-audio" => SceneCategory::Systems,
@@ -154,6 +154,7 @@ pub(crate) fn scene_subtitle(scene: SceneKind) -> &'static str {
             "terrain-cdlod" => "GPU CDLOD clipmap heightfield terrain",
             "meshlet-lod" => "Nanite-lite meshlet DAG LOD & GPU Hi-Z culling",
             "meshlet-instanced" => "128 instanced meshlets in 1 GPU indirect draw",
+            "nanite-visbuf" => "16x16 tile-classified multi-material VisBuffer",
             "camera-rigs" => "Orbit, map, fly & spring camera rigs",
             "reflections" => "Planar mirror & live portal views",
             "splats" => "3D Gaussian splatting renderer",
@@ -220,6 +221,7 @@ fn scenes_in_category(category: SceneCategory) -> Vec<SceneKind> {
             "terrain-cdlod",
             "meshlet-lod",
             "meshlet-instanced",
+            "nanite-visbuf",
         ],
         SceneCategory::Systems => &[
             "camera-rigs",
@@ -715,7 +717,7 @@ mod tests {
         assert_eq!(scenes_in_category(SceneCategory::Showcase).len(), 6);
         assert_eq!(scenes_in_category(SceneCategory::Lighting).len(), 15);
         assert_eq!(scenes_in_category(SceneCategory::Materials).len(), 15);
-        assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 8);
+        assert_eq!(scenes_in_category(SceneCategory::Geometry).len(), 9);
         assert_eq!(scenes_in_category(SceneCategory::Systems).len(), 11);
     }
 
