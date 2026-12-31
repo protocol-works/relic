@@ -3,6 +3,7 @@
 //! collide-and-slide character movement, raycast vehicle suspension, and [`relic_core::Scene`] sync.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use glam::{Mat3, Mat3A, Quat, Vec3, Vec4};
 use relic_core::{Aabb, MeshData};
@@ -12,7 +13,7 @@ use crate::broadphase::{BROADPHASE_AABB_MARGIN, WorldDynamicBroadphase};
 use crate::bvh::TriMeshBvh;
 use crate::collide::{ContactManifold, TriContactScratch};
 use crate::joints::{
-    ConeTwistJoint, DistanceJoint, HingeJoint, JointId, PreparedJoints, PreparedPositionJoint,
+    ConeTwistJoint, DistanceJoint, HingeJoint, JointId, PreparedJoints, PreparedPositionJoints,
     StoredJoint,
 };
 use crate::solver::{
@@ -81,6 +82,24 @@ impl BodySlot {
             .body
             .shape
             .world_aabb_with_bvh(pos, rot, self.valid_cached_bvh());
+        self.aabb_cache = Some((pos, rot, aabb));
+        aabb
+    }
+
+    #[inline]
+    fn world_aabb_prenorm(&mut self, norm_rot: Quat) -> Aabb {
+        let pos = self.body.position;
+        let rot = self.body.rotation;
+        if let Some((cp, cr, aabb)) = self.aabb_cache
+            && cp == pos
+            && cr == rot
+        {
+            return aabb;
+        }
+        let aabb = self
+            .body
+            .shape
+            .world_aabb_prenorm(pos, norm_rot, self.valid_cached_bvh());
         self.aabb_cache = Some((pos, rot, aabb));
         aabb
     }
@@ -197,6 +216,8 @@ struct PhysicsScratch {
     slot_is_trimesh: Vec<bool>,
     mutated_slots: Vec<u32>,
     topology_dirty: bool,
+    any_sleeping_dynamic: bool,
+    joint_pairs_cached: bool,
     ccd_start_poses: Vec<(Vec3, Quat)>,
     ccd_slots: Vec<u32>,
     ccd_candidates: Vec<u32>,
@@ -211,14 +232,20 @@ struct PhysicsScratch {
     pos_inertia_cache: Vec<(Quat, Mat3)>,
     prepared_contacts: PreparedContacts,
     prepared_joints: PreparedJoints,
-    prepared_pos_joints: Vec<PreparedPositionJoint>,
+    prepared_pos_joints: PreparedPositionJoints,
     joint_body_wave: Vec<u32>,
-    pos_joint_waves: Vec<u32>,
-    pos_wave_counts: Vec<u32>,
-    pos_joint_order: Vec<u32>,
+    joint_wave_items: Vec<(u32, u32)>,
+    joint_wave_counts: Vec<u32>,
+    joint_wave_sorted: Vec<u32>,
     uf_parent: Vec<usize>,
     uf_awake_dynamic: Vec<bool>,
     uf_island_can_sleep: Vec<bool>,
+    step_synced_slots: Vec<u32>,
+    step_slot_marked: Vec<bool>,
+    sync_clean: AtomicBool,
+    sync_consumed: AtomicBool,
+    synced_scene_id: AtomicU64,
+    synced_placement_stamp: AtomicU64,
     /// Per body slot: distance travelled since the body's contacts were last detected.
     travel: Vec<f32>,
     /// Per body slot: distance the body is about to travel in the substep being solved.
@@ -392,6 +419,7 @@ impl PhysicsWorld {
     #[inline]
     fn slot_mut(&mut self, id: RigidBodyId) -> Option<&mut BodySlot> {
         self.settled = false;
+        *self.scratch.sync_clean.get_mut() = false;
         let entry = self.slots.get_mut(id.index())?;
         if entry.generation != id.generation() {
             return None;
@@ -407,6 +435,7 @@ impl PhysicsWorld {
         self.query_bvh.invalidate();
         self.settled = false;
         self.scratch.topology_dirty = true;
+        *self.scratch.sync_clean.get_mut() = false;
         let slot = BodySlot::new(body);
         self.live_bodies += 1;
         if let Some(index) = self.free_body_slots.pop() {
@@ -444,6 +473,8 @@ impl PhysicsWorld {
         self.query_bvh.invalidate();
         self.settled = false;
         self.scratch.topology_dirty = true;
+        self.scratch.joint_pairs_cached = false;
+        *self.scratch.sync_clean.get_mut() = false;
         let entry = self.slots.get_mut(id.index())?;
         if entry.generation != id.generation() {
             return None;
@@ -511,6 +542,7 @@ impl PhysicsWorld {
         self.query_bvh.invalidate();
         self.settled = false;
         self.scratch.topology_dirty = true;
+        *self.scratch.sync_clean.get_mut() = false;
         self.slots.iter_mut().enumerate().filter_map(|(i, entry)| {
             let generation = entry.generation;
             entry.slot.as_mut().map(|s| {
@@ -527,6 +559,7 @@ impl PhysicsWorld {
     }
 
     fn insert_joint(&mut self, stored: StoredJoint) -> JointId {
+        self.scratch.joint_pairs_cached = false;
         self.live_joints += 1;
         if let Some(index) = self.free_joint_slots.pop() {
             let entry = &mut self.joints[index as usize];
@@ -599,6 +632,7 @@ impl PhysicsWorld {
             return false;
         }
         if let Some(j) = entry.joint.take() {
+            self.scratch.joint_pairs_cached = false;
             entry.generation = entry.generation.wrapping_add(1);
             self.free_joint_slots.push(id.raw());
             self.live_joints = self.live_joints.saturating_sub(1);
@@ -667,14 +701,45 @@ impl PhysicsWorld {
             return substeps;
         }
 
+        if self.scratch.step_slot_marked.len() < self.slots.len() {
+            self.scratch
+                .step_slot_marked
+                .resize(self.slots.len(), false);
+        }
+        if *self.scratch.sync_consumed.get_mut() {
+            for &s in &self.scratch.step_synced_slots {
+                if let Some(m) = self.scratch.step_slot_marked.get_mut(s as usize) {
+                    *m = false;
+                }
+            }
+            self.scratch.step_synced_slots.clear();
+            *self.scratch.sync_consumed.get_mut() = false;
+        }
+        self.record_active_for_scene_sync();
+
         let mut detect_all = true;
         for _ in 0..substeps {
             let woke_a_body = self.step_substep(h, detect_all);
+            if woke_a_body {
+                self.record_active_for_scene_sync();
+            }
             detect_all = woke_a_body || self.contact_refresh == ContactRefresh::EverySubstep;
         }
 
         self.clear_accumulators();
         substeps
+    }
+
+    #[inline]
+    fn record_active_for_scene_sync(&mut self) {
+        for &s in &self.scratch.active_non_static_slots {
+            if let Some(marked) = self.scratch.step_slot_marked.get_mut(s as usize)
+                && !*marked
+            {
+                *marked = true;
+                self.scratch.step_synced_slots.push(s);
+            }
+        }
     }
 
     /// Rebuilds the static broadphase cache, `non_static_slots`, `trimesh_slots`, and static
@@ -685,7 +750,7 @@ impl PhysicsWorld {
         if !self.scratch.topology_dirty
             && self.scratch.mass_bodies.len() == slot_count
             && self.scratch.vel_bodies.len() == vel_cap
-            && self.scratch.pos_bodies.len() == slot_count
+            && self.scratch.pos_bodies.len() == vel_cap
         {
             if self.scratch.mutated_slots.is_empty() {
                 return;
@@ -739,12 +804,12 @@ impl PhysicsWorld {
         self.scratch.mass_bodies.clear();
         self.scratch.mass_bodies.reserve(slot_count);
         self.scratch.pos_bodies.clear();
-        self.scratch.pos_bodies.reserve(slot_count);
+        self.scratch.pos_bodies.reserve(vel_cap);
         let invalid_quat = Quat::from_xyzw(f32::NAN, 0.0, 0.0, 0.0);
         self.scratch.pos_inertia_cache.clear();
         self.scratch
             .pos_inertia_cache
-            .resize(slot_count, (invalid_quat, Mat3::ZERO));
+            .resize(vel_cap, (invalid_quat, Mat3::ZERO));
 
         let margin = Vec3::splat(BROADPHASE_AABB_MARGIN);
         for (i, entry) in self.slots.iter_mut().enumerate() {
@@ -803,6 +868,10 @@ impl PhysicsWorld {
             }
         }
 
+        self.scratch
+            .pos_bodies
+            .resize(vel_cap, SolverPosBody::default());
+
         let slots = &mut self.slots;
         let norm_rots = &mut self.scratch.norm_rots;
         let bound_radius = &mut self.scratch.bound_radius;
@@ -813,8 +882,9 @@ impl PhysicsWorld {
                 let slot = entry.slot.as_mut()?;
                 let id = RigidBodyId::from_parts(i as u32, entry.generation);
                 if slot.body.body_type != BodyType::Static {
-                    norm_rots[i] = normalize_quat_safe(slot.body.rotation);
-                    let aabb = slot.world_aabb();
+                    let nr = normalize_quat_safe(slot.body.rotation);
+                    norm_rots[i] = nr;
+                    let aabb = slot.world_aabb_prenorm(nr);
                     let pos = slot.body.position;
                     let reach = (aabb.max - pos).abs().max((pos - aabb.min).abs());
                     bound_radius[i] = reach.length();
@@ -848,6 +918,11 @@ impl PhysicsWorld {
     /// Advances one substep of `h` seconds.
     fn step_substep(&mut self, h: f32, detect_all: bool) -> bool {
         self.scratch.current_substep_dt = h;
+        let mut cached_lin_bits = u32::MAX;
+        let mut cached_lin_damp = 1.0_f32;
+        let mut cached_ang_bits = u32::MAX;
+        let mut cached_ang_damp = 1.0_f32;
+
         // 1. Semi-implicit Euler velocity integration & exponential damping over active bodies.
         for &slot_idx in &self.scratch.active_non_static_slots {
             let i = slot_idx as usize;
@@ -862,13 +937,24 @@ impl PhysicsWorld {
                     let lin_acc = self.gravity * b.gravity_scale + b.force_accum * inv_m;
                     b.linear_velocity += lin_acc * h;
                     if b.torque_accum != Vec3::ZERO {
-                        b.angular_velocity += (b.world_inv_inertia() * b.torque_accum) * h;
+                        b.angular_velocity +=
+                            (b.solver_world_inv_inertia_prenorm() * b.torque_accum) * h;
                     }
 
-                    let lin_damp = (-b.linear_damping.max(0.0) * h).exp();
-                    let ang_damp = (-b.angular_damping.max(0.0) * h).exp();
-                    b.linear_velocity *= lin_damp;
-                    b.angular_velocity *= ang_damp;
+                    let ld = b.linear_damping.max(0.0);
+                    let ld_bits = ld.to_bits();
+                    if ld_bits != cached_lin_bits {
+                        cached_lin_bits = ld_bits;
+                        cached_lin_damp = (-ld * h).exp();
+                    }
+                    let ad = b.angular_damping.max(0.0);
+                    let ad_bits = ad.to_bits();
+                    if ad_bits != cached_ang_bits {
+                        cached_ang_bits = ad_bits;
+                        cached_ang_damp = (-ad * h).exp();
+                    }
+                    b.linear_velocity *= cached_lin_damp;
+                    b.angular_velocity *= cached_ang_damp;
                 }
             }
             let moves = match b.body_type {
@@ -887,13 +973,13 @@ impl PhysicsWorld {
 
         // 2. Deterministic DynamicBvh + SAH StaticBvh broadphase + narrowphase contact generation.
         if detect_all {
-            self.detect_contacts(DetectScope::AllPairs);
+            self.detect_contacts(DetectScope::AllPairs, true);
         } else if self.any_body_needs_contact_refresh() {
-            self.detect_contacts(DetectScope::MovedBodies);
+            self.detect_contacts(DetectScope::MovedBodies, true);
         }
 
         // 3. Propagate wake across active contacts, persistent sleeping-island contacts, and joints.
-        let woke_a_body = {
+        let woke_a_body = if self.scratch.any_sleeping_dynamic {
             let mut arena = SlotArena(&mut self.slots);
             propagate_wake_across_links_with_scratch(
                 arena.0.len(),
@@ -906,13 +992,15 @@ impl PhysicsWorld {
                 &mut self.scratch.uf_awake_dynamic,
                 &mut self.scratch.uf_island_can_sleep,
             )
+        } else {
+            false
         };
 
         // Immediately detect contacts of newly woken island bodies so they solve with full support
         // in their very first awake substep.
         if woke_a_body {
             self.refresh_active_non_static_slots(0, false);
-            self.detect_contacts(DetectScope::AllPairs);
+            self.detect_contacts(DetectScope::AllPairs, false);
         }
 
         let ccd_woke = self.solve_substep(h, detect_all || woke_a_body);
@@ -932,7 +1020,7 @@ impl PhysicsWorld {
             let b = &slot.body;
             let inv_mass = b.solver_inv_mass();
             let inv_inertia = if inv_mass > 0.0 {
-                Mat3A::from(b.solver_world_inv_inertia())
+                Mat3A::from(b.solver_world_inv_inertia_prenorm())
             } else {
                 Mat3A::ZERO
             };

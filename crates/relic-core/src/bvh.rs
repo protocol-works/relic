@@ -539,8 +539,8 @@ impl Bvh {
                 return wide::traverse_any(
                     &self.wide,
                     ray,
-                    Vec3::from(inv_dir_a),
-                    Vec3::from(neg_o_inv_a),
+                    inv_dir_a,
+                    neg_o_inv_a,
                     max_t,
                     !double_sided,
                 );
@@ -573,6 +573,7 @@ impl Bvh {
         self.raycast_inner_tracked::<false>(vertices, indices, ray, double_sided, flip_winding)
     }
 
+    #[inline]
     pub(crate) fn raycast_inner_tracked<const TRACK_STATS: bool>(
         &self,
         vertices: &[Vertex],
@@ -610,8 +611,8 @@ impl Bvh {
                 let hit = wide::traverse::<TRACK_STATS>(
                     &self.wide,
                     ray,
-                    Vec3::from(inv_dir_a),
-                    Vec3::from(neg_o_inv_a),
+                    inv_dir_a,
+                    neg_o_inv_a,
                     f32::INFINITY,
                     !double_sided,
                     flip_winding,

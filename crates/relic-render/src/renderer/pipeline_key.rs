@@ -234,7 +234,13 @@ pub(super) fn quantized_front_to_back_depth(depth: f32) -> u16 {
     if !depth.is_finite() || depth <= 0.0 {
         return 0;
     }
-    ((depth + 1.0).ln() * 64.0).clamp(0.0, f32::from(u16::MAX)) as u16
+    let x = depth + 1.0;
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) as i32 - 127) as f32;
+    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000) - 1.0;
+    // Continuous degree-3 log2(1 + m) polynomial exact at m = 0, 0.25, 0.75, 1.0 (< 0.06 bucket err).
+    let log2_x = exp + m * (1.422_478_3 + m * (-0.577_925_5 + m * 0.155_447_17));
+    (log2_x * (64.0 * core::f32::consts::LN_2)).clamp(0.0, f32::from(u16::MAX)) as u16
 }
 
 #[cfg(test)]
@@ -389,5 +395,22 @@ mod tests {
                 4
             ) < pipeline_bucket(MeshPipelineKey::OPAQUE, MeshShadingProfile::FullPhysical, 4)
         );
+    }
+
+    #[test]
+    fn fast_quantized_depth_is_monotonic_and_matches_ln_buckets() {
+        assert_eq!(quantized_front_to_back_depth(-5.0), 0);
+        assert_eq!(quantized_front_to_back_depth(0.0), 0);
+        assert_eq!(quantized_front_to_back_depth(f32::NAN), 0);
+        assert_eq!(quantized_front_to_back_depth(f32::INFINITY), 0);
+        let mut prev = 0_u16;
+        for step in 0..=4_000_u32 {
+            let d = (step as f32) * 0.05;
+            let got = quantized_front_to_back_depth(d);
+            let exact = ((d + 1.0).ln() * 64.0).clamp(0.0, f32::from(u16::MAX)) as u16;
+            assert!(got >= prev, "non-monotonic at d={d}: {got} < {prev}");
+            assert!(got.abs_diff(exact) <= 1, "d={d}: got={got}, exact={exact}");
+            prev = got;
+        }
     }
 }

@@ -98,6 +98,7 @@ fn solve_reference(
             ref_perp_a1,
             ref_perp_a2,
             ref_perp_b1,
+            ..
         } => {
             let basis = HingeRefBasis {
                 perp_a1: *ref_perp_a1,

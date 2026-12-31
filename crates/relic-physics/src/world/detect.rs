@@ -4,7 +4,7 @@
 use glam::Vec3;
 
 use super::{ContactRefresh, PhysicsWorld};
-use crate::body::{BodyType, RigidBodyId, normalize_quat_safe};
+use crate::body::{BodyType, PhysicsShape, RigidBodyId, normalize_quat_safe};
 use crate::broadphase::MovedBroadphaseFilter;
 use crate::collide::{ShapeQueryRef, collide_shapes_prenormalized_into};
 use crate::solver::POSITION_SLOP;
@@ -89,7 +89,7 @@ impl PhysicsWorld {
 
     /// Runs the broadphase, then the narrowphase on the pairs `scope` selects, replacing
     /// `self.manifolds` and the contact and joint pair lists the wake and sleep passes read.
-    pub(super) fn detect_contacts(&mut self, scope: DetectScope) {
+    pub(super) fn detect_contacts(&mut self, scope: DetectScope, active_rots_normalized: bool) {
         self.scratch.manifolds_clear_prep(scope);
         let is_moved_scope = scope == DetectScope::MovedBodies;
         if is_moved_scope {
@@ -133,11 +133,20 @@ impl PhysicsWorld {
                     return Some((id, body_type, true, cached_aabb, Vec3::ZERO, false));
                 }
 
-                norm_rots[i] = normalize_quat_safe(slot.body.rotation);
-                let aabb = slot.world_aabb();
-                let pos = slot.body.position;
-                let reach = (aabb.max - pos).abs().max((pos - aabb.min).abs());
-                bound_radius[i] = reach.length();
+                let nr = if active_rots_normalized {
+                    slot.body.rotation
+                } else {
+                    normalize_quat_safe(slot.body.rotation)
+                };
+                norm_rots[i] = nr;
+                let aabb = slot.world_aabb_prenorm(nr);
+                bound_radius[i] = match slot.body.shape {
+                    PhysicsShape::Sphere { radius } => radius.abs() * 1.732_050_8,
+                    _ => {
+                        let pos = slot.body.position;
+                        (aabb.max - pos).abs().max((pos - aabb.min).abs()).length()
+                    }
+                };
                 let disp = if body_type == BodyType::Dynamic && sleeping {
                     Vec3::ZERO
                 } else {
@@ -149,21 +158,24 @@ impl PhysicsWorld {
             &mut self.scratch.candidate_pairs,
         );
 
-        self.scratch.disabled_joint_pairs.clear();
-        self.scratch.joint_pairs.clear();
-        if self.live_joints > 0 {
-            for j in self.joints.iter().filter_map(|e| e.joint.as_ref()) {
-                let (ja, jb) = j.bodies();
-                self.scratch.joint_pairs.push((ja, jb));
-                if j.disables_collision() {
-                    let pair = if ja < jb { (ja, jb) } else { (jb, ja) };
-                    self.scratch.disabled_joint_pairs.push(pair);
+        if !self.scratch.joint_pairs_cached {
+            self.scratch.disabled_joint_pairs.clear();
+            self.scratch.joint_pairs.clear();
+            if self.live_joints > 0 {
+                for j in self.joints.iter().filter_map(|e| e.joint.as_ref()) {
+                    let (ja, jb) = j.bodies();
+                    self.scratch.joint_pairs.push((ja, jb));
+                    if j.disables_collision() {
+                        let pair = if ja < jb { (ja, jb) } else { (jb, ja) };
+                        self.scratch.disabled_joint_pairs.push(pair);
+                    }
+                }
+                if self.scratch.disabled_joint_pairs.len() > 1 {
+                    self.scratch.disabled_joint_pairs.sort_unstable();
+                    self.scratch.disabled_joint_pairs.dedup();
                 }
             }
-            if self.scratch.disabled_joint_pairs.len() > 1 {
-                self.scratch.disabled_joint_pairs.sort_unstable();
-                self.scratch.disabled_joint_pairs.dedup();
-            }
+            self.scratch.joint_pairs_cached = true;
         }
 
         // Narrowphase. The previous pass's manifolds stay readable so unmoved pairs can keep
@@ -176,18 +188,24 @@ impl PhysicsWorld {
         self.manifolds.clear();
         self.scratch.pair_spans.clear();
         let mut prev_cursor = 0_usize;
+        let mut disabled_cursor = 0_usize;
 
         let has_disabled_joints = !self.scratch.disabled_joint_pairs.is_empty();
         for idx in 0..self.scratch.candidate_pairs.len() {
             let (id_a, id_b) = self.scratch.candidate_pairs[idx];
-            if has_disabled_joints
-                && self
+            if has_disabled_joints {
+                let pair = (id_a, id_b);
+                while self
                     .scratch
                     .disabled_joint_pairs
-                    .binary_search(&(id_a, id_b))
-                    .is_ok()
-            {
-                continue;
+                    .get(disabled_cursor)
+                    .is_some_and(|&dp| dp < pair)
+                {
+                    disabled_cursor += 1;
+                }
+                if self.scratch.disabled_joint_pairs.get(disabled_cursor) == Some(&pair) {
+                    continue;
+                }
             }
             let key = pair_key(id_a, id_b);
             let start = self.manifolds.len();

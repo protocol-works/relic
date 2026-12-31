@@ -12,7 +12,8 @@ use crate::renderer::geo_key::{GeoKey, base_scale};
 use crate::renderer::scratch::{
     CachedEntryMeta, CachedGeoSlot, CachedInstState, CachedMaterialSlot, CachedTrs, ENTRY_ACTIVE,
     ENTRY_CAST_SHADOW, ENTRY_FALLBACK, ENTRY_FRUSTUM_CULLED, ENTRY_HAS_AABB, ENTRY_IS_PLANE,
-    ENTRY_RECEIVE_SHADOW, ENTRY_REFLECT_IN_MIRRORS, MeshPrepCache, transform_aabb_center_half,
+    ENTRY_RECEIVE_SHADOW, ENTRY_REFLECT_IN_MIRRORS, MeshPrepCache, NODE_ENTRY_IDX_MASK,
+    NODE_SINGLE_CASTER_BIT, NODE_SINGLE_ORIGIN_FAST_BIT, transform_aabb_center_half,
 };
 use crate::renderer::shadow_cache::DeterministicHasher;
 
@@ -64,9 +65,9 @@ fn make_geo_slot(geometry: &Geometry) -> CachedGeoSlot {
 }
 
 #[inline]
-fn pack_entry_flags(entry: &MeshEntry, node_visible: bool, geo: &CachedGeoSlot) -> u8 {
+fn pack_entry_flags(entry: &MeshEntry, node_visible: bool, geo: &CachedGeoSlot) -> u16 {
     let has_aabb = geo.local_aabb.is_some();
-    let mut flags = 0_u8;
+    let mut flags = 0_u16;
     if node_visible && !geo.is_empty {
         flags |= ENTRY_ACTIVE;
     }
@@ -223,7 +224,12 @@ pub(super) fn rebuild_mesh_cache(
     for (i, entry) in meshes.iter().enumerate() {
         let node_idx = entry.node.index();
         if node_idx < cache.node_to_first_entry.len() {
-            cache.entry_next_on_node[i] = cache.node_to_first_entry[node_idx];
+            let prev = cache.node_to_first_entry[node_idx];
+            cache.entry_next_on_node[i] = if prev == u32::MAX {
+                u32::MAX
+            } else {
+                prev & NODE_ENTRY_IDX_MASK
+            };
             cache.node_to_first_entry[node_idx] = i as u32;
         }
         if is_fallback_entry(entry) {
@@ -266,6 +272,25 @@ pub(super) fn rebuild_mesh_cache(
             mat_slot,
             flags,
         });
+    }
+    if n < (NODE_ENTRY_IDX_MASK as usize) {
+        let caster_mask = ENTRY_ACTIVE | ENTRY_CAST_SHADOW | ENTRY_HAS_AABB;
+        for raw_head in &mut cache.node_to_first_entry {
+            if *raw_head == u32::MAX {
+                continue;
+            }
+            let ei = *raw_head as usize;
+            if cache.entry_next_on_node[ei] == u32::MAX {
+                let meta = cache.entries[ei];
+                if !meta.is_fallback() && cache.geo_slots[meta.geo_slot as usize].origin_centered {
+                    let mut tagged = (ei as u32) | NODE_SINGLE_ORIGIN_FAST_BIT;
+                    if (meta.flags & caster_mask) == caster_mask {
+                        tagged |= NODE_SINGLE_CASTER_BIT;
+                    }
+                    *raw_head = tagged;
+                }
+            }
+        }
     }
     cache.rebuild_non_default_indices();
     cache.bounds_dirty = true;
@@ -402,6 +427,11 @@ fn update_changed_mesh_entry(
         flags: new_flags,
     };
     cache.entries[i] = new_meta;
+    if let Some(head) = cache.node_to_first_entry.get_mut(entry.node.index())
+        && *head != u32::MAX
+    {
+        *head &= NODE_ENTRY_IDX_MASK;
+    }
     if !geo_ok || flags_changed {
         cache.in_camera[i] = if !new_meta.is_active() {
             false
@@ -424,7 +454,7 @@ fn update_changed_mesh_entry(
         }
     }
     cache.bounds_dirty = true;
-    flags_changed
+    flags_changed || !mat_ok
 }
 
 fn verify_mesh_entries(

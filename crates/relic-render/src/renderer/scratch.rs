@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use relic_core::{Aabb, CubeCameraId, MeshData, NodeId, StandardMaterial};
 
 use super::batch_arena::BatchId;
@@ -46,17 +46,33 @@ fn mat4_slice_bits_eq(a: &[Mat4], b: &[Mat4]) -> bool {
     true
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mat4Delta {
+    Unchanged,
+    PureTranslation,
+    General,
+}
+
 #[inline]
-fn mat4_is_pure_translation_delta(a: &Mat4, b: &Mat4) -> bool {
+fn classify_mat4_delta(a: &Mat4, b: &Mat4) -> Mat4Delta {
     let ab: &[f32; 16] = a.as_ref();
     let bb: &[f32; 16] = b.as_ref();
-    let mut diff = ab[15].to_bits() ^ bb[15].to_bits();
+    let mut upper_diff = ab[15].to_bits() ^ bb[15].to_bits();
     let mut i = 0;
     while i < 12 {
-        diff |= ab[i].to_bits() ^ bb[i].to_bits();
+        upper_diff |= ab[i].to_bits() ^ bb[i].to_bits();
         i += 1;
     }
-    diff == 0
+    let trans_diff = (ab[12].to_bits() ^ bb[12].to_bits())
+        | (ab[13].to_bits() ^ bb[13].to_bits())
+        | (ab[14].to_bits() ^ bb[14].to_bits());
+    if (upper_diff | trans_diff) == 0 {
+        Mat4Delta::Unchanged
+    } else if upper_diff == 0 {
+        Mat4Delta::PureTranslation
+    } else {
+        Mat4Delta::General
+    }
 }
 
 /// Transforms a local [`Aabb`] by `world` into `(center, half_extents)`, fast-pathing origin-centered bounds.
@@ -129,6 +145,8 @@ pub(super) struct VisibleCaster {
     pub(super) batch_id: BatchId,
     pub(super) batch_order: u32,
     pub(super) inst_idx: u32,
+    /// Index in [`MeshPrepCache::entries`], or `u32::MAX` for uncached casters.
+    pub(super) cache_entry_idx: u32,
     pub(super) cutout: Option<(MatTexId, bool)>,
     pub(super) bounded: bool,
     pub(super) center: Vec3,
@@ -373,24 +391,46 @@ pub(super) fn materialize_cached_instance(
     inst
 }
 
+pub(super) const REF_OUTLINED: u8 = 1 << 0;
+pub(super) const REF_FRUSTUM_CULLED: u8 = 1 << 1;
+pub(super) const REF_CAST_SHADOW: u8 = 1 << 2;
+pub(super) const REF_SLOT_OVERFLOW: u8 = 1 << 3;
+
 /// Compact 16-byte reference to a camera-visible cached opaque mesh in [`MeshPrepCache`], scanned
-/// sequentially during draw-order sorting without allocating `280`-byte [`MeshItem`]s.
+/// sequentially during draw-order sorting without allocating `280`-byte [`MeshItem`]s or chasing
+/// random metadata cache lines.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CachedOpaqueRef {
     pub(super) entry_idx: u32,
     pub(super) batch_order: u32,
     pub(super) depth_bucket: u16,
-    pub(super) outlined: bool,
+    pub(super) geo_slot: u16,
+    pub(super) mat_slot: u16,
+    pub(super) flags: u8,
 }
 
-pub(super) const ENTRY_ACTIVE: u8 = 1 << 0;
-pub(super) const ENTRY_FRUSTUM_CULLED: u8 = 1 << 1;
-pub(super) const ENTRY_HAS_AABB: u8 = 1 << 2;
-pub(super) const ENTRY_IS_PLANE: u8 = 1 << 3;
-pub(super) const ENTRY_CAST_SHADOW: u8 = 1 << 4;
-pub(super) const ENTRY_RECEIVE_SHADOW: u8 = 1 << 5;
-pub(super) const ENTRY_REFLECT_IN_MIRRORS: u8 = 1 << 6;
-pub(super) const ENTRY_FALLBACK: u8 = 1 << 7;
+/// Sequential 56-byte per-visible-opaque-item payload gathered in ascending entry order during
+/// camera collection so post-sort instance emission reads a compact L2-resident buffer rather than
+/// 8 random cache lines across multi-megabyte SoA tables.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VisOpaquePayload {
+    pub(super) center: [f32; 3],
+    pub(super) half: [f32; 3],
+    pub(super) trs: CachedTrs,
+}
+
+pub(super) const NODE_ENTRY_IDX_MASK: u32 = 0x3fff_ffff;
+pub(super) const NODE_SINGLE_ORIGIN_FAST_BIT: u32 = 1 << 31;
+pub(super) const NODE_SINGLE_CASTER_BIT: u32 = 1 << 30;
+
+pub(super) const ENTRY_ACTIVE: u16 = 1 << 0;
+pub(super) const ENTRY_FRUSTUM_CULLED: u16 = 1 << 1;
+pub(super) const ENTRY_HAS_AABB: u16 = 1 << 2;
+pub(super) const ENTRY_IS_PLANE: u16 = 1 << 3;
+pub(super) const ENTRY_CAST_SHADOW: u16 = 1 << 4;
+pub(super) const ENTRY_RECEIVE_SHADOW: u16 = 1 << 5;
+pub(super) const ENTRY_REFLECT_IN_MIRRORS: u16 = 1 << 6;
+pub(super) const ENTRY_FALLBACK: u16 = 1 << 7;
 
 /// Compact per-entry metadata for a cached [`relic_core::MeshEntry`] inside [`MeshPrepCache`].
 #[derive(Clone, Copy, Debug)]
@@ -398,7 +438,7 @@ pub(super) struct CachedEntryMeta {
     pub(super) node: NodeId,
     pub(super) geo_slot: u32,
     pub(super) mat_slot: u32,
-    pub(super) flags: u8,
+    pub(super) flags: u16,
 }
 
 impl CachedEntryMeta {
@@ -528,6 +568,8 @@ pub(super) struct MeshPrepCache {
     pub(super) compared_stamp: u64,
     pub(super) fallback_indices: Vec<u32>,
     pub(super) non_default_indices: Vec<u32>,
+    pub(super) caster_runs: Vec<(u32, u32)>,
+    pub(super) plane_caster_indices: Vec<u32>,
     pub(super) active_count: u32,
     pub(super) cx: Vec<f32>,
     pub(super) cy: Vec<f32>,
@@ -537,6 +579,7 @@ pub(super) struct MeshPrepCache {
     pub(super) hz: Vec<f32>,
     pub(super) in_camera: Vec<bool>,
     pub(super) in_shadow_scratch: Vec<bool>,
+    pub(super) shadow_mask_scratch: Vec<u16>,
     pub(super) inst_state: Vec<CachedInstState>,
     pub(super) trs: Vec<CachedTrs>,
     pub(super) bounds_dirty: bool,
@@ -585,14 +628,31 @@ impl MeshPrepCache {
 
     pub(super) fn rebuild_non_default_indices(&mut self) {
         self.non_default_indices.clear();
+        self.caster_runs.clear();
+        self.plane_caster_indices.clear();
         let mut active = 0_u32;
         let default_mask = ENTRY_ACTIVE | ENTRY_FRUSTUM_CULLED;
+        let caster_mask = ENTRY_ACTIVE | ENTRY_CAST_SHADOW | ENTRY_HAS_AABB;
         for (i, meta) in self.entries.iter().enumerate() {
             if meta.is_active() {
                 active += 1;
             }
             if (meta.flags & default_mask) != default_mask {
                 self.non_default_indices.push(i as u32);
+            }
+            if !meta.is_fallback()
+                && (meta.flags & caster_mask) == caster_mask
+                && self.mat_slots[meta.mat_slot as usize].is_opaque_caster_mat
+            {
+                let idx = i as u32;
+                if meta.is_plane() {
+                    self.plane_caster_indices.push(idx);
+                } else {
+                    match self.caster_runs.last_mut() {
+                        Some((_, end)) if *end == idx => *end = idx + 1,
+                        _ => self.caster_runs.push((idx, idx + 1)),
+                    }
+                }
             }
         }
         self.active_count = active;
@@ -601,21 +661,68 @@ impl MeshPrepCache {
     pub(super) fn recompute_shadow_bounds(&mut self) {
         let mut cb = Bounds::default();
         let mut pb = Bounds::default();
-        for (i, meta) in self.entries.iter().enumerate() {
-            if !meta.is_active() || !meta.cast_shadow() || !meta.has_aabb() {
-                continue;
+
+        for &(start_u32, end_u32) in &self.caster_runs {
+            let start = start_u32 as usize;
+            let end = end_u32 as usize;
+            let mut k = start;
+            if end - start >= 4 {
+                let mut min_x = Vec4::splat(f32::INFINITY);
+                let mut min_y = Vec4::splat(f32::INFINITY);
+                let mut min_z = Vec4::splat(f32::INFINITY);
+                let mut max_x = Vec4::splat(f32::NEG_INFINITY);
+                let mut max_y = Vec4::splat(f32::NEG_INFINITY);
+                let mut max_z = Vec4::splat(f32::NEG_INFINITY);
+                while k + 4 <= end {
+                    let cx = Vec4::from_slice(&self.cx[k..k + 4]);
+                    let cy = Vec4::from_slice(&self.cy[k..k + 4]);
+                    let cz = Vec4::from_slice(&self.cz[k..k + 4]);
+                    let hx = Vec4::from_slice(&self.hx[k..k + 4]);
+                    let hy = Vec4::from_slice(&self.hy[k..k + 4]);
+                    let hz = Vec4::from_slice(&self.hz[k..k + 4]);
+                    min_x = min_x.min(cx - hx);
+                    min_y = min_y.min(cy - hy);
+                    min_z = min_z.min(cz - hz);
+                    max_x = max_x.max(cx + hx);
+                    max_y = max_y.max(cy + hy);
+                    max_z = max_z.max(cz + hz);
+                    k += 4;
+                }
+                let lo = Vec3::new(
+                    min_x.min_element(),
+                    min_y.min_element(),
+                    min_z.min_element(),
+                );
+                let hi = Vec3::new(
+                    max_x.max_element(),
+                    max_y.max_element(),
+                    max_z.max_element(),
+                );
+                if lo.is_finite() && hi.is_finite() {
+                    cb.min = cb.min.min(lo);
+                    cb.max = cb.max.max(hi);
+                    cb.any = true;
+                } else {
+                    k = start;
+                }
             }
-            if !self.mat_slots[meta.mat_slot as usize].is_opaque_caster_mat {
-                continue;
-            }
-            let c = Vec3::new(self.cx[i], self.cy[i], self.cz[i]);
-            let h = Vec3::new(self.hx[i], self.hy[i], self.hz[i]);
-            if meta.is_plane() {
-                pb.add_center_half(c, h);
-            } else {
-                cb.add_center_half(c, h);
+            while k < end {
+                cb.add_center_half(
+                    Vec3::new(self.cx[k], self.cy[k], self.cz[k]),
+                    Vec3::new(self.hx[k], self.hy[k], self.hz[k]),
+                );
+                k += 1;
             }
         }
+
+        for &idx_u32 in &self.plane_caster_indices {
+            let i = idx_u32 as usize;
+            pb.add_center_half(
+                Vec3::new(self.cx[i], self.cy[i], self.cz[i]),
+                Vec3::new(self.hx[i], self.hy[i], self.hz[i]),
+            );
+        }
+
         self.caster_bounds = cb;
         self.plane_bounds = pb;
         self.bounds_dirty = false;
@@ -641,11 +748,18 @@ impl MeshPrepCache {
                 continue;
             }
             *cached_vis = vis;
-            let mut e = self
+            let raw_e = self
                 .node_to_first_entry
                 .get(node_idx)
                 .copied()
                 .unwrap_or(u32::MAX);
+            if raw_e == u32::MAX {
+                continue;
+            }
+            if (raw_e & NODE_SINGLE_ORIGIN_FAST_BIT) != 0 {
+                self.node_to_first_entry[node_idx] = raw_e & NODE_ENTRY_IDX_MASK;
+            }
+            let mut e = raw_e & NODE_ENTRY_IDX_MASK;
             while e != u32::MAX {
                 let ei = e as usize;
                 let meta = &mut self.entries[ei];
@@ -694,18 +808,37 @@ impl MeshPrepCache {
             }
             for offset in 0..(end - base) {
                 let new_w = new_chunk[offset];
-                let old_w = old_chunk[offset];
-                if mat4_bits_eq(&new_w, &old_w) {
+                let delta = classify_mat4_delta(&new_w, &old_chunk[offset]);
+                if delta == Mat4Delta::Unchanged {
                     continue;
                 }
-                let pure_translation = mat4_is_pure_translation_delta(&new_w, &old_w);
-                old_chunk[offset] = new_w;
+                let pure_translation = delta == Mat4Delta::PureTranslation;
+                if pure_translation {
+                    old_chunk[offset].w_axis = new_w.w_axis;
+                } else {
+                    old_chunk[offset] = new_w;
+                }
                 let node_idx = base + offset;
-                let mut e = self
+                let raw_e = self
                     .node_to_first_entry
                     .get(node_idx)
                     .copied()
                     .unwrap_or(u32::MAX);
+                if raw_e == u32::MAX {
+                    continue;
+                }
+                if pure_translation && (raw_e & NODE_SINGLE_ORIGIN_FAST_BIT) != 0 {
+                    let ei = (raw_e & NODE_ENTRY_IDX_MASK) as usize;
+                    let c = new_w.w_axis;
+                    self.cx[ei] = c.x;
+                    self.cy[ei] = c.y;
+                    self.cz[ei] = c.z;
+                    if (raw_e & NODE_SINGLE_CASTER_BIT) != 0 {
+                        self.bounds_dirty = true;
+                    }
+                    continue;
+                }
+                let mut e = raw_e & NODE_ENTRY_IDX_MASK;
                 while e != u32::MAX {
                     let ei = e as usize;
                     let meta = self.entries[ei];
@@ -789,6 +922,7 @@ impl Default for ShadowSceneMemo {
 pub(super) struct PrepareScratch {
     pub(super) opaque: Vec<MeshItem>,
     pub(super) opaque_cached: Vec<CachedOpaqueRef>,
+    pub(super) opaque_vis_payload: Vec<VisOpaquePayload>,
     pub(super) has_textured_opaque: bool,
     /// Visible cached entries that are transparent or transmissive, ascending.
     pub(super) blended: Vec<u32>,
@@ -831,6 +965,7 @@ impl PrepareScratch {
     pub(super) fn clear(&mut self) {
         self.opaque.clear();
         self.opaque_cached.clear();
+        self.opaque_vis_payload.clear();
         self.has_textured_opaque = false;
         self.blended.clear();
         self.opaque_order_fast.clear();

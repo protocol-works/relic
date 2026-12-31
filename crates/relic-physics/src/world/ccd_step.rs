@@ -38,6 +38,7 @@ impl PhysicsWorld {
     /// Rebuilds `active_non_static_slots` and pins solver/broadphase state for sleeping dynamic bodies.
     pub(super) fn refresh_active_non_static_slots(&mut self, norm_passes: u32, sync_aabb: bool) {
         self.scratch.active_non_static_slots.clear();
+        self.scratch.any_sleeping_dynamic = false;
         for idx in 0..self.scratch.non_static_slots.len() {
             let slot_idx = self.scratch.non_static_slots[idx];
             let i = slot_idx as usize;
@@ -46,6 +47,7 @@ impl PhysicsWorld {
                 continue;
             };
             if slot.body.body_type == BodyType::Dynamic && slot.body.sleeping {
+                self.scratch.any_sleeping_dynamic = true;
                 for _ in 0..norm_passes {
                     let next = normalize_quat_safe(slot.body.rotation);
                     if next.to_array().map(f32::to_bits)
@@ -734,6 +736,7 @@ impl PhysicsWorld {
         }
         if woken > 0 {
             self.settled = false;
+            *self.scratch.sync_clean.get_mut() = false;
             self.query_bvh.invalidate();
         }
         woken

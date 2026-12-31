@@ -16,8 +16,9 @@ use super::pipeline_key::{
 };
 use super::scratch::{
     Bounds, CachedGeoSlot, CachedInstState, CachedMaterialSlot, CachedOpaqueRef, CachedResolvedMat,
-    CachedTrs, MeshItem, PrepareScratch, SortedItem, SortedKind, TransmissiveItem,
-    TransmissiveKind, materialize_cached_instance,
+    CachedTrs, MeshItem, PrepareScratch, REF_CAST_SHADOW, REF_FRUSTUM_CULLED, REF_OUTLINED,
+    REF_SLOT_OVERFLOW, SortedItem, SortedKind, TransmissiveItem, TransmissiveKind,
+    VisOpaquePayload, materialize_cached_instance,
 };
 use super::{Renderer, draw};
 use crate::mesh::{InstanceData, MeshPipelineKey, MeshShadingProfile};
@@ -339,14 +340,16 @@ impl Renderer {
                         )
                     }
                 };
-                let res = this.touch_cached_mat_slot(
-                    device,
-                    queue,
-                    scene,
-                    &mut scratch.mesh_cache.mat_slots[meta.mat_slot as usize],
-                    view_gen,
-                    frame,
-                );
+                let res = {
+                    let ms = &mut scratch.mesh_cache.mat_slots[meta.mat_slot as usize];
+                    if ms.last_touched_view == view_gen
+                        && let Some(r) = ms.resolved
+                    {
+                        r
+                    } else {
+                        this.touch_cached_mat_slot(device, queue, scene, ms, view_gen, frame)
+                    }
+                };
                 if streaming_enabled && res.tex != NO_TEXTURES {
                     let fp = if meta.has_aabb() && meta.is_frustum_culled() {
                         let c = Vec3::new(vcx[lane], vcy[lane], vcz[lane]);
@@ -392,11 +395,35 @@ impl Renderer {
                     if res.tex != NO_TEXTURES {
                         scratch.has_textured_opaque = true;
                     }
+                    let mut ref_flags = 0_u8;
+                    if outlined {
+                        ref_flags |= REF_OUTLINED;
+                    }
+                    if meta.is_frustum_culled() {
+                        ref_flags |= REF_FRUSTUM_CULLED;
+                    }
+                    if meta.cast_shadow() {
+                        ref_flags |= REF_CAST_SHADOW;
+                    }
+                    if meta.geo_slot > u32::from(u16::MAX) || meta.mat_slot > u32::from(u16::MAX) {
+                        ref_flags |= REF_SLOT_OVERFLOW;
+                    }
                     scratch.opaque_cached.push(CachedOpaqueRef {
                         entry_idx: ei as u32,
                         batch_order: batch_order as u32,
                         depth_bucket,
-                        outlined,
+                        geo_slot: meta.geo_slot as u16,
+                        mat_slot: meta.mat_slot as u16,
+                        flags: ref_flags,
+                    });
+                    scratch.opaque_vis_payload.push(VisOpaquePayload {
+                        center: [vcx[lane], vcy[lane], vcz[lane]],
+                        half: [
+                            scratch.mesh_cache.hx[ei],
+                            scratch.mesh_cache.hy[ei],
+                            scratch.mesh_cache.hz[ei],
+                        ],
+                        trs: scratch.mesh_cache.trs[ei],
                     });
                 } else {
                     scratch.blended.push(ei as u32);

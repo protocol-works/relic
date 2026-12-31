@@ -215,26 +215,31 @@ impl Renderer {
         let mut tile = ShadowCullTile::new();
         let mut sort = CasterSortTracker::new();
 
+        let precomputed_cache_masks =
+            scratch.mesh_cache.active_this_view && !scratch.mesh_cache.entries.is_empty();
+        if precomputed_cache_masks {
+            Self::precompute_cached_shadow_masks(active_frustums, candidate_mask, scratch);
+        }
+
         // 1. SIMD multi-slot culling for camera-visible opaque shadow casters.
         Self::cull_visible_shadow_casters(
             active_frustums,
             candidate_mask,
+            precomputed_cache_masks,
             scratch,
             &mut tile,
             &mut sort,
         );
         // 2a. Cached off-camera shadow casters directly from `MeshPrepCache` SoA arrays.
-        self.cull_cached_offscreen_casters(
-            device,
-            queue,
-            (scene, worlds),
-            frame,
-            active_frustums,
-            candidate_mask,
-            scratch,
-            &mut tile,
-            &mut sort,
-        );
+        if precomputed_cache_masks {
+            self.cull_cached_offscreen_casters(
+                (device, queue),
+                (scene, worlds),
+                frame,
+                scratch,
+                &mut sort,
+            );
+        }
         // 2b. SIMD multi-slot culling and lightweight packing for uncached/LOD off-camera casters.
         self.cull_uncached_offscreen_casters(
             device,
@@ -391,13 +396,102 @@ impl Renderer {
         self.shadow_cache.cached_count = count;
     }
 
+    fn precompute_cached_shadow_masks(
+        active_frustums: &[Frustum],
+        candidate_mask: u16,
+        scratch: &mut PrepareScratch,
+    ) {
+        let n = scratch.mesh_cache.entries.len();
+        scratch.mesh_cache.in_shadow_scratch.resize(n, false);
+        scratch.mesh_cache.shadow_mask_scratch.resize(n, 0);
+        let mut first_slot = true;
+        let mut rem = candidate_mask;
+        while rem != 0 {
+            let slot = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let Some(frustum) = active_frustums.get(slot) else {
+                continue;
+            };
+            frustum.intersects_aabbs_batch(
+                (
+                    &scratch.mesh_cache.cx[..n],
+                    &scratch.mesh_cache.cy[..n],
+                    &scratch.mesh_cache.cz[..n],
+                ),
+                (
+                    &scratch.mesh_cache.hx[..n],
+                    &scratch.mesh_cache.hy[..n],
+                    &scratch.mesh_cache.hz[..n],
+                ),
+                &mut scratch.mesh_cache.in_shadow_scratch[..n],
+            );
+            let bit = 1_u16 << slot;
+            let hits = &scratch.mesh_cache.in_shadow_scratch[..n];
+            let masks = &mut scratch.mesh_cache.shadow_mask_scratch[..n];
+            if first_slot {
+                for (m, &h) in masks.iter_mut().zip(hits) {
+                    *m = if h { bit } else { 0 };
+                }
+                first_slot = false;
+            } else {
+                for (m, &h) in masks.iter_mut().zip(hits) {
+                    if h {
+                        *m |= bit;
+                    }
+                }
+            }
+        }
+        if first_slot {
+            scratch.mesh_cache.shadow_mask_scratch[..n].fill(0);
+        }
+        for &raw_idx in &scratch.mesh_cache.non_default_indices {
+            let idx = raw_idx as usize;
+            let meta = scratch.mesh_cache.entries[idx];
+            if !meta.is_frustum_culled() {
+                scratch.mesh_cache.shadow_mask_scratch[idx] =
+                    if meta.is_active() { candidate_mask } else { 0 };
+            }
+        }
+    }
+
     fn cull_visible_shadow_casters(
         active_frustums: &[Frustum],
         candidate_mask: u16,
+        cache_masks_precomputed: bool,
         scratch: &mut PrepareScratch,
         tile: &mut ShadowCullTile,
         sort: &mut CasterSortTracker,
     ) {
+        if cache_masks_precomputed {
+            let vis_len = scratch.visible_casters.len();
+            let mut has_uncached = false;
+            for idx in 0..vis_len {
+                let vc = scratch.visible_casters[idx];
+                if vc.cache_entry_idx != u32::MAX {
+                    let mask = if vc.bounded {
+                        scratch.mesh_cache.shadow_mask_scratch[vc.cache_entry_idx as usize]
+                    } else {
+                        candidate_mask
+                    };
+                    if mask != 0 {
+                        sort.record(vc.batch_order, vc.inst_idx);
+                        scratch.assigned_casters.push(AssignedCaster::new(
+                            vc.batch_id,
+                            vc.batch_order,
+                            vc.inst_idx,
+                            mask,
+                            vc.cutout,
+                        ));
+                    }
+                } else {
+                    has_uncached = true;
+                }
+            }
+            if !has_uncached {
+                return;
+            }
+        }
+
         let vis_casters = &scratch.visible_casters;
         let mut tile_base = 0;
         while tile_base < vis_casters.len() {
@@ -408,6 +502,10 @@ impl Renderer {
                 .zip(&mut tile.masks[..tile_len])
                 .enumerate()
             {
+                if cache_masks_precomputed && vc.cache_entry_idx != u32::MAX {
+                    *mask_slot = 0;
+                    continue;
+                }
                 if vc.bounded {
                     *mask_slot = 0;
                     tile.cx[batch_n] = vc.center.x;
@@ -442,161 +540,74 @@ impl Renderer {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "culls cached off-camera shadow casters against active frustums using shared tile scratch"
-    )]
     fn cull_cached_offscreen_casters(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        (scene, worlds): (&Scene, &[Mat4]),
-        frame: u64,
-        active_frustums: &[Frustum],
-        candidate_mask: u16,
-        scratch: &mut PrepareScratch,
-        tile: &mut ShadowCullTile,
-        sort: &mut CasterSortTracker,
-    ) {
-        if !scratch.mesh_cache.active_this_view || scratch.mesh_cache.entries.is_empty() {
-            return;
-        }
-        if candidate_mask.count_ones() == 1 {
-            self.cull_cached_offscreen_single_slot(
-                (device, queue),
-                (scene, worlds),
-                frame,
-                active_frustums,
-                candidate_mask.trailing_zeros() as usize,
-                scratch,
-                sort,
-            );
-        } else {
-            self.cull_cached_offscreen_multi_slot(
-                (device, queue),
-                (scene, worlds),
-                frame,
-                active_frustums,
-                candidate_mask,
-                scratch,
-                tile,
-                sort,
-            );
-        }
-    }
-
-    fn cull_cached_offscreen_single_slot(
-        &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         (scene, worlds): (&Scene, &[Mat4]),
         frame: u64,
-        active_frustums: &[Frustum],
-        single_slot: usize,
         scratch: &mut PrepareScratch,
         sort: &mut CasterSortTracker,
     ) {
-        let n = scratch.mesh_cache.entries.len();
-        let single_bit = 1_u16 << single_slot;
-        scratch.mesh_cache.in_shadow_scratch.resize(n, false);
-        active_frustums[single_slot].intersects_aabbs_batch(
-            (
-                &scratch.mesh_cache.cx[..n],
-                &scratch.mesh_cache.cy[..n],
-                &scratch.mesh_cache.cz[..n],
-            ),
-            (
-                &scratch.mesh_cache.hx[..n],
-                &scratch.mesh_cache.hy[..n],
-                &scratch.mesh_cache.hz[..n],
-            ),
-            &mut scratch.mesh_cache.in_shadow_scratch[..n],
-        );
-        for ei in 0..n {
-            if scratch.mesh_cache.in_camera[ei] {
-                continue;
-            }
-            let meta = scratch.mesh_cache.entries[ei];
-            if !meta.is_active()
-                || !meta.cast_shadow()
-                || !scratch.mesh_cache.mat_slots[meta.mat_slot as usize].is_opaque_caster_mat
-            {
-                continue;
-            }
-            if meta.is_frustum_culled() && !scratch.mesh_cache.in_shadow_scratch[ei] {
-                continue;
-            }
-            self.emit_cached_offscreen_caster(
-                (device, queue),
-                (scene, worlds),
-                (ei, single_bit, frame),
-                scratch,
-                sort,
-            );
-        }
-    }
-
-    fn cull_cached_offscreen_multi_slot(
-        &mut self,
-        (device, queue): (&wgpu::Device, &wgpu::Queue),
-        (scene, worlds): (&Scene, &[Mat4]),
-        frame: u64,
-        active_frustums: &[Frustum],
-        candidate_mask: u16,
-        scratch: &mut PrepareScratch,
-        tile: &mut ShadowCullTile,
-        sort: &mut CasterSortTracker,
-    ) {
-        let n = scratch.mesh_cache.entries.len();
-        let mut tile_entries = [0_usize; CULL_TILE];
-        let mut tile_len = 0_usize;
-        let mut batch_n = 0_usize;
-        for ei in 0..=n {
-            let flush = ei == n || tile_len == CULL_TILE;
-            if flush && tile_len > 0 {
-                tile.eval(active_frustums, candidate_mask, batch_n);
-                for (slot_i, &entry_idx) in tile_entries.iter().enumerate().take(tile_len) {
-                    let slot_mask = tile.masks[slot_i];
-                    if slot_mask != 0 {
+        // Bounded standard casters + plane casters are pre-indexed in `caster_runs` /
+        // `plane_caster_indices`; unbounded `!has_aabb` casters sit in `non_default_indices`.
+        let run_len = scratch.mesh_cache.caster_runs.len();
+        for r in 0..run_len {
+            let (start, end) = scratch.mesh_cache.caster_runs[r];
+            for ei_u32 in start..end {
+                let ei = ei_u32 as usize;
+                if !scratch.mesh_cache.in_camera[ei] {
+                    let mask = scratch.mesh_cache.shadow_mask_scratch[ei];
+                    if mask != 0 {
                         self.emit_cached_offscreen_caster(
                             (device, queue),
                             (scene, worlds),
-                            (entry_idx, slot_mask, frame),
+                            (ei, mask, frame),
                             scratch,
                             sort,
                         );
                     }
                 }
-                tile_len = 0;
-                batch_n = 0;
             }
-            if ei == n {
-                break;
+        }
+        let plane_len = scratch.mesh_cache.plane_caster_indices.len();
+        for p in 0..plane_len {
+            let ei = scratch.mesh_cache.plane_caster_indices[p] as usize;
+            if !scratch.mesh_cache.in_camera[ei] {
+                let mask = scratch.mesh_cache.shadow_mask_scratch[ei];
+                if mask != 0 {
+                    self.emit_cached_offscreen_caster(
+                        (device, queue),
+                        (scene, worlds),
+                        (ei, mask, frame),
+                        scratch,
+                        sort,
+                    );
+                }
             }
+        }
+        let nd_len = scratch.mesh_cache.non_default_indices.len();
+        for k in 0..nd_len {
+            let ei = scratch.mesh_cache.non_default_indices[k] as usize;
             if scratch.mesh_cache.in_camera[ei] {
                 continue;
             }
             let meta = scratch.mesh_cache.entries[ei];
-            if !meta.is_active()
-                || !meta.cast_shadow()
-                || !scratch.mesh_cache.mat_slots[meta.mat_slot as usize].is_opaque_caster_mat
+            if !meta.has_aabb()
+                && !meta.is_fallback()
+                && meta.is_active()
+                && meta.cast_shadow()
+                && scratch.mesh_cache.mat_slots[meta.mat_slot as usize].is_opaque_caster_mat
             {
-                continue;
-            }
-            let slot_i = tile_len;
-            tile_entries[slot_i] = ei;
-            tile_len += 1;
-            if meta.is_frustum_culled() {
-                tile.masks[slot_i] = 0;
-                tile.cx[batch_n] = scratch.mesh_cache.cx[ei];
-                tile.cy[batch_n] = scratch.mesh_cache.cy[ei];
-                tile.cz[batch_n] = scratch.mesh_cache.cz[ei];
-                tile.hx[batch_n] = scratch.mesh_cache.hx[ei];
-                tile.hy[batch_n] = scratch.mesh_cache.hy[ei];
-                tile.hz[batch_n] = scratch.mesh_cache.hz[ei];
-                tile.batch_slots[batch_n] = slot_i;
-                batch_n += 1;
-            } else {
-                tile.masks[slot_i] = candidate_mask;
+                let mask = scratch.mesh_cache.shadow_mask_scratch[ei];
+                if mask != 0 {
+                    self.emit_cached_offscreen_caster(
+                        (device, queue),
+                        (scene, worlds),
+                        (ei, mask, frame),
+                        scratch,
+                        sort,
+                    );
+                }
             }
         }
     }

@@ -413,9 +413,14 @@ pub(crate) fn pre_step_contacts_into(
 
         let restitution = combine_restitution(ma.restitution, mb.restitution);
         let friction = combine_friction(ma.friction, mb.friction);
-        let normal_v3 = m.normal.normalize_or(Vec3::Y);
+        let n_len_sq = m.normal.length_squared();
+        let normal_v3 = if (n_len_sq - 1.0).abs() <= 2e-6 {
+            m.normal
+        } else {
+            m.normal.normalize_or(Vec3::Y)
+        };
         let tangent1_v3 = any_perpendicular_unit(normal_v3);
-        let tangent2_v3 = normal_v3.cross(tangent1_v3).normalize_or(Vec3::Z);
+        let tangent2_v3 = normal_v3.cross(tangent1_v3);
         let normal = Vec3A::from(normal_v3);
         let tangent1 = Vec3A::from(tangent1_v3);
         let tangent2 = Vec3A::from(tangent2_v3);
@@ -1035,13 +1040,12 @@ pub(crate) fn refresh_warm_cache(
 
 #[inline]
 fn world_inv_inertia_from_rot(rot: glam::Quat, local_inv_inertia: Vec3) -> Mat3 {
-    let r = Mat3::from_quat(crate::body::normalize_quat_safe(rot));
-    let scaled = Mat3::from_cols(
-        r.x_axis * local_inv_inertia.x,
-        r.y_axis * local_inv_inertia.y,
-        r.z_axis * local_inv_inertia.z,
-    );
-    scaled * r.transpose()
+    if local_inv_inertia.x.to_bits() == local_inv_inertia.y.to_bits()
+        && local_inv_inertia.y.to_bits() == local_inv_inertia.z.to_bits()
+    {
+        return Mat3::from_diagonal(local_inv_inertia);
+    }
+    crate::body::world_inv_inertia_prenorm(crate::body::normalize_quat_safe(rot), local_inv_inertia)
 }
 
 /// Resets per-manifold position-projection epoch watermarks before a substep's position loop.
@@ -1063,15 +1067,24 @@ pub(crate) fn solve_contacts_position_iteration(
     inertia_cache: &mut [(glam::Quat, Mat3)],
     reverse_points: bool,
 ) {
+    let pos_len = pos_bodies.len().min(inertia_cache.len());
+    if pos_len == 0 {
+        return;
+    }
+    let pos_mask = if pos_len.is_power_of_two() {
+        pos_len - 1
+    } else {
+        usize::MAX
+    };
     for (m_idx, (m, cm)) in prepared
         .vel_manifolds
         .iter()
         .zip(prepared.cold_meta.iter())
         .enumerate()
     {
-        let ia = m.idx_a as usize;
-        let ib = m.idx_b as usize;
-        if ia == ib || ia >= pos_bodies.len() || ib >= pos_bodies.len() {
+        let ia = (m.idx_a as usize) & pos_mask;
+        let ib = (m.idx_b as usize) & pos_mask;
+        if ia == ib || (pos_mask == usize::MAX && (ia >= pos_len || ib >= pos_len)) {
             continue;
         }
         let inv_ma = m.inv_ma;
