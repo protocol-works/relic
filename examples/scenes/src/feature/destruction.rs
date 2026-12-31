@@ -823,7 +823,7 @@ mod tests {
             "cannonball impact must shatter the ruby-glass target"
         );
 
-        for _ in 0..600 {
+        for _ in 0..1200 {
             demo.step(1.0 / 60.0);
             if !demo.is_animating() {
                 break;

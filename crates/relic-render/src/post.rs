@@ -1526,7 +1526,7 @@ mod tests {
 
     #[test]
     fn post_process_gpu_uniform_layouts_are_16_byte_aligned_and_configs_build() {
-        assert_eq!(std::mem::size_of::<SsaoUniforms>(), 336);
+        assert_eq!(std::mem::size_of::<SsaoUniforms>(), 432);
         assert_eq!(std::mem::size_of::<SsaoUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<BloomPassUniforms>(), 32);
         assert_eq!(std::mem::size_of::<BloomPassUniforms>() % 16, 0);

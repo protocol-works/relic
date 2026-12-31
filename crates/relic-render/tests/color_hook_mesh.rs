@@ -318,11 +318,24 @@ fn kinds() -> Vec<(&'static str, Add)> {
     }
     kinds.push((
         "marschner hair",
-        tiles_of(red().with_marschner_hair(relic_core::MarschnerHairParams::auburn())),
+        tiles_of(
+            red().with_marschner_hair(
+                relic_core::MarschnerHairParams::auburn()
+                    .with_melanin(0.15)
+                    .with_dye_color([0.95, 0.08, 0.05]),
+            ),
+        ),
     ));
     kinds.push((
         "cornea eye",
-        tiles_of(red().with_eye(relic_core::EyeParams::amber())),
+        tiles_of(
+            red().with_eye(
+                relic_core::EyeParams::amber()
+                    .with_sclera_color([0.95, 0.08, 0.05])
+                    .with_iris_color([0.95, 0.08, 0.05])
+                    .with_iris_outer_color([0.85, 0.05, 0.04]),
+            ),
+        ),
     ));
     kinds.push((
         "skinned glass",
