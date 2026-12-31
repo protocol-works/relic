@@ -441,6 +441,11 @@ impl AppState {
                 let config = with_lens_flare(config, scene.lens_flare());
                 let config = with_subsurface(config, scene.subsurface());
                 let config = with_rain(config, scene.rain());
+                let config = if !scene.scene().outlined_nodes().is_empty() {
+                    config.with_outline(OutlineConfig::gold(2.4))
+                } else {
+                    config
+                };
                 with_ssr(config, scene.ssr())
             }
             _ => config,

@@ -51,12 +51,12 @@ pub use feature::{
     FeatureStereo, FeatureStereoMode, FeatureSubsurface, FeatureToneMapping, FeatureVbgi,
     FileExport, FineDetail, FroxelFogHall, GalleryLayout, GaussianSplats, Gesture, GltfRoundTrip,
     GpuDrivenWorld, GrassMeadow, HostSetup, LightShaftHall, LightShafts, LivingWater, MeshletLod,
-    MultilayerPbrCourtyard, NavMeshCrowd, NeonCrt, PartitionCameraView, PbrPapers, Primitives,
-    ProceduralGeometry, PropDensity, RagdollDemoMode, RagdollPhysics, RainStorm, Readout, RigKind,
-    SkyClouds, SpatialAudioGallery, SplatLayer, StereoXr, SubsurfaceSss, SurfaceDetail,
-    SynthPattern, TerrainCdlod, Typography, VbgiAtmosphere, VfxParticlesCourtyard,
-    VirtualShadowColonnade, VirtualTerrain, WetReflections, WorldPartitionShowcase,
-    find_system_font,
+    MultilayerPbrCourtyard, NavMeshCrowd, NeonCrt, PartitionCameraView, PbrPapers, PrefabEditor,
+    PrefabMaterialPreset, Primitives, ProceduralGeometry, PropDensity, RagdollDemoMode,
+    RagdollPhysics, RainStorm, Readout, RigKind, SkyClouds, SpatialAudioGallery, SplatLayer,
+    StereoXr, SubsurfaceSss, SurfaceDetail, SynthPattern, TerrainCdlod, Typography, VbgiAtmosphere,
+    VfxParticlesCourtyard, VirtualShadowColonnade, VirtualTerrain, WetReflections,
+    WorldPartitionShowcase, find_system_font,
 };
 pub use materials::{
     ALBEDO_TINTS, MATERIALS_BG_HEX, MaterialSwatch, MaterialsStudio, PbrParam, SwatchSpec,

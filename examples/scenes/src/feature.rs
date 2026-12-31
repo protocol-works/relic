@@ -35,6 +35,7 @@ mod multilayer_pbr;
 mod navmesh_crowd;
 mod neon_crt;
 mod pbr_papers;
+mod prefab_editor;
 mod primitives;
 mod ragdoll_physics;
 mod rain_storm;
@@ -97,6 +98,7 @@ pub use multilayer_pbr::MultilayerPbrCourtyard;
 pub use navmesh_crowd::{CrowdScenario, NavMeshCrowd};
 pub use neon_crt::NeonCrt;
 pub use pbr_papers::PbrPapers;
+pub use prefab_editor::{PrefabEditor, PrefabMaterialPreset};
 pub use primitives::Primitives;
 pub use ragdoll_physics::{RagdollDemoMode, RagdollPhysics};
 pub use rain_storm::RainStorm;
@@ -359,6 +361,10 @@ pub const FEATURES: &[FeatureEntry] = &[
     FeatureEntry {
         info: VirtualTerrain::INFO,
         build: || Box::new(VirtualTerrain::new()),
+    },
+    FeatureEntry {
+        info: PrefabEditor::INFO,
+        build: || Box::new(PrefabEditor::new()),
     },
 ];
 
@@ -1027,6 +1033,24 @@ pub trait FeatureScene {
     /// Offers a click along `ray` to the scene. Returns `true` if the scene used it.
     fn click(&mut self, ray: &Ray) -> bool {
         let _ = ray;
+        false
+    }
+
+    /// Offers the start of a pointer drag along `ray` to a scene-owned 3D gizmo.
+    /// Returns `true` if a gizmo handle claimed the drag (suppressing viewport camera orbit).
+    fn begin_drag(&mut self, ray: &Ray) -> bool {
+        let _ = ray;
+        false
+    }
+
+    /// Updates an active scene-owned 3D gizmo drag along `ray`. Returns `true` if handled.
+    fn update_drag(&mut self, ray: &Ray) -> bool {
+        let _ = ray;
+        false
+    }
+
+    /// Finishes an active scene-owned 3D gizmo drag. Returns `true` if a drag ended.
+    fn end_drag(&mut self) -> bool {
         false
     }
 

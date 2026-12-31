@@ -159,21 +159,39 @@ fn viewport_el(s: &AppState) -> El {
         .gizmo_interceptor(
             |s, x, y, w, h| {
                 s.viewport_size = [w, h];
-                if s.scene == SceneKind::Tier3Studio {
-                    let cam = s.camera(w / h);
-                    let ray = cam.screen_ray(x, y, w, h);
-                    s.tier3.begin_gizmo_drag(&ray, &cam)
-                } else {
-                    false
+                match s.scene {
+                    SceneKind::Tier3Studio => {
+                        let cam = s.camera(w / h);
+                        let ray = cam.screen_ray(x, y, w, h);
+                        s.tier3.begin_gizmo_drag(&ray, &cam)
+                    }
+                    SceneKind::Feature(id) => {
+                        let ray = s.feature_screen_ray(x, y, w, h);
+                        s.features.get_mut(id).begin_drag(&ray)
+                    }
+                    _ => false,
                 }
             },
-            |s, x, y, w, h| {
-                let cam = s.camera(w / h);
-                let ray = cam.screen_ray(x, y, w, h);
-                let _ = s.tier3.update_gizmo_drag(&ray, &cam);
+            |s, x, y, w, h| match s.scene {
+                SceneKind::Tier3Studio => {
+                    let cam = s.camera(w / h);
+                    let ray = cam.screen_ray(x, y, w, h);
+                    let _ = s.tier3.update_gizmo_drag(&ray, &cam);
+                }
+                SceneKind::Feature(id) => {
+                    let ray = s.feature_screen_ray(x, y, w, h);
+                    let _ = s.features.get_mut(id).update_drag(&ray);
+                }
+                _ => {}
             },
-            |s| {
-                let _ = s.tier3.end_gizmo_drag();
+            |s| match s.scene {
+                SceneKind::Tier3Studio => {
+                    let _ = s.tier3.end_gizmo_drag();
+                }
+                SceneKind::Feature(id) => {
+                    let _ = s.features.get_mut(id).end_drag();
+                }
+                _ => {}
             },
         )
         .build()
