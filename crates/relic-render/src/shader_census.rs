@@ -113,7 +113,7 @@ fn skinned_meshes() {
             Profile::Coverage,
         ] {
             for mode in [SkinningMode::LinearBlend, SkinningMode::DualQuaternion] {
-                pass.warm_pipeline_for_mode(mode, MeshPipelineKey::OPAQUE, profile);
+                pass.warm_pipeline_for_mode(mode, MeshPipelineKey::OPAQUE, profile, None);
             }
         }
     });
@@ -262,12 +262,12 @@ fn custom_shaders() {
         };
         for (wgsl, fragment_only) in &colours {
             for (key, direct) in [(opaque, false), (opaque, true), (additive, true)] {
-                pass.warm_pipeline(device, wgsl, *fragment_only, key, direct, 1);
+                pass.warm_pipeline(device, wgsl, *fragment_only, key, direct, 1, None);
             }
         }
         let (wgsl, fragment_only) = &depth_writer;
         for direct in [false, true] {
-            pass.warm_pipeline(device, wgsl, *fragment_only, opaque, direct, 1);
+            pass.warm_pipeline(device, wgsl, *fragment_only, opaque, direct, 1, None);
         }
     });
 }

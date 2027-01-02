@@ -1,8 +1,11 @@
 //! Pipeline compilation tasks and installation for staged scene pre-warming ([`super::warm`]).
 
+use std::sync::Arc;
+
 use super::Renderer;
 #[cfg(feature = "atmosphere")]
 use super::atmosphere::{AtmosphereIblBaker, AtmosphereSkyPass, AtmosphereState};
+use crate::background_compile::{BackgroundCompiler, JobKey};
 use crate::mesh::{MeshColorMode, MeshPipelineKey, SharedMeshPipelines};
 use crate::parallel_compile::run_parallel;
 use crate::shadow::ShadowPass;
@@ -196,6 +199,59 @@ impl WarmCompileContext<'_> {
 }
 
 impl Renderer {
+    /// Lets threads of their own compile what [`Self::warm_scene`] starts within a limited budget, so
+    /// that a shader which takes the driver seconds does not hold up a frame. Off by default.
+    ///
+    /// A frame that needs a pipeline which is not done waits for it, as it would without the threads.
+    /// Nothing changes where there are no threads (`wasm32`).
+    pub fn set_background_compilation(&mut self, on: bool) {
+        if !on {
+            self.background_compiler = None;
+        } else if self.background_compiler.is_none() {
+            self.background_compiler = BackgroundCompiler::new();
+        }
+    }
+
+    /// The compile threads' name for the mesh pipeline in `slot`.
+    fn mesh_job(&self, slot: usize) -> JobKey {
+        JobKey::Mesh {
+            cache: Arc::as_ptr(&self.mesh_shared).addr(),
+            slot,
+        }
+    }
+
+    /// Whether the compile threads have the mesh pipeline in `slot`.
+    pub(super) fn is_compiling(&self, slot: usize) -> bool {
+        (self.background_compiler.as_ref())
+            .is_some_and(|threads| threads.is_pending(self.mesh_job(slot)))
+    }
+
+    /// Hands the mesh pipelines among `tasks` to the compile threads and leaves the others.
+    pub(super) fn start_mesh_tasks(&self, tasks: &mut Vec<WarmPipelineTask>) {
+        let Some(threads) = &self.background_compiler else {
+            return;
+        };
+        tasks.retain(|task| {
+            let shared = self.mesh_shared.clone();
+            match *task {
+                WarmPipelineTask::Depth(double_sided) => {
+                    let slot = SharedMeshPipelines::depth_pipeline_slot(double_sided);
+                    threads.submit(self.mesh_job(slot), move || {
+                        shared.depth_pipeline(double_sided);
+                    });
+                }
+                WarmPipelineTask::Mesh(key, mode) => {
+                    let slot = shared.pipeline_slot_for_mode(key, mode);
+                    threads.submit(self.mesh_job(slot), move || {
+                        shared.pipeline_for_mode(key, mode);
+                    });
+                }
+                _ => return true,
+            }
+            false
+        });
+    }
+
     pub(super) fn compile_and_install_warm_tasks(
         &mut self,
         device: &wgpu::Device,

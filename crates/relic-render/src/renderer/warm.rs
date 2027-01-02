@@ -22,6 +22,7 @@ use crate::mesh::{
     InstancedMeshPass, MeshColorMode, MeshPipelineKey, MeshShadingProfile, OpaqueColorMode,
     SharedMeshPipelines,
 };
+use crate::shader_pass::PipelineState;
 
 /// Per-frame work budget for staged GPU pre-warming via [`Renderer::warm_scene`].
 ///
@@ -101,7 +102,8 @@ pub struct WarmProgress {
     pub uploaded_textures: usize,
     /// Number of geometry batches / meshes uploaded during this call.
     pub uploaded_meshes: usize,
-    /// Number of render pipelines compiled during this call.
+    /// Number of render pipelines compiled during this call, or handed to the compile threads (see
+    /// [`Renderer::set_background_compilation`]).
     pub compiled_pipelines: usize,
     /// Total remaining un-warmed textures, meshes, and pipelines for this scene. A mesh whose
     /// place is taken by one in use is not counted: see [`Renderer::warm_scene`].
@@ -160,6 +162,8 @@ struct WarmTracker {
     multiview_gpu_cull: bool,
     has_planar_reflections: bool,
     has_area_lights: bool,
+    /// Whether the compile threads take the pipelines: with a limit there is a frame to keep.
+    background: bool,
 }
 
 impl WarmTracker {
@@ -188,6 +192,7 @@ impl WarmTracker {
             multiview_gpu_cull: false,
             has_planar_reflections: false,
             has_area_lights: false,
+            background: false,
         }
     }
 
@@ -239,6 +244,11 @@ impl Renderer {
     /// `budget` are compiled concurrently via [`std::thread::scope`]; on `wasm32`, compilation
     /// runs sequentially on the calling thread.
     ///
+    /// With [`Self::set_background_compilation`] and a limited `budget`, compile threads take the
+    /// pipelines of meshes, skinned meshes and custom shaders, and [`WarmProgress::remaining`]
+    /// counts them until they are done. The other passes, which a renderer builds once, are still
+    /// built here.
+    ///
     /// With a colour hook ([`Self::set_color_hook`]) this also compiles the vertex-animated
     /// meshes, ribbons, wide lines, decals, mirrors, terrain, grass and dust that `scene` has, on
     /// the calling thread. The hook decides that and not [`Scene::color_hook`], so values may come
@@ -264,6 +274,8 @@ impl Renderer {
         let frame = self.frame;
         let scene_id = scene.id();
         let mut tracker = WarmTracker::new(budget);
+        tracker.background =
+            self.background_compiler.is_some() && budget != WarmBudget::unlimited();
         #[cfg(feature = "reflector")]
         let has_reflectors = !scene.reflectors().is_empty();
         #[cfg(not(feature = "reflector"))]
@@ -325,6 +337,9 @@ impl Renderer {
             self.warm_unlimited_coated_pipelines(observed, &mut tracker);
         }
 
+        if tracker.background {
+            self.start_mesh_tasks(&mut tracker.queued_pipelines);
+        }
         self.compile_and_install_warm_tasks(
             device,
             parallel,
@@ -485,31 +500,39 @@ impl Renderer {
                 .with_pipeline_cache(cache)
         });
         pass.ensure_formats_with_multiview(formats, multiview_mask);
-        if !pass.touch_warm_pipeline(
+        let background = (self.background_compiler.as_ref()).filter(|_| tracker.background);
+        let state = pass.touch_warm_pipeline(
             &shader.wgsl,
             shader.is_fragment_only,
             key,
             direct_shader,
             frame,
-        ) {
-            if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                pass.warm_pipeline(
-                    device,
-                    &shader.wgsl,
-                    shader.is_fragment_only,
-                    key,
-                    direct_shader,
-                    frame,
-                );
-                tracker.compiled_pipelines += 1;
-            } else {
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                std::hash::Hash::hash(&shader.wgsl, &mut hasher);
-                let h = std::hash::Hasher::finish(&hasher);
-                if pending_custom_shaders.insert((h, shader.is_fragment_only, key)) {
-                    tracker.pending_extra_pipelines += 1;
-                }
+            background,
+        );
+        if state == PipelineState::Ready {
+            return;
+        }
+        let starts = state == PipelineState::Missing;
+        if starts && tracker.compiled_pipelines < tracker.budget.max_pipelines {
+            pass.warm_pipeline(
+                device,
+                &shader.wgsl,
+                shader.is_fragment_only,
+                key,
+                direct_shader,
+                frame,
+                background,
+            );
+            tracker.compiled_pipelines += 1;
+            if !tracker.background {
+                return;
             }
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&shader.wgsl, &mut hasher);
+        let h = std::hash::Hasher::finish(&hasher);
+        if pending_custom_shaders.insert((h, shader.is_fragment_only, key)) {
+            tracker.pending_extra_pipelines += 1;
         }
     }
 
@@ -695,17 +718,22 @@ impl Renderer {
                 )
             });
             pass.ensure_formats_with_multiview(formats, multiview_mask);
-            if !pass.has_pipeline_for_mode(entry.skinning_mode, skin_key, skin_profile) {
-                if tracker.compiled_pipelines < tracker.budget.max_pipelines {
-                    pass.warm_pipeline_for_mode(entry.skinning_mode, skin_key, skin_profile);
-                    tracker.compiled_pipelines += 1;
-                } else if pending_skinned_pipes.insert((
-                    entry.skinning_mode,
-                    skin_key,
-                    skin_profile,
-                )) {
-                    tracker.pending_extra_pipelines += 1;
+            let mode = entry.skinning_mode;
+            if pass.has_pipeline_for_mode(mode, skin_key, skin_profile) {
+                continue;
+            }
+            let background = (self.background_compiler.as_ref()).filter(|_| tracker.background);
+            let started = background
+                .is_some_and(|threads| pass.is_compiling(mode, skin_key, skin_profile, threads));
+            if !started && tracker.compiled_pipelines < tracker.budget.max_pipelines {
+                pass.warm_pipeline_for_mode(mode, skin_key, skin_profile, background);
+                tracker.compiled_pipelines += 1;
+                if background.is_none() {
+                    continue;
                 }
+            }
+            if pending_skinned_pipes.insert((mode, skin_key, skin_profile)) {
+                tracker.pending_extra_pipelines += 1;
             }
         }
     }
@@ -1316,13 +1344,21 @@ impl Renderer {
         if tracker.queued_slots.contains(&slot) {
             return;
         }
+        if self.is_compiling(slot) {
+            tracker.pending_pipelines.insert(slot);
+            return;
+        }
         if tracker.compiled_pipelines < tracker.budget.max_pipelines {
             tracker.queued_slots.insert(slot);
             tracker
                 .queued_pipelines
                 .push(WarmPipelineTask::Depth(double_sided));
             tracker.compiled_pipelines += 1;
-            tracker.pending_pipelines.remove(&slot);
+            if tracker.background {
+                tracker.pending_pipelines.insert(slot);
+            } else {
+                tracker.pending_pipelines.remove(&slot);
+            }
         } else {
             tracker.pending_pipelines.insert(slot);
         }
@@ -1344,13 +1380,21 @@ impl Renderer {
         if tracker.queued_slots.contains(&slot) {
             return;
         }
+        if self.is_compiling(slot) {
+            tracker.pending_pipelines.insert(slot);
+            return;
+        }
         if tracker.compiled_pipelines < tracker.budget.max_pipelines {
             tracker.queued_slots.insert(slot);
             tracker
                 .queued_pipelines
                 .push(WarmPipelineTask::Mesh(key, mode));
             tracker.compiled_pipelines += 1;
-            tracker.pending_pipelines.remove(&slot);
+            if tracker.background {
+                tracker.pending_pipelines.insert(slot);
+            } else {
+                tracker.pending_pipelines.remove(&slot);
+            }
         } else {
             tracker.pending_pipelines.insert(slot);
         }
@@ -1905,6 +1949,74 @@ mod tests {
             Some(1),
             "entering pre-warmed custom-shader scene must reuse the exact warmed pipeline key"
         );
+    }
+
+    #[test]
+    fn compile_threads_finish_what_a_limited_warm_up_starts() {
+        use relic_core::ShaderMaterial;
+
+        let Ok(gpu) = GpuContext::headless() else {
+            return;
+        };
+        let camera = PerspectiveCamera::new(0.7, 1.0, 0.1, 100.0)
+            .look_at(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO)
+            .into_camera();
+        let mut scene = Scene::new();
+        scene.add_mesh(Mesh::new(
+            Geometry::custom(relic_core::box_mesh(Vec3::ONE)),
+            StandardMaterial::new([0.5; 3], 0.0, 0.5),
+        ));
+        scene.add_mesh(Mesh::from_shader(
+            Geometry::custom(relic_core::box_mesh(Vec3::ONE)),
+            ShaderMaterial::from_fragment(
+                "@fragment fn fs_main(in: VertOut) -> @location(0) vec4<f32> { return vec4<f32>(in.uv, 0.5, 1.0); }",
+            ),
+        ));
+        #[cfg(feature = "skinned")]
+        {
+            let cube = relic_core::box_mesh(Vec3::ONE);
+            let corners = cube.vertices.len();
+            scene.add_skinned_mesh(relic_core::SkinnedMesh::new(
+                cube,
+                vec![[0; 4]; corners],
+                vec![[1.0, 0.0, 0.0, 0.0]; corners],
+                relic_core::Skeleton::new(Vec::new(), Vec::new()),
+                StandardMaterial::gold(),
+            ));
+        }
+        let budget = WarmBudget::new().with_max_pipelines(1);
+        let finish = |renderer: &mut Renderer| {
+            let mut started = 0;
+            for _ in 0..1_000_000 {
+                let progress = renderer.warm_scene(&gpu.device, &gpu.queue, &scene, budget);
+                assert!(progress.compiled_pipelines <= 1, "within the budget");
+                started += progress.compiled_pipelines;
+                if progress.complete {
+                    return started;
+                }
+                std::thread::yield_now();
+            }
+            panic!("the warm-up never ends");
+        };
+        let counts = |renderer: &Renderer| {
+            let shaders = renderer.shader_pass.as_ref();
+            (
+                renderer.mesh_shared.compiled_pipeline_count(),
+                shaders.map(crate::ShaderPass::cached_pipeline_count),
+                #[cfg(feature = "skinned")]
+                (renderer.skinned_pass.as_ref())
+                    .map(crate::SkinnedMeshPass::compiled_pipeline_count),
+            )
+        };
+        let mut here = Renderer::new(&gpu.device, TargetFormats::single_sample());
+        let mut threads = Renderer::new(&gpu.device, TargetFormats::single_sample());
+        threads.set_background_compilation(true);
+        assert_eq!(finish(&mut here), finish(&mut threads), "each only once");
+        assert_eq!(counts(&here), counts(&threads));
+
+        let warm = counts(&threads);
+        threads.prepare(&gpu.device, &gpu.queue, &scene, &camera);
+        assert_eq!(counts(&threads), warm, "the frame compiles nothing");
     }
 
     #[cfg(feature = "xr")]
