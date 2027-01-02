@@ -11,6 +11,7 @@ mod dqs;
 mod dqs_pass;
 mod dqs_shaders;
 mod lightmap;
+mod pipelines;
 mod shaders;
 mod shadow_shader;
 mod uniforms;
@@ -21,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-use relic_core::{Camera, MeshData};
+use relic_core::{Camera, MeshData, SkinningMode};
 use wgpu::util::DeviceExt;
 
 pub(crate) use dqs::{SkinnedBatchDraw, SkinnedUniformsRef};
@@ -29,7 +30,8 @@ pub use dqs::{SkinnedDqsDrawCall, SkinnedDqsDrawUniforms};
 pub use uniforms::SkinnedDrawUniforms;
 pub(crate) use uniforms::SkinnedFragmentProfile;
 
-use crate::context::{COVERAGE_BLEND, DEPTH_FORMAT, TargetFormats, color_target, uniform_entry};
+use self::pipelines::LitSkinPipelines;
+use crate::context::{DEPTH_FORMAT, TargetFormats, uniform_entry};
 use crate::ibl::IblEnvironment;
 use crate::irradiance_volume::LitFrameBindings;
 use crate::mesh::{
@@ -288,17 +290,13 @@ pub struct SkinnedMeshPass {
     device: wgpu::Device,
     formats: TargetFormats,
     multiview_mask: Option<std::num::NonZeroU32>,
-    pipeline_layout: wgpu::PipelineLayout,
+    lit: Arc<LitSkinPipelines>,
     shadow_pl: wgpu::PipelineLayout,
     octa_shadow_pl: wgpu::PipelineLayout,
-    shader: OnceLock<wgpu::ShaderModule>,
-    dqs_shader: OnceLock<wgpu::ShaderModule>,
     shadow_shader: OnceLock<wgpu::ShaderModule>,
     dqs_shadow_shader: OnceLock<wgpu::ShaderModule>,
     octa_shadow_shader: OnceLock<wgpu::ShaderModule>,
     dqs_octa_shadow_shader: OnceLock<wgpu::ShaderModule>,
-    pipelines: [[OnceLock<wgpu::RenderPipeline>; 12]; SkinnedFragmentProfile::COUNT],
-    dqs_pipelines: [[OnceLock<wgpu::RenderPipeline>; 12]; SkinnedFragmentProfile::COUNT],
     shadow_pipeline: OnceLock<wgpu::RenderPipeline>,
     dqs_shadow_pipeline: OnceLock<wgpu::RenderPipeline>,
     octa_shadow_pipeline: OnceLock<wgpu::RenderPipeline>,
@@ -417,21 +415,25 @@ impl SkinnedMeshPass {
         let (octa_shadow_slot_buffers, octa_shadow_slot_bgs) =
             shadow_shader::create_octa_slot_bindings(device, &octa_shadow_light_bgl);
 
+        let lit = Arc::new(LitSkinPipelines::new(
+            device,
+            formats,
+            multiview_mask,
+            pipeline_layout,
+            shared.clone(),
+        ));
+
         Self {
             device: device.clone(),
             formats,
             multiview_mask,
-            pipeline_layout,
+            lit,
             shadow_pl,
             octa_shadow_pl,
-            shader: OnceLock::new(),
-            dqs_shader: OnceLock::new(),
             shadow_shader: OnceLock::new(),
             dqs_shadow_shader: OnceLock::new(),
             octa_shadow_shader: OnceLock::new(),
             dqs_octa_shadow_shader: OnceLock::new(),
-            pipelines: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
-            dqs_pipelines: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
             shadow_pipeline: OnceLock::new(),
             dqs_shadow_pipeline: OnceLock::new(),
             octa_shadow_pipeline: OnceLock::new(),
@@ -458,11 +460,14 @@ impl SkinnedMeshPass {
     /// Takes over the shared resources of another colour hook in place: the meshes and their joint
     /// buffers stay, and so do the shadow pipelines, which no hook reaches.
     pub(crate) fn set_shared(&mut self, shared: Arc<SharedMeshResources>) {
-        self.pipeline_layout = create_pipeline_layout(&self.device, &shared, &self.skin_bgl);
-        self.shader = OnceLock::new();
-        self.dqs_shader = OnceLock::new();
-        self.pipelines = std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new()));
-        self.dqs_pipelines = std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new()));
+        let layout = create_pipeline_layout(&self.device, &shared, &self.skin_bgl);
+        self.lit = Arc::new(LitSkinPipelines::new(
+            &self.device,
+            self.formats,
+            self.multiview_mask,
+            layout,
+            shared.clone(),
+        ));
         self.default_scene_bg = OnceLock::new();
         self.cached_lit_scene_bg = None;
         self.shared = shared;
@@ -478,17 +483,7 @@ impl SkinnedMeshPass {
     /// Number of lazily-compiled render pipelines (across PBR/lean/unlit LBS + DQS permutations + shadow).
     #[inline]
     pub fn compiled_pipeline_count(&self) -> usize {
-        self.pipelines
-            .iter()
-            .flat_map(|row| row.iter())
-            .filter(|p| p.get().is_some())
-            .count()
-            + self
-                .dqs_pipelines
-                .iter()
-                .flat_map(|row| row.iter())
-                .filter(|p| p.get().is_some())
-                .count()
+        self.lit.compiled_count()
             + usize::from(self.shadow_pipeline.get().is_some())
             + usize::from(self.dqs_shadow_pipeline.get().is_some())
     }
@@ -512,102 +507,9 @@ impl SkinnedMeshPass {
         if self.formats == formats && self.multiview_mask == multiview_mask {
             return;
         }
-        let multiview_changed = self.multiview_mask != multiview_mask;
         self.formats = formats;
         self.multiview_mask = multiview_mask;
-        if multiview_changed {
-            self.shader = OnceLock::new();
-            self.dqs_shader = OnceLock::new();
-        }
-        self.pipelines = std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new()));
-        self.dqs_pipelines = std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new()));
-    }
-
-    fn pbr_shader(&self) -> &wgpu::ShaderModule {
-        self.shader.get_or_init(|| {
-            let shader_f16 = crate::context::supports_shader_f16(&self.device);
-            let wgsl = shaders::build_skinned_wgsl(shader_f16);
-            self.lit_shader("relic-skinned-mesh-shader", &wgsl)
-        })
-    }
-
-    /// Compiles a lit skinned shader of either skinning mode with the colour hook, for one view or
-    /// for both eyes.
-    fn lit_shader(&self, label: &str, wgsl: &str) -> wgpu::ShaderModule {
-        let patch: Option<crate::shader_module::Patch<'_>> = self
-            .multiview_mask
-            .map(|_| &shaders::patch_skinned_wgsl_for_multiview as _);
-        let hook = self.shared.hook_shader();
-        crate::shader_module::create(&self.device, label, wgsl, hook, patch)
-    }
-
-    /// Whether the skinned pipeline permutation for `(key, profile)` has already been compiled.
-    #[inline]
-    pub(crate) fn has_pipeline_for(
-        &self,
-        key: MeshPipelineKey,
-        profile: SkinnedFragmentProfile,
-    ) -> bool {
-        self.pipelines[profile as usize][key.index()]
-            .get()
-            .is_some()
-    }
-
-    /// Eagerly compiles and caches the skinned pipeline permutation for `(key, profile)`.
-    #[inline]
-    pub(crate) fn warm_pipeline_for(&self, key: MeshPipelineKey, profile: SkinnedFragmentProfile) {
-        let _ = self.pipeline_for(key, profile);
-    }
-
-    fn pipeline_for(
-        &self,
-        key: MeshPipelineKey,
-        profile: SkinnedFragmentProfile,
-    ) -> &wgpu::RenderPipeline {
-        self.pipelines[profile as usize][key.index()].get_or_init(|| {
-            let shader = self.pbr_shader();
-            let buffers = lightmap::lit_vertex_buffers();
-            let compare = wgpu::CompareFunction::LessEqual;
-            let cull_mode = if key.double_sided {
-                None
-            } else {
-                Some(wgpu::Face::Back)
-            };
-            let (blend, multisample) = if profile == SkinnedFragmentProfile::Coverage {
-                (Some(COVERAGE_BLEND), self.formats.coverage_multisample())
-            } else {
-                (key.blend.to_blend_state(), self.formats.multisample())
-            };
-            self.formats.create_pipeline(
-                &self.device,
-                &wgpu::RenderPipelineDescriptor {
-                    label: Some("relic-skinned-mesh-pipeline"),
-                    layout: Some(&self.pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: shader,
-                        entry_point: Some("vs_main"),
-                        compilation_options: Default::default(),
-                        buffers: &buffers,
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: shader,
-                        entry_point: Some(profile.entry_point()),
-                        compilation_options: Default::default(),
-                        targets: &color_target(self.formats.color, blend),
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode,
-                        ..Default::default()
-                    },
-                    depth_stencil: self.formats.depth_state(key.depth_write, compare),
-                    multisample,
-                    multiview_mask: self.multiview_mask,
-                    cache: None,
-                },
-            )
-        })
+        self.lit = Arc::new(self.lit.for_targets(formats, multiview_mask));
     }
 
     fn shadow_pipeline(&self) -> &wgpu::RenderPipeline {
@@ -1134,11 +1036,13 @@ impl SkinnedMeshPass {
 
             let (pipeline, draw_bg) = match item.palette {
                 PreparedSkinPalette::LinearBlend(slot) => (
-                    self.pipeline_for(item.key, item.profile),
+                    self.lit
+                        .get(SkinningMode::LinearBlend, item.key, item.profile),
                     &self.draw_pool[slot].bind_group,
                 ),
                 PreparedSkinPalette::DualQuaternion(slot) => (
-                    self.dqs_pipeline_for(item.key, item.profile),
+                    self.lit
+                        .get(SkinningMode::DualQuaternion, item.key, item.profile),
                     &self.dqs_draw_pool[slot].bind_group,
                 ),
             };
@@ -1794,7 +1698,11 @@ mod tests {
                 SkinnedFragmentProfile::LeanSolid,
                 SkinnedFragmentProfile::UnlitSolid,
             ] {
-                let _ = pass.pipeline_for(MeshPipelineKey::OPAQUE, profile);
+                let _ = pass.lit.get(
+                    relic_core::SkinningMode::LinearBlend,
+                    MeshPipelineKey::OPAQUE,
+                    profile,
+                );
             }
             if crate::supports_multiview_samples(&gpu.device, 2) {
                 let msaa_pass = SkinnedMeshPass::with_shared_resources_multiview(
@@ -1806,7 +1714,8 @@ mod tests {
                     std::num::NonZeroU32::new(0b11),
                     shared,
                 );
-                let _ = msaa_pass.pipeline_for(
+                let _ = msaa_pass.lit.get(
+                    relic_core::SkinningMode::LinearBlend,
                     MeshPipelineKey::OPAQUE.with_alpha_to_coverage(true),
                     SkinnedFragmentProfile::Coverage,
                 );

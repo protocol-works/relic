@@ -1,27 +1,23 @@
 //! Dual-Quaternion Skinning pipeline compilation and palette-upload methods on
 //! [`super::SkinnedMeshPass`].
 
+use std::sync::Arc;
+
 use relic_core::{Camera, SkinningMode};
 use wgpu::util::DeviceExt;
 
+use super::pipelines::LitSkinPipelines;
 use super::{
     PooledSkinSlot, PreparedSkinDraw, PreparedSkinPalette, SkinnedBatchDraw, SkinnedDqsDrawCall,
     SkinnedDqsDrawUniforms, SkinnedFragmentProfile, SkinnedMeshPass, SkinnedUniformsRef,
-    dqs_shaders, lightmap, shaders, shadow_shader,
+    dqs_shaders, shadow_shader,
 };
-use crate::context::{COVERAGE_BLEND, DEPTH_FORMAT, color_target};
+use crate::background_compile::{BackgroundCompiler, JobKey};
+use crate::context::{DEPTH_FORMAT, color_target};
 use crate::ibl::IblEnvironment;
 use crate::mesh::{Lighting, MeshPipelineKey, MeshUniforms, SceneLighting};
 
 impl SkinnedMeshPass {
-    pub(super) fn dqs_pbr_shader(&self) -> &wgpu::ShaderModule {
-        self.dqs_shader.get_or_init(|| {
-            let shader_f16 = crate::context::supports_shader_f16(&self.device);
-            let wgsl = shaders::build_skinned_dqs_wgsl(shader_f16);
-            self.lit_shader("relic-skinned-dqs-mesh-shader", &wgsl)
-        })
-    }
-
     /// Whether the skinned pipeline permutation for `(mode, key, profile)` has already been compiled.
     #[inline]
     pub(crate) fn has_pipeline_for_mode(
@@ -30,79 +26,49 @@ impl SkinnedMeshPass {
         key: MeshPipelineKey,
         profile: SkinnedFragmentProfile,
     ) -> bool {
-        match mode {
-            SkinningMode::LinearBlend => self.has_pipeline_for(key, profile),
-            SkinningMode::DualQuaternion => self.dqs_pipelines[profile as usize][key.index()]
-                .get()
-                .is_some(),
+        self.lit.has(mode, key, profile)
+    }
+
+    fn lit_job(
+        &self,
+        mode: SkinningMode,
+        key: MeshPipelineKey,
+        profile: SkinnedFragmentProfile,
+    ) -> JobKey {
+        JobKey::Mesh {
+            cache: Arc::as_ptr(&self.lit).addr(),
+            slot: LitSkinPipelines::slot(mode, key, profile),
         }
     }
 
-    /// Eagerly compiles and caches the skinned pipeline permutation for `(mode, key, profile)`.
-    #[inline]
+    /// Whether `background` has the skinned pipeline permutation for `(mode, key, profile)`.
+    pub(crate) fn is_compiling(
+        &self,
+        mode: SkinningMode,
+        key: MeshPipelineKey,
+        profile: SkinnedFragmentProfile,
+        background: &BackgroundCompiler,
+    ) -> bool {
+        background.is_pending(self.lit_job(mode, key, profile))
+    }
+
+    /// Eagerly compiles and caches the skinned pipeline permutation for `(mode, key, profile)`: here,
+    /// or on the threads of `background`.
     pub(crate) fn warm_pipeline_for_mode(
         &self,
         mode: SkinningMode,
         key: MeshPipelineKey,
         profile: SkinnedFragmentProfile,
+        background: Option<&BackgroundCompiler>,
     ) {
-        match mode {
-            SkinningMode::LinearBlend => self.warm_pipeline_for(key, profile),
-            SkinningMode::DualQuaternion => {
-                let _ = self.dqs_pipeline_for(key, profile);
-            }
-        }
-    }
-
-    pub(super) fn dqs_pipeline_for(
-        &self,
-        key: MeshPipelineKey,
-        profile: SkinnedFragmentProfile,
-    ) -> &wgpu::RenderPipeline {
-        self.dqs_pipelines[profile as usize][key.index()].get_or_init(|| {
-            let shader = self.dqs_pbr_shader();
-            let buffers = lightmap::lit_vertex_buffers();
-            let compare = wgpu::CompareFunction::LessEqual;
-            let cull_mode = if key.double_sided {
-                None
-            } else {
-                Some(wgpu::Face::Back)
-            };
-            let (blend, multisample) = if profile == SkinnedFragmentProfile::Coverage {
-                (Some(COVERAGE_BLEND), self.formats.coverage_multisample())
-            } else {
-                (key.blend.to_blend_state(), self.formats.multisample())
-            };
-            self.formats.create_pipeline(
-                &self.device,
-                &wgpu::RenderPipelineDescriptor {
-                    label: Some("relic-skinned-dqs-mesh-pipeline"),
-                    layout: Some(&self.pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: shader,
-                        entry_point: Some("vs_main"),
-                        compilation_options: Default::default(),
-                        buffers: &buffers,
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: shader,
-                        entry_point: Some(profile.entry_point()),
-                        compilation_options: Default::default(),
-                        targets: &color_target(self.formats.color, blend),
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode,
-                        ..Default::default()
-                    },
-                    depth_stencil: self.formats.depth_state(key.depth_write, compare),
-                    multisample,
-                    multiview_mask: self.multiview_mask,
-                    cache: None,
-                },
-            )
-        })
+        let Some(background) = background else {
+            self.lit.get(mode, key, profile);
+            return;
+        };
+        let lit = self.lit.clone();
+        background.submit(self.lit_job(mode, key, profile), move || {
+            lit.get(mode, key, profile);
+        });
     }
 
     pub(super) fn dqs_shadow_pipeline(&self) -> &wgpu::RenderPipeline {

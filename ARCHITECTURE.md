@@ -65,7 +65,8 @@ optional dithered cross-fade), and groups what is left into sorted, hardware-ins
 Boxes, spheres and planes share unit meshes scaled per instance; other parametric shapes batch per
 parameter set; custom `MeshData` batches per `Arc`. Textures upload once per `Texture2D::content_id`
 and can be capped with `TextureBudget`; morphed buffers update only when their generation changes;
-`Renderer::warm_scene` pre-warms pipelines and assets ahead of the first frame; and unused GPU
+`Renderer::warm_scene` pre-warms pipelines and assets ahead of the first frame, with
+`Renderer::set_background_compilation` on compile threads while frames go on; and unused GPU
 resources are evicted after a bounded horizon. `RenderStats` reports what each frame drew.
 
 An `InstancedMesh` is one node and one batch whose instance buffer persists across frames. Its

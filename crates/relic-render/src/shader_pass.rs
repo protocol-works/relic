@@ -8,21 +8,26 @@
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4};
 use relic_core::{Camera, MeshData};
 use wgpu::util::DeviceExt;
 
+use crate::background_compile::{BackgroundCompiler, JobKey};
 use crate::color_hook::ColorHookBinding;
-use crate::context::{TargetFormats, color_target, uniform_entry};
-use crate::irradiance_volume::{LitFrameBindings, ProbeLightGroup, probe_light_wgsl};
-use crate::mesh::{GpuVertex, MeshPipelineKey, VERTEX_ATTRS};
+use crate::context::{TargetFormats, uniform_entry};
+use crate::irradiance_volume::{LitFrameBindings, ProbeLightGroup};
+use crate::mesh::{GpuVertex, MeshPipelineKey};
 use crate::texture::{GpuTexture2D, GpuTextureDesc, sampled_texture_entry};
 
 mod multiview;
+mod pipelines;
 mod world_pos;
 use multiview::{DirectShaderMode, RelicSceneStereoUniform, transform_custom_wgsl};
+pub(crate) use pipelines::PipelineState;
+use pipelines::{LazyModule, LazyPipeline};
 use world_pos::hook_fs_main;
 
 const MODULE_CACHE_SLOTS: usize = 2 * 2 * DirectShaderMode::COUNT;
@@ -349,13 +354,13 @@ impl<'a> ShaderDrawCall<'a> {
 #[derive(Debug)]
 struct CachedShaderModule {
     id: u64,
-    module: wgpu::ShaderModule,
+    module: Arc<LazyModule>,
     last_used_frame: u64,
 }
 
 #[derive(Debug)]
 struct CachedShaderPipeline {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: Arc<LazyPipeline>,
     last_used_frame: u64,
 }
 
@@ -425,7 +430,7 @@ pub struct ShaderPass {
     fallback_uploaded: bool,
     next_module_id: u64,
     frame: u64,
-    modules: [HashMap<String, CachedShaderModule>; MODULE_CACHE_SLOTS],
+    modules: [HashMap<Arc<str>, CachedShaderModule>; MODULE_CACHE_SLOTS],
     pipelines: HashMap<PipelineCacheKey, CachedShaderPipeline>,
     meshes: HashMap<u64, CachedMeshBuffers>,
     model_pool: Vec<PooledModelSlot>,
@@ -682,11 +687,11 @@ impl ShaderPass {
         self.pipelines.len()
     }
 
-    /// Returns `true` if a compiled pipeline is already cached for
+    /// Whether a compiled pipeline is already cached for
     /// `(wgsl, is_fragment_only, key, direct_enabled)` under the active [`Self::formats`] and
     /// [`Self::multiview_mask`], stamping `last_used_frame = frame` on both the cached shader
     /// module and render pipeline so [`Self::evict_stale`] retains pre-warmed pipelines across
-    /// multi-scene streaming keepalives.
+    /// multi-scene streaming keepalives. It counts as compiling only while `background` has it.
     pub(crate) fn touch_warm_pipeline(
         &mut self,
         wgsl: &str,
@@ -694,12 +699,13 @@ impl ShaderPass {
         key: MeshPipelineKey,
         direct_enabled: bool,
         frame: u64,
-    ) -> bool {
+        background: Option<&BackgroundCompiler>,
+    ) -> PipelineState {
         let is_multiview = self.multiview_mask.is_some();
         let direct_mode = DirectShaderMode::for_draw(direct_enabled, key.blend);
         let slot = direct_mode.module_cache_slot(is_fragment_only, is_multiview);
         let Some(module) = self.modules[slot].get_mut(wgsl) else {
-            return false;
+            return PipelineState::Missing;
         };
         let cache_key = PipelineCacheKey {
             module_id: module.id,
@@ -708,11 +714,21 @@ impl ShaderPass {
             multiview_mask: self.multiview_mask,
         };
         let Some(pipeline) = self.pipelines.get_mut(&cache_key) else {
-            return false;
+            return PipelineState::Missing;
         };
         module.last_used_frame = frame;
         pipeline.last_used_frame = frame;
-        true
+        let job = JobKey::Shader {
+            module: module.id,
+            key,
+        };
+        if pipeline.pipeline.is_ready() {
+            PipelineState::Ready
+        } else if background.is_some_and(|threads| threads.is_pending(job)) {
+            PipelineState::Compiling
+        } else {
+            PipelineState::Missing
+        }
     }
 
     /// Returns `true` if GPU vertex and index buffers are already uploaded for `mesh_id`.
@@ -730,7 +746,7 @@ impl ShaderPass {
 
     /// Pre-compiles and caches the shader module and pipeline for
     /// `(wgsl, is_fragment_only, key, direct_enabled)` under the active [`Self::formats`] and
-    /// [`Self::multiview_mask`].
+    /// [`Self::multiview_mask`]: here, or on the threads of `background`.
     pub(crate) fn warm_pipeline(
         &mut self,
         device: &wgpu::Device,
@@ -739,9 +755,29 @@ impl ShaderPass {
         key: MeshPipelineKey,
         direct_enabled: bool,
         frame: u64,
+        background: Option<&BackgroundCompiler>,
     ) {
         let direct_mode = DirectShaderMode::for_draw(direct_enabled, key.blend);
-        let _ = self.ensure_pipeline(device, wgsl, is_fragment_only, key, direct_mode, frame);
+        let cache_key =
+            self.ensure_pipeline(device, wgsl, is_fragment_only, key, direct_mode, frame);
+        let Some(cached) = self.pipelines.get(&cache_key) else {
+            return;
+        };
+        match background {
+            None => {
+                cached.pipeline.get();
+            }
+            Some(background) => {
+                let pipeline = cached.pipeline.clone();
+                let job = JobKey::Shader {
+                    module: cache_key.module_id,
+                    key,
+                };
+                background.submit(job, move || {
+                    pipeline.get();
+                });
+            }
+        }
     }
 
     /// Number of uploaded GPU mesh buffer pairs currently cached.
@@ -899,6 +935,7 @@ impl ShaderPass {
         }
     }
 
+    /// Notes the module and the pipeline down; whoever needs the pipeline first compiles it.
     fn ensure_pipeline(
         &mut self,
         device: &wgpu::Device,
@@ -910,51 +947,28 @@ impl ShaderPass {
     ) -> PipelineCacheKey {
         let is_multiview = self.multiview_mask.is_some();
         let slot = direct_mode.module_cache_slot(is_fragment_only, is_multiview);
-        let module_id = if let Some(existing) = self.modules[slot].get_mut(wgsl) {
+        let (module_id, module) = if let Some(existing) = self.modules[slot].get_mut(wgsl) {
             existing.last_used_frame = frame;
-            existing.id
+            (existing.id, &existing.module)
         } else {
             let id = self.next_module_id;
             self.next_module_id = self.next_module_id.wrapping_add(1).max(1);
-            let base_wgsl = if is_fragment_only {
-                #[cfg(feature = "audio-reactive")]
-                let prelude = format!(
-                    "{SHADER_PRELUDE_WGSL}\n{}\n{}\n{SHADER_PROBE_LIGHT_WGSL}\n{wgsl}",
-                    crate::audio_spectrum::SHADER_AUDIO_WGSL,
-                    probe_light_wgsl(PROBE_GROUP)
-                );
-                #[cfg(not(feature = "audio-reactive"))]
-                let prelude = format!(
-                    "{SHADER_PRELUDE_WGSL}\n{}\n{SHADER_PROBE_LIGHT_WGSL}\n{wgsl}",
-                    probe_light_wgsl(PROBE_GROUP)
-                );
-                prelude
-            } else {
-                wgsl.to_owned()
+            let wgsl: Arc<str> = Arc::from(wgsl);
+            let module = Arc::new(LazyModule {
+                device: device.clone(),
+                wgsl: wgsl.clone(),
+                is_fragment_only,
+                is_multiview,
+                direct_mode,
+                hook: self.hook.clone(),
+                made: OnceLock::new(),
+            });
+            let cached = CachedShaderModule {
+                id,
+                module,
+                last_used_frame: frame,
             };
-            let hook = self.hook.as_ref().map(|hook| hook.shader(0));
-            let shader = crate::shader_module::create(
-                device,
-                "relic-custom-wgsl-shader",
-                &base_wgsl,
-                hook,
-                Some(&|src| match hook {
-                    Some(_) => {
-                        let hooked = hook_fs_main(src, is_multiview);
-                        transform_custom_wgsl(&hooked, is_multiview, direct_mode)
-                    }
-                    None => transform_custom_wgsl(src, is_multiview, direct_mode),
-                }),
-            );
-            self.modules[slot].insert(
-                wgsl.to_owned(),
-                CachedShaderModule {
-                    id,
-                    module: shader,
-                    last_used_frame: frame,
-                },
-            );
-            id
+            (id, &self.modules[slot].entry(wgsl).or_insert(cached).module)
         };
 
         let cache_key = PipelineCacheKey {
@@ -963,61 +977,19 @@ impl ShaderPass {
             formats: self.formats,
             multiview_mask: self.multiview_mask,
         };
-        if let Some(existing) = self.pipelines.get_mut(&cache_key) {
-            existing.last_used_frame = frame;
-            return cache_key;
-        }
-
-        let Some(shader) = self.modules[slot].get(wgsl).map(|m| &m.module) else {
-            return cache_key;
-        };
-        let compare = wgpu::CompareFunction::LessEqual;
-        let cull_mode = if key.double_sided {
-            None
-        } else {
-            Some(wgpu::Face::Back)
-        };
-        let buffers = [Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<GpuVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &VERTEX_ATTRS,
-        })];
-        let pipeline = self.formats.create_pipeline(
-            device,
-            &wgpu::RenderPipelineDescriptor {
-                label: Some("relic-custom-wgsl-pipeline"),
-                layout: Some(&self.pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &buffers,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &color_target(self.formats.color, key.blend.to_blend_state()),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: self.formats.depth_state(key.depth_write, compare),
-                multisample: self.formats.multisample(),
+        let cached = (self.pipelines.entry(cache_key)).or_insert_with(|| CachedShaderPipeline {
+            pipeline: Arc::new(LazyPipeline {
+                module: module.clone(),
+                layout: self.pipeline_layout.clone(),
+                key,
+                formats: self.formats,
                 multiview_mask: self.multiview_mask,
-                cache: self.pipeline_cache.as_ref(),
-            },
-        );
-        self.pipelines.insert(
-            cache_key,
-            CachedShaderPipeline {
-                pipeline,
-                last_used_frame: frame,
-            },
-        );
+                cache: self.pipeline_cache.clone(),
+                made: OnceLock::new(),
+            }),
+            last_used_frame: frame,
+        });
+        cached.last_used_frame = frame;
         cache_key
     }
 
@@ -1260,7 +1232,7 @@ impl ShaderPass {
                     bg
                 }
             };
-            pass.set_pipeline(&cached_pipe.pipeline);
+            pass.set_pipeline(cached_pipe.pipeline.get());
             pass.set_bind_group(1, model_bg, &[]);
             pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
             pass.set_index_buffer(mesh.index_buf.slice(..), wgpu::IndexFormat::Uint16);

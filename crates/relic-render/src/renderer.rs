@@ -209,6 +209,7 @@ enum SortedDraw {
 pub struct Renderer {
     device: wgpu::Device,
     pipeline_cache: RelicPipelineCache,
+    background_compiler: Option<crate::background_compile::BackgroundCompiler>,
     formats: TargetFormats,
     multiview_mask: Option<std::num::NonZeroU32>,
     formats_generation: u64,
@@ -391,6 +392,7 @@ impl Renderer {
         Self {
             device: device.clone(),
             pipeline_cache,
+            background_compiler: None,
             formats,
             multiview_mask: None,
             formats_generation: 0,

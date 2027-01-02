@@ -57,6 +57,7 @@ mod area_light;
 pub mod atmosphere_lut;
 #[cfg(feature = "audio-reactive")]
 pub mod audio_spectrum;
+mod background_compile;
 pub mod bindless;
 pub mod blit;
 #[cfg(feature = "water")]
